@@ -1,0 +1,2 @@
+# UV configuration for cross-filesystem compatibility
+link-mode = "copy"

@@ -1,12 +1,52 @@
 [project]
-name = "2025"
+name = "mnist-classifier"
 version = "0.1.0"
-description = "Add your description here"
+description = "TensorFlow MNIST digit classifier with modular architecture"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+license = {text = "MIT"}
+authors = [
+    {name = "Justin Orefice", email = "39930031+JustinGOrefice@users.noreply.github.com"}
+]
+keywords = ["mnist", "tensorflow", "machine-learning", "classification"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "tensorflow>=2.15.0",
+]
 
 [dependency-groups]
 dev = [
     "ruff>=0.15.7",
+    "pytest>=8.0.0",
+    "pytest-cov>=4.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.scripts]
+mnist-train = "mnist_classifier.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+]
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "integration: marks tests as integration tests",
 ]
