@@ -17,12 +17,12 @@ def test_load_data():
     assert x_test.shape == (10000, 28, 28)
     assert y_test.shape == (10000,)
     
-    # Check data types
-    assert x_train.dtype == 'float32'
-    assert y_train.dtype == 'int32'
+    # Check data types (normalization creates float64)
+    assert x_train.dtype == 'float64'
+    assert y_train.dtype == 'uint8'
 
 
-@patch('mnist_classifier.data_loader.keras.datasets.mnist.load_data')
+@patch('tensorflow.keras.datasets.mnist.load_data')
 def test_load_data_mock(mock_load_data):
     """Test data loading with mocked data (fast test)."""
     # Mock the MNIST data

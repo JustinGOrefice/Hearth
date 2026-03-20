@@ -21,6 +21,8 @@ This document defines the rules and procedures for an agent acting as a personal
 
 8. **USE TODO LISTS**: Track your work with todo lists so you don't miss tasks or get stuck in loops.
 
+9. **PROVIDE BEST ANSWER DIRECTLY**: Don't give multiple options (bad then good). Analyze and provide the optimal solution immediately.
+
 ## Actions
 - Backup all files and resources affected by planned operations.
 - Perform operations only after backup and user approval.
