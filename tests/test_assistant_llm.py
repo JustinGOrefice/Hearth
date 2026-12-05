@@ -1,0 +1,318 @@
+"""Tests for the Lemonade client, using streams shaped like real NPU output."""
+
+import json
+
+import httpx
+import pytest
+
+from greenfield.llm import (
+    LemonadeClient,
+    LemonadeError,
+    ToolCallTextFilter,
+    drop_repeated_token,
+    parse_arguments,
+    parse_text_tool_calls,
+    strip_tool_call_text,
+)
+
+
+def sse(*chunks: dict | str) -> bytes:
+    lines = []
+    for chunk in chunks:
+        payload = chunk if isinstance(chunk, str) else json.dumps(chunk)
+        lines.append(f"data: {payload}\n\n")
+    return "".join(lines).encode()
+
+
+def delta(finish_reason=None, **fields) -> dict:
+    return {"choices": [{"index": 0, "delta": fields, "finish_reason": finish_reason}]}
+
+
+# Recorded from Lemonade 2026.49 with Qwen3-4B-Instruct-2507-NPU: the raw tag
+# text streams as content, "finish_reason: stop" comes before the structured
+# tool_calls delta, and the call id is "-".
+NPU_TOOL_STREAM = sse(
+    delta(content="<tool_call>"),
+    delta(content='\n{"name":'),
+    delta(content=' "bash",'),
+    delta(content=' "arguments": {"command'),
+    delta(content='": "ls /'),
+    delta(content='tmp"}}\n</tool_call>'),
+    delta(content="</tool_call>", finish_reason="stop"),
+    delta(
+        tool_calls=[
+            {
+                "index": 0,
+                "id": "-",
+                "type": "function",
+                "function": {"name": "bash", "arguments": '{"command":"ls /tmp"}'},
+            }
+        ]
+    ),
+    {
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+        "usage": {"prompt_tokens": 154, "completion_tokens": 21},
+    },
+    "[DONE]",
+)
+
+
+def make_client(handler) -> LemonadeClient:
+    return LemonadeClient(
+        "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
+    )
+
+
+def stream_response(body: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=body, headers={"content-type": "text/event-stream"}
+        )
+
+    return handler
+
+
+def test_npu_tool_call_stream_is_parsed_and_tags_hidden() -> None:
+    shown: list[str] = []
+    client = make_client(stream_response(NPU_TOOL_STREAM))
+
+    result = client.chat(
+        [{"role": "user", "content": "hi"}], model="m", on_text=shown.append
+    )
+
+    assert shown == []  # nothing but the hidden tool call
+    assert result.content == ""
+    assert len(result.tool_calls) == 1
+    call = result.tool_calls[0]
+    assert call.name == "bash"
+    assert call.arguments == {"command": "ls /tmp"}
+    assert call.id.startswith("call_")
+    assert result.finish_reason == "stop"
+    assert result.usage["prompt_tokens"] == 154
+
+
+def test_text_reply_streams_and_reasoning_is_separate() -> None:
+    body = sse(
+        delta(reasoning_content="thinking..."),
+        delta(content="Hello! How"),
+        delta(content=" are you?", finish_reason="stop"),
+        "[DONE]",
+    )
+    shown: list[str] = []
+    thoughts: list[str] = []
+    client = make_client(stream_response(body))
+
+    result = client.chat(
+        [], model="m", on_text=shown.append, on_reasoning=thoughts.append
+    )
+
+    assert "".join(shown) == "Hello! How are you?"
+    assert result.content == "Hello! How are you?"
+    assert result.reasoning == "thinking..."
+    assert result.tool_calls == []
+
+
+def test_text_only_tool_call_falls_back_to_parsing() -> None:
+    body = sse(
+        delta(content="Let me look.\n<tool_call>"),
+        delta(content='{"name": "read_file", "arguments": {"path": "a.txt"}}'),
+        delta(content="</tool_call>"),
+        "[DONE]",
+    )
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="m", on_text=shown.append
+    )
+
+    assert "".join(shown) == "Let me look.\n"
+    assert result.content == "Let me look."
+    assert [(c.name, c.arguments) for c in result.tool_calls] == [
+        ("read_file", {"path": "a.txt"})
+    ]
+
+
+def test_streamed_argument_fragments_are_joined_and_ids_made_unique() -> None:
+    body = sse(
+        delta(
+            tool_calls=[
+                {"index": 0, "id": "x", "function": {"name": "glob", "arguments": ""}}
+            ]
+        ),
+        delta(tool_calls=[{"index": 0, "function": {"arguments": '{"pattern":'}}]),
+        delta(tool_calls=[{"index": 0, "function": {"arguments": ' "*.py"}'}}]),
+        delta(
+            tool_calls=[
+                {"index": 1, "id": "x", "function": {"name": "grep", "arguments": "{"}}
+            ]
+        ),
+        "[DONE]",
+    )
+    result = make_client(stream_response(body)).chat([], model="m")
+
+    first, second = result.tool_calls
+    assert first.id == "x"
+    assert first.arguments == {"pattern": "*.py"}
+    assert second.id != "x"
+    assert second.parse_error is not None
+
+
+def test_request_body_includes_tools_and_stream() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, content=sse(delta(content="ok"), "[DONE]"))
+
+    tools = [{"type": "function", "function": {"name": "t"}}]
+    make_client(handler).chat(
+        [{"role": "user", "content": "x"}], model="M", tools=tools, max_tokens=7
+    )
+
+    assert seen["model"] == "M"
+    assert seen["stream"] is True
+    assert seen["tools"] == tools
+    assert seen["max_tokens"] == 7
+
+
+def test_http_error_message_is_surfaced() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "Model 'nope' was not found."}}
+        )
+
+    with pytest.raises(LemonadeError, match="HTTP 404: Model 'nope' was not found"):
+        make_client(handler).chat([], model="nope")
+
+
+def test_error_event_mid_stream_raises() -> None:
+    body = sse(delta(content="par"), {"error": {"message": "backend crashed"}})
+    with pytest.raises(LemonadeError, match="backend crashed"):
+        make_client(stream_response(body)).chat([], model="m")
+
+
+def test_connection_failure_raises_lemonade_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    client = make_client(handler)
+    with pytest.raises(LemonadeError, match="Cannot reach Lemonade"):
+        client.health()
+    with pytest.raises(LemonadeError, match="Lost connection"):
+        client.chat([], model="m")
+
+
+def test_server_info_endpoints() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "version": "1"})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "a"}, "junk"]})
+        if request.url.path == "/v1/models/a":
+            return httpx.Response(200, json={"id": "a", "context_length": 4096})
+        return httpx.Response(500, text="boom")
+
+    with make_client(handler) as client:
+        assert client.health()["version"] == "1"
+        assert client.list_models() == [{"id": "a"}]
+        assert client.model_info("a")["context_length"] == 4096
+        with pytest.raises(LemonadeError, match="HTTP 500: boom"):
+            client.model_info("b")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "has_error"),
+    [
+        (None, {}, False),
+        ("", {}, False),
+        ({"a": 1}, {"a": 1}, False),
+        ('{"a": 1}', {"a": 1}, False),
+        ('```json\n{"a": 1}\n```', {"a": 1}, False),
+        ("[1, 2]", {}, True),
+        ("{not json", {}, True),
+    ],
+)
+def test_parse_arguments(raw, expected, has_error) -> None:
+    arguments, error = parse_arguments(raw)
+    assert arguments == expected
+    assert (error is not None) == has_error
+
+
+def test_parse_text_tool_calls_skips_garbage() -> None:
+    text = (
+        "<tool_call>not json</tool_call>"
+        '<tool_call>{"no_name": 1}</tool_call>'
+        "<tool_call></tool_call>"
+        '<tool_call>{"name": "x", "parameters": {"k": "v"}}</tool_call>'
+    )
+    calls = parse_text_tool_calls(text)
+    assert [(c.name, c.arguments) for c in calls] == [("x", {"k": "v"})]
+
+
+def test_strip_tool_call_text() -> None:
+    text = 'Before <tool_call>{"name": "x"}</tool_call></tool_call> after'
+    assert strip_tool_call_text(text) == "Before  after"
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 7, 11, 1000])
+def test_text_filter_handles_any_chunking(size: int) -> None:
+    text = (
+        'Plain <b>html</b> stays. <tool_call>{"name": "x"}</tool_call>'
+        "</tool_call>Then more text <tool"
+    )
+    text_filter = ToolCallTextFilter()
+    out = "".join(
+        text_filter.feed(text[i : i + size]) for i in range(0, len(text), size)
+    )
+    out += text_filter.flush()
+    assert out == "Plain <b>html</b> stays. Then more text <tool"
+
+
+def test_text_filter_drops_unclosed_call_on_flush() -> None:
+    text_filter = ToolCallTextFilter()
+    assert text_filter.feed("hi <tool_call>{") == "hi "
+    assert text_filter.flush() == ""
+
+
+@pytest.mark.parametrize(
+    ("before", "final_chunk", "expected"),
+    [
+        # Recorded endings from the NPU backend, against streaming-off output.
+        ('print("hi', '")")', '")'),
+        ("1, 2, 3,", " 4, 5..", " 4, 5."),
+        ('pip."}}\n</tool_call>', "</tool_call>", ""),
+        ("Hello there", "! 😊", "! 😊"),  # nothing repeated, nothing removed
+        ("Wow", "!!!!", "!!"),
+        ("", "", ""),
+    ],
+)
+def test_drop_repeated_token(before: str, final_chunk: str, expected: str) -> None:
+    assert drop_repeated_token(before, final_chunk) == expected
+
+
+def test_final_chunk_repair_is_opt_in() -> None:
+    body = sse(
+        delta(content="1, 2, 3,"), delta(content=" 4, 5..", finish_reason="stop")
+    )
+    shown: list[str] = []
+    repaired = make_client(stream_response(body)).chat(
+        [], model="m", on_text=shown.append, repair_final_chunk=True
+    )
+    assert repaired.content == "1, 2, 3, 4, 5."
+    assert "".join(shown) == "1, 2, 3, 4, 5."
+    plain = make_client(stream_response(body)).chat([], model="m")
+    assert plain.content == "1, 2, 3, 4, 5.."
+
+
+def test_debug_log_records_request_and_stream(tmp_path) -> None:
+    log = tmp_path / "debug.log"
+    client = LemonadeClient(
+        "http://lemonade.test/v1",
+        transport=httpx.MockTransport(
+            stream_response(sse(delta(content="hi"), "[DONE]"))
+        ),
+        debug_log=log,
+    )
+    client.chat([{"role": "user", "content": "yo"}], model="m")
+    text = log.read_text()
+    assert ">>> REQUEST" in text and '"content": "yo"' in text
+    assert "<<< RESPONSE" in text and "data: [DONE]" in text

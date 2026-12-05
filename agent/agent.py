@@ -3,14 +3,14 @@ General Agent - Inspired by Claude Code Architecture
 A simplified but functional agent for general task automation.
 """
 
-import os
 import json
-import subprocess
+import os
 import re
-from typing import Dict, List, Any, Optional, TypeVar
-from dataclasses import dataclass
+import subprocess
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Dict, List, Optional, TypeVar
 
 # Try to import anthropic, handle if not installed
 try:

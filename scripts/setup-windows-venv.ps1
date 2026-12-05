@@ -3,7 +3,7 @@
 # virtual environment for Windsurf/VS Code testing
 
 param(
-    [string]$PythonVersion = "3.12.8",
+    [string]$PythonVersion = "3.13.12",
     [string]$VenvName = ".venv_windows",
     [switch]$SkipIfExists
 )

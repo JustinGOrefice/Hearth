@@ -5,7 +5,7 @@ REM virtual environment for Windsurf/VS Code testing
 
 echo Setting up Windows testing environment...
 
-set PYTHON_VERSION=3.12.8
+set PYTHON_VERSION=3.13.12
 set VENV_NAME=.venv_windows
 set PROJECT_PATH=C:\Users\%USERNAME%\greenfield
 set UV_PYTHON_PATH=C:\Users\%USERNAME%\AppData\Roaming\uv\python

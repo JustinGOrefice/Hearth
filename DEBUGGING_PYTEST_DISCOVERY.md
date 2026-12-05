@@ -123,12 +123,12 @@ This creates a complex scenario where the extension cannot properly resolve and 
 
 The solution is to create a **Windows-native virtual environment** with the correct Python version and all dependencies installed:
 
-#### Step 1: Create Windows venv with Python 3.12
+#### Step 1: Create Windows venv with Python 3.13
 ```cmd
-C:\Users\you\AppData\Roaming\uv\python\cpython-3.12.8-windows-x86_64-none\python.exe -m venv C:\Users\you\greenfield\.venv_windows
+C:\Users\you\AppData\Roaming\uv\python\cpython-3.13.12-windows-x86_64-none\python.exe -m venv C:\Users\you\greenfield\.venv_windows
 ```
 
-**Why Python 3.12?** TensorFlow doesn't support Python 3.14 yet.
+**Why Python 3.13?** TensorFlow supports Python 3.13; Python 3.14 is not supported yet.
 
 #### Step 2: Install dependencies
 ```cmd
@@ -159,7 +159,7 @@ Install all project dependencies that tests need (tensorflow, pytest, etc.).
 
 1. **Cross-filesystem venvs don't work**: The Python extension cannot properly execute Python from a venv that spans Windows/WSL filesystem boundary
 2. **Use Windows-native venv**: Create the venv entirely within Windows filesystem (`C:\Users\...`)
-3. **Match Python versions**: Ensure the Windows venv uses the same Python version as project requirements (3.12 for tensorflow)
+3. **Match Python versions**: Ensure the Windows venv uses the same Python version as project requirements (3.13 for tensorflow)
 4. **Install all dependencies**: The Windows venv needs all packages installed, not just pytest
 
 ### Why Other Approaches Failed
@@ -174,7 +174,7 @@ Install all project dependencies that tests need (tensorflow, pytest, etc.).
 Always create the development venv in Windows filesystem when using Windsurf/VS Code:
 ```cmd
 # From Windows Command Prompt
-uv venv --python 3.12 .venv_windows
+uv venv --python 3.13 .venv_windows
 .venv_windows\Scripts\activate
 pip install -e .[dev]
 ```

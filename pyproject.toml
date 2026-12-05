@@ -1,25 +1,30 @@
 [project]
-name = "mnist-classifier"
-version = "0.1.0"
-description = "TensorFlow MNIST digit classifier with modular architecture"
+name = "greenfield"
+version = "0.2.0"
+description = "A local personal assistant that runs on an AMD Ryzen AI NPU through Lemonade Server"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = {text = "MIT"}
 authors = [
     {name = "Justin Orefice", email = "39930031+JustinGOrefice@users.noreply.github.com"}
 ]
-keywords = ["mnist", "tensorflow", "machine-learning", "classification"]
+keywords = ["assistant", "agent", "llm", "npu", "lemonade", "ryzen-ai", "local-ai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+# The original MNIST example: `uv sync --extra mnist`
+mnist = [
     "tensorflow>=2.15.0",
 ]
 
@@ -37,7 +42,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.scripts]
+greenfield = "greenfield.cli:main"
 mnist-train = "mnist_classifier.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/greenfield", "src/mnist_classifier"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -52,3 +61,17 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
 ]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.mypy]
+python_version = "3.13"
+files = ["src"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

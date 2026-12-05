@@ -1,0 +1,106 @@
+"""Settings, read from environment variables and overridden by CLI flags."""
+
+from __future__ import annotations
+
+import os
+import socket
+import struct
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_MODEL = "Qwen3-4B-Instruct-2507-NPU"
+DEFAULT_PORT = 13305
+PERMISSION_MODES = ("ask", "auto", "readonly")
+
+
+@dataclass
+class Settings:
+    """Everything the assistant can be configured with."""
+
+    base_url: str | None = None  # None: probe localhost, then the Windows host
+    model: str = DEFAULT_MODEL
+    max_tokens: int = 2048
+    # 0 is the most reliable for tool calls: measured on Qwen3-4B-Instruct-2507-NPU,
+    # 9 of 9 requests made a real tool call at 0.0 but only 6 of 9 at 0.3 and 0.7.
+    temperature: float = 0.0
+    permission_mode: str = "ask"
+    max_steps: int = 25
+    tool_output_chars: int = 6000
+    request_timeout: float = 600.0
+    debug_log: Path | None = None  # raw requests and streams, for troubleshooting
+    home: Path = field(default_factory=lambda: Path.home() / ".greenfield")
+
+    @property
+    def memory_path(self) -> Path:
+        return self.home / "memory.md"
+
+    @property
+    def history_path(self) -> Path:
+        return self.home / "history"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+        settings = cls()
+        base_url = env.get("GREENFIELD_BASE_URL") or env.get("LEMONADE_BASE_URL")
+        if base_url:
+            settings.base_url = normalize_base_url(base_url)
+        if model := env.get("GREENFIELD_MODEL"):
+            settings.model = model
+        if mode := env.get("GREENFIELD_PERMISSION_MODE"):
+            settings.permission_mode = validate_mode(mode)
+        if home := env.get("GREENFIELD_HOME"):
+            settings.home = Path(home).expanduser()
+        if debug_log := env.get("GREENFIELD_DEBUG_LOG"):
+            settings.debug_log = Path(debug_log).expanduser()
+        if temperature := env.get("GREENFIELD_TEMPERATURE"):
+            settings.temperature = float(temperature)
+        if max_tokens := env.get("GREENFIELD_MAX_TOKENS"):
+            settings.max_tokens = int(max_tokens)
+        return settings
+
+
+def validate_mode(mode: str) -> str:
+    if mode not in PERMISSION_MODES:
+        raise ValueError(
+            f"Unknown permission mode {mode!r}; use one of {', '.join(PERMISSION_MODES)}"
+        )
+    return mode
+
+
+def normalize_base_url(url: str) -> str:
+    """Accept `host:port`, `http://host:port` or a URL that already ends in /v1."""
+    url = url.strip().rstrip("/")
+    if "://" not in url:
+        url = f"http://{url}"
+    if url.endswith("/api/v1") or url.endswith("/v1"):
+        return url
+    return f"{url}/v1"
+
+
+def windows_host_ip(route_file: Path = Path("/proc/net/route")) -> str | None:
+    """The default gateway, which under WSL2 NAT networking is the Windows host."""
+    try:
+        lines = route_file.read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+    return None
+
+
+def candidate_base_urls(port: int = DEFAULT_PORT) -> list[str]:
+    urls = [f"http://localhost:{port}/v1"]
+    if host := windows_host_ip():
+        urls.append(f"http://{host}:{port}/v1")
+    return urls
+
+
+def is_wsl() -> bool:
+    try:
+        return "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        return False
