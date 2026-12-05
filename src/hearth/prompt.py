@@ -8,12 +8,12 @@ from pathlib import Path
 
 from .config import is_wsl
 
-PROJECT_FILES = ("GREENFIELD.md", "AGENTS.md", "CLAUDE.md")
+PROJECT_FILES = ("HEARTH.md", "AGENTS.md", "CLAUDE.md")
 PROJECT_LIMIT = 4000
 MEMORY_LIMIT = 3000
 
 IDENTITY = """\
-You are Greenfield, a personal assistant for a software engineer. You run \
+You are Hearth, a personal assistant for a software engineer. You run \
 entirely on their own computer: a local model on an AMD Ryzen AI NPU, served \
 by Lemonade. Nothing leaves the machine unless you use web_fetch.
 

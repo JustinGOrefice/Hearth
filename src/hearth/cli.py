@@ -45,7 +45,7 @@ Fix it one of these ways:
          networkingMode=mirrored
      then run `wsl --shutdown` from PowerShell and reopen WSL.
   2. Or start Lemonade listening on all interfaces (`lemonade serve --host
-     0.0.0.0`) and point Greenfield at it with GREENFIELD_BASE_URL."""
+     0.0.0.0`) and point Hearth at it with HEARTH_BASE_URL."""
 
 
 class Style:
@@ -144,7 +144,7 @@ def _describe_args(args: dict[str, Any]) -> str:
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="greenfield",
+        prog="hearth",
         description="A personal assistant that runs locally on your NPU through Lemonade.",
     )
     parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
@@ -157,9 +157,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--doctor", action="store_true", help="check the setup and exit"
     )
-    parser.add_argument(
-        "--version", action="version", version=f"greenfield {__version__}"
-    )
+    parser.add_argument("--version", action="version", version=f"hearth {__version__}")
     return parser.parse_args(argv)
 
 
@@ -305,7 +303,7 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
 def repl(agent: Agent, client: LemonadeClient, ui: TerminalUI) -> int:
     _setup_readline(agent.settings.history_path)
     ui.info(
-        f"Greenfield {__version__} · {agent.settings.model} · {client.base_url}\n"
+        f"Hearth {__version__} · {agent.settings.model} · {client.base_url}\n"
         f"Working in {agent.ctx.cwd} · permissions: {agent.policy.mode} · /help for commands"
     )
     prompt = ui.style.bold("\n› ")

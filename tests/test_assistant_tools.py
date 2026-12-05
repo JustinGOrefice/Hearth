@@ -5,8 +5,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from greenfield.permissions import PermissionPolicy
-from greenfield.tools import (
+from hearth.permissions import PermissionPolicy
+from hearth.tools import (
     BashTool,
     EditFileTool,
     GlobTool,

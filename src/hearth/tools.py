@@ -65,7 +65,7 @@ READ_ONLY_GIT_LISTING = {
 # Anything that can redirect output, run a nested command or start a background
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
-_CWD_MARKER = "__GREENFIELD_CWD__"
+_CWD_MARKER = "__HEARTH_CWD__"
 
 
 class ToolError(Exception):
@@ -522,7 +522,7 @@ class WebFetchTool(Tool):
                 follow_redirects=True,
                 timeout=30,
                 transport=ctx.http_transport,
-                headers={"User-Agent": "greenfield-assistant/0.2"},
+                headers={"User-Agent": "hearth-assistant/0.2"},
             ) as client:
                 response = client.get(url)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:

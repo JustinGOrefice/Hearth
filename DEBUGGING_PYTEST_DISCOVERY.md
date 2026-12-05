@@ -15,16 +15,16 @@ Windsurf Python extension cannot discover pytest tests despite:
 
 ### 2025-03-20 00:46 - Path Configuration Attempts
 1. **Attempt 1**: Set `python.defaultInterpreterPath` to UNC WSL path
-   - Path: `\\wsl.localhost\Ubuntu\home\justin\greenfield\.venv\bin\python.exe`
+   - Path: `\\wsl.localhost\Ubuntu\home\justin\hearth\.venv\bin\python.exe`
    - **Issue**: venv is Windows, not WSL format
 
 2. **Attempt 2**: Set `python.testing.pytestPath` to UNC WSL path
-   - Path: `\\wsl.localhost\Ubuntu\home\justin\greenfield\.venv\bin\pytest.exe`
+   - Path: `\\wsl.localhost\Ubuntu\home\justin\hearth\.venv\bin\pytest.exe`
    - **Issue**: Wrong venv structure
 
 3. **Attempt 3**: Changed to Windows UNC paths
-   - Python: `\\wsl.localhost\Ubuntu\home\justin\greenfield\.venv\Scripts\python.exe`
-   - Pytest: `\\wsl.localhost\Ubuntu\home\justin\greenfield\.venv\Scripts\pytest.exe`
+   - Python: `\\wsl.localhost\Ubuntu\home\justin\hearth\.venv\Scripts\python.exe`
+   - Pytest: `\\wsl.localhost\Ubuntu\home\justin\hearth\.venv\Scripts\pytest.exe`
    - **Issue**: Extension couldn't spawn UNC paths
 
 ### 2025-03-20 00:50 - Package Installation Issues
@@ -110,7 +110,7 @@ link-mode = "copy"
 
 ## Root Cause Analysis
 The fundamental issue is a **cross-filesystem environment mismatch**:
-- Project files: WSL filesystem (`\\wsl.localhost\\Ubuntu\\home\\justin\\greenfield\\`)
+- Project files: WSL filesystem (`\\wsl.localhost\\Ubuntu\\home\\justin\\hearth\\`)
 - Virtual environment: Windows format (`.venv\Scripts\`)
 - Python extension: Running on Windows host
 - Path resolution: UNC paths cause execution failures
@@ -125,14 +125,14 @@ The solution is to create a **Windows-native virtual environment** with the corr
 
 #### Step 1: Create Windows venv with Python 3.13
 ```cmd
-C:\Users\you\AppData\Roaming\uv\python\cpython-3.13.12-windows-x86_64-none\python.exe -m venv C:\Users\you\greenfield\.venv_windows
+C:\Users\you\AppData\Roaming\uv\python\cpython-3.13.12-windows-x86_64-none\python.exe -m venv C:\Users\you\hearth\.venv_windows
 ```
 
 **Why Python 3.13?** TensorFlow supports Python 3.13; Python 3.14 is not supported yet.
 
 #### Step 2: Install dependencies
 ```cmd
-C:\Users\you\greenfield\.venv_windows\Scripts\python.exe -m pip install tensorflow pytest pytest-cov
+C:\Users\you\hearth\.venv_windows\Scripts\python.exe -m pip install tensorflow pytest pytest-cov
 ```
 
 Install all project dependencies that tests need (tensorflow, pytest, etc.).
@@ -143,7 +143,7 @@ Install all project dependencies that tests need (tensorflow, pytest, etc.).
     "python.testing.pytestArgs": ["tests"],
     "python.testing.unittestEnabled": false,
     "python.testing.pytestEnabled": true,
-    "python.defaultInterpreterPath": "C:\\Users\\you\\greenfield\\.venv_windows\\Scripts\\python.exe",
+    "python.defaultInterpreterPath": "C:\\Users\\you\\hearth\\.venv_windows\\Scripts\\python.exe",
     "python.terminal.activateEnvironment": true,
     "python.terminal.activateEnvInCurrentTerminal": true
 }
@@ -152,7 +152,7 @@ Install all project dependencies that tests need (tensorflow, pytest, etc.).
 #### Step 4: Reload and test
 1. Reload Windsurf window
 2. Select the Windows venv interpreter: `Ctrl+Shift+P` → "Python: Select Interpreter"
-3. Choose `C:\Users\you\greenfield\.venv_windows\Scripts\python.exe`
+3. Choose `C:\Users\you\hearth\.venv_windows\Scripts\python.exe`
 4. Refresh tests: `Ctrl+Shift+P` → "Python: Refresh Tests"
 
 ### Key Insights

@@ -5,17 +5,18 @@
 param(
     [string]$PythonVersion = "3.13.12",
     [string]$VenvName = ".venv_windows",
+    [string]$ProjectName = "hearth",
     [switch]$SkipIfExists
 )
 
 $ErrorActionPreference = "Stop"
 
 # Configuration
-$ProjectPath = "C:\Users\$env:USERNAME\greenfield"
+$ProjectPath = "C:\Users\$env:USERNAME\$ProjectName"
 $UvPythonPath = "C:\Users\$env:USERNAME\AppData\Roaming\uv\python"
 $PythonExe = "$UvPythonPath\cpython-$PythonVersion-windows-x86_64-none\python.exe"
 $VenvPath = "$ProjectPath\$VenvName"
-$WslProjectPath = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\greenfield"
+$WslProjectPath = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\$ProjectName"
 
 Write-Host "Setting up Windows testing environment..." -ForegroundColor Cyan
 Write-Host "Project: $ProjectPath" -ForegroundColor Gray

@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from greenfield.agent import (
+from hearth.agent import (
     DROPPED_OUTPUT,
     KEEP_RECENT_TOOL_RESULTS,
     MAX_NUDGES,
@@ -17,16 +17,16 @@ from greenfield.agent import (
     context_length,
     estimate_tokens,
 )
-from greenfield.config import (
+from hearth.config import (
     Settings,
     candidate_base_urls,
     normalize_base_url,
     windows_host_ip,
 )
-from greenfield.llm import Completion, LemonadeError, ToolCall
-from greenfield.permissions import PermissionPolicy
-from greenfield.prompt import build_system_prompt, read_limited
-from greenfield.tools import Tool, ToolContext
+from hearth.llm import Completion, LemonadeError, ToolCall
+from hearth.permissions import PermissionPolicy
+from hearth.prompt import build_system_prompt, read_limited
+from hearth.tools import Tool, ToolContext
 
 
 class FakeModel:
@@ -330,7 +330,7 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
 
     prompt = build_system_prompt(tmp_path, memory, "M-NPU", datetime(2026, 1, 2, 3, 4))
 
-    assert "You are Greenfield" in prompt
+    assert "You are Hearth" in prompt
     assert f"Working directory: {tmp_path}" in prompt
     assert "Friday, January 02, 2026 03:04" in prompt
     assert "Model: M-NPU" in prompt
@@ -338,11 +338,11 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
     assert "- Name is Sam" in prompt
 
 
-def test_greenfield_md_takes_priority(tmp_path: Path) -> None:
+def test_hearth_md_takes_priority(tmp_path: Path) -> None:
     (tmp_path / "AGENTS.md").write_text("agents")
-    (tmp_path / "GREENFIELD.md").write_text("greenfield")
+    (tmp_path / "HEARTH.md").write_text("hearth")
     prompt = build_system_prompt(tmp_path, tmp_path / "none", "m")
-    assert "from GREENFIELD.md:\ngreenfield" in prompt
+    assert "from HEARTH.md:\nhearth" in prompt
     assert "agents" not in prompt
 
 
@@ -375,12 +375,12 @@ def test_settings_from_env(tmp_path: Path) -> None:
     settings = Settings.from_env(
         {
             "LEMONADE_BASE_URL": "10.0.0.2:13305",
-            "GREENFIELD_MODEL": "Phi-4-NPU",
-            "GREENFIELD_PERMISSION_MODE": "readonly",
-            "GREENFIELD_HOME": str(tmp_path),
-            "GREENFIELD_MAX_TOKENS": "512",
-            "GREENFIELD_TEMPERATURE": "0.2",
-            "GREENFIELD_DEBUG_LOG": str(tmp_path / "debug.log"),
+            "HEARTH_MODEL": "Phi-4-NPU",
+            "HEARTH_PERMISSION_MODE": "readonly",
+            "HEARTH_HOME": str(tmp_path),
+            "HEARTH_MAX_TOKENS": "512",
+            "HEARTH_TEMPERATURE": "0.2",
+            "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
         }
     )
     assert settings.base_url == "http://10.0.0.2:13305/v1"
@@ -393,7 +393,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None
     with pytest.raises(ValueError):
-        Settings.from_env({"GREENFIELD_PERMISSION_MODE": "yolo"})
+        Settings.from_env({"HEARTH_PERMISSION_MODE": "yolo"})
 
 
 def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:

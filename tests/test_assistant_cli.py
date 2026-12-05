@@ -8,12 +8,12 @@ from typing import Any
 import httpx
 import pytest
 
-from greenfield import cli
-from greenfield.agent import Agent
-from greenfield.config import Settings
-from greenfield.llm import LemonadeClient, LemonadeError
-from greenfield.permissions import PermissionPolicy
-from greenfield.tools import BashTool, WriteFileTool
+from hearth import cli
+from hearth.agent import Agent
+from hearth.config import Settings
+from hearth.llm import LemonadeClient, LemonadeError
+from hearth.permissions import PermissionPolicy
+from hearth.tools import BashTool, WriteFileTool
 
 MODELS = {
     "data": [
@@ -64,9 +64,9 @@ def output(ui: cli.TerminalUI) -> str:
 
 @pytest.fixture
 def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    for name in ["GREENFIELD_BASE_URL", "LEMONADE_BASE_URL", "GREENFIELD_MODEL"]:
+    for name in ["HEARTH_BASE_URL", "LEMONADE_BASE_URL", "HEARTH_MODEL"]:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("GREENFIELD_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEARTH_HOME", str(tmp_path / "home"))
     return Settings(base_url="http://lemonade.test/v1", home=tmp_path / "home")
 
 
@@ -198,7 +198,7 @@ def test_main_doctor_and_bad_env(
 ) -> None:
     monkeypatch.setattr(cli, "doctor", lambda s, ui: 0)
     assert cli.main(["--doctor"]) == 0
-    monkeypatch.setenv("GREENFIELD_PERMISSION_MODE", "yolo")
+    monkeypatch.setenv("HEARTH_PERMISSION_MODE", "yolo")
     assert cli.main(["--doctor"]) == 2
 
 
@@ -211,7 +211,7 @@ def test_repl_session(
     monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
     assert cli.repl(agent, client, ui) == 0
     text = output(ui)
-    assert "Greenfield" in text and "Hello from the NPU" in text
+    assert "Hearth" in text and "Hello from the NPU" in text
 
 
 def test_repl_exits_on_eof(

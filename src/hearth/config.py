@@ -29,7 +29,7 @@ class Settings:
     tool_output_chars: int = 6000
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
-    home: Path = field(default_factory=lambda: Path.home() / ".greenfield")
+    home: Path = field(default_factory=lambda: Path.home() / ".hearth")
 
     @property
     def memory_path(self) -> Path:
@@ -43,20 +43,20 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
         settings = cls()
-        base_url = env.get("GREENFIELD_BASE_URL") or env.get("LEMONADE_BASE_URL")
+        base_url = env.get("HEARTH_BASE_URL") or env.get("LEMONADE_BASE_URL")
         if base_url:
             settings.base_url = normalize_base_url(base_url)
-        if model := env.get("GREENFIELD_MODEL"):
+        if model := env.get("HEARTH_MODEL"):
             settings.model = model
-        if mode := env.get("GREENFIELD_PERMISSION_MODE"):
+        if mode := env.get("HEARTH_PERMISSION_MODE"):
             settings.permission_mode = validate_mode(mode)
-        if home := env.get("GREENFIELD_HOME"):
+        if home := env.get("HEARTH_HOME"):
             settings.home = Path(home).expanduser()
-        if debug_log := env.get("GREENFIELD_DEBUG_LOG"):
+        if debug_log := env.get("HEARTH_DEBUG_LOG"):
             settings.debug_log = Path(debug_log).expanduser()
-        if temperature := env.get("GREENFIELD_TEMPERATURE"):
+        if temperature := env.get("HEARTH_TEMPERATURE"):
             settings.temperature = float(temperature)
-        if max_tokens := env.get("GREENFIELD_MAX_TOKENS"):
+        if max_tokens := env.get("HEARTH_MAX_TOKENS"):
             settings.max_tokens = int(max_tokens)
         return settings
 

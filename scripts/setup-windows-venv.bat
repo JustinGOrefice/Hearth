@@ -7,11 +7,13 @@ echo Setting up Windows testing environment...
 
 set PYTHON_VERSION=3.13.12
 set VENV_NAME=.venv_windows
-set PROJECT_PATH=C:\Users\%USERNAME%\greenfield
+REM The project folder name, in WSL and on Windows.
+set PROJECT_NAME=hearth
+set PROJECT_PATH=C:\Users\%USERNAME%\%PROJECT_NAME%
 set UV_PYTHON_PATH=C:\Users\%USERNAME%\AppData\Roaming\uv\python
 set PYTHON_EXE=%UV_PYTHON_PATH%\cpython-%PYTHON_VERSION%-windows-x86_64-none\python.exe
 set VENV_PATH=%PROJECT_PATH%\%VENV_NAME%
-set WSL_PROJECT_PATH=\\wsl.localhost\Ubuntu\home\%USERNAME%\greenfield
+set WSL_PROJECT_PATH=\\wsl.localhost\Ubuntu\home\%USERNAME%\%PROJECT_NAME%
 
 echo Project: %PROJECT_PATH%
 echo Venv: %VENV_PATH%

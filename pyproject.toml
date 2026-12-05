@@ -1,5 +1,5 @@
 [project]
-name = "greenfield"
+name = "hearth-assistant"
 version = "0.2.0"
 description = "A local personal assistant that runs on an AMD Ryzen AI NPU through Lemonade Server"
 readme = "README.md"
@@ -42,11 +42,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.scripts]
-greenfield = "greenfield.cli:main"
+hearth = "hearth.cli:main"
 mnist-train = "mnist_classifier.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/greenfield", "src/mnist_classifier"]
+packages = ["src/hearth", "src/mnist_classifier"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,4 +1,4 @@
-# Greenfield
+# Hearth
 
 A personal assistant that runs entirely on your own computer. It chats in the
 terminal, reads and edits files, runs commands, fetches web pages, keeps a
@@ -21,18 +21,18 @@ machine unless you ask it to fetch a URL.
     [wsl2]
     networkingMode=mirrored
     ```
-   (Skip this step if you run Greenfield natively on Windows.)
+   (Skip this step if you run Hearth natively on Windows.)
 
 3. Install and check the setup:
     ```bash
     uv sync
-    uv run greenfield --doctor
+    uv run hearth --doctor
     ```
 
 4. Start chatting:
     ```bash
-    uv run greenfield                      # interactive
-    uv run greenfield -p "summarize README.md"   # one prompt, then exit
+    uv run hearth                      # interactive
+    uv run hearth -p "summarize README.md"   # one prompt, then exit
     ```
 
 ## Using it
@@ -59,24 +59,24 @@ everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
 `mkfs` are always blocked, but that list is a last-resort safety net, not a
 sandbox: use `auto` only in folders you can afford to lose.
 
-**Project instructions.** If the working folder has a `GREENFIELD.md`,
+**Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 
 **Memory.** Facts saved with the `remember` tool live in
-`~/.greenfield/memory.md` and load in every session. Edit or delete the file
+`~/.hearth/memory.md` and load in every session. Edit or delete the file
 freely.
 
 ### Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GREENFIELD_BASE_URL` | probe `localhost:13305`, then the Windows host | Lemonade URL |
-| `GREENFIELD_MODEL` | `Qwen3-4B-Instruct-2507-NPU` | model to use |
-| `GREENFIELD_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
-| `GREENFIELD_TEMPERATURE` | `0` | sampling temperature |
-| `GREENFIELD_MAX_TOKENS` | `2048` | reply length limit |
-| `GREENFIELD_HOME` | `~/.greenfield` | memory and history |
-| `GREENFIELD_DEBUG_LOG` | off | file to record raw requests and streams |
+| `HEARTH_BASE_URL` | probe `localhost:13305`, then the Windows host | Lemonade URL |
+| `HEARTH_MODEL` | `Qwen3-4B-Instruct-2507-NPU` | model to use |
+| `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
+| `HEARTH_TEMPERATURE` | `0` | sampling temperature |
+| `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
+| `HEARTH_HOME` | `~/.hearth` | memory and history |
+| `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
 Flags `--model`, `--base-url`, `--mode` and `--cwd` override these.
 
@@ -102,7 +102,7 @@ Larger NPU models such as `gpt-oss-20b-NPU` may handle harder tasks. Switch with
 ## Project structure
 
 ```
-src/greenfield/
+src/hearth/
 ├── cli.py           # terminal interface, slash commands, --doctor
 ├── agent.py         # agent loop, context trimming, nudges
 ├── llm.py           # Lemonade streaming client and NPU stream fixes
@@ -166,7 +166,7 @@ uv run pytest
 
 Run tests with coverage:
 ```bash
-uv run pytest --cov=greenfield --cov-report=term-missing --cov-fail-under=80
+uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80
 ```
 
 Run specific test file:

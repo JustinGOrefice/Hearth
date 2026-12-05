@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from greenfield.llm import (
+from hearth.llm import (
     LemonadeClient,
     LemonadeError,
     ToolCallTextFilter,
