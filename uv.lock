@@ -912,15 +912,6 @@ wheels = [
 ]
 
 [[package]]
-name = "setuptools"
-version = "84.2.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz", hash = "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc", size = 1230289, upload-time = "2026-10-20T19:01:37.742Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl", hash = "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", size = 876263, upload-time = "2026-10-20T19:01:35.678Z" },
-]
-
-[[package]]
 name = "six"
 version = "1.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -931,7 +922,7 @@ wheels = [
 
 [[package]]
 name = "tensorflow"
-version = "2.21.0"
+version = "2.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "absl-py" },
@@ -949,17 +940,20 @@ dependencies = [
     { name = "packaging" },
     { name = "protobuf" },
     { name = "requests" },
-    { name = "setuptools" },
     { name = "six" },
     { name = "termcolor" },
     { name = "typing-extensions" },
     { name = "wrapt" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/40/09/268b45a61be2bce136dabf3a3cd7099c8a984ae398198f71920b4c60c502/tensorflow-2.21.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:a145ed46c58192b7c3f9916d070caf4f6afc6dc7e5511f83dd97677f4c4947f4", size = 223766900, upload-time = "2026-03-06T17:24:51.349Z" },
-    { url = "https://files.pythonhosted.org/packages/72/72/343b86b4c9bfe28e81f749439f908c1e26aeac73d9f12b8dcdb996eb8ecb/tensorflow-2.21.0-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:a10abdfb8b1189210c251021a3f153b7ccc52a8e6521351f3dc3331e8ba593e0", size = 282213003, upload-time = "2026-03-06T17:24:59.859Z" },
-    { url = "https://files.pythonhosted.org/packages/86/6c/10d075ffc09754c7f10e749ba3c9d46dd809fb007990c7f788128044180c/tensorflow-2.21.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:e9d8da8dcab9650efb45f032ba70af2f016f907e6e0c6bda29dd101bba945406", size = 572881074, upload-time = "2026-03-06T17:25:14.453Z" },
-    { url = "https://files.pythonhosted.org/packages/86/91/dedad8403e7b0036d99be4878987693b7b7f62097eb8537fa6ce62ea131c/tensorflow-2.21.0-cp313-cp313-win_amd64.whl", hash = "sha256:76cccbe0a95d9392dee1ae501ae0656b6c73c1cac29a7f8f32d570e0670863f7", size = 351205371, upload-time = "2026-03-06T17:25:33.144Z" },
+    { url = "https://files.pythonhosted.org/packages/92/23/658a26fcbb00079f82247fc47a49544862c62f3a8f0f6d3f6d373676478c/tensorflow-2.22.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:5509ce3752220d2225b06a4f550cb17a37a6d0efc0e07c6ba527ba33e8c2cffc", size = 245529885, upload-time = "2026-11-30T17:43:28.338Z" },
+    { url = "https://files.pythonhosted.org/packages/db/6b/4617835480f0ca6d8abcc6234edabbbe76761775e97c67f1aae9756ad0cf/tensorflow-2.22.0-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:2b51969669f44c48d164509697586715156bb1dd83743d121ae6c42f7a6b97ab", size = 304411518, upload-time = "2026-11-30T17:43:36.302Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/fd/aec969f462e6b881ed862da5c4313f1cdd488692c9841404bc57fc2c9164/tensorflow-2.22.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:bfcf394a1e3f57bb07e78bc1ced410e6b6e3107e884d35ca72ff31c7c08474ad", size = 635567895, upload-time = "2026-11-30T17:43:51.966Z" },
+    { url = "https://files.pythonhosted.org/packages/12/18/8e7e21370486783e34c4b27a7a271b5996211f4f656e5598f861d80b3587/tensorflow-2.22.0-cp313-cp313-win_amd64.whl", hash = "sha256:b7e0a29bb16a768395d0288b53f4a1a275b87e5906e069ad919f305dd0ac99ba", size = 375147850, upload-time = "2026-11-30T17:44:09.023Z" },
+    { url = "https://files.pythonhosted.org/packages/34/2b/b4c2786c533b92b4f50f2f341572e288f9bf90122e77e0f4a2804d52a551/tensorflow-2.22.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:e40dbb10ba3aa4e7e468454d46d79d86c5cb54df775e79082a21bbefc8aa849d", size = 245575727, upload-time = "2026-11-30T17:44:19.066Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/35/17e85fa67843be43d11f73a38f6333834e89469284dc093800b11dc177a8/tensorflow-2.22.0-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:e0f6d4052a55509cf80485ff3062c2a2234b4927a75bad02944619811f28ca94", size = 304469297, upload-time = "2026-11-30T17:44:27.459Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/b6/c24f1b04c60e96ea34238ba708878e52e541f7fe21bcacb19cb7e923b3ef/tensorflow-2.22.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:4ea4bbc504d6c1018b5c39ff9a5ba40c8f308daeec6e0d536abe6ff21b874525", size = 635616777, upload-time = "2026-11-30T17:44:43.933Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/dd/f15553f10cdf518bcbbc0c0fb6e4fdd4c7b10a549d3b83c5195984cc5ca2/tensorflow-2.22.0-cp314-cp314-win_amd64.whl", hash = "sha256:adc0b35722225daf0042c1f5f1f06bf21c536acb45aba54bf51229a8cc0cece8", size = 382739771, upload-time = "2026-11-30T17:44:58.473Z" },
 ]
 
 [[package]]
