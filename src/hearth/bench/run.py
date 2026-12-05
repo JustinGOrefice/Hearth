@@ -1,0 +1,378 @@
+"""Run the benchmark: every task on every model, then a comparison table.
+
+    uv run hearth-bench                          # all downloaded NPU chat models
+    uv run hearth-bench -m Qwen3-4B-Instruct-2507-NPU -t fix-bug,sum-orders
+    uv run hearth-bench --repeat 3 -v            # three runs each, show tool calls
+    uv run hearth-bench --report bench-results/*.json   # compare saved runs
+
+Each task runs in a new temporary folder in `auto` mode, so the assistant edits
+files there without asking. The always-blocked commands stay blocked. Results
+are saved as JSON (default: bench-results/<time>.json).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import statistics
+import sys
+import tempfile
+import time
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ..agent import Agent, AgentUI, ChatModel, context_length
+from ..cli import connect
+from ..config import Settings
+from ..llm import LemonadeClient, LemonadeError
+from ..permissions import PermissionPolicy
+from .tasks import TASKS, Task
+
+DEFAULT_MAX_STEPS = 15
+REPLY_KEEP = 600  # characters of each final reply kept in the results file
+
+
+@dataclass
+class TaskResult:
+    model: str
+    task: str
+    skill: str
+    run: int
+    passed: bool
+    reason: str = ""
+    seconds: float = 0.0
+    steps: int = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+    nudges: int = 0
+    hit_step_limit: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    error: str = ""
+    reply: str = ""
+    tools_used: list[str] = field(default_factory=list)
+
+
+class BenchUI(AgentUI):
+    """Counts failed tool calls; with verbose, prints each call as it happens."""
+
+    def __init__(self, verbose: bool = False) -> None:
+        self.verbose = verbose
+        self.errors = 0
+        self.tools: list[str] = []
+
+    def tool_start(self, tool: str, summary: str) -> None:
+        self.tools.append(tool)
+        if self.verbose:
+            print(f"      ● {tool} {summary[:100]}", flush=True)
+
+    def tool_end(self, tool: str, result: str, ok: bool) -> None:
+        if not ok:
+            self.errors += 1
+            if self.verbose:
+                print(f"        ✗ {result.splitlines()[0][:100]}", flush=True)
+
+
+def run_task(
+    client: ChatModel,
+    model: str,
+    task: Task,
+    *,
+    run: int = 1,
+    context_tokens: int = 32768,
+    max_steps: int = DEFAULT_MAX_STEPS,
+    verbose: bool = False,
+    keep: bool = False,
+) -> TaskResult:
+    """Run one task in a fresh folder and check the outcome."""
+    root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-"))
+    work = root / "work"
+    work.mkdir()
+    task.write(work)
+    settings = Settings(
+        model=model,
+        temperature=0.0,
+        permission_mode="auto",
+        max_steps=max_steps,
+        home=root / "home",  # keeps the user's real memory out of it
+    )
+    ui = BenchUI(verbose)
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("auto"),
+        cwd=work,
+        ui=ui,
+        context_tokens=context_tokens,
+    )
+    result = TaskResult(model=model, task=task.name, skill=task.skill, run=run,
+                        passed=False)  # fmt: skip
+    start = time.monotonic()
+    try:
+        reply = agent.run(task.prompt)
+    except LemonadeError as exc:
+        reply = ""
+        result.error = str(exc)[:300]
+    result.seconds = round(time.monotonic() - start, 1)
+
+    stats = agent.last_stats
+    result.steps = stats.steps
+    result.tool_calls = stats.tool_calls
+    result.nudges = stats.nudges
+    result.prompt_tokens = stats.prompt_tokens
+    result.completion_tokens = stats.completion_tokens
+    result.tool_errors = ui.errors
+    result.tools_used = ui.tools
+    result.hit_step_limit = reply.startswith("(Stopped after")
+    result.reply = reply[:REPLY_KEEP]
+    if result.error:
+        result.reason = "request failed"
+    else:
+        try:
+            reason = task.check(reply, work)
+        except Exception as exc:  # noqa: BLE001 - a checker crash is a failure
+            reason = f"checker failed: {type(exc).__name__}: {exc}"
+        result.passed = reason is None
+        result.reason = reason or ""
+    if not keep:
+        shutil.rmtree(root, ignore_errors=True)
+    return result
+
+
+def warm_up(client: LemonadeClient, model: str) -> float:
+    """Load the model with a tiny request; returns the seconds it took.
+
+    Any other loaded model is unloaded first: Lemonade checks free memory
+    before it evicts the current model, so a big model can be refused while a
+    small one is still loaded. A model that is already loaded stays loaded.
+    """
+    loaded = [
+        m.get("model_name")
+        for m in client.health().get("all_models_loaded") or []
+        if isinstance(m, dict)
+    ]
+    if loaded and loaded != [model]:
+        client.unload()
+    start = time.monotonic()
+    client.chat(
+        [{"role": "user", "content": "Reply with OK."}], model=model, max_tokens=5
+    )
+    return round(time.monotonic() - start, 1)
+
+
+def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
+    """One row per model, best first."""
+    rows: list[dict[str, Any]] = []
+    for model in dict.fromkeys(r.model for r in results):
+        mine = [r for r in results if r.model == model]
+        seconds = [r.seconds for r in mine]
+        generated = sum(r.completion_tokens for r in mine)
+        rows.append(
+            {
+                "model": model,
+                "passed": sum(r.passed for r in mine),
+                "runs": len(mine),
+                "median_seconds": round(statistics.median(seconds), 1),
+                "total_seconds": round(sum(seconds), 1),
+                "tool_errors": sum(r.tool_errors for r in mine),
+                "nudges": sum(r.nudges for r in mine),
+                "step_limits": sum(r.hit_step_limit for r in mine),
+                "request_errors": sum(bool(r.error) for r in mine),
+                "tokens_per_second": round(generated / sum(seconds), 1)
+                if sum(seconds)
+                else 0.0,
+            }
+        )
+    rows.sort(key=lambda row: (-row["passed"], row["total_seconds"]))
+    return rows
+
+
+def format_table(rows: Sequence[dict[str, Any]]) -> str:
+    header = ("model", "passed", "median s", "total s", "tool errs", "nudges",
+              "step limit", "gen tok/s")  # fmt: skip
+    lines = [header] + [
+        (
+            r["model"],
+            f"{r['passed']}/{r['runs']}",
+            f"{r['median_seconds']:.1f}",
+            f"{r['total_seconds']:.0f}",
+            str(r["tool_errors"]),
+            str(r["nudges"]),
+            str(r["step_limits"]),
+            f"{r['tokens_per_second']:.1f}",
+        )
+        for r in rows
+    ]
+    widths = [max(len(line[i]) for line in lines) for i in range(len(header))]
+    out = []
+    for n, line in enumerate(lines):
+        out.append(
+            "  ".join(
+                cell.ljust(w) if i == 0 else cell.rjust(w)
+                for i, (cell, w) in enumerate(zip(line, widths, strict=True))
+            )
+        )
+        if n == 0:
+            out.append("  ".join("-" * w for w in widths))
+    return "\n".join(out)
+
+
+def format_grid(results: Sequence[TaskResult]) -> str:
+    """Task by model: how many runs passed."""
+    models = list(dict.fromkeys(r.model for r in results))
+    tasks = list(dict.fromkeys(r.task for r in results))
+    width = max(len(t) for t in tasks)
+    short = [m.removesuffix("-NPU") for m in models]
+    lines = [" " * width + "  " + "  ".join(short)]
+    for task in tasks:
+        cells = []
+        for model, label in zip(models, short, strict=True):
+            mine = [r for r in results if r.model == model and r.task == task]
+            ok = sum(r.passed for r in mine)
+            mark = "✓" if ok == len(mine) else ("✗" if ok == 0 else f"{ok}/{len(mine)}")
+            cells.append(mark.center(len(label)))
+        lines.append(task.ljust(width) + "  " + "  ".join(cells))
+    return "\n".join(lines)
+
+
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="hearth-bench", description="Compare models on the assistant's tasks."
+    )
+    parser.add_argument("-m", "--models", help="comma-separated model names")
+    parser.add_argument("-t", "--tasks", help="comma-separated task names")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per task")
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+    parser.add_argument("--base-url", help="Lemonade URL")
+    parser.add_argument("--out", type=Path, help="results file (JSON)")
+    parser.add_argument("--keep", action="store_true", help="keep task folders")
+    parser.add_argument("--list", action="store_true", help="list tasks and exit")
+    parser.add_argument(
+        "--report",
+        nargs="+",
+        type=Path,
+        metavar="FILE",
+        help="print the comparison from saved results files and exit",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    return parser.parse_args(argv)
+
+
+def pick_tasks(names: str | None) -> list[Task]:
+    if not names:
+        return list(TASKS)
+    by_name = {t.name: t for t in TASKS}
+    wanted = [n.strip() for n in names.split(",") if n.strip()]
+    if unknown := [n for n in wanted if n not in by_name]:
+        raise SystemExit(f"Unknown task(s): {', '.join(unknown)}")
+    return [by_name[n] for n in wanted]
+
+
+def pick_models(client: LemonadeClient, names: str | None) -> list[str]:
+    available = [str(m.get("id", "")) for m in client.list_models()]
+    if names:
+        wanted = [n.strip() for n in names.split(",") if n.strip()]
+        if missing := [n for n in wanted if n not in available]:
+            raise SystemExit(f"Not downloaded in Lemonade: {', '.join(missing)}")
+        return wanted
+    return [m for m in available if m.endswith("-NPU")]
+
+
+def load_results(paths: Sequence[Path]) -> list[TaskResult]:
+    """Merge saved results; a later file replaces the same model, task and run.
+
+    Tasks checked only by their reply are checked again with today's checker,
+    so a fixed checker corrects old results without running the model again.
+    """
+    by_name = {t.name: t for t in TASKS}
+    merged: dict[tuple[str, str, int], TaskResult] = {}
+    for path in paths:
+        for raw in json.loads(path.read_text())["results"]:
+            result = TaskResult(**raw)
+            task = by_name.get(result.task)
+            if task and not task.checks_files and not result.error:
+                reason = task.check(result.reply, Path())
+                result.passed, result.reason = reason is None, reason or ""
+            merged[(result.model, result.task, result.run)] = result
+    return list(merged.values())
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.report:
+        saved = load_results(args.report)
+        print(format_table(summarize(saved)) + "\n\n" + format_grid(saved))
+        return 0
+    tasks = pick_tasks(args.tasks)
+    if args.list:
+        for task in tasks:
+            print(f"{task.name:18} {task.skill:18} {task.prompt}")
+        return 0
+
+    settings = Settings.from_env()
+    if args.base_url:
+        settings.base_url = args.base_url
+    try:
+        client = connect(settings)
+    except LemonadeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    results: list[TaskResult] = []
+    loads: dict[str, float | str] = {}
+    with client:
+        models = pick_models(client, args.models)
+        print(f"{len(models)} model(s) × {len(tasks)} task(s) × {args.repeat} run(s)")
+        for model in models:
+            print(f"\n{model}")
+            try:
+                loads[model] = warm_up(client, model)
+            except LemonadeError as exc:
+                loads[model] = f"failed: {exc}"
+                print(f"  could not load: {exc}")
+                continue
+            print(f"  loaded in {loads[model]}s")
+            context = context_length(client, model)
+            for task in tasks:
+                for run in range(1, args.repeat + 1):
+                    result = run_task(
+                        client, model, task, run=run, context_tokens=context,
+                        max_steps=args.max_steps, verbose=args.verbose, keep=args.keep,
+                    )  # fmt: skip
+                    results.append(result)
+                    mark = "✓" if result.passed else "✗"
+                    detail = "" if result.passed else f"  ({result.reason})"
+                    print(
+                        f"  {mark} {task.name:18} {result.seconds:6.1f}s  "
+                        f"{result.tool_calls} tools, {result.tool_errors} errors, "
+                        f"{result.nudges} nudges{detail}",
+                        flush=True,
+                    )
+
+    if not results:
+        return 1
+    rows = summarize(results)
+    print("\n" + format_table(rows) + "\n\n" + format_grid(results))
+
+    out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(
+            {
+                "date": datetime.now().isoformat(timespec="seconds"),
+                "lemonade": settings.base_url or "auto",
+                "max_steps": args.max_steps,
+                "repeat": args.repeat,
+                "load_seconds": loads,
+                "summary": rows,
+                "results": [asdict(r) for r in results],
+            },
+            indent=2,
+        )
+    )
+    print(f"\nSaved {out}")
+    return 0

@@ -134,3 +134,5 @@ Thumbs.db
 
 # Logs
 *.log
+# Benchmark results (hearth-bench)
+bench-results/
