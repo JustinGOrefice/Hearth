@@ -9,6 +9,8 @@ import pytest
 from hearth.agent import (
     DROPPED_OUTPUT,
     KEEP_RECENT_TOOL_RESULTS,
+    LOOP_NOTE,
+    LOOP_NUDGE,
     MAX_NUDGES,
     NUDGE,
     REPEATED_FAILURE,
@@ -17,6 +19,7 @@ from hearth.agent import (
     announces_step,
     context_length,
     estimate_tokens,
+    is_turn_start,
 )
 from hearth.config import (
     Settings,
@@ -24,7 +27,7 @@ from hearth.config import (
     normalize_base_url,
     windows_host_ip,
 )
-from hearth.llm import Completion, LemonadeError, ToolCall
+from hearth.llm import REPETITION, Completion, LemonadeError, ToolCall
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
 from hearth.tools import Tool, ToolContext
@@ -461,6 +464,30 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("There are 6 test files. Proceeding was not needed.", False),
         ("Fixed. The next step is up to you: restart the server.", False),
         ("", False),
+        # Final replies from Qwen3.5-4B-NPU benchmark runs that stopped early.
+        ("Found the port configuration!", True),
+        ("Need to rename the function definition itself in users.py", True),
+        (
+            "I will examine it for the port.\n\nReading the content of `settings.toml`.",
+            True,
+        ),
+        (
+            "I will now perform the replacement.\n\nReplacing `fetch_user` in api.py...",
+            True,
+        ),
+        # ...and real final answers that must stay final.
+        (
+            "Found it - the server listens on port 8417 according to settings.toml.",
+            False,
+        ),
+        ("You need to restart the server for this to take effect.", False),
+        ("Both tests pass now. The bug was that `add()` returned `a - b`.", False),
+        (
+            "Looking at the code, I can count the lines:\n\n- `clamp`: 3 lines\n"
+            "- `normalize_address`: 21 lines\n\nThe longest is `normalize_address`."
+            "\n\nnormalize_address",
+            False,
+        ),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
@@ -480,6 +507,21 @@ def test_announced_step_after_tool_use_gets_nudged(
     assert agent.run("check things") == "All done: nothing to fix."
     assert agent.last_stats.nudges == 1
     assert {"role": "user", "content": NUDGE} in agent.messages
+
+
+def test_a_looping_reply_gets_a_nudge_then_a_note(
+    settings: Settings, tmp_path: Path
+) -> None:
+    looped = Completion("Now I need to update jobs.py.", finish_reason=REPETITION)
+    model = FakeModel(looped, Completion("Updated jobs.py."))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("rename it") == "Updated jobs.py."
+    assert {"role": "user", "content": LOOP_NUDGE} in agent.messages
+    assert not is_turn_start(agent.messages[-2])
+
+    stuck = FakeModel(looped, looped, looped)
+    reply = make_agent(stuck, settings, tmp_path).run("rename it")
+    assert reply == f"Now I need to update jobs.py.\n\n{LOOP_NOTE}"
 
 
 def test_nudges_are_capped_and_skipped_without_tool_use(

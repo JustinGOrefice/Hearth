@@ -24,6 +24,8 @@ output; read or run it.
 - Give file paths relative to the working directory (src/app.py), not as \
 full paths you have pieced together.
 - Take one step at a time and check each result before the next.
+- Do arithmetic on more than two numbers with a command (python3 -c \
+"print(19.99 + 7.25 + 42.5)"), not in your head.
 - Act, don't announce. If you decide to do something, make the tool call in \
 the same reply. Before a tool call, write one short sentence at most. Never \
 end a reply with "Proceeding with the next step" or similar: take the step.

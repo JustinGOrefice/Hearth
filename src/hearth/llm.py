@@ -251,6 +251,28 @@ def split_thinking(text: str) -> tuple[str, str]:
     return thinking.replace("<think>", "").strip(), answer
 
 
+_ROLE_LINE = re.compile(r"^[ \t]*(user|assistant|system)[ \t]*$", re.MULTILINE)
+
+
+def strip_leaked_turns(text: str) -> str:
+    """Drop the start of a made-up next turn from the end of a reply.
+
+    A small model sometimes ends its turn and goes on to write the next one,
+    which arrives as a bare role name on its own line and then short lines
+    ("...using edit_file.\nuser\n\nuser\nuser"). When the reply ends on a role
+    line, it is cut from the first role line after which no line is longer
+    than a few words.
+    """
+    lines = text.rstrip().splitlines()
+    if not lines or not _ROLE_LINE.fullmatch(lines[-1]):
+        return text
+    for match in _ROLE_LINE.finditer(text):
+        rest = text[match.end() :]
+        if all(len(line.strip()) <= 30 for line in rest.splitlines()):
+            return text[: match.start()].rstrip()
+    return text
+
+
 def strip_tool_call_text(content: str) -> str:
     content = _TOOL_CALL_BLOCK.sub("", content)
     return content.replace(TOOL_CALL_CLOSE, "").strip()
@@ -505,6 +527,19 @@ def _collect_stream(
     finish_reason: str | None = None
     usage: dict[str, Any] = {}
     text_filter: ToolCallTextFilter | HarmonyTextFilter | None = None
+    checked = {"content": 0, "reasoning": 0}
+
+    def cut_loop(parts: list[str], name: str) -> bool:
+        """Trim a looping tail from parts; True when there was one."""
+        total = sum(map(len, parts))
+        if total - checked[name] < LOOP_CHECK_EVERY:
+            return False
+        checked[name] = total
+        text = "".join(parts)
+        if (start := loop_start(text)) is None:
+            return False
+        parts[:] = [text[:start]]
+        return True
 
     for event in events:
         if "error" in event:
@@ -535,6 +570,9 @@ def _collect_stream(
                 visible = text_filter.feed(text)
                 if visible and on_text:
                     on_text(visible)
+            if cut_loop(content, "content") or cut_loop(reasoning, "reasoning"):
+                finish_reason = REPETITION
+                break
             for part in delta.get("tool_calls") or []:
                 slot = partial_calls.setdefault(
                     int(part.get("index", len(partial_calls))),
@@ -550,6 +588,8 @@ def _collect_stream(
                     slot["arguments"] += (
                         args if isinstance(args, str) else json.dumps(args)
                     )
+        if finish_reason == REPETITION:
+            break  # closing the stream stops Lemonade generating
 
     if text_filter and (rest := text_filter.flush()) and on_text:
         on_text(rest)
@@ -566,6 +606,7 @@ def _collect_stream(
         calls = parse_text_tool_calls(text)
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
+    text = strip_leaked_turns(text)
     return Completion(
         content=text.strip(),
         tool_calls=calls,
@@ -573,6 +614,32 @@ def _collect_stream(
         finish_reason=finish_reason,
         usage=usage,
     )
+
+
+REPETITION = "repetition"  # finish_reason when a looping reply was cut off
+LOOP_CHECK_EVERY = 256  # characters of new text between loop checks
+
+
+def loop_start(
+    text: str, min_chars: int = 600, min_repeats: int = 8, longest: int = 200
+) -> int | None:
+    """Where a loop begins when text ends in one piece repeated over and over.
+
+    Small models sometimes get stuck ("user\n\nuser\n\n..." until the token
+    limit). A loop is a piece of up to ``longest`` characters repeated across
+    the last ``min_chars`` characters, and at least ``min_repeats`` times.
+    Returns the index just after the first copy of the piece, or None.
+    """
+    for size in range(1, longest + 1):
+        window = max(min_chars, min_repeats * size)
+        if len(text) < window + size:
+            return None
+        if text[-window:] == text[-window - size : -size]:
+            start = len(text) - window - size
+            while start > 0 and text[start - 1] == text[start - 1 + size]:
+                start -= 1
+            return start + size
+    return None
 
 
 def drop_repeated_token(before: str, final_chunk: str, longest: int = 32) -> str:
