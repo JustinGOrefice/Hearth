@@ -1,0 +1,438 @@
+"""Client for Lemonade Server's OpenAI-compatible Chat Completions API.
+
+Lemonade's NPU backend (`ryzenai-llm`) has a few streaming habits this module
+smooths over:
+
+* It streams the model's raw ``<tool_call>{...}</tool_call>`` text as ordinary
+  content, then sends the parsed ``tool_calls`` delta at the very end.
+* That final delta arrives *after* a chunk with ``finish_reason: "stop"``, so
+  the stream must be read until ``[DONE]``.
+* Every call gets the id ``"-"``, so ids are reassigned to be unique.
+* Some models only ever write the text form; it is parsed as a fallback.
+* The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
+  ``5.``), which streaming-off output does not. ``repair_final_chunk`` drops
+  the repeat.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+TextCallback = Callable[[str], None]
+
+TOOL_CALL_OPEN = "<tool_call>"
+TOOL_CALL_CLOSE = "</tool_call>"
+_TOOL_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
+
+
+class LemonadeError(RuntimeError):
+    """Lemonade could not be reached or answered with an error."""
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str = ""
+    parse_error: str | None = None
+
+    def to_message(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.raw_arguments or json.dumps(self.arguments),
+            },
+        }
+
+
+@dataclass
+class Completion:
+    content: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    reasoning: str = ""
+    finish_reason: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+
+
+def new_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:12]}"
+
+
+def parse_arguments(
+    raw: str | dict[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Decode a tool call's arguments; returns (arguments, error message)."""
+    if raw is None or raw == "":
+        return {}, None
+    if isinstance(raw, dict):
+        return raw, None
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {}, f"arguments are not valid JSON ({exc.msg})"
+    if not isinstance(value, dict):
+        return {}, "arguments must be a JSON object"
+    return value, None
+
+
+def parse_text_tool_calls(content: str) -> list[ToolCall]:
+    """Find tool calls the model wrote as ``<tool_call>{json}</tool_call>`` text."""
+    calls: list[ToolCall] = []
+    for match in _TOOL_CALL_BLOCK.finditer(content):
+        body = match.group(1).strip()
+        if not body:
+            continue
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+            continue
+        raw = data.get("arguments", data.get("parameters", {}))
+        arguments, error = parse_arguments(raw)
+        calls.append(
+            ToolCall(
+                id=new_call_id(),
+                name=data["name"],
+                arguments=arguments,
+                raw_arguments=json.dumps(arguments),
+                parse_error=error,
+            )
+        )
+    return calls
+
+
+def strip_tool_call_text(content: str) -> str:
+    content = _TOOL_CALL_BLOCK.sub("", content)
+    return content.replace(TOOL_CALL_CLOSE, "").strip()
+
+
+class ToolCallTextFilter:
+    """Hides ``<tool_call>...</tool_call>`` spans from streamed text.
+
+    Text that might be the start of a tag is held back until it can be decided.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._inside = False
+
+    def feed(self, text: str) -> str:
+        self._buffer += text
+        out: list[str] = []
+        while self._buffer:
+            if self._inside:
+                end = self._buffer.find(TOOL_CALL_CLOSE)
+                if end == -1:
+                    keep = _partial_suffix(self._buffer, TOOL_CALL_CLOSE)
+                    self._buffer = self._buffer[len(self._buffer) - keep :]
+                    break
+                self._buffer = self._buffer[end + len(TOOL_CALL_CLOSE) :]
+                self._inside = False
+                continue
+            # A stray closing tag (the NPU backend sometimes repeats it).
+            if self._buffer.startswith(TOOL_CALL_CLOSE):
+                self._buffer = self._buffer[len(TOOL_CALL_CLOSE) :]
+                continue
+            start = self._buffer.find("<")
+            if start == -1:
+                out.append(self._buffer)
+                self._buffer = ""
+                break
+            out.append(self._buffer[:start])
+            self._buffer = self._buffer[start:]
+            if self._buffer.startswith(TOOL_CALL_OPEN):
+                self._buffer = self._buffer[len(TOOL_CALL_OPEN) :]
+                self._inside = True
+                continue
+            if _could_become_tag(self._buffer):
+                break
+            out.append(self._buffer[0])
+            self._buffer = self._buffer[1:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        text = "" if self._inside else self._buffer
+        self._buffer = ""
+        self._inside = False
+        return text
+
+
+def _could_become_tag(text: str) -> bool:
+    return any(
+        tag.startswith(text) and len(text) < len(tag)
+        for tag in (TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+    )
+
+
+def _partial_suffix(text: str, tag: str) -> int:
+    """Length of the longest suffix of text that is a proper prefix of tag."""
+    for size in range(min(len(tag) - 1, len(text)), 0, -1):
+        if tag.startswith(text[-size:]):
+            return size
+    return 0
+
+
+class LemonadeClient:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 600.0,
+        transport: httpx.BaseTransport | None = None,
+        debug_log: Path | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.debug_log = debug_log
+        self._http = httpx.Client(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(timeout, connect=5.0),
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> LemonadeClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # -- server info ---------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        return self._get_json("/health")
+
+    def list_models(self) -> list[dict[str, Any]]:
+        data = self._get_json("/models").get("data")
+        return (
+            [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+        )
+
+    def model_info(self, model: str) -> dict[str, Any]:
+        return self._get_json(f"/models/{model}")
+
+    def _get_json(self, path: str) -> dict[str, Any]:
+        try:
+            response = self._http.get(path)
+        except httpx.HTTPError as exc:
+            raise LemonadeError(
+                f"Cannot reach Lemonade at {self.base_url}: {exc}"
+            ) from exc
+        if response.status_code >= 400:
+            raise LemonadeError(_error_message(response.status_code, response.text))
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise LemonadeError(
+                f"{self.base_url}{path} did not answer with JSON; is something other "
+                "than Lemonade using that port?"
+            ) from exc
+        if not isinstance(result, dict):
+            raise LemonadeError(f"{self.base_url}{path} gave an unexpected answer")
+        return result
+
+    # -- chat ----------------------------------------------------------------
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 2048,
+        temperature: float = 0.3,
+        on_text: TextCallback | None = None,
+        on_reasoning: TextCallback | None = None,
+        repair_final_chunk: bool = False,
+    ) -> Completion:
+        """Stream one completion, calling on_text with visible text as it arrives."""
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if tools:
+            body["tools"] = tools
+        self._debug(">>> REQUEST", json.dumps(body, indent=1))
+        try:
+            with self._http.stream("POST", "/chat/completions", json=body) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    raise LemonadeError(
+                        _error_message(response.status_code, response.text)
+                    )
+                lines = self._debug_lines(response.iter_lines())
+                return _collect_stream(
+                    _sse_events(lines), on_text, on_reasoning, repair_final_chunk
+                )
+        except httpx.HTTPError as exc:
+            raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
+
+    def _debug(self, *parts: str) -> None:
+        if self.debug_log:
+            with self.debug_log.open("a", encoding="utf-8") as handle:
+                handle.write("\n".join(parts) + "\n")
+
+    def _debug_lines(self, lines: Iterator[str]) -> Iterator[str]:
+        """Pass lines through, copying them to the debug log when there is one."""
+        if self.debug_log:
+            self._debug("<<< RESPONSE")
+        for line in lines:
+            if line and self.debug_log:
+                self._debug(line)
+            yield line
+
+
+def _sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            return
+        if not payload:
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def _collect_stream(
+    events: Iterator[dict[str, Any]],
+    on_text: TextCallback | None,
+    on_reasoning: TextCallback | None,
+    repair_final_chunk: bool = False,
+) -> Completion:
+    content: list[str] = []
+    reasoning: list[str] = []
+    partial_calls: dict[int, dict[str, str]] = {}
+    finish_reason: str | None = None
+    usage: dict[str, Any] = {}
+    text_filter = ToolCallTextFilter()
+
+    for event in events:
+        if "error" in event:
+            error = event["error"]
+            message = error.get("message", error) if isinstance(error, dict) else error
+            raise LemonadeError(f"Lemonade error: {message}")
+        if isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+            if text := delta.get("reasoning_content"):
+                reasoning.append(text)
+                if on_reasoning:
+                    on_reasoning(text)
+            if text := delta.get("content"):
+                if repair_final_chunk and choice.get("finish_reason"):
+                    text = drop_repeated_token("".join(content), text)
+                content.append(text)
+                visible = text_filter.feed(text)
+                if visible and on_text:
+                    on_text(visible)
+            for part in delta.get("tool_calls") or []:
+                slot = partial_calls.setdefault(
+                    int(part.get("index", len(partial_calls))),
+                    {"id": "", "name": "", "arguments": ""},
+                )
+                function = part.get("function") or {}
+                if part.get("id"):
+                    slot["id"] = part["id"]
+                if function.get("name"):
+                    slot["name"] += function["name"]
+                if function.get("arguments"):
+                    args = function["arguments"]
+                    slot["arguments"] += (
+                        args if isinstance(args, str) else json.dumps(args)
+                    )
+
+    if (rest := text_filter.flush()) and on_text:
+        on_text(rest)
+
+    text = "".join(content)
+    calls = _finish_calls(partial_calls)
+    if not calls:
+        calls = parse_text_tool_calls(text)
+    if calls or TOOL_CALL_OPEN in text:
+        text = strip_tool_call_text(text)
+    return Completion(
+        content=text.strip(),
+        tool_calls=calls,
+        reasoning="".join(reasoning),
+        finish_reason=finish_reason,
+        usage=usage,
+    )
+
+
+def drop_repeated_token(before: str, final_chunk: str, longest: int = 32) -> str:
+    """Remove the repeated last token from the final chunk of an NPU stream.
+
+    The repeat shows up as the text ending in the same piece twice; the longest
+    such piece (up to a token's length) that lies inside the final chunk goes.
+    Qwen models give each digit its own token, so a run of one digit loses only
+    one: "10000" (from "1000") becomes "1000", not "100".
+    """
+    text = before + final_chunk
+    for size in range(min(len(final_chunk), longest), 0, -1):
+        if len(text) >= 2 * size and text[-size:] == text[-2 * size : -size]:
+            piece = text[-size:]
+            if piece.isdigit() and len(set(piece)) == 1:
+                return final_chunk[:-1]
+            return final_chunk[:-size]
+    return final_chunk
+
+
+def _finish_calls(partial_calls: dict[int, dict[str, str]]) -> list[ToolCall]:
+    calls: list[ToolCall] = []
+    seen: set[str] = set()
+    for index in sorted(partial_calls):
+        slot = partial_calls[index]
+        if not slot["name"]:
+            continue
+        call_id = slot["id"]
+        if not call_id or call_id == "-" or call_id in seen:
+            call_id = new_call_id()
+        seen.add(call_id)
+        arguments, error = parse_arguments(slot["arguments"])
+        calls.append(
+            ToolCall(
+                id=call_id,
+                name=slot["name"],
+                arguments=arguments,
+                raw_arguments=slot["arguments"] or "{}",
+                parse_error=error,
+            )
+        )
+    return calls
+
+
+def _error_message(status: int, body: str) -> str:
+    try:
+        error = json.loads(body).get("error", body)
+    except (json.JSONDecodeError, AttributeError):
+        error = body
+    if isinstance(error, dict):
+        error = error.get("message", error)
+    return f"Lemonade returned HTTP {status}: {str(error)[:500]}"
