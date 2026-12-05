@@ -13,6 +13,9 @@ smooths over:
   ``<function=name><parameter=key>value</parameter></function>``.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``.
+* gpt-oss writes OpenAI's Harmony format as plain text: ``<|channel|>analysis``
+  for thinking, ``<|channel|>commentary to=functions.NAME ... <|message|>{json}``
+  for a tool call and ``<|channel|>final`` for the answer.
 * The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
   ``5.``), which streaming-off output does not. ``repair_final_chunk`` drops
   the repeat.
@@ -40,6 +43,17 @@ _XML_PARAMETER = re.compile(
     r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL
 )
 THINK_CLOSE = "</think>"
+HARMONY_MESSAGE = "<|message|>"
+# One Harmony message: a header (channel, recipient), then its body, which ends
+# at <|end|>, <|call|>, <|return|>, the next message or the end of the text.
+_HARMONY = re.compile(
+    r"((?:<\|start\|>[^<]*)?(?:<\|channel\|>|to=)[^<]*"
+    r"(?:<\|(?:channel|constrain)\|>[^<]*)*)"
+    r"<\|message\|>(.*?)(?=<\|end\|>|<\|call\|>|<\|return\|>|<\|start\|>|<\|channel\|>|$)",
+    re.DOTALL,
+)
+_HARMONY_CHANNEL = re.compile(r"<\|channel\|>\s*(\w+)")
+_HARMONY_RECIPIENT = re.compile(r"\bto=(?:functions\.)?([\w.-]+)")
 
 
 class LemonadeError(RuntimeError):
@@ -160,6 +174,33 @@ def _xml_value(text: str) -> Any:
     return value if isinstance(decoded, str) else decoded
 
 
+def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
+    """Split a Harmony-format reply into (thinking, answer, tool calls)."""
+    thinking: list[str] = []
+    answer: list[str] = []
+    calls: list[ToolCall] = []
+    for header, body in _HARMONY.findall(text):
+        channel_match = _HARMONY_CHANNEL.search(header)
+        channel = channel_match.group(1) if channel_match else ""
+        recipient = _HARMONY_RECIPIENT.search(header)
+        if recipient:
+            arguments, error = parse_arguments(body.strip())
+            calls.append(
+                ToolCall(
+                    id=new_call_id(),
+                    name=recipient.group(1),
+                    arguments=arguments,
+                    raw_arguments=body.strip() or "{}",
+                    parse_error=error,
+                )
+            )
+        elif channel == "final":
+            answer.append(body.strip())
+        else:  # analysis, or commentary meant for the user
+            thinking.append(body.strip())
+    return "\n".join(t for t in thinking if t), "\n".join(answer), calls
+
+
 def split_thinking(text: str) -> tuple[str, str]:
     """Split ``thinking</think>answer`` into (thinking, answer)."""
     if THINK_CLOSE not in text:
@@ -224,6 +265,30 @@ class ToolCallTextFilter:
         return text
 
 
+class HarmonyTextFilter:
+    """Shows only the ``final`` channel of a streamed Harmony reply."""
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._shown = 0
+
+    def feed(self, text: str) -> str:
+        self._text += text
+        # Hold back a possible partial "<|..." marker at the end.
+        cut = self._text.rfind("<|")
+        complete = (
+            self._text if cut == -1 or "|>" in self._text[cut:] else (self._text[:cut])
+        )
+        answer = parse_harmony(complete)[1]
+        new = answer[self._shown :]
+        self._shown = len(answer)
+        return new
+
+    def flush(self) -> str:
+        answer = parse_harmony(self._text)[1]
+        return answer[self._shown :]
+
+
 def _could_become_tag(text: str) -> bool:
     return any(
         tag.startswith(text) and len(text) < len(tag)
@@ -277,6 +342,17 @@ class LemonadeClient:
 
     def model_info(self, model: str) -> dict[str, Any]:
         return self._get_json(f"/models/{model}")
+
+    def unload(self) -> None:
+        """Unload every model, so the next load has the most memory to work with."""
+        try:
+            response = self._http.post("/unload", json={})
+        except httpx.HTTPError as exc:
+            raise LemonadeError(
+                f"Cannot reach Lemonade at {self.base_url}: {exc}"
+            ) from exc
+        if response.status_code >= 400:
+            raise LemonadeError(_error_message(response.status_code, response.text))
 
     def _get_json(self, path: str) -> dict[str, Any]:
         try:
@@ -380,7 +456,7 @@ def _collect_stream(
     partial_calls: dict[int, dict[str, str]] = {}
     finish_reason: str | None = None
     usage: dict[str, Any] = {}
-    text_filter = ToolCallTextFilter()
+    text_filter: ToolCallTextFilter | HarmonyTextFilter | None = None
 
     for event in events:
         if "error" in event:
@@ -401,6 +477,11 @@ def _collect_stream(
                 if repair_final_chunk and choice.get("finish_reason"):
                     text = drop_repeated_token("".join(content), text)
                 content.append(text)
+                if text_filter is None:
+                    harmony = text.lstrip().startswith(("<|channel|>", "<|start|>"))
+                    text_filter = (
+                        HarmonyTextFilter() if harmony else ToolCallTextFilter()
+                    )
                 visible = text_filter.feed(text)
                 if visible and on_text:
                     on_text(visible)
@@ -420,13 +501,17 @@ def _collect_stream(
                         args if isinstance(args, str) else json.dumps(args)
                     )
 
-    if (rest := text_filter.flush()) and on_text:
+    if text_filter and (rest := text_filter.flush()) and on_text:
         on_text(rest)
 
     thinking, text = split_thinking("".join(content))
+    harmony_calls: list[ToolCall] = []
+    if HARMONY_MESSAGE in text:
+        harmony_thinking, text, harmony_calls = parse_harmony(text)
+        thinking = "\n".join(t for t in (thinking, harmony_thinking) if t)
     if thinking:
         reasoning.insert(0, thinking)
-    calls = _finish_calls(partial_calls)
+    calls = _finish_calls(partial_calls) or harmony_calls
     if not calls:
         calls = parse_text_tool_calls(text)
     if calls or TOOL_CALL_OPEN in text:

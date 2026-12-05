@@ -11,6 +11,7 @@ from hearth.llm import (
     ToolCallTextFilter,
     drop_repeated_token,
     parse_arguments,
+    parse_harmony,
     parse_text_tool_calls,
     split_thinking,
     strip_tool_call_text,
@@ -385,3 +386,80 @@ def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
     assert result.content == ""
     assert result.reasoning == "I should use glob to find the files."
     assert "<function=" not in "".join(shown)
+
+
+# -- gpt-oss: OpenAI's Harmony format as plain text ---------------------------------
+
+
+def test_harmony_tool_call_as_gpt_oss_wrote_it() -> None:
+    text = (
+        "<|channel|>analysis<|message|>We need to inspect config file. Let's list "
+        "files.<|end|><|start|>assistant<|channel|>commentary to=functions.glob "
+        '<|constrain|>json<|message|>{"path":"", "pattern":"*"}'
+    )
+    thinking, answer, (call,) = parse_harmony(text)
+    assert thinking == "We need to inspect config file. Let's list files."
+    assert answer == ""
+    assert (call.name, call.arguments) == ("glob", {"path": "", "pattern": "*"})
+
+
+def test_harmony_recipient_before_channel_and_call_end() -> None:
+    text = (
+        "<|start|>assistant to=functions.read_file<|channel|>commentary json"
+        '<|message|>{"path": "a.py"}<|call|>'
+    )
+    _, _, (call,) = parse_harmony(text)
+    assert (call.name, call.arguments) == ("read_file", {"path": "a.py"})
+
+
+def test_harmony_final_answer() -> None:
+    text = (
+        "<|channel|>analysis<|message|>The config says 8417.<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>The server listens on 8417."
+    )
+    assert parse_harmony(text) == (
+        "The config says 8417.",
+        "The server listens on 8417.",
+        [],
+    )
+
+
+def test_streamed_harmony_becomes_a_tool_call() -> None:
+    body = sse(
+        delta(content="<|channel|>analysis<|message|>List files.<|end|>"),
+        delta(content="<|start|>assistant<|channel|>commentary to=functions.glob "),
+        delta(content='<|constrain|>json<|message|>{"pattern": "*.toml"}<|call|>',
+              finish_reason="stop"),
+    )  # fmt: skip
+    result = make_client(stream_response(body)).chat([], model="gpt-oss-20b-NPU")
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("glob", {"pattern": "*.toml"})
+    assert (result.content, result.reasoning) == ("", "List files.")
+
+
+def test_streamed_harmony_shows_only_the_final_answer() -> None:
+    body = sse(
+        delta(content="<|channel|>analysis<|message|>Think<|end|><|sta"),
+        delta(content="rt|>assistant<|channel|>final<|mess"),
+        delta(content="age|>The port "),
+        delta(content="is 8417.", finish_reason="stop"),
+    )
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="gpt-oss-20b-NPU", on_text=shown.append
+    )
+    assert "".join(shown) == "The port is 8417."
+    assert result.content == "The port is 8417."
+
+
+def test_unload_posts_to_unload_and_reports_errors() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={"status": "success"})
+
+    make_client(handler).unload()
+    assert seen == ["POST /v1/unload"]
+    with pytest.raises(LemonadeError, match="HTTP 500"):
+        make_client(lambda r: httpx.Response(500, text="no")).unload()
