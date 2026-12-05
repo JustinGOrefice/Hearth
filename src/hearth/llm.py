@@ -9,6 +9,10 @@ smooths over:
   the stream must be read until ``[DONE]``.
 * Every call gets the id ``"-"``, so ids are reassigned to be unique.
 * Some models only ever write the text form; it is parsed as a fallback.
+  Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
+  ``<function=name><parameter=key>value</parameter></function>``.
+* Reasoning models such as Qwen3.5 stream their thinking as ordinary content
+  ending in ``</think>``; that part is moved to ``reasoning``.
 * The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
   ``5.``), which streaming-off output does not. ``repair_final_chunk`` drops
   the repeat.
@@ -31,6 +35,11 @@ TextCallback = Callable[[str], None]
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
 _TOOL_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
+_XML_FUNCTION = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.DOTALL)
+_XML_PARAMETER = re.compile(
+    r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL
+)
+THINK_CLOSE = "</think>"
 
 
 class LemonadeError(RuntimeError):
@@ -90,11 +99,18 @@ def parse_arguments(
 
 
 def parse_text_tool_calls(content: str) -> list[ToolCall]:
-    """Find tool calls the model wrote as ``<tool_call>{json}</tool_call>`` text."""
+    """Find tool calls the model wrote as text inside ``<tool_call>`` tags.
+
+    The body is JSON (``{"name": ..., "arguments": {...}}``) for most models,
+    or XML-style ``<function=name><parameter=key>value</parameter></function>``.
+    """
     calls: list[ToolCall] = []
     for match in _TOOL_CALL_BLOCK.finditer(content):
         body = match.group(1).strip()
         if not body:
+            continue
+        if body.startswith("<function="):
+            calls.extend(_parse_xml_calls(body))
             continue
         try:
             data = json.loads(body)
@@ -114,6 +130,42 @@ def parse_text_tool_calls(content: str) -> list[ToolCall]:
             )
         )
     return calls
+
+
+def _parse_xml_calls(body: str) -> list[ToolCall]:
+    calls = []
+    for function in _XML_FUNCTION.finditer(body):
+        arguments = {
+            key: _xml_value(value)
+            for key, value in _XML_PARAMETER.findall(function.group(2))
+        }
+        calls.append(
+            ToolCall(
+                id=new_call_id(),
+                name=function.group(1),
+                arguments=arguments,
+                raw_arguments=json.dumps(arguments),
+            )
+        )
+    return calls
+
+
+def _xml_value(text: str) -> Any:
+    """A parameter's value: JSON when it parses as a number, list and so on."""
+    value = text.removeprefix("\n").removesuffix("\n")
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError:
+        return value
+    return value if isinstance(decoded, str) else decoded
+
+
+def split_thinking(text: str) -> tuple[str, str]:
+    """Split ``thinking</think>answer`` into (thinking, answer)."""
+    if THINK_CLOSE not in text:
+        return "", text
+    thinking, _, answer = text.rpartition(THINK_CLOSE)
+    return thinking.replace("<think>", "").strip(), answer
 
 
 def strip_tool_call_text(content: str) -> str:
@@ -371,7 +423,9 @@ def _collect_stream(
     if (rest := text_filter.flush()) and on_text:
         on_text(rest)
 
-    text = "".join(content)
+    thinking, text = split_thinking("".join(content))
+    if thinking:
+        reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls)
     if not calls:
         calls = parse_text_tool_calls(text)

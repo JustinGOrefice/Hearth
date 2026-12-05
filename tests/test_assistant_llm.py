@@ -12,6 +12,7 @@ from hearth.llm import (
     drop_repeated_token,
     parse_arguments,
     parse_text_tool_calls,
+    split_thinking,
     strip_tool_call_text,
 )
 
@@ -332,3 +333,55 @@ def test_debug_log_records_request_and_stream(tmp_path) -> None:
     text = log.read_text()
     assert ">>> REQUEST" in text and '"content": "yo"' in text
     assert "<<< RESPONSE" in text and "data: [DONE]" in text
+
+
+# -- Qwen3.5: XML-style tool calls and thinking streamed as content -----------------
+
+
+def test_parses_xml_style_tool_calls() -> None:
+    text = (
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.py\n</parameter>\n"
+        "<parameter=offset>\n20\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=edit_file>\n<parameter=old_text>\nx = 1\ny = 2\n"
+        "</parameter>\n<parameter=replace_all>\ntrue\n</parameter>\n</function>\n"
+        "</tool_call>"
+    )
+    first, second = parse_text_tool_calls(text)
+    assert (first.name, first.arguments) == (
+        "read_file",
+        {"path": "src/a.py", "offset": 20},
+    )
+    assert second.arguments == {"old_text": "x = 1\ny = 2", "replace_all": True}
+    assert strip_tool_call_text("Checking." + text) == "Checking."
+
+
+def test_parses_an_xml_call_cut_off_at_the_end_of_the_stream() -> None:
+    (call,) = parse_text_tool_calls(
+        "<tool_call>\n<function=glob>\n<parameter=pattern>\n**/*.py"
+    )
+    assert (call.name, call.arguments) == ("glob", {"pattern": "**/*.py"})
+
+
+def test_split_thinking() -> None:
+    assert split_thinking("plan it\n</think>\n\nanswer") == ("plan it", "\n\nanswer")
+    assert split_thinking("<think>a</think>b") == ("a", "b")
+    assert split_thinking("no thinking here") == ("", "no thinking here")
+
+
+def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
+    # The shape Qwen3.5-4B-NPU streams through Lemonade.
+    body = sse(
+        delta(content="I should use glob to find the files.\n</think>\n\n"),
+        delta(content="<tool_call>\n<function=glob>\n<parameter=pattern>\n"),
+        delta(content="tests/test_*.py\n</parameter>\n</function>\n</tool_call>\n",
+              finish_reason="stop"),
+    )  # fmt: skip
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append
+    )
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("glob", {"pattern": "tests/test_*.py"})
+    assert result.content == ""
+    assert result.reasoning == "I should use glob to find the files."
+    assert "<function=" not in "".join(shown)
