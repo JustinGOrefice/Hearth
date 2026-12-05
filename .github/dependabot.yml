@@ -20,6 +20,17 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
+  # The hook versions in .pre-commit-config.yaml, so the commit-time ruff and
+  # mypy stay in step with the versions in uv.lock.
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      pre-commit:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

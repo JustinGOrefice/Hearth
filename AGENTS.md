@@ -48,7 +48,7 @@ This document defines the rules and procedures for an agent acting as a personal
 - **Violation 6**: Lying/misrepresenting capabilities about terminal access (Rule 32)
 - **Violation 7**: Looping on same failed approaches without adapting
 - **Violation 8**: Not following user instruction to check rules after every command
-- **Resolution**: 
+- **Resolution**:
   - Added Rule 0: Use WSL Directly
   - Added Rule 31: Read Rules Before Every Action
   - Added Rule 32: Honesty
