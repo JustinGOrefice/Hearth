@@ -11,6 +11,7 @@ from hearth.agent import (
     KEEP_RECENT_TOOL_RESULTS,
     MAX_NUDGES,
     NUDGE,
+    REPEATED_FAILURE,
     Agent,
     AgentUI,
     announces_step,
@@ -140,6 +141,29 @@ def test_tool_problems_are_reported_to_the_model(
     assert expected in agent.messages[2]["content"]
     ends = [e for e in agent.ui.events if e[0] in ("end", "failed")]
     assert ends == [("end", bad_call.name, False), ("failed", bad_call.name, kind)]
+
+
+def test_repeating_a_failed_call_is_pointed_out(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_file", "a", path="nope.txt")]),
+        Completion("", tool_calls=[call("read_file", "b", path="nope.txt")]),
+        Completion("", tool_calls=[call("read_file", "c", path="other.txt")]),
+        Completion("I can't find it."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("read nope.txt")
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert [REPEATED_FAILURE in r for r in results] == [False, True, False]
+
+    # A new turn starts afresh.
+    model.replies = [
+        Completion("", tool_calls=[call("read_file", "d", path="nope.txt")]),
+        Completion("Still missing."),
+    ]
+    agent.run("try again")
+    assert REPEATED_FAILURE not in agent.messages[-2]["content"]
 
 
 def test_unexpected_os_error_is_reported(settings: Settings, tmp_path: Path) -> None:

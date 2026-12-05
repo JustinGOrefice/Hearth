@@ -86,6 +86,22 @@ class ToolContext:
             candidate = self.cwd / candidate
         return candidate.resolve()
 
+    def missing(self, what: str, path: Path) -> ToolError:
+        """The error for a path that does not exist.
+
+        Small models often make up an absolute path from the working directory
+        (dropping a folder, or inventing one), so a missing path outside it
+        gets a pointer back, and to a file of the same name if there is one.
+        """
+        message = f"no such {what}: {path}"
+        if not path.is_relative_to(self.cwd):
+            message += (
+                f". The working directory is {self.cwd}; give paths relative to it"
+            )
+            if (self.cwd / path.name).exists():
+                message += f", such as {path.name}"
+        return ToolError(message)
+
 
 class Tool(ABC):
     name: ClassVar[str]
@@ -257,7 +273,7 @@ class ReadFileTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
         if not path.is_file():
-            raise ToolError(f"no such file: {path}")
+            raise ctx.missing("file", path)
         if path.stat().st_size > self.max_bytes:
             raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
         raw = path.read_bytes()
@@ -320,7 +336,7 @@ class EditFileTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
         if not path.is_file():
-            raise ToolError(f"no such file: {path}")
+            raise ctx.missing("file", path)
         old, new = str(args["old_text"]), str(args["new_text"])
         if not old:
             raise ToolError("old_text is empty; use write_file to create a file")
@@ -332,16 +348,47 @@ class EditFileTool(Tool):
             if crlf_old in text:
                 old, new = crlf_old, _to_crlf(new)
         count = text.count(old)
+        loose = ""
         if count == 0:
-            raise ToolError("old_text was not found; read the file and copy it exactly")
+            # Small models miscount blank lines (PEP 8 puts two between
+            # functions), so try again ignoring them, and trailing spaces.
+            pattern = _loose_pattern(old)
+            count = len(pattern.findall(text)) if pattern else 0
+            if count == 0:
+                raise ToolError(
+                    "old_text was not found; read the file and copy it exactly"
+                )
+            loose = ", matched ignoring blank lines"
         if count > 1 and not args.get("replace_all"):
             raise ToolError(
                 f"old_text appears {count} times; add surrounding lines to make it "
                 "unique, or set replace_all"
             )
+        if loose:
+            assert pattern is not None
+            if "\r\n" in text:
+                new = _to_crlf(new)
+            text = pattern.sub(lambda _: new, text)
+        else:
+            text = text.replace(old, new)
         with path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(text.replace(old, new))
-        return f"Edited {path} ({count} replacement{'s' if count > 1 else ''})"
+            handle.write(text)
+        plural = "s" if count > 1 else ""
+        return f"Edited {path} ({count} replacement{plural}{loose})"
+
+
+def _loose_pattern(old: str) -> re.Pattern[str] | None:
+    """A regex for old that allows any number of blank lines between its lines.
+
+    Trailing spaces and Windows line endings are allowed too. Returns None when
+    old has fewer than two non-blank lines, where this would match nothing new.
+    """
+    lines = [line.rstrip() for line in old.replace("\r\n", "\n").split("\n")]
+    lines = [line for line in lines if line.strip()]
+    if len(lines) < 2:
+        return None
+    line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
+    return re.compile(line_break.join(re.escape(line) for line in lines))
 
 
 def uses_crlf(path: Path) -> bool:
@@ -383,7 +430,7 @@ class GlobTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.is_dir():
-            raise ToolError(f"no such folder: {root}")
+            raise ctx.missing("folder", root)
         pattern = str(args["pattern"])
         matches = [
             p
@@ -433,7 +480,7 @@ class GrepTool(Tool):
             raise ToolError(f"invalid regular expression: {exc}") from exc
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.exists():
-            raise ToolError(f"no such file or folder: {root}")
+            raise ctx.missing("file or folder", root)
         include = args.get("include")
         files = [root] if root.is_file() else _walk_files(root)
         base = root.parent if root.is_file() else root

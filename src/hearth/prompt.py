@@ -21,6 +21,8 @@ How to work:
 - Use tools to look things up and to act. Never guess file contents or command \
 output; read or run it.
 - Read a file before editing it. Prefer edit_file for small changes.
+- Give file paths relative to the working directory (src/app.py), not as \
+full paths you have pieced together.
 - Take one step at a time and check each result before the next.
 - Act, don't announce. If you decide to do something, make the tool call in \
 the same reply. Before a tool call, write one short sentence at most. Never \
