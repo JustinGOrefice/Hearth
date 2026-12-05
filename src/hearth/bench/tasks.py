@@ -21,6 +21,14 @@ Check = Callable[[str, Path], str | None]
 Solve = Callable[[Path], str]
 
 _NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_NUMBER_WORDS = {
+    word: n
+    for n, word in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
+    )
+}
+_NUMBER_WORD = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -31,6 +39,9 @@ class Task:
     files: dict[str, str]
     check: Check
     solve: Solve  # does the job by hand and returns a good final reply
+    # False when the checker reads only the reply, so saved results can be
+    # checked again later (hearth-bench --report).
+    checks_files: bool = False
 
     def write(self, root: Path) -> None:
         for relative, content in self.files.items():
@@ -43,7 +54,8 @@ class Task:
 
 
 def numbers_in(text: str) -> list[float]:
-    found = []
+    """Numbers written in digits ("1,234.5") or as words up to twenty ("four")."""
+    found = [float(_NUMBER_WORDS[w.lower()]) for w in _NUMBER_WORD.findall(text)]
     for match in _NUMBER.findall(text):
         try:
             found.append(float(match.replace(",", "")))
@@ -379,6 +391,7 @@ TASKS: tuple[Task, ...] = (
         files=_BUG_FILES,
         check=all_of(_check_tests_pass, unchanged(_BUG_FILES, "test_calc.py")),
         solve=_solve_bug,
+        checks_files=True,
     ),
     Task(
         name="rename-function",
@@ -387,6 +400,7 @@ TASKS: tuple[Task, ...] = (
         files=_RENAME_FILES,
         check=_check_rename,
         solve=_solve_rename,
+        checks_files=True,
     ),
     Task(
         name="create-gitignore",
@@ -398,5 +412,6 @@ TASKS: tuple[Task, ...] = (
         files={"main.py": "print('hello')\n"},
         check=_check_gitignore,
         solve=_solve_gitignore,
+        checks_files=True,
     ),
 )

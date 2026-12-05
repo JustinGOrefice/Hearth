@@ -3,6 +3,7 @@
     uv run hearth-bench                          # all downloaded NPU chat models
     uv run hearth-bench -m Qwen3-4B-Instruct-2507-NPU -t fix-bug,sum-orders
     uv run hearth-bench --repeat 3 -v            # three runs each, show tool calls
+    uv run hearth-bench --report bench-results/*.json   # compare saved runs
 
 Each task runs in a new temporary folder in `auto` mode, so the assistant edits
 files there without asking. The always-blocked commands stay blocked. Results
@@ -250,6 +251,13 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help="results file (JSON)")
     parser.add_argument("--keep", action="store_true", help="keep task folders")
     parser.add_argument("--list", action="store_true", help="list tasks and exit")
+    parser.add_argument(
+        "--report",
+        nargs="+",
+        type=Path,
+        metavar="FILE",
+        help="print the comparison from saved results files and exit",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -274,8 +282,31 @@ def pick_models(client: LemonadeClient, names: str | None) -> list[str]:
     return [m for m in available if m.endswith("-NPU")]
 
 
+def load_results(paths: Sequence[Path]) -> list[TaskResult]:
+    """Merge saved results; a later file replaces the same model, task and run.
+
+    Tasks checked only by their reply are checked again with today's checker,
+    so a fixed checker corrects old results without running the model again.
+    """
+    by_name = {t.name: t for t in TASKS}
+    merged: dict[tuple[str, str, int], TaskResult] = {}
+    for path in paths:
+        for raw in json.loads(path.read_text())["results"]:
+            result = TaskResult(**raw)
+            task = by_name.get(result.task)
+            if task and not task.checks_files and not result.error:
+                reason = task.check(result.reply, Path())
+                result.passed, result.reason = reason is None, reason or ""
+            merged[(result.model, result.task, result.run)] = result
+    return list(merged.values())
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.report:
+        saved = load_results(args.report)
+        print(format_table(summarize(saved)) + "\n\n" + format_grid(saved))
+        return 0
     tasks = pick_tasks(args.tasks)
     if args.list:
         for task in tasks:

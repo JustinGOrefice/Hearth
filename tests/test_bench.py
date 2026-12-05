@@ -9,6 +9,7 @@ from hearth.bench.run import (
     TaskResult,
     format_grid,
     format_table,
+    load_results,
     pick_tasks,
     run_task,
     summarize,
@@ -89,6 +90,15 @@ def test_gitignore_accepts_common_spellings(tmp_path: Path) -> None:
 
 def test_numbers_in_reads_thousands_and_decimals() -> None:
     assert numbers_in("about 1,234.50 or -3 and v2") == [1234.5, -3.0, 2.0]
+
+
+def test_numbers_in_reads_number_words() -> None:
+    # gpt-oss answered "There are **four** test files", which is right.
+    assert numbers_in("There are **Four** files, not twelve") == [4.0, 12.0]
+    assert numbers_in("someone said fourteenth") == []
+    assert (
+        BY_NAME["count-tests"].check("There are **four** test files.", Path()) is None
+    )
 
 
 def test_pick_tasks() -> None:
@@ -177,3 +187,33 @@ def test_summary_ranks_by_passes_then_speed() -> None:
     grid = format_grid(results).splitlines()
     assert grid[0].split() == ["slow", "fast"]
     assert grid[2].split() == ["b", "✓", "✗"]
+
+
+def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> None:
+    import json
+    from dataclasses import asdict
+
+    old = TaskResult(
+        model="m",
+        task="count-tests",
+        skill="s",
+        run=1,
+        passed=False,
+        reason="reply does not give 4",
+        reply="There are **four**.",
+    )
+    edit = TaskResult(model="m", task="fix-bug", skill="s", run=1, passed=True)
+    later = TaskResult(model="m", task="fix-bug", skill="s", run=1, passed=False)
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    first.write_text(json.dumps({"results": [asdict(old), asdict(edit)]}))
+    second.write_text(json.dumps({"results": [asdict(later)]}))  # fmt: skip
+
+    results = {r.task: r for r in load_results([first, second])}
+
+    assert results["count-tests"].passed  # re-checked with today's checker
+    assert not results["fix-bug"].passed  # the later file wins; files not re-checked
+
+
+def test_only_editing_tasks_check_files() -> None:
+    assert {t.name for t in TASKS if t.checks_files} == {
+        "fix-bug", "rename-function", "create-gitignore"}  # fmt: skip
