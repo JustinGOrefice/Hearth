@@ -15,7 +15,10 @@ smooths over:
   ending in ``</think>``; that part is moved to ``reasoning``.
 * gpt-oss writes OpenAI's Harmony format as plain text: ``<|channel|>analysis``
   for thinking, ``<|channel|>commentary to=functions.NAME ... <|message|>{json}``
-  for a tool call and ``<|channel|>final`` for the answer.
+  for a tool call and ``<|channel|>final`` for the answer. The NPU server also
+  drops ``tool_calls`` from earlier assistant messages, which gpt-oss's chat
+  template then rejects, so its history is sent flattened (see
+  ``flatten_tool_history``).
 * The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
   ``5.``), which streaming-off output does not. ``repair_final_chunk`` drops
   the repeat.
@@ -199,6 +202,45 @@ def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
         else:  # analysis, or commentary meant for the user
             thinking.append(body.strip())
     return "\n".join(t for t in thinking if t), "\n".join(answer), calls
+
+
+def is_harmony_model(model: str) -> bool:
+    return model.lower().startswith("gpt-oss")
+
+
+def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rewrite tool calls and results as plain messages, for Harmony models.
+
+    Each tool result becomes a user message that names the call it answers.
+    The assistant's tool-call messages are dropped (keeping any text in them):
+    the chat template would render them as final answers, and then gpt-oss
+    takes every result for a new request and starts the task over.
+    """
+    calls: dict[str, str] = {}
+    flat: list[dict[str, Any]] = []
+    for message in messages:
+        tool_calls = message.get("tool_calls") or []
+        if message["role"] == "assistant" and tool_calls:
+            for call in tool_calls:
+                function = call.get("function") or {}
+                arguments = function.get("arguments") or "{}"
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments)
+                calls[str(call.get("id"))] = f"{function.get('name')}({arguments})"
+            if message.get("content"):
+                flat.append({"role": "assistant", "content": message["content"]})
+        elif message["role"] == "tool":
+            call_text = calls.get(str(message.get("tool_call_id")), "a tool")
+            flat.append(
+                {
+                    "role": "user",
+                    "content": f"[You called {call_text}. Result:]\n"
+                    f"{message['content']}",
+                }
+            )
+        else:
+            flat.append(message)
+    return flat
 
 
 def split_thinking(text: str) -> tuple[str, str]:
@@ -389,9 +431,10 @@ class LemonadeClient:
         repair_final_chunk: bool = False,
     ) -> Completion:
         """Stream one completion, calling on_text with visible text as it arrives."""
+        harmony = is_harmony_model(model)
         body: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": flatten_tool_history(messages) if harmony else messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
@@ -408,7 +451,11 @@ class LemonadeClient:
                     )
                 lines = self._debug_lines(response.iter_lines())
                 return _collect_stream(
-                    _sse_events(lines), on_text, on_reasoning, repair_final_chunk
+                    _sse_events(lines),
+                    on_text,
+                    on_reasoning,
+                    repair_final_chunk,
+                    harmony=harmony,
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
@@ -450,6 +497,7 @@ def _collect_stream(
     on_text: TextCallback | None,
     on_reasoning: TextCallback | None,
     repair_final_chunk: bool = False,
+    harmony: bool = False,
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -478,7 +526,9 @@ def _collect_stream(
                     text = drop_repeated_token("".join(content), text)
                 content.append(text)
                 if text_filter is None:
-                    harmony = text.lstrip().startswith(("<|channel|>", "<|start|>"))
+                    harmony = harmony or text.lstrip().startswith(
+                        ("<|channel|>", "<|start|>")
+                    )
                     text_filter = (
                         HarmonyTextFilter() if harmony else ToolCallTextFilter()
                     )

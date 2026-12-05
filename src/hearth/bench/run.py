@@ -145,11 +145,17 @@ def run_task(
 def warm_up(client: LemonadeClient, model: str) -> float:
     """Load the model with a tiny request; returns the seconds it took.
 
-    Everything else is unloaded first: Lemonade checks free memory before it
-    evicts the current model, so a big model can be refused while a small one
-    is still loaded.
+    Any other loaded model is unloaded first: Lemonade checks free memory
+    before it evicts the current model, so a big model can be refused while a
+    small one is still loaded. A model that is already loaded stays loaded.
     """
-    client.unload()
+    loaded = [
+        m.get("model_name")
+        for m in client.health().get("all_models_loaded") or []
+        if isinstance(m, dict)
+    ]
+    if loaded and loaded != [model]:
+        client.unload()
     start = time.monotonic()
     client.chat(
         [{"role": "user", "content": "Reply with OK."}], model=model, max_tokens=5

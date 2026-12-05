@@ -10,6 +10,7 @@ from hearth.llm import (
     LemonadeError,
     ToolCallTextFilter,
     drop_repeated_token,
+    flatten_tool_history,
     parse_arguments,
     parse_harmony,
     parse_text_tool_calls,
@@ -463,3 +464,77 @@ def test_unload_posts_to_unload_and_reports_errors() -> None:
     assert seen == ["POST /v1/unload"]
     with pytest.raises(LemonadeError, match="HTTP 500"):
         make_client(lambda r: httpx.Response(500, text="no")).unload()
+
+
+def test_flatten_tool_history_for_harmony_models() -> None:
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "a", "type": "function",
+                 "function": {"name": "glob", "arguments": '{"pattern": "*"}'}},
+                {"id": "b", "type": "function",
+                 "function": {"name": "read_file", "arguments": {"path": "x"}}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "x"},
+        {"role": "tool", "tool_call_id": "b", "content": "hello"},
+        {"role": "assistant", "content": "Done."},
+    ]  # fmt: skip
+    assert flatten_tool_history(messages) == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "q"},
+        # The tool-call message is dropped: the template would render it as a
+        # final answer, and gpt-oss would then start the task over.
+        {"role": "user", "content": '[You called glob({"pattern": "*"}). Result:]\nx'},
+        {
+            "role": "user",
+            "content": '[You called read_file({"path": "x"}). Result:]\nhello',
+        },
+        {"role": "assistant", "content": "Done."},
+    ]
+
+
+def test_flatten_keeps_text_said_alongside_a_tool_call() -> None:
+    flat = flatten_tool_history(
+        [{"role": "assistant", "content": "Checking.", "tool_calls": [
+            {"id": "a", "function": {"name": "glob", "arguments": "{}"}}]}]
+    )  # fmt: skip
+    assert flat == [{"role": "assistant", "content": "Checking."}]
+
+
+def test_gpt_oss_requests_are_flattened_and_others_are_not() -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return stream_response(sse(delta(content="ok", finish_reason="stop")))(request)
+
+    history = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function",
+             "function": {"name": "glob", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "x"},
+    ]  # fmt: skip
+    make_client(handler).chat(history, model="gpt-oss-20b-NPU")
+    make_client(handler).chat(history, model="Qwen3-4B-Instruct-2507-NPU")
+    assert sent[0]["messages"] == [
+        {"role": "user", "content": "[You called glob({}). Result:]\nx"}
+    ]
+    assert sent[1]["messages"] == history
+
+
+def test_harmony_reply_with_a_stray_role_prefix() -> None:
+    body = sse(
+        delta(content="assistant<|channel|>analysis<|message|>Check.<|end|>"),
+        delta(content="<|start|>assistant<|channel|>final<|message|>8417",
+              finish_reason="stop"),
+    )  # fmt: skip
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="gpt-oss-20b-NPU", on_text=shown.append
+    )
+    assert result.content == "8417" and "".join(shown) == "8417"
