@@ -6,13 +6,14 @@ and on the NPU each prompt token costs prefill time.
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import os
 import re
 import shlex
 import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
@@ -137,6 +138,31 @@ class Tool(ABC):
 
     @abstractmethod
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str: ...
+
+
+# The tool a made-up name most likely meant, by its first word: Qwen3.5 asks
+# for read_function, read_project and read_def when it wants read_file.
+_TOOL_BY_VERB = {
+    **dict.fromkeys(["read", "view", "open", "cat", "show"], "read_file"),
+    **dict.fromkeys(["list", "find", "ls", "glob"], "glob"),
+    **dict.fromkeys(["search", "grep", "rg"], "grep"),
+    **dict.fromkeys(
+        ["run", "exec", "execute", "shell", "terminal", "command"], "bash"
+    ),  # fmt: skip
+    **dict.fromkeys(["write", "create", "save"], "write_file"),
+    **dict.fromkeys(["edit", "replace", "modify", "patch"], "edit_file"),
+    **dict.fromkeys(["fetch", "browse", "http", "download"], "web_fetch"),
+}
+
+
+def suggest_tool(name: str, available: Iterable[str]) -> str | None:
+    """The tool a call to an unknown tool most likely meant, if any."""
+    available = list(available)
+    verb = re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
+    if (guess := _TOOL_BY_VERB.get(verb)) in available:
+        return guess
+    close = difflib.get_close_matches(name.lower(), available, n=1, cutoff=0.6)
+    return close[0] if close else None
 
 
 def _obj(required: list[str], **props: dict[str, Any]) -> dict[str, Any]:

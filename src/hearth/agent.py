@@ -12,7 +12,7 @@ from .config import Settings
 from .llm import REPETITION, Completion, LemonadeClient, ToolCall
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
-from .tools import Tool, ToolContext, ToolError, default_tools
+from .tools import Tool, ToolContext, ToolError, default_tools, suggest_tool
 
 CHARS_PER_TOKEN = 3.5
 DROPPED_OUTPUT = "[older tool output removed to save context]"
@@ -222,10 +222,12 @@ class Agent:
     def _run_tool(self, call: ToolCall) -> str:
         tool = self.tools.get(call.name)
         if tool is None:
+            guess = suggest_tool(call.name, self.tools)
+            hint = f" Did you mean {guess}?" if guess else ""
             return self._fail(
                 call,
                 "unknown-tool",
-                f"Error: there is no tool named {call.name!r}. Available: "
+                f"Error: there is no tool named {call.name!r}.{hint} Available: "
                 + ", ".join(self.tools),
             )
         self.ui.tool_start(call.name, tool.summary(call.arguments))

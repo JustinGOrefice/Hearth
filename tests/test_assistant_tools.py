@@ -21,6 +21,7 @@ from hearth.tools import (
     default_tools,
     html_to_text,
     is_read_only_command,
+    suggest_tool,
     truncate,
 )
 
@@ -478,3 +479,26 @@ def test_no_confirm_callback_refuses_and_bad_mode_rejected() -> None:
     policy = PermissionPolicy()
     policy.set_mode("auto")
     assert policy.mode == "auto"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("read_function", "read_file"),  # all three from Qwen3.5-4B-NPU runs
+        ("read_project", "read_file"),
+        ("read_def", "read_file"),
+        ("list_files", "glob"),
+        ("run_command", "bash"),
+        ("search_code", "grep"),
+        ("fetch_url", "web_fetch"),
+        ("Edit", "edit_file"),
+        ("wrte_file", "write_file"),  # a typo, by spelling
+        ("teleport", None),
+    ],
+)
+def test_suggest_tool(name: str, expected: str | None) -> None:
+    assert suggest_tool(name, default_tools()) == expected
+
+
+def test_suggest_tool_only_names_available_tools() -> None:
+    assert suggest_tool("fetch_url", ["bash", "read_file"]) is None
