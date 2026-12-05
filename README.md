@@ -9,9 +9,9 @@ machine unless you ask it to fetch a URL.
 ## Quick start
 
 1. Install Lemonade Server on Windows and download an NPU model. The default is
-   `Qwen3-4B-Instruct-2507-NPU`:
+   `Qwen3.5-4B-NPU` (see [Choosing a model](#choosing-a-model)):
     ```powershell
-    lemonade pull Qwen3-4B-Instruct-2507-NPU
+    lemonade pull Qwen3.5-4B-NPU
     ```
 
 2. From WSL, let Linux reach Lemonade on Windows' `localhost`. Add this to
@@ -71,7 +71,7 @@ freely.
 | Variable | Default | Purpose |
 |---|---|---|
 | `HEARTH_BASE_URL` | probe `localhost:13305`, then the Windows host | Lemonade URL |
-| `HEARTH_MODEL` | `Qwen3-4B-Instruct-2507-NPU` | model to use |
+| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` | model to use |
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
@@ -91,12 +91,36 @@ minute or so. Lemonade's NPU backend has some quirks the client handles:
 - It sends the structured call after `finish_reason`, so streams are read
   through to `[DONE]`.
 - It repeats the last token in the final chunk, which the client removes.
+- Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
+  XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
+  client reads all three, and moves streamed `</think>` thinking out of the
+  reply.
+- It drops tool calls from earlier assistant messages, which gpt-oss's chat
+  template rejects, so for gpt-oss the history is sent with tool results as
+  plain messages.
+- Large models need the current NPU driver. With a May 2025 driver, Phi-4 and
+  gpt-oss-20b failed to load with "Not enough video memory".
 
 Temperature defaults to 0. In testing, the model made real tool calls 9 of 9
 times at 0, and 6 of 9 at 0.3. Small models also sometimes say "Let me read the
 file" and stop; the agent nudges them to continue, at most twice per request.
 
-Larger NPU models such as `gpt-oss-20b-NPU` may handle harder tasks. Switch with
+### Choosing a model
+
+`hearth-bench` runs the assistant on ten tasks, each in a scratch folder: finding
+files, searching code, reading config, arithmetic over JSON, explaining a
+script, fixing a bug, a multi-file rename and creating a file. On a Ryzen AI 9
+365 with 32 GB of RAM (each task twice, 15-step limit):
+
+| Model | Passed | Median s per task | Notes |
+|---|---|---|---|
+| `Qwen3.5-4B-NPU` (default) | 18/20 | 39 | missed only the rename |
+| `gpt-oss-20b-NPU` | 14/20 | 40 | missed the bug fix and rename; needs ~15 GB free |
+| `Qwen3-4B-Instruct-2507-NPU` | 10/20 | 21 | fastest, but rarely finishes multi-step edits |
+
+`Phi-4-NPU` can't be used: its chat template has no tool support. Run the
+benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
+picks models, `--report` compares saved runs), and switch models with
 `/model`.
 
 ## Project structure
