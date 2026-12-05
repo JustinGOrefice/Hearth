@@ -18,7 +18,7 @@ from hearth.tools import BashTool, WriteFileTool
 MODELS = {
     "data": [
         {
-            "id": "Qwen3-4B-Instruct-2507-NPU",
+            "id": "Qwen3.5-4B-NPU",
             "recipe": "ryzenai-llm",
             "labels": ["chat"],
         },
@@ -146,7 +146,7 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
         return cli.handle_command(line, agent, client, ui)
 
     assert run("/help") and "/models" in output(ui)
-    assert run("/models") and "* Qwen3-4B-Instruct-2507-NPU" in output(ui)
+    assert run("/models") and "* Qwen3.5-4B-NPU" in output(ui)
     assert run("/model Phi-4-NPU") and agent.settings.model == "Phi-4-NPU"
     assert run("/model") and "Current model: Phi-4-NPU" in output(ui)
     assert run("/mode readonly") and agent.policy.mode == "readonly"

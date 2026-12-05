@@ -10,8 +10,11 @@ from hearth.llm import (
     LemonadeError,
     ToolCallTextFilter,
     drop_repeated_token,
+    flatten_tool_history,
     parse_arguments,
+    parse_harmony,
     parse_text_tool_calls,
+    split_thinking,
     strip_tool_call_text,
 )
 
@@ -332,3 +335,206 @@ def test_debug_log_records_request_and_stream(tmp_path) -> None:
     text = log.read_text()
     assert ">>> REQUEST" in text and '"content": "yo"' in text
     assert "<<< RESPONSE" in text and "data: [DONE]" in text
+
+
+# -- Qwen3.5: XML-style tool calls and thinking streamed as content -----------------
+
+
+def test_parses_xml_style_tool_calls() -> None:
+    text = (
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.py\n</parameter>\n"
+        "<parameter=offset>\n20\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=edit_file>\n<parameter=old_text>\nx = 1\ny = 2\n"
+        "</parameter>\n<parameter=replace_all>\ntrue\n</parameter>\n</function>\n"
+        "</tool_call>"
+    )
+    first, second = parse_text_tool_calls(text)
+    assert (first.name, first.arguments) == (
+        "read_file",
+        {"path": "src/a.py", "offset": 20},
+    )
+    assert second.arguments == {"old_text": "x = 1\ny = 2", "replace_all": True}
+    assert strip_tool_call_text("Checking." + text) == "Checking."
+
+
+def test_parses_an_xml_call_cut_off_at_the_end_of_the_stream() -> None:
+    (call,) = parse_text_tool_calls(
+        "<tool_call>\n<function=glob>\n<parameter=pattern>\n**/*.py"
+    )
+    assert (call.name, call.arguments) == ("glob", {"pattern": "**/*.py"})
+
+
+def test_split_thinking() -> None:
+    assert split_thinking("plan it\n</think>\n\nanswer") == ("plan it", "\n\nanswer")
+    assert split_thinking("<think>a</think>b") == ("a", "b")
+    assert split_thinking("no thinking here") == ("", "no thinking here")
+
+
+def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
+    # The shape Qwen3.5-4B-NPU streams through Lemonade.
+    body = sse(
+        delta(content="I should use glob to find the files.\n</think>\n\n"),
+        delta(content="<tool_call>\n<function=glob>\n<parameter=pattern>\n"),
+        delta(content="tests/test_*.py\n</parameter>\n</function>\n</tool_call>\n",
+              finish_reason="stop"),
+    )  # fmt: skip
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append
+    )
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("glob", {"pattern": "tests/test_*.py"})
+    assert result.content == ""
+    assert result.reasoning == "I should use glob to find the files."
+    assert "<function=" not in "".join(shown)
+
+
+# -- gpt-oss: OpenAI's Harmony format as plain text ---------------------------------
+
+
+def test_harmony_tool_call_as_gpt_oss_wrote_it() -> None:
+    text = (
+        "<|channel|>analysis<|message|>We need to inspect config file. Let's list "
+        "files.<|end|><|start|>assistant<|channel|>commentary to=functions.glob "
+        '<|constrain|>json<|message|>{"path":"", "pattern":"*"}'
+    )
+    thinking, answer, (call,) = parse_harmony(text)
+    assert thinking == "We need to inspect config file. Let's list files."
+    assert answer == ""
+    assert (call.name, call.arguments) == ("glob", {"path": "", "pattern": "*"})
+
+
+def test_harmony_recipient_before_channel_and_call_end() -> None:
+    text = (
+        "<|start|>assistant to=functions.read_file<|channel|>commentary json"
+        '<|message|>{"path": "a.py"}<|call|>'
+    )
+    _, _, (call,) = parse_harmony(text)
+    assert (call.name, call.arguments) == ("read_file", {"path": "a.py"})
+
+
+def test_harmony_final_answer() -> None:
+    text = (
+        "<|channel|>analysis<|message|>The config says 8417.<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>The server listens on 8417."
+    )
+    assert parse_harmony(text) == (
+        "The config says 8417.",
+        "The server listens on 8417.",
+        [],
+    )
+
+
+def test_streamed_harmony_becomes_a_tool_call() -> None:
+    body = sse(
+        delta(content="<|channel|>analysis<|message|>List files.<|end|>"),
+        delta(content="<|start|>assistant<|channel|>commentary to=functions.glob "),
+        delta(content='<|constrain|>json<|message|>{"pattern": "*.toml"}<|call|>',
+              finish_reason="stop"),
+    )  # fmt: skip
+    result = make_client(stream_response(body)).chat([], model="gpt-oss-20b-NPU")
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("glob", {"pattern": "*.toml"})
+    assert (result.content, result.reasoning) == ("", "List files.")
+
+
+def test_streamed_harmony_shows_only_the_final_answer() -> None:
+    body = sse(
+        delta(content="<|channel|>analysis<|message|>Think<|end|><|sta"),
+        delta(content="rt|>assistant<|channel|>final<|mess"),
+        delta(content="age|>The port "),
+        delta(content="is 8417.", finish_reason="stop"),
+    )
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="gpt-oss-20b-NPU", on_text=shown.append
+    )
+    assert "".join(shown) == "The port is 8417."
+    assert result.content == "The port is 8417."
+
+
+def test_unload_posts_to_unload_and_reports_errors() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={"status": "success"})
+
+    make_client(handler).unload()
+    assert seen == ["POST /v1/unload"]
+    with pytest.raises(LemonadeError, match="HTTP 500"):
+        make_client(lambda r: httpx.Response(500, text="no")).unload()
+
+
+def test_flatten_tool_history_for_harmony_models() -> None:
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "a", "type": "function",
+                 "function": {"name": "glob", "arguments": '{"pattern": "*"}'}},
+                {"id": "b", "type": "function",
+                 "function": {"name": "read_file", "arguments": {"path": "x"}}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "x"},
+        {"role": "tool", "tool_call_id": "b", "content": "hello"},
+        {"role": "assistant", "content": "Done."},
+    ]  # fmt: skip
+    assert flatten_tool_history(messages) == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "q"},
+        # The tool-call message is dropped: the template would render it as a
+        # final answer, and gpt-oss would then start the task over.
+        {"role": "user", "content": '[You called glob({"pattern": "*"}). Result:]\nx'},
+        {
+            "role": "user",
+            "content": '[You called read_file({"path": "x"}). Result:]\nhello',
+        },
+        {"role": "assistant", "content": "Done."},
+    ]
+
+
+def test_flatten_keeps_text_said_alongside_a_tool_call() -> None:
+    flat = flatten_tool_history(
+        [{"role": "assistant", "content": "Checking.", "tool_calls": [
+            {"id": "a", "function": {"name": "glob", "arguments": "{}"}}]}]
+    )  # fmt: skip
+    assert flat == [{"role": "assistant", "content": "Checking."}]
+
+
+def test_gpt_oss_requests_are_flattened_and_others_are_not() -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return stream_response(sse(delta(content="ok", finish_reason="stop")))(request)
+
+    history = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function",
+             "function": {"name": "glob", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "x"},
+    ]  # fmt: skip
+    make_client(handler).chat(history, model="gpt-oss-20b-NPU")
+    make_client(handler).chat(history, model="Qwen3-4B-Instruct-2507-NPU")
+    assert sent[0]["messages"] == [
+        {"role": "user", "content": "[You called glob({}). Result:]\nx"}
+    ]
+    assert sent[1]["messages"] == history
+
+
+def test_harmony_reply_with_a_stray_role_prefix() -> None:
+    body = sse(
+        delta(content="assistant<|channel|>analysis<|message|>Check.<|end|>"),
+        delta(content="<|start|>assistant<|channel|>final<|message|>8417",
+              finish_reason="stop"),
+    )  # fmt: skip
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="gpt-oss-20b-NPU", on_text=shown.append
+    )
+    assert result.content == "8417" and "".join(shown) == "8417"
