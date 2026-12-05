@@ -151,6 +151,27 @@ def test_run_task_runs_tools_in_a_scratch_folder_and_checks(tmp_path: Path) -> N
     assert "hearth-bench" not in failure["error"]  # the scratch folder is dropped
 
 
+def test_failures_hide_the_random_scratch_folder_name() -> None:
+    class BesideTheFolder(ScriptedModel):
+        """Reads calc.py one level above the working directory, as Qwen did."""
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            reply = super().chat(messages, **kwargs)
+            prompt = messages[0]["content"]
+            work = Path(prompt.split("Working directory: ")[1].splitlines()[0])
+            for call in reply.tool_calls:
+                call.arguments = {"path": str(work.parent / "calc.py")}
+            return reply
+
+    model = BesideTheFolder(
+        Completion("", tool_calls=[ToolCall(id="1", name="read_file", arguments={})]),
+        Completion("Done."),
+    )
+    [failure] = run_task(model, "m", BY_NAME["fix-bug"]).failures
+    assert failure["arguments"] == '{"path": "<scratch>/calc.py"}'
+    assert failure["error"] == "Error: no such file: <scratch>/calc.py"
+
+
 def test_failures_keep_the_raw_arguments_of_unparsable_calls() -> None:
     broken = ToolCall(id="1", name="edit_file", arguments={},
                       raw_arguments='{"path": "a.py", "old', parse_error="bad JSON")  # fmt: skip

@@ -65,13 +65,15 @@ class TaskResult:
 class BenchUI(AgentUI):
     """Records failed tool calls; with verbose, prints each call as it happens.
 
-    The task folder's path is replaced by "." in what is recorded, so the same
+    The task folder's path is replaced by "." in what is recorded, and the
+    scratch folder around it (a random name) by "<scratch>", so the same
     mistake reads the same in every run.
     """
 
     def __init__(self, verbose: bool = False, folder: Path | None = None) -> None:
         self.verbose = verbose
         self.folder = str(folder) if folder else None
+        self.scratch = str(folder.parent) if folder else None
         self.failures: list[dict[str, str]] = []
         self.tools: list[str] = []
 
@@ -96,8 +98,9 @@ class BenchUI(AgentUI):
         )
 
     def _clean(self, text: str) -> str:
-        if self.folder:
+        if self.folder and self.scratch:
             text = text.replace(self.folder + "/", "").replace(self.folder, ".")
+            text = text.replace(self.scratch, "<scratch>")
         return text[:FAILURE_KEEP]
 
 
