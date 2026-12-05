@@ -201,6 +201,19 @@ def test_connection_failure_raises_lemonade_error() -> None:
         client.chat([], model="m")
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text="<html>some other web app</html>"),
+        httpx.Response(200, json=["not", "an", "object"]),
+    ],
+)
+def test_non_lemonade_answer_raises_lemonade_error(response: httpx.Response) -> None:
+    client = make_client(lambda request: response)
+    with pytest.raises(LemonadeError):
+        client.health()
+
+
 def test_server_info_endpoints() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/health":
@@ -282,6 +295,9 @@ def test_text_filter_drops_unclosed_call_on_flush() -> None:
         ('pip."}}\n</tool_call>', "</tool_call>", ""),
         ("Hello there", "! 😊", "! 😊"),  # nothing repeated, nothing removed
         ("Wow", "!!!!", "!!"),
+        # Qwen gives each digit its own token: recorded "100" arrived as "1000".
+        ("", "1000", "100"),
+        ("The total is ", "10000", "1000"),  # one repeated 0, not "00"
         ("", "", ""),
     ],
 )

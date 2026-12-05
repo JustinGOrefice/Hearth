@@ -218,8 +218,10 @@ class LemonadeClient:
         return self._get_json("/health")
 
     def list_models(self) -> list[dict[str, Any]]:
-        data = self._get_json("/models").get("data", [])
-        return [m for m in data if isinstance(m, dict)]
+        data = self._get_json("/models").get("data")
+        return (
+            [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+        )
 
     def model_info(self, model: str) -> dict[str, Any]:
         return self._get_json(f"/models/{model}")
@@ -233,7 +235,15 @@ class LemonadeClient:
             ) from exc
         if response.status_code >= 400:
             raise LemonadeError(_error_message(response.status_code, response.text))
-        result: dict[str, Any] = response.json()
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise LemonadeError(
+                f"{self.base_url}{path} did not answer with JSON; is something other "
+                "than Lemonade using that port?"
+            ) from exc
+        if not isinstance(result, dict):
+            raise LemonadeError(f"{self.base_url}{path} gave an unexpected answer")
         return result
 
     # -- chat ----------------------------------------------------------------
@@ -381,10 +391,15 @@ def drop_repeated_token(before: str, final_chunk: str, longest: int = 32) -> str
 
     The repeat shows up as the text ending in the same piece twice; the longest
     such piece (up to a token's length) that lies inside the final chunk goes.
+    Qwen models give each digit its own token, so a run of one digit loses only
+    one: "10000" (from "1000") becomes "1000", not "100".
     """
     text = before + final_chunk
     for size in range(min(len(final_chunk), longest), 0, -1):
         if len(text) >= 2 * size and text[-size:] == text[-2 * size : -size]:
+            piece = text[-size:]
+            if piece.isdigit() and len(set(piece)) == 1:
+                return final_chunk[:-1]
             return final_chunk[:-size]
     return final_chunk
 

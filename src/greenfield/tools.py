@@ -30,28 +30,41 @@ SKIP_DIRS = {
 
 # Never run these, whatever the permission mode.
 BLOCKED_COMMANDS = [
-    re.compile(r"\brm\s+(-\w*\s+)*(/|~|\$HOME)(\s|$|\*)"),
+    # rm of /, ~ or $HOME, with any options (-rf, --recursive, --no-preserve-root).
+    re.compile(
+        r"\brm\s+(-[\w-]*\s+)*[\"']?(/|~/?|\$HOME/?|\$\{HOME\}/?)[\"']?(\s|$|\*)"
+    ),
     re.compile(r"\bmkfs(\.\w+)?\b"),
     re.compile(r"\bdd\b.*\bof=/dev/"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     re.compile(r">\s*/dev/sd[a-z]"),
 ]
 
+# Programs that only read. `env` is left out on purpose: it runs its arguments.
 READ_ONLY_COMMANDS = {
     "ls", "cat", "head", "tail", "wc", "pwd", "which", "whoami", "date", "echo",
-    "grep", "rg", "file", "stat", "du", "df", "tree", "uname", "env", "printenv",
+    "grep", "rg", "file", "stat", "du", "df", "tree", "uname", "printenv",
     "ps", "free", "uptime", "nproc", "id", "basename", "dirname", "realpath",
 }  # fmt: skip
-READ_ONLY_GIT = {
-    "status",
-    "log",
-    "diff",
-    "show",
-    "branch",
-    "remote",
-    "blame",
-    "rev-parse",
+# Options that make an otherwise read-only program write files or run commands.
+UNSAFE_OPTIONS = {
+    "date": ("-s", "--set"),
+    "file": ("-C", "--compile"),
+    "rg": ("--pre",),
+    "tree": ("-o",),
+    "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
+    "git": ("--output",),
 }
+READ_ONLY_GIT = {"status", "log", "diff", "show", "blame", "rev-parse"}
+# These git subcommands only read when given no arguments other than these.
+READ_ONLY_GIT_LISTING = {
+    "branch": {"-a", "-r", "-v", "-vv", "--all", "--remotes", "--verbose",
+               "--show-current", "--list"},
+    "remote": {"-v", "--verbose"},
+}  # fmt: skip
+# Anything that can redirect output, run a nested command or start a background
+# job makes a command not read-only, whatever its program.
+_UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 _CWD_MARKER = "__GREENFIELD_CWD__"
 
 
@@ -196,27 +209,31 @@ class BashTool(Tool):
 
 def is_read_only_command(command: str) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
-    if not command.strip() or re.search(r"[>`]|\$\(|\b(tee|xargs|sudo)\b", command):
+    if not command.strip() or _UNSAFE_SHELL.search(command):
         return False
     for segment in re.split(r"&&|\|\||;|\|", command):
         try:
             words = shlex.split(segment)
         except ValueError:
             return False
-        if not words:
-            continue
-        program = words[0]
-        if program == "git":
-            if len(words) < 2 or words[1] not in READ_ONLY_GIT:
-                return False
-        elif program == "find":
-            if any(
-                w in {"-delete", "-exec", "-execdir", "-ok", "-fprint"} for w in words
-            ):
-                return False
-        elif program not in READ_ONLY_COMMANDS:
+        if words and not _is_read_only_program(words):
             return False
     return True
+
+
+def _is_read_only_program(words: list[str]) -> bool:
+    program, args = words[0], words[1:]
+    unsafe = UNSAFE_OPTIONS.get(program, ())
+    if any(a == u or a.startswith(u) for a in args for u in unsafe):
+        return False
+    if program == "git":
+        if not args:
+            return False
+        if args[0] in READ_ONLY_GIT:
+            return True
+        allowed = READ_ONLY_GIT_LISTING.get(args[0])
+        return allowed is not None and all(a in allowed for a in args[1:])
+    return program == "find" or program in READ_ONLY_COMMANDS
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +294,10 @@ class WriteFileTool(Tool):
         existed = path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
         content = str(args["content"])
-        path.write_text(content, encoding="utf-8")
+        if existed and uses_crlf(path) and "\r\n" not in content:
+            content = content.replace("\n", "\r\n")
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
         verb = "Replaced" if existed else "Created"
         return f"{verb} {path} ({len(content.splitlines())} lines)"
 
@@ -304,7 +324,13 @@ class EditFileTool(Tool):
         old, new = str(args["old_text"]), str(args["new_text"])
         if not old:
             raise ToolError("old_text is empty; use write_file to create a file")
-        text = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        if "\r\n" in text:
+            # The model writes \n; match and keep the file's Windows line endings.
+            crlf_old = _to_crlf(old)
+            if crlf_old in text:
+                old, new = crlf_old, _to_crlf(new)
         count = text.count(old)
         if count == 0:
             raise ToolError("old_text was not found; read the file and copy it exactly")
@@ -313,8 +339,28 @@ class EditFileTool(Tool):
                 f"old_text appears {count} times; add surrounding lines to make it "
                 "unique, or set replace_all"
             )
-        path.write_text(text.replace(old, new), encoding="utf-8")
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text.replace(old, new))
         return f"Edited {path} ({count} replacement{'s' if count > 1 else ''})"
+
+
+def uses_crlf(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return b"\r\n" in handle.read(8192)
+    except OSError:
+        return False
+
+
+def _to_crlf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:  # a broken symlink, or a file deleted mid-walk
+        return 0.0
 
 
 def _walk_files(root: Path) -> Iterator[Path]:
@@ -346,7 +392,7 @@ class GlobTool(Tool):
         ]
         if not matches:
             return "No files matched."
-        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        matches.sort(key=_mtime, reverse=True)
         lines = [str(p.relative_to(root)) for p in matches[: self.limit]]
         if len(matches) > self.limit:
             lines.append(f"... and {len(matches) - self.limit} more")
@@ -354,6 +400,8 @@ class GlobTool(Tool):
 
 
 def _glob_match(relative: str, pattern: str) -> bool:
+    if "/**/" in pattern and _glob_match(relative, pattern.replace("/**/", "/")):
+        return True  # src/**/*.py matches src/a.py too
     if pattern.startswith("**/"):
         # **/x matches x at the top level too.
         return fnmatch.fnmatch(relative, pattern) or fnmatch.fnmatch(
@@ -477,7 +525,7 @@ class WebFetchTool(Tool):
                 headers={"User-Agent": "greenfield-assistant/0.2"},
             ) as client:
                 response = client.get(url)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
         if response.status_code >= 400:
             raise ToolError(f"{url} returned HTTP {response.status_code}")

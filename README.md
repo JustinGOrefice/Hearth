@@ -51,10 +51,13 @@ one-line result underneath.
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
 **Permissions.** In `ask` mode (the default), reads run freely. File writes,
-commands that can change things, and web requests ask first: answer `y`, `n`,
-or `a` to allow that tool, or that one program for `bash`, for the rest of the
-session. `auto` runs everything; `readonly` refuses all changes. Commands such
-as `rm -rf /` or `mkfs` are always blocked.
+commands that can change things, web requests and saving to memory ask first:
+answer `y`, `n`, or `a` to allow that tool for the rest of the session. For
+`bash`, `a` covers one program (or one subcommand, such as `git commit`), and
+never a command that chains, pipes, redirects or nests others. `auto` runs
+everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
+`mkfs` are always blocked, but that list is a last-resort safety net, not a
+sandbox: use `auto` only in folders you can afford to lose.
 
 **Project instructions.** If the working folder has a `GREENFIELD.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.

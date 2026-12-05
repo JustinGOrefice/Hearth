@@ -2,18 +2,20 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from greenfield.agent import (
     DROPPED_OUTPUT,
+    KEEP_RECENT_TOOL_RESULTS,
     MAX_NUDGES,
     NUDGE,
     Agent,
     AgentUI,
     announces_step,
     context_length,
+    estimate_tokens,
 )
 from greenfield.config import (
     Settings,
@@ -24,6 +26,7 @@ from greenfield.config import (
 from greenfield.llm import Completion, LemonadeError, ToolCall
 from greenfield.permissions import PermissionPolicy
 from greenfield.prompt import build_system_prompt, read_limited
+from greenfield.tools import Tool, ToolContext
 
 
 class FakeModel:
@@ -232,6 +235,73 @@ def test_context_trimming(settings: Settings, tmp_path: Path) -> None:
     agent.context_tokens = 2048 + 100 + 220
     trimmed = agent._fit_context(messages)
     assert [m["content"] for m in trimmed[:2]] == ["sys", "turn 2"]
+
+
+def test_trimming_keeps_the_request_that_a_nudge_follows(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_tokens = 100
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens = 2048 + 100 + 260  # just over: something must give
+    big = "x" * 700
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "the real request"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+        {"role": "tool", "tool_call_id": "1", "content": big},
+        {"role": "assistant", "content": "Let me check the config."},
+        {"role": "user", "content": NUDGE},
+    ]
+
+    trimmed = agent._fit_context(messages)
+
+    assert trimmed[1]["content"] == "the real request"
+    assert trimmed[3]["content"] == big  # newest result of the current turn
+
+
+def test_trimming_blanks_old_output_inside_one_long_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_tokens = 100
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens = 2048 + 100 + 600  # room for about three results
+    big = "x" * 700
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "a long task"},
+    ]
+    for n in range(5):
+        messages.append({"role": "tool", "tool_call_id": str(n), "content": big})
+
+    trimmed = agent._fit_context(messages)
+
+    results = [m["content"] for m in trimmed if m["role"] == "tool"]
+    assert results[-KEEP_RECENT_TOOL_RESULTS:] == [big] * KEEP_RECENT_TOOL_RESULTS
+    assert results[0] == DROPPED_OUTPUT
+    assert trimmed[1]["content"] == "a long task"
+    assert estimate_tokens(trimmed) <= 600
+
+
+def test_unexpected_tool_failure_becomes_a_result(
+    settings: Settings, tmp_path: Path
+) -> None:
+    class Broken(Tool):
+        name = "broken"
+        description = "always fails"
+        parameters: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
+
+        def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+            raise RuntimeError("bug in the tool")
+
+    model = FakeModel(
+        Completion("", tool_calls=[call("broken")]), Completion("It failed.")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools = {"broken": Broken()}
+
+    assert agent.run("try it") == "It failed."
+    tool_results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert tool_results == ["Error: RuntimeError: bug in the tool"]
 
 
 def test_context_length_reads_model_info() -> None:

@@ -25,11 +25,11 @@ jobs:
 
       - name: Export locked dependencies
         run: >-
-          uv export --locked --all-groups --no-emit-project
+          uv export --locked --all-groups --all-extras --no-emit-project
           --format requirements.txt --output-file /tmp/requirements.txt
 
       - name: Audit locked dependencies
-        run: uvx --from pip-audit pip-audit --no-deps --requirement /tmp/requirements.txt
+        run: uvx --from pip-audit pip-audit --no-deps --disable-pip --requirement /tmp/requirements.txt
 
   dependency-review:
     name: Review pull request dependencies

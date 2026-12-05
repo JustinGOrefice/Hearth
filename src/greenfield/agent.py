@@ -17,6 +17,9 @@ from .tools import Tool, ToolContext, ToolError, default_tools
 CHARS_PER_TOKEN = 3.5
 DROPPED_OUTPUT = "[older tool output removed to save context]"
 MAX_NUDGES = 2
+# When the current turn alone is too big, this many of its newest tool results
+# are kept whole.
+KEEP_RECENT_TOOL_RESULTS = 2
 NUDGE = (
     "You described a next step but did not take it. Make the tool call now, "
     "or, if the task is finished, give the final answer."
@@ -200,7 +203,7 @@ class Agent:
             result = f"Error: {exc}"
             self.ui.tool_end(call.name, result, ok=False)
             return result
-        except (OSError, ValueError, TypeError, UnicodeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             result = f"Error: {type(exc).__name__}: {exc}"
             self.ui.tool_end(call.name, result, ok=False)
             return result
@@ -244,23 +247,38 @@ class Agent:
             return messages
 
         messages = [dict(m) for m in messages]
-        turn_starts = [i for i, m in enumerate(messages) if m["role"] == "user"]
+        turn_starts = [i for i, m in enumerate(messages) if is_turn_start(m)]
         last_turn = turn_starts[-1] if turn_starts else len(messages)
-        for message in messages[1:last_turn]:
-            if message["role"] == "tool" and message["content"] != DROPPED_OUTPUT:
-                message["content"] = DROPPED_OUTPUT
-                if estimate_tokens(messages) <= budget:
-                    return messages
+        if self._blank_tool_output(messages, messages[1:last_turn], budget):
+            return messages
 
         system, rest = messages[0], messages[1:]
         while estimate_tokens([system, *rest]) > budget:
-            later_turns = [
-                i for i, m in enumerate(rest) if m["role"] == "user" and i > 0
-            ]
+            later_turns = [i for i, m in enumerate(rest) if is_turn_start(m) and i > 0]
             if not later_turns:
                 break
             rest = rest[later_turns[0] :]
-        return [system, *rest]
+        messages = [system, *rest]
+
+        # Still too big: one long task filled the window. Blank the current
+        # turn's older tool output, keeping the newest results.
+        current = [m for m in rest if m["role"] == "tool"]
+        self._blank_tool_output(
+            messages, current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)], budget
+        )
+        return messages
+
+    @staticmethod
+    def _blank_tool_output(
+        messages: list[dict[str, Any]], candidates: list[dict[str, Any]], budget: int
+    ) -> bool:
+        """Blank tool results, oldest first, until messages fit; True if they do."""
+        for message in candidates:
+            if message["role"] == "tool" and message["content"] != DROPPED_OUTPUT:
+                message["content"] = DROPPED_OUTPUT
+                if estimate_tokens(messages) <= budget:
+                    return True
+        return estimate_tokens(messages) <= budget
 
 
 def _assistant_message(completion: Completion) -> dict[str, Any]:
@@ -268,6 +286,11 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     if completion.tool_calls:
         message["tool_calls"] = [call.to_message() for call in completion.tool_calls]
     return message
+
+
+def is_turn_start(message: dict[str, Any]) -> bool:
+    """A message from the user, not a nudge the agent added itself."""
+    return message["role"] == "user" and message.get("content") != NUDGE
 
 
 def announces_step(text: str) -> bool:

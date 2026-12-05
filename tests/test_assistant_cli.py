@@ -88,6 +88,24 @@ def test_connect_uses_first_url_that_answers(settings: Settings) -> None:
     assert client.base_url == "http://lemonade.test/v1"
 
 
+def test_connect_skips_a_url_that_is_not_lemonade(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.base_url = None
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda: ["http://other/v1", "http://lemonade/v1"]
+    )
+    real = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "other":
+            return httpx.Response(200, text="<html>not lemonade</html>")
+        return real.handle_request(request)
+
+    client = cli.connect(settings, httpx.MockTransport(handler))
+    assert client.base_url == "http://lemonade/v1"
+
+
 def test_connect_failure_explains_wsl_fix(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
