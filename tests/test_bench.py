@@ -169,7 +169,8 @@ def test_failures_hide_the_random_scratch_folder_name() -> None:
     )
     [failure] = run_task(model, "m", BY_NAME["fix-bug"]).failures
     assert failure["arguments"] == '{"path": "<scratch>/calc.py"}'
-    assert failure["error"] == "Error: no such file: <scratch>/calc.py"
+    assert failure["error"].startswith("Error: no such file: <scratch>/calc.py. ")
+    assert "working directory is .;" in failure["error"]
 
 
 def test_failures_keep_the_raw_arguments_of_unparsable_calls() -> None:

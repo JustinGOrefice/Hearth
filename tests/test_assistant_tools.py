@@ -182,6 +182,71 @@ def test_edit_errors(ctx: ToolContext) -> None:
         edit.run({"path": "a", "old_text": "", "new_text": "b"}, ctx)
 
 
+def test_edit_matches_despite_blank_line_counts(ctx: ToolContext) -> None:
+    # Qwen3.5 copied this file with one blank line where it has two.
+    path = ctx.cwd / "api.py"
+    path.write_text(
+        "from users import fetch_user\n\n\ndef show(user_id):  \n"
+        "    return fetch_user(user_id)\n"
+    )
+    out = EditFileTool().run(
+        {
+            "path": "api.py",
+            "old_text": "from users import fetch_user\n\ndef show(user_id):\n"
+            "    return fetch_user(user_id)",
+            "new_text": "from users import get_user\n\n\ndef show(user_id):\n"
+            "    return get_user(user_id)",
+        },
+        ctx,
+    )
+    assert out.endswith("(1 replacement, matched ignoring blank lines)")
+    assert path.read_text() == (
+        "from users import get_user\n\n\ndef show(user_id):\n"
+        "    return get_user(user_id)\n"
+    )
+
+
+def test_loose_edit_keeps_windows_line_endings_and_needs_one_match(
+    ctx: ToolContext,
+) -> None:
+    path = ctx.cwd / "win.py"
+    path.write_bytes(b"a = 1\r\n\r\n\r\nb = 2\r\na = 1\r\nb = 2\r\n")
+    edit = EditFileTool()
+    with pytest.raises(ToolError, match="appears 2 times"):
+        edit.run({"path": "win.py", "old_text": "a = 1\n\nb = 2", "new_text": "c"},
+                 ctx)  # fmt: skip
+    edit.run(
+        {"path": "win.py", "old_text": "a = 1\n\nb = 2", "new_text": "x\ny",
+         "replace_all": True},
+        ctx,
+    )  # fmt: skip
+    assert path.read_bytes() == b"x\r\ny\r\nx\r\ny\r\n"
+
+
+def test_loose_edit_does_not_join_lines_or_ignore_indentation(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "f.py").write_text("if x:\n    y()\nz = 1\n")
+    edit = EditFileTool()
+    for old in ["if x:\ny()", "if x:    y()", "x:\n    y()\n\nz = 2"]:
+        with pytest.raises(ToolError, match="not found"):
+            edit.run({"path": "f.py", "old_text": old, "new_text": "!"}, ctx)
+
+
+def test_missing_absolute_path_points_back_to_the_working_directory(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "calc.py").write_text("")
+    made_up = str(ctx.cwd.parent / "working" / "calc.py")
+    with pytest.raises(ToolError, match=r"working directory is .*, such as calc\.py$"):
+        ReadFileTool().run({"path": made_up}, ctx)
+    with pytest.raises(ToolError, match="give paths relative to it$"):
+        GlobTool().run({"pattern": "*", "path": "/nowhere/at/all"}, ctx)
+    with pytest.raises(ToolError) as inside:
+        ReadFileTool().run({"path": str(ctx.cwd / "nope.py")}, ctx)
+    assert "working directory" not in str(inside.value)  # a plain miss
+
+
 def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
     for name in ["a.py", "pkg/b.py", "pkg/c.txt", ".venv/d.py", "node_modules/e.py"]:
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)

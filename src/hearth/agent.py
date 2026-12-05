@@ -79,6 +79,11 @@ class AgentUI:
         """A tool call failed, after tool_end. kind is one of FAILURE_KINDS."""
 
 
+REPEATED_FAILURE = (
+    "You already made this exact call and it failed. Do not repeat it: change "
+    "the arguments, use another tool, or tell the user what is blocking you."
+)
+
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
 # missing arguments, refused by the permission policy, the tool reported an
 # error, or the tool crashed.
@@ -106,6 +111,8 @@ class Agent:
     context_tokens: int = 32768
     messages: list[dict[str, Any]] = field(default_factory=list)
     last_stats: TurnStats = field(default_factory=TurnStats)
+    # Failed calls this turn, as name and arguments, to point out repeats.
+    _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -124,6 +131,7 @@ class Agent:
         """Handle one user message; returns the assistant's final reply."""
         self.messages.append({"role": "user", "content": user_text})
         stats = self.last_stats = TurnStats()
+        self._failed_calls.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = 0
         try:
@@ -219,6 +227,11 @@ class Agent:
         return result
 
     def _fail(self, call: ToolCall, kind: str, result: str) -> str:
+        key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
+                                                                   sort_keys=True))  # fmt: skip
+        if key in self._failed_calls:
+            result += f"\n{REPEATED_FAILURE}"
+        self._failed_calls.add(key)
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
