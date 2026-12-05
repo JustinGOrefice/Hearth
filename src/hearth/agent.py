@@ -75,6 +75,16 @@ class AgentUI:
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
         """A tool finished."""
 
+    def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
+        """A tool call failed, after tool_end. kind is one of FAILURE_KINDS."""
+
+
+# Why a tool call failed: no such tool, arguments that are not valid JSON,
+# missing arguments, refused by the permission policy, the tool reported an
+# error, or the tool crashed.
+FAILURE_KINDS = ("unknown-tool", "bad-json", "bad-args", "denied", "tool-error",
+                 "crash")  # fmt: skip
+
 
 @dataclass
 class TurnStats:
@@ -179,35 +189,38 @@ class Agent:
     def _run_tool(self, call: ToolCall) -> str:
         tool = self.tools.get(call.name)
         if tool is None:
-            result = (
+            return self._fail(
+                call,
+                "unknown-tool",
                 f"Error: there is no tool named {call.name!r}. Available: "
-                + ", ".join(self.tools)
+                + ", ".join(self.tools),
             )
-            self.ui.tool_end(call.name, result, ok=False)
-            return result
         self.ui.tool_start(call.name, tool.summary(call.arguments))
         if call.parse_error:
-            result = (
-                f"Error: {call.parse_error}. Call {call.name} again with valid JSON."
+            return self._fail(
+                call,
+                "bad-json",
+                f"Error: {call.parse_error}. Call {call.name} again with valid JSON.",
             )
-            self.ui.tool_end(call.name, result, ok=False)
-            return result
         try:
             tool.check_args(call.arguments)
+        except ToolError as exc:
+            return self._fail(call, "bad-args", f"Error: {exc}")
+        try:
             decision = self.policy.check(tool, call.arguments)
             if not decision.allowed:
-                self.ui.tool_end(call.name, decision.reason, ok=False)
-                return decision.reason
+                return self._fail(call, "denied", decision.reason)
             result = tool.run(call.arguments, self.ctx)
         except ToolError as exc:
-            result = f"Error: {exc}"
-            self.ui.tool_end(call.name, result, ok=False)
-            return result
+            return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
-            result = f"Error: {type(exc).__name__}: {exc}"
-            self.ui.tool_end(call.name, result, ok=False)
-            return result
+            return self._fail(call, "crash", f"Error: {type(exc).__name__}: {exc}")
         self.ui.tool_end(call.name, result, ok=True)
+        return result
+
+    def _fail(self, call: ToolCall, kind: str, result: str) -> str:
+        self.ui.tool_end(call.name, result, ok=False)
+        self.ui.tool_failed(call, kind, result)
         return result
 
     def _repair_history(self) -> None:
