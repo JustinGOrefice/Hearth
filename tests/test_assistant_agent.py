@@ -127,6 +127,7 @@ def test_tool_loop_runs_tools_and_feeds_results_back(
     ("bad_call", "expected", "kind"),
     [
         (call("teleport"), "no tool named 'teleport'", "unknown-tool"),
+        (call("read_function", path="a.py"), "Did you mean read_file?", "unknown-tool"),
         (ToolCall("c1", "glob", {}, parse_error="not JSON"), "valid JSON", "bad-json"),
         (call("read_file"), "missing required argument", "bad-args"),
         (call("read_file", path="nope.txt"), "no such file", "tool-error"),
