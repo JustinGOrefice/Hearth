@@ -1,13 +1,30 @@
+# Weekly dependency updates.
+#
+# Minor and patch updates, security fixes included, arrive grouped in one pull
+# request per ecosystem, and the dependabot-auto-merge workflow merges it once
+# the required checks pass. Major updates arrive one per pull request and wait
+# for a person to review them.
 version: 2
 updates:
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      python:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
