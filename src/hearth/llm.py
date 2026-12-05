@@ -251,6 +251,28 @@ def split_thinking(text: str) -> tuple[str, str]:
     return thinking.replace("<think>", "").strip(), answer
 
 
+_ROLE_LINE = re.compile(r"^[ \t]*(user|assistant|system)[ \t]*$", re.MULTILINE)
+
+
+def strip_leaked_turns(text: str) -> str:
+    """Drop the start of a made-up next turn from the end of a reply.
+
+    A small model sometimes ends its turn and goes on to write the next one,
+    which arrives as a bare role name on its own line and then short lines
+    ("...using edit_file.\nuser\n\nuser\nuser"). When the reply ends on a role
+    line, it is cut from the first role line after which no line is longer
+    than a few words.
+    """
+    lines = text.rstrip().splitlines()
+    if not lines or not _ROLE_LINE.fullmatch(lines[-1]):
+        return text
+    for match in _ROLE_LINE.finditer(text):
+        rest = text[match.end() :]
+        if all(len(line.strip()) <= 30 for line in rest.splitlines()):
+            return text[: match.start()].rstrip()
+    return text
+
+
 def strip_tool_call_text(content: str) -> str:
     content = _TOOL_CALL_BLOCK.sub("", content)
     return content.replace(TOOL_CALL_CLOSE, "").strip()
@@ -584,6 +606,7 @@ def _collect_stream(
         calls = parse_text_tool_calls(text)
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
+    text = strip_leaked_turns(text)
     return Completion(
         content=text.strip(),
         tool_calls=calls,

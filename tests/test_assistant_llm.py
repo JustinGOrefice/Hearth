@@ -17,6 +17,7 @@ from hearth.llm import (
     parse_harmony,
     parse_text_tool_calls,
     split_thinking,
+    strip_leaked_turns,
     strip_tool_call_text,
 )
 
@@ -310,6 +311,24 @@ def test_drop_repeated_token(before: str, final_chunk: str, expected: str) -> No
     assert drop_repeated_token(before, final_chunk) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Both from Qwen3.5-4B-NPU benchmark runs.
+        ("Now I'll rename it using edit_file.\nuser\n\nuser\nuser\nuser",
+         "Now I'll rename it using edit_file."),
+        ("Let me look at the files.\n</think>\n\n\nuser\nwork\nassistant",
+         "Let me look at the files.\n</think>"),
+        # A role word in a real reply stays.
+        ("Pick one:\nuser\nadmin", "Pick one:\nuser\nadmin"),
+        ("Roles:\nuser\nThe user role can read every file in the project.",
+         "Roles:\nuser\nThe user role can read every file in the project."),
+    ],
+)  # fmt: skip
+def test_strip_leaked_turns(text: str, expected: str) -> None:
+    assert strip_leaked_turns(text) == expected
+
+
 def test_loop_start_finds_where_a_loop_begins() -> None:
     lead = "Now I need to update api.py and jobs.py."
     looping = lead + "\nuser\n" * 150  # as Qwen3.5-4B-NPU did
@@ -338,7 +357,8 @@ def test_looping_stream_is_cut_off_and_closed() -> None:
     reply = make_client(handler).chat([], model="m")
 
     assert reply.finish_reason == REPETITION
-    assert reply.content == "Now I need to update the two files.\nuser"
+    # The loop is cut after its first "\nuser", and that leaked turn goes too.
+    assert reply.content == "Now I need to update the two files."
     assert len(sent) < 300
 
 
