@@ -352,6 +352,16 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Understood. I'll use uv from now on. Let me know what's next!", False),
         ("Should I also update the README? I'll wait for you.", False),
         ("Shall I go ahead and delete it?", False),
+        # Filler after the promise, as Qwen3-4B on the NPU produced it.
+        (
+            "I'll list the files in the `tests` directory to determine the "
+            "number of test files. \n\nProceeding with the next step.",
+            True,
+        ),
+        ("Found the tests directory. Moving on to counting the files.", True),
+        ("Let me look closer. One moment.", True),
+        ("There are 6 test files. Proceeding was not needed.", False),
+        ("Fixed. The next step is up to you: restart the server.", False),
         ("", False),
     ],
 )

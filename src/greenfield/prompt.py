@@ -23,7 +23,8 @@ output; read or run it.
 - Read a file before editing it. Prefer edit_file for small changes.
 - Take one step at a time and check each result before the next.
 - Act, don't announce. If you decide to do something, make the tool call in \
-the same reply. Before a tool call, write one short sentence at most.
+the same reply. Before a tool call, write one short sentence at most. Never \
+end a reply with "Proceeding with the next step" or similar: take the step.
 - Finish the whole task before replying without a tool call. That reply ends \
 your turn, so make it the result: what you found or changed.
 - For work with several steps, keep a checklist with todo_write.

@@ -28,6 +28,15 @@ _ANNOUNCED_STEP = re.compile(
     r"next,? i|now i|i should|i can now)\b[^?]*$",
     re.IGNORECASE,
 )
+# A reply can also end on filler after the promise ("I'll list the files.
+# Proceeding with the next step."). Such filler only makes sense mid-task.
+_CONTINUATION = re.compile(
+    r"^(now,? |ok(ay)?,? |so,? )?"
+    r"((proceeding|moving on|continuing)( with\b| to\b| now\b|[.!]*$)|on to\b)|"
+    r"\b(with|to|on to) the next step\b|"
+    r"^(please )?(stand by|wait|hold on)\b|^one moment\b",
+    re.IGNORECASE,
+)
 
 
 class ChatModel(Protocol):
@@ -266,8 +275,10 @@ def announces_step(text: str) -> bool:
     tail = text.strip()[-300:]
     if "?" in tail[-200:]:
         return False  # it is asking the user something, which ends a turn
-    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])", tail)[-1]
-    return bool(_ANNOUNCED_STEP.search(last_sentence))
+    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])", tail)[-1].strip()
+    return bool(
+        _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
+    )
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
