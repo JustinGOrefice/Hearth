@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Export locked dependencies
         run: >-
@@ -33,7 +33,10 @@ jobs:
 
   dependency-review:
     name: Review pull request dependencies
-    if: github.event_name == 'pull_request'
+    # Dependency review on a private repo needs GitHub Code Security (paid).
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
     permissions:
       contents: read
