@@ -6,11 +6,13 @@ import httpx
 import pytest
 
 from hearth.llm import (
+    REPETITION,
     LemonadeClient,
     LemonadeError,
     ToolCallTextFilter,
     drop_repeated_token,
     flatten_tool_history,
+    loop_start,
     parse_arguments,
     parse_harmony,
     parse_text_tool_calls,
@@ -306,6 +308,38 @@ def test_text_filter_drops_unclosed_call_on_flush() -> None:
 )
 def test_drop_repeated_token(before: str, final_chunk: str, expected: str) -> None:
     assert drop_repeated_token(before, final_chunk) == expected
+
+
+def test_loop_start_finds_where_a_loop_begins() -> None:
+    lead = "Now I need to update api.py and jobs.py."
+    looping = lead + "\nuser\n" * 150  # as Qwen3.5-4B-NPU did
+    start = loop_start(looping)
+    assert start is not None and looping[:start] == lead + "\nuser\n"
+    assert loop_start("=" * 700) == 1
+    assert loop_start("ab" * 250) is None  # too short to call it a loop
+    prose = " ".join(f"line {n} says something different" for n in range(100))
+    assert loop_start(prose) is None
+
+
+def test_looping_stream_is_cut_off_and_closed() -> None:
+    sent: list[int] = []
+
+    def chunks():
+        yield delta(content="Now I need to update the two files.")
+        for n in range(10_000):  # far more than any reply; the client must stop
+            sent.append(n)
+            yield delta(content="\nuser\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (sse(chunk) for chunk in chunks())
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})  # fmt: skip
+
+    reply = make_client(handler).chat([], model="m")
+
+    assert reply.finish_reason == REPETITION
+    assert reply.content == "Now I need to update the two files.\nuser"
+    assert len(sent) < 300
 
 
 def test_final_chunk_repair_is_opt_in() -> None:

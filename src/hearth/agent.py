@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import Settings
-from .llm import Completion, LemonadeClient, ToolCall
+from .llm import REPETITION, Completion, LemonadeClient, ToolCall
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import Tool, ToolContext, ToolError, default_tools
@@ -24,12 +24,29 @@ NUDGE = (
     "You described a next step but did not take it. Make the tool call now, "
     "or, if the task is finished, give the final answer."
 )
+LOOP_NUDGE = (
+    "Your reply got stuck repeating itself and was cut off. Carry on with the "
+    "task: make the next tool call, or give the final answer."
+)
+LOOP_NOTE = "(The reply was cut off because it kept repeating itself.)"
+NUDGES = (NUDGE, LOOP_NUDGE)
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
     r"\b(let me(?! know)|let's|i'll|i will|i am going to|i'm going to|i need to|"
-    r"next,? i|now i|i should|i can now)\b[^?]*$",
+    r"next,? i|now i|i should|i can now)\b[^?]*$|"
+    # "Need to rename the function definition itself in users.py"
+    r"^((now|next|so),? )?(still )?need to\b[^?]*$|"
+    # "Reading `api.py` again to confirm the exact content."
+    r"^((now|next|then),? )?(reading|re-reading|checking|looking (at|for|into)|"
+    r"searching|replacing|updating|editing|running|opening|examining|listing|"
+    r"fetching|creating|writing|fixing|applying|verifying|inspecting|trying)\b"
+    r"[^?\n]*$",
     re.IGNORECASE,
+)
+# A whole reply that only reports progress: "Found the port configuration!"
+_PROGRESS_ONLY = re.compile(
+    r"^(found|located|got) (it|them|the\b[^.!?\n]{0,60})[.!]*$", re.IGNORECASE
 )
 # A reply can also end on filler after the promise ("I'll list the files.
 # Proceeding with the next step."). Such filler only makes sense mid-task.
@@ -143,7 +160,15 @@ class Agent:
                     completion.usage.get("completion_tokens", 0)
                 )
                 self.messages.append(_assistant_message(completion))
+                looped = completion.finish_reason == REPETITION
                 if not completion.tool_calls:
+                    if looped and nudges < MAX_NUDGES:
+                        nudges += 1
+                        stats.nudges += 1
+                        self.messages.append({"role": "user", "content": LOOP_NUDGE})
+                        continue
+                    if looped:
+                        return f"{completion.content}\n\n{LOOP_NOTE}".strip()
                     if (
                         stats.tool_calls
                         and nudges < MAX_NUDGES
@@ -316,15 +341,17 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
 
 def is_turn_start(message: dict[str, Any]) -> bool:
     """A message from the user, not a nudge the agent added itself."""
-    return message["role"] == "user" and message.get("content") != NUDGE
+    return message["role"] == "user" and message.get("content") not in NUDGES
 
 
 def announces_step(text: str) -> bool:
     """True when a reply ends by promising an action instead of finishing."""
+    if _PROGRESS_ONLY.match(text.strip()):
+        return True
     tail = text.strip()[-300:]
     if "?" in tail[-200:]:
         return False  # it is asking the user something, which ends a turn
-    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])", tail)[-1].strip()
+    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)[-1].strip()
     return bool(
         _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
     )
