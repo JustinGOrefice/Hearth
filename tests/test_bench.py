@@ -7,6 +7,7 @@ import pytest
 
 from hearth.bench.run import (
     TaskResult,
+    format_failures,
     format_grid,
     format_table,
     load_results,
@@ -144,6 +145,40 @@ def test_run_task_runs_tools_in_a_scratch_folder_and_checks(tmp_path: Path) -> N
     assert (result.steps, result.tool_calls, result.tool_errors) == (2, 2, 1)
     assert result.tools_used == ["glob", "read_file"]
     assert (result.prompt_tokens, result.completion_tokens) == (100, 15)
+    [failure] = result.failures
+    assert failure["tool"] == "read_file" and failure["kind"] == "tool-error"
+    assert failure["arguments"] == '{"path": "missing.txt"}'
+    assert "hearth-bench" not in failure["error"]  # the scratch folder is dropped
+
+
+def test_failures_hide_the_random_scratch_folder_name() -> None:
+    class BesideTheFolder(ScriptedModel):
+        """Reads calc.py one level above the working directory, as Qwen did."""
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            reply = super().chat(messages, **kwargs)
+            prompt = messages[0]["content"]
+            work = Path(prompt.split("Working directory: ")[1].splitlines()[0])
+            for call in reply.tool_calls:
+                call.arguments = {"path": str(work.parent / "calc.py")}
+            return reply
+
+    model = BesideTheFolder(
+        Completion("", tool_calls=[ToolCall(id="1", name="read_file", arguments={})]),
+        Completion("Done."),
+    )
+    [failure] = run_task(model, "m", BY_NAME["fix-bug"]).failures
+    assert failure["arguments"] == '{"path": "<scratch>/calc.py"}'
+    assert failure["error"] == "Error: no such file: <scratch>/calc.py"
+
+
+def test_failures_keep_the_raw_arguments_of_unparsable_calls() -> None:
+    broken = ToolCall(id="1", name="edit_file", arguments={},
+                      raw_arguments='{"path": "a.py", "old', parse_error="bad JSON")  # fmt: skip
+    model = ScriptedModel(Completion("", tool_calls=[broken]), Completion("Done."))
+    [failure] = run_task(model, "m", BY_NAME["fix-bug"]).failures
+    assert failure["kind"] == "bad-json"
+    assert failure["arguments"] == '{"path": "a.py", "old'
 
 
 def test_run_task_records_request_errors_and_step_limits() -> None:
@@ -212,6 +247,36 @@ def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> No
 
     assert results["count-tests"].passed  # re-checked with today's checker
     assert not results["fix-bug"].passed  # the later file wins; files not re-checked
+
+
+def test_format_failures_groups_by_tool_kind_and_error() -> None:
+    def failing(task: str, tool: str, kind: str, error: str) -> TaskResult:
+        failure = {"tool": tool, "kind": kind, "arguments": "{}", "error": error}
+        return TaskResult(model="m", task=task, skill="s", run=1, passed=False,
+                          tool_errors=1, failures=[failure])  # fmt: skip
+
+    report = format_failures(
+        [
+            failing("a", "edit_file", "tool-error", "Error: old_text not found\nmore"),
+            failing("b", "edit_file", "tool-error", "Error: old_text not found"),
+            failing("b", "bash", "denied", "Blocked: rm"),
+            TaskResult(model="clean", task="a", skill="s", run=1, passed=True),
+        ]
+    ).splitlines()
+
+    assert report[0] == "m: 3 failed tool calls"
+    assert report[1] == "  edit_file tool-error ×2, bash denied ×1"
+    assert report[2] == "    2× edit_file: Error: old_text not found  [a, b]"
+    assert not any(line.startswith("clean") for line in report)
+
+
+def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
+    import json
+
+    old = {"model": "m", "task": "fix-bug", "skill": "s", "run": 1, "passed": True}
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({"results": [old]}))
+    assert load_results([path])[0].failures == []
 
 
 def test_only_editing_tasks_check_files() -> None:

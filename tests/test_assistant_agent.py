@@ -59,6 +59,9 @@ class RecordingUI(AgentUI):
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
         self.events.append(("end", tool, ok))
 
+    def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
+        self.events.append(("failed", call.name, kind))
+
 
 def call(name: str, call_id: str = "c1", **arguments: Any) -> ToolCall:
     return ToolCall(id=call_id, name=name, arguments=arguments)
@@ -117,17 +120,17 @@ def test_tool_loop_runs_tools_and_feeds_results_back(
 
 
 @pytest.mark.parametrize(
-    ("bad_call", "expected"),
+    ("bad_call", "expected", "kind"),
     [
-        (call("teleport"), "no tool named 'teleport'"),
-        (ToolCall("c1", "glob", {}, parse_error="not JSON"), "valid JSON"),
-        (call("read_file"), "missing required argument"),
-        (call("read_file", path="nope.txt"), "no such file"),
-        (call("bash", command="rm -rf /"), "Blocked"),
+        (call("teleport"), "no tool named 'teleport'", "unknown-tool"),
+        (ToolCall("c1", "glob", {}, parse_error="not JSON"), "valid JSON", "bad-json"),
+        (call("read_file"), "missing required argument", "bad-args"),
+        (call("read_file", path="nope.txt"), "no such file", "tool-error"),
+        (call("bash", command="rm -rf /"), "Blocked", "denied"),
     ],
 )
 def test_tool_problems_are_reported_to_the_model(
-    bad_call: ToolCall, expected: str, settings: Settings, tmp_path: Path
+    bad_call: ToolCall, expected: str, kind: str, settings: Settings, tmp_path: Path
 ) -> None:
     model = FakeModel(Completion("", tool_calls=[bad_call]), Completion("ok"))
     agent = make_agent(model, settings, tmp_path)
@@ -135,8 +138,8 @@ def test_tool_problems_are_reported_to_the_model(
     agent.run("go")
 
     assert expected in agent.messages[2]["content"]
-    ends = [e for e in agent.ui.events if e[0] == "end"]
-    assert ends == [("end", bad_call.name, False)]
+    ends = [e for e in agent.ui.events if e[0] in ("end", "failed")]
+    assert ends == [("end", bad_call.name, False), ("failed", bad_call.name, kind)]
 
 
 def test_unexpected_os_error_is_reported(settings: Settings, tmp_path: Path) -> None:
@@ -148,6 +151,7 @@ def test_unexpected_os_error_is_reported(settings: Settings, tmp_path: Path) -> 
     agent = make_agent(model, settings, tmp_path)
     agent.run("go")
     assert agent.messages[2]["content"].startswith("Error: IsADirectoryError")
+    assert ("failed", "write_file", "crash") in agent.ui.events
 
 
 def test_readonly_mode_refuses_writes(settings: Settings, tmp_path: Path) -> None:

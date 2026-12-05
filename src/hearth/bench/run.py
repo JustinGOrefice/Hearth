@@ -19,6 +19,7 @@ import statistics
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -28,12 +29,13 @@ from typing import Any
 from ..agent import Agent, AgentUI, ChatModel, context_length
 from ..cli import connect
 from ..config import Settings
-from ..llm import LemonadeClient, LemonadeError
+from ..llm import LemonadeClient, LemonadeError, ToolCall
 from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
 
 DEFAULT_MAX_STEPS = 15
 REPLY_KEEP = 600  # characters of each final reply kept in the results file
+FAILURE_KEEP = 300  # characters of each failed call's arguments and error kept
 
 
 @dataclass
@@ -55,14 +57,24 @@ class TaskResult:
     error: str = ""
     reply: str = ""
     tools_used: list[str] = field(default_factory=list)
+    # One entry per failed tool call: tool, kind (see agent.FAILURE_KINDS),
+    # arguments as JSON and the error the model was shown.
+    failures: list[dict[str, str]] = field(default_factory=list)
 
 
 class BenchUI(AgentUI):
-    """Counts failed tool calls; with verbose, prints each call as it happens."""
+    """Records failed tool calls; with verbose, prints each call as it happens.
 
-    def __init__(self, verbose: bool = False) -> None:
+    The task folder's path is replaced by "." in what is recorded, and the
+    scratch folder around it (a random name) by "<scratch>", so the same
+    mistake reads the same in every run.
+    """
+
+    def __init__(self, verbose: bool = False, folder: Path | None = None) -> None:
         self.verbose = verbose
-        self.errors = 0
+        self.folder = str(folder) if folder else None
+        self.scratch = str(folder.parent) if folder else None
+        self.failures: list[dict[str, str]] = []
         self.tools: list[str] = []
 
     def tool_start(self, tool: str, summary: str) -> None:
@@ -71,10 +83,25 @@ class BenchUI(AgentUI):
             print(f"      ● {tool} {summary[:100]}", flush=True)
 
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
-        if not ok:
-            self.errors += 1
-            if self.verbose:
-                print(f"        ✗ {result.splitlines()[0][:100]}", flush=True)
+        if not ok and self.verbose:
+            print(f"        ✗ {(result.splitlines() or [''])[0][:100]}", flush=True)
+
+    def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
+        arguments = call.raw_arguments or json.dumps(call.arguments)
+        self.failures.append(
+            {
+                "tool": call.name,
+                "kind": kind,
+                "arguments": self._clean(arguments),
+                "error": self._clean(error),
+            }
+        )
+
+    def _clean(self, text: str) -> str:
+        if self.folder and self.scratch:
+            text = text.replace(self.folder + "/", "").replace(self.folder, ".")
+            text = text.replace(self.scratch, "<scratch>")
+        return text[:FAILURE_KEEP]
 
 
 def run_task(
@@ -100,7 +127,7 @@ def run_task(
         max_steps=max_steps,
         home=root / "home",  # keeps the user's real memory out of it
     )
-    ui = BenchUI(verbose)
+    ui = BenchUI(verbose, folder=work)
     agent = Agent(
         client=client,
         settings=settings,
@@ -125,7 +152,8 @@ def run_task(
     result.nudges = stats.nudges
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
-    result.tool_errors = ui.errors
+    result.tool_errors = len(ui.failures)
+    result.failures = ui.failures
     result.tools_used = ui.tools
     result.hit_step_limit = reply.startswith("(Stopped after")
     result.reply = reply[:REPLY_KEEP]
@@ -239,6 +267,28 @@ def format_grid(results: Sequence[TaskResult]) -> str:
     return "\n".join(lines)
 
 
+def format_failures(results: Sequence[TaskResult], top: int = 5) -> str:
+    """Per model: failed tool calls by tool and kind, and the commonest errors."""
+    out = []
+    for model in dict.fromkeys(r.model for r in results):
+        failures = [
+            (r.task, f) for r in results if r.model == model for f in r.failures
+        ]
+        if not failures:
+            continue
+        by_kind = Counter(f"{f['tool']} {f['kind']}" for _, f in failures)
+        errors = Counter(
+            (f["tool"], (f["error"].splitlines() or [""])[0][:100]) for _, f in failures
+        )
+        out.append(f"{model}: {len(failures)} failed tool calls")
+        out.append("  " + ", ".join(f"{k} ×{n}" for k, n in by_kind.most_common()))
+        for (tool, error), n in errors.most_common(top):
+            tasks = sorted({task for task, f in failures
+                            if f["tool"] == tool and f["error"].startswith(error)})  # fmt: skip
+            out.append(f"  {n:3}× {tool}: {error}  [{', '.join(tasks)}]")
+    return "\n".join(out)
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="hearth-bench", description="Compare models on the assistant's tasks."
@@ -306,6 +356,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.report:
         saved = load_results(args.report)
         print(format_table(summarize(saved)) + "\n\n" + format_grid(saved))
+        if failures := format_failures(saved):
+            print("\n" + failures)
+        elif any(r.tool_errors for r in saved):
+            print("\n(These results predate per-call failure records.)")
         return 0
     tasks = pick_tasks(args.tasks)
     if args.list:
@@ -357,6 +411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     rows = summarize(results)
     print("\n" + format_table(rows) + "\n\n" + format_grid(results))
+    if failures := format_failures(results):
+        print("\n" + failures)
 
     out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
