@@ -115,6 +115,8 @@ class TurnStats:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     nudges: int = 0
+    # The turn ended at the step limit, and its reply is the note that says so.
+    hit_step_limit: bool = False
 
 
 @dataclass
@@ -193,6 +195,7 @@ class Agent:
             "me keep going.)"
         )
         self.messages.append({"role": "assistant", "content": note})
+        stats.hit_step_limit = True
         return note
 
     # -- internals -------------------------------------------------------------

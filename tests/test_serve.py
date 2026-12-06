@@ -24,7 +24,7 @@ from hearth.serve import (
     Transcript,
     agent_turns,
     chat_arguments,
-    from_web_page,
+    from_browser,
     is_local_name,
     plain_message,
 )
@@ -179,14 +179,19 @@ def ask(
     return client.post("/chat/completions", json={**body, **fields}, headers=headers)
 
 
+def wait_for(condition: Callable[[], Any], seconds: float = 5) -> bool:
+    """Wait for something the server does in its own time; False if it never does."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
 def logged(log: list[str], text: str) -> bool:
     """Wait for a line of the server's log: it writes them after the reply."""
-    deadline = time.monotonic() + 5
-    while not (found := any(text in line for line in log)):
-        if time.monotonic() > deadline:
-            break
-        time.sleep(0.005)
-    return found
+    return wait_for(lambda: any(text in line for line in log))
 
 
 # -- streaming ----------------------------------------------------------------------
@@ -442,7 +447,7 @@ def test_a_body_of_unknown_length_closes_the_connection(serve) -> None:
     assert port is not None
     with socket.create_connection((host, port)) as editor:
         editor.sendall(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Transfer-Encoding: chunked\r\n\r\n"
             b'1d\r\n{"messages": [{"role": "u"}]}\r\n0\r\n\r\n'
         )
@@ -495,7 +500,7 @@ def test_control_characters_stay_out_of_the_log(serve) -> None:
     host, port = client.base_url.host, client.base_url.port
     assert port is not None
     with socket.create_connection((host, port)) as editor:
-        editor.sendall(b"GET /v1/nope\x1b[31m HTTP/1.1\r\nHost: x\r\n\r\n")
+        editor.sendall(b"GET /v1/nope\x1b[31m HTTP/1.1\r\nHost: localhost\r\n\r\n")
         assert editor.recv(4096).startswith(b"HTTP/1.1 404")
     (line,) = log
     assert "/v1/nope?[31m" in line and "\x1b" not in line
@@ -554,17 +559,14 @@ def test_stopping_the_reply_stops_lemonade(serve) -> None:
     ).encode()
     with socket.create_connection((host, port)) as editor:
         editor.sendall(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Content-Type: application/json\r\n"
             b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
         )
-        while sent["chunks"] < 5:
-            time.sleep(0.005)
+        assert wait_for(lambda: sent["chunks"] >= 5)
     # The editor has hung up, as it does when the user presses stop.
 
-    deadline = time.monotonic() + 5
-    while not log and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert wait_for(lambda: log)
     assert log == ["  the client stopped the reply"]
     stopped_at = sent["chunks"]
     time.sleep(0.1)
@@ -745,6 +747,33 @@ def test_the_agent_says_when_it_stops_at_the_step_limit(serve, tmp_path: Path) -
     )
 
 
+def test_the_step_limit_note_follows_a_step_that_was_nudged(
+    serve, tmp_path: Path
+) -> None:
+    # The last step allowed only announces the next one. The agent nudges the
+    # model and then stops, so its note follows text that did stream.
+    for stream in (True, False):
+        replies = in_turn(
+            step("Looking.", ("glob", {"pattern": "*.md"})),
+            step("Let me check the file."),
+        )
+        client = serve(
+            lemonade(replies),
+            settings=agent_settings(tmp_path, max_steps=2),
+            cwd=tmp_path,
+        )
+        response = ask_agent(client, stream=stream)
+        content = (
+            said(response)
+            if stream
+            else response.json()["choices"][0]["message"]["content"]
+        )
+        assert content.endswith(
+            "\n\nLet me check the file.\n\n"
+            "(Stopped after 2 steps. Say 'continue' to let me keep going.)"
+        )
+
+
 def test_the_agent_gets_the_conversation_as_text(serve, tmp_path: Path) -> None:
     seen: list[dict] = []
     client = serve(
@@ -836,16 +865,51 @@ def test_stopping_the_agent_stops_lemonade(serve, tmp_path: Path) -> None:
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
         )
-        while sent["chunks"] < 5:
-            time.sleep(0.005)
+        assert wait_for(lambda: sent["chunks"] >= 5)
 
-    deadline = time.monotonic() + 5
-    while not log and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert wait_for(lambda: log)
     assert log == ["  the client stopped the reply"]
     stopped_at = sent["chunks"]
     time.sleep(0.1)
     assert sent["chunks"] == stopped_at < 2000
+
+
+def test_a_reply_nobody_waits_for_runs_no_more_tools(serve, tmp_path: Path) -> None:
+    # Not streamed, so nothing is written that would show the editor has gone.
+    calls = [
+        {"index": 0, "id": "a", "function": {"name": "bash"}},
+        {"index": 1, "id": "b", "function": {"name": "write_file"}},
+    ]
+    calls[0]["function"]["arguments"] = json.dumps({"command": "sleep 0.3"})  # type: ignore[index]
+    calls[1]["function"]["arguments"] = json.dumps(  # type: ignore[index]
+        {"path": "late.txt", "content": "written for nobody"}
+    )
+    two_calls = sse(delta(tool_calls=calls), delta(finish_reason="stop"), "[DONE]")
+    seen: list[dict] = []
+    log: list[str] = []
+    client = serve(
+        lemonade(two_calls, seen),
+        log,
+        agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    request = json.dumps(
+        {"model": "hearth-agent", "messages": [{"role": "user", "content": "go"}]}
+    ).encode()
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: seen)  # the model has answered: the tools run next
+
+    assert wait_for(lambda: log)
+    assert log == ["  the client stopped the reply"]
+    time.sleep(0.4)  # longer than the first call takes
+    assert not (tmp_path / "late.txt").exists()
+    assert len(seen) == 1  # and the model was not asked again
 
 
 def test_a_lemonade_error_ends_the_agent_reply(serve, tmp_path: Path) -> None:
@@ -920,6 +984,25 @@ def test_transcript_adds_what_did_not_stream() -> None:
     page.finish("")
     assert out == []
 
+    # The agent's note that it stopped follows whatever the last step showed.
+    page, out = transcript()
+    page.text("Let me check.")
+    page.end_message()
+    page.finish("(Stopped after 2 steps.)", own_note=True)
+    assert "".join(out) == "Let me check.\n\n(Stopped after 2 steps.)"
+
+
+def test_transcript_looks_for_its_reader_before_each_tool() -> None:
+    def gone() -> None:
+        raise RuntimeError("nobody is reading")
+
+    out: list[str] = []
+    page = Transcript(out.append, out.append, gone)
+    page.text("One moment.")
+    with pytest.raises(RuntimeError, match="nobody is reading"):
+        page.tool_start("bash", "rm -r build")
+    assert out == ["One moment."]
+
 
 # -- who may ask --------------------------------------------------------------------
 
@@ -927,24 +1010,23 @@ def test_transcript_adds_what_did_not_stream() -> None:
 @pytest.mark.parametrize(
     ("origin", "refused"),
     [
-        (None, False),  # an editor or a script
-        ("http://localhost:3000", False),
-        ("http://127.0.0.1", False),
-        ("http://[::1]:8080", False),
+        (None, False),  # an editor or a script names none
         ("vscode-webview://1a2b3c", False),
+        ("VSCODE-FILE://vscode-app", False),
         ("https://example.com", True),
-        ("http://localhost.example.com", True),
-        ("http://192.168.1.20:13315", True),
-        ("null", True),
+        ("http://localhost:3000", True),  # a page a local server shows
+        ("http://127.0.0.1", True),
+        ("chrome-extension://abcdefgh", True),
+        ("null", True),  # a page that hides where it came from
         ("file://", True),
+        ("localhost:3000", True),
         ("", True),
-        ("http://[not-an-address", True),
     ],
 )
-def test_requests_from_web_pages_are_told_apart(
+def test_requests_from_a_browser_are_told_apart(
     origin: str | None, refused: bool
 ) -> None:
-    assert from_web_page(origin) is refused
+    assert from_browser(origin) is refused
 
 
 def test_names_for_this_computer() -> None:
@@ -956,39 +1038,54 @@ def test_names_for_this_computer() -> None:
         assert not is_local_name(name)
 
 
-def test_a_web_page_gets_no_answer(serve, tmp_path: Path) -> None:
+def test_a_browser_gets_no_answer(serve, tmp_path: Path) -> None:
     seen: list[dict] = []
     client = serve(
-        lemonade(step("hi"), seen), settings=agent_settings(tmp_path), cwd=tmp_path
+        lemonade(step("hi"), seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
     )
-    page = {"Origin": "https://example.com", "Content-Type": "text/plain"}
     for model in ("hearth-agent", AGENT):
-        response = ask_agent(client, model=model, headers=None)
-        assert response.status_code == 200
+        assert ask_agent(client, model=model).status_code == 200
     seen.clear()
-    for model in ("hearth-agent", AGENT):
-        body = json.dumps({"model": model, "messages": [{"role": "user"}]})
-        response = client.post("/chat/completions", content=body, headers=page)
-        assert response.status_code == 403
-        assert response.headers["connection"] == "close"
-        assert response.json()["error"] == {
-            "message": "This server does not answer web pages.",
-            "type": "forbidden",
-        }
-    assert client.get("/models", headers=page).status_code == 403
+    # The request a page can send without the browser asking the server first.
+    for origin in ("https://example.com", "http://localhost:3000", "null"):
+        page = {"Origin": origin, "Content-Type": "text/plain"}
+        for model in ("hearth-agent", AGENT):
+            body = json.dumps({"model": model, "messages": [{"role": "user"}]})
+            response = client.post("/chat/completions", content=body, headers=page)
+            assert response.status_code == 403
+            assert response.headers["connection"] == "close"
+            assert response.json()["error"] == {
+                "message": "This server does not answer requests from a browser.",
+                "type": "forbidden",
+            }
+        assert client.get("/models", headers=page).status_code == 403
     assert seen == []  # nothing reached Lemonade
+    # VS Code's own windows are not a browser.
+    editor = {"Origin": "vscode-file://vscode-app"}
+    assert ask_agent(client, headers=editor).status_code == 200
+
+
+def test_a_name_that_only_points_here_gets_no_answer(serve, tmp_path: Path) -> None:
+    # A page can give this computer a name of its own (DNS rebinding), and its
+    # requests to that name then need name no origin.
+    seen: list[dict] = []
+    client = serve(lemonade(step("hi"), seen), settings=agent_settings(tmp_path))
+    theirs = {"Host": "evil.example:13315"}
+    for response in (
+        ask_agent(client, headers=theirs),
+        ask(client, model=AGENT, headers=theirs),
+        client.get("/models", headers=theirs),
+    ):
+        assert response.status_code == 403
+        assert "must be sent to localhost, not to 'evil.example'" in response.text
+    assert seen == []
+    for name in ("localhost:13315", "127.0.0.1", "[::1]:13315"):
+        assert client.get("/models", headers={"Host": name}).status_code == 200
 
 
 def test_the_agent_only_answers_this_computer(serve, tmp_path: Path) -> None:
-    # A name of the page's own that points here, as in DNS rebinding.
-    client = serve(lemonade(step("hi")), settings=agent_settings(tmp_path))
-    response = ask_agent(client, stream=False, headers={"Host": "evil.example:80"})
-    assert response.status_code == 403
-    assert "only answers requests made on this computer" in response.text
-    # The model alone is still served under any name, as before.
-    plain = ask(client, model=AGENT, headers={"Host": "evil.example:80"})
-    assert plain.json()["choices"][0]["message"]["content"] == "hi"
-
     # Listening on the network offers the model to it, but not the agent.
     seen: list[dict] = []
     client = serve(
@@ -996,9 +1093,12 @@ def test_the_agent_only_answers_this_computer(serve, tmp_path: Path) -> None:
         settings=agent_settings(tmp_path, permission_mode="auto"),
         client_address="192.168.1.20",
     )
-    assert ask_agent(client).status_code == 403
+    response = ask_agent(client, headers={"Host": "my-pc.lan:13315"})
+    assert response.status_code == 403
+    assert "only answers requests made on this computer" in response.text
     assert seen == []
-    assert ask(client, model=AGENT).status_code == 200
+    plain = ask(client, model=AGENT, headers={"Host": "my-pc.lan:13315"})
+    assert plain.json()["choices"][0]["message"]["content"] == "hi"
 
 
 def test_a_dropped_connection_prints_no_traceback(

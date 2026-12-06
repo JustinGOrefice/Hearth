@@ -175,7 +175,8 @@ exceed this model's context budget" before it sends anything.
 
 `--port` and `--host` change where it listens (default `127.0.0.1:13315`). It
 checks no API key, so anything that can reach that address can use the model.
-Requests from web pages are refused.
+A browser cannot: its requests are refused, as is any request made on this
+computer to a name other than `localhost`.
 
 #### Agent work in the editor
 
@@ -217,8 +218,8 @@ How it differs from the editor's own agent:
   text, without earlier tool output, so Hearth may read a file again.
 - **The editor's prompt, tools, temperature and token limit are left out.**
   Text the editor adds to your message, such as an attached file, is passed on.
-- **It only answers requests made on the same computer**, to `localhost`, even
-  when `--host` makes the server listen on the network.
+- **It only answers requests made on the same computer**, even when `--host`
+  makes the server listen on the network.
 
 ## Project structure
 

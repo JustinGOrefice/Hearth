@@ -47,6 +47,9 @@ READ_ONLY_NOTE = (
     "Hearth is read-only here. To let it change files and run commands, "
     "restart it with `hearth serve --mode auto`."
 )
+# Where VS Code's own windows say a request comes from. Nothing in a browser
+# can name these.
+EDITOR_ORIGINS = ("vscode-webview://", "vscode-file://")
 # Request fields Lemonade documents, passed on unchanged. The model, messages,
 # tools, token limit and temperature are handled one by one; anything else an
 # editor sends is left out.
@@ -253,14 +256,17 @@ class Transcript(AgentUI):
     """
 
     def __init__(
-        self, say: Callable[[str], None], think: Callable[[str], None]
+        self,
+        say: Callable[[str], None],
+        think: Callable[[str], None],
+        check: Callable[[], None] = lambda: None,
     ) -> None:
         self._say = say
         self._think = think
+        self._check = check  # raises once nobody is reading the reply
         self._ends_with = ""  # "text" or "steps", once something has been said
         self._in_message = False  # the model's current message has shown text
         self._last_shown = False  # the message before this point showed text
-        self._called = False  # a tool was called after that message
         self._thinking = False  # the current message has shown thinking
         self._part_thinking = False  # an earlier message has
         self.refused = False  # a call was refused for want of permission
@@ -284,13 +290,15 @@ class Transcript(AgentUI):
     def end_message(self) -> None:
         self._last_shown = self._in_message
         self._part_thinking = self._part_thinking or self._thinking
-        self._in_message = self._called = self._thinking = False
+        self._in_message = self._thinking = False
 
     def tool_start(self, tool: str, summary: str) -> None:
+        # The tool before this one may have run for minutes, so look again
+        # before something is run for a reader who has left.
+        self._check()
         self._step(" ".join(filter(None, [f"● **{tool}**", _code(summary, 100)])))
 
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
-        self._called = True
         lines = result.strip().splitlines() or [""]
         more = f"(+{len(lines) - 1} lines)" if len(lines) > 1 else ""
         mark = "⎿" if ok else "✗"
@@ -300,12 +308,16 @@ class Transcript(AgentUI):
         if kind == "denied" and error.startswith("Refused"):
             self.refused = True
 
-    def finish(self, reply: str) -> None:
-        """Add what the agent's reply holds beyond the text that streamed."""
+    def finish(self, reply: str, own_note: bool = False) -> None:
+        """Add what the agent's reply holds beyond the text that streamed.
+
+        own_note: the reply is the agent's note that it stopped at the step
+        limit, which no message of the model's held.
+        """
         reply = reply.strip()
-        if self._called or not self._last_shown:
-            # The agent's own note that it stopped at the step limit, or a
-            # reply that streamed only as thinking because it never closed it.
+        if own_note or not self._last_shown:
+            # Without the note, a reply of which nothing showed streamed only
+            # as thinking, because the model never closed it.
             self._paragraph(reply)
         elif reply.endswith(LOOP_NOTE):
             self._paragraph(LOOP_NOTE)
@@ -374,6 +386,7 @@ class _WatchedModel:
         self._check = check
 
     def chat(self, messages: list[dict[str, Any]], **arguments: Any) -> Completion:
+        self._check()  # before the model is put to work for nobody
         return self._client.chat(messages, **arguments, on_event=self._check)
 
 
@@ -389,24 +402,16 @@ def is_local_name(host: str) -> bool:
     return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
-def from_web_page(origin: str | None) -> bool:
-    """True for a request made by a page in a browser.
+def from_browser(origin: str | None) -> bool:
+    """True for a request that a browser made, for a page or an extension.
 
-    A browser names the page's origin on any request that can change
-    something. Editors and scripts send none. A page served from this
-    computer is the user's own, and an origin with a scheme of its own
-    (vscode-webview://) is an app, not a page. A page opened from a file, or
-    one that hides where it came from ("null"), could be anyone's.
+    A browser names where a request comes from on any that can change
+    something, and what runs in it can neither leave that out nor make it up.
+    Editors and scripts name nothing. Refusing every origin but an editor's
+    own costs nothing: no page could read a reply from this server, which
+    sends none of the headers that would allow it.
     """
-    if origin is None:
-        return False
-    try:
-        parts = urlsplit(origin.strip())
-        if parts.scheme in ("http", "https"):
-            return not is_local_name(parts.hostname or "")
-    except ValueError:  # not an origin at all
-        return True
-    return parts.scheme in ("", "file")
+    return origin is not None and not origin.strip().lower().startswith(EDITOR_ORIGINS)
 
 
 class ProxyServer(ThreadingHTTPServer):
@@ -465,8 +470,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._streaming = False
         try:
             try:
-                if from_web_page(self.headers.get("Origin")):
-                    raise Forbidden("This server does not answer web pages.")
+                self._check_caller()
                 respond()
             except ClientGone:
                 raise
@@ -538,9 +542,9 @@ class _Handler(BaseHTTPRequestHandler):
         thought: list[str] = []
         stream = ChunkStream(self._event, AGENT_MODEL) if body.get("stream") else None
         transcript = (
-            Transcript(stream.text, stream.reasoning)
+            Transcript(stream.text, stream.reasoning, self._check_client)
             if stream
-            else Transcript(said.append, thought.append)
+            else Transcript(said.append, thought.append, self._check_client)
         )
         agent = Agent(
             client=_WatchedModel(server.client, self._check_client),
@@ -551,45 +555,64 @@ class _Handler(BaseHTTPRequestHandler):
             context_tokens=server.context_tokens,
             messages=history,
         )
-        transcript.finish(agent.run(request))
+        reply = agent.run(request)
         stats = agent.last_stats
+        transcript.finish(reply, own_note=stats.hit_step_limit)
         usage = {
             "prompt_tokens": stats.prompt_tokens,
             "completion_tokens": stats.completion_tokens,
         }
-        reply = Completion(
+        whole = Completion(
             content="".join(said),
             reasoning="".join(thought),
             usage=usage if any(usage.values()) else {},
         )
         if stream:
-            stream.finish(reply, _wants_usage(body))
+            stream.finish(whole, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
-            self._json(200, completion_body(reply, AGENT_MODEL))
+            self._json(200, completion_body(whole, AGENT_MODEL))
         server.log(
             f"  {AGENT_MODEL}: {stats.steps} step{'s' if stats.steps != 1 else ''}, "
             f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
             f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens"
         )
 
-    def _require_this_computer(self) -> None:
-        """Refuse a request for the agent that was not made on this computer.
+    def _check_caller(self) -> None:
+        """Refuse what a page or an extension in the user's browser sends.
 
-        The agent reads files, and in auto mode changes them and runs
-        commands, so listening on another address must not offer it to the
-        network. The name the request was sent to is checked as well: a web
-        page can point a name of its own at this computer.
+        A browser can reach this server like any other program here, and in
+        auto mode the agent runs commands for whoever asks. A request from a
+        browser names its origin. A page can also give this computer a name
+        of its own, so that its requests look like those of the server's own
+        pages and name none: then the name they were sent to gives them away.
         """
+        if from_browser(self.headers.get("Origin")):
+            raise Forbidden("This server does not answer requests from a browser.")
         try:
             host = urlsplit(f"//{self.headers.get('Host', '')}").hostname or ""
         except ValueError:
             host = ""
-        if not (is_local_name(str(self.client_address[0])) and is_local_name(host)):
+        if self._on_this_computer() and not is_local_name(host):
             raise Forbidden(
-                f"{AGENT_MODEL} only answers requests made on this computer, "
-                "to localhost."
+                "A request made on this computer must be sent to localhost, "
+                f"not to {host or 'a server without a name'!r}."
+            )
+
+    def _on_this_computer(self) -> bool:
+        return is_local_name(str(self.client_address[0]))
+
+    def _require_this_computer(self) -> None:
+        """Refuse a request for the agent that was made on another computer.
+
+        The agent reads files, and in auto mode changes them and runs
+        commands, so listening on another address must not offer it to the
+        network.
+        """
+        if not self._on_this_computer():
+            raise Forbidden(
+                f"{AGENT_MODEL} only answers requests made on this computer."
             )
 
     # -- reading ---------------------------------------------------------------

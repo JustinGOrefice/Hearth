@@ -643,7 +643,9 @@ class TodoTool(Tool):
     )
 
     def summary(self, args: dict[str, Any]) -> str:
-        return f"{len(args.get('todos') or [])} items"
+        todos = args.get("todos")
+        # A model can send anything here; `run` tells it what is wrong.
+        return f"{len(todos)} items" if isinstance(todos, list) else ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         todos = args.get("todos")

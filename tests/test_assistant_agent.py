@@ -201,6 +201,7 @@ def test_stops_after_max_steps(settings: Settings, tmp_path: Path) -> None:
     ]
     agent = make_agent(FakeModel(*looping), settings, tmp_path)
     assert "Stopped after 2 steps" in agent.run("loop forever")
+    assert agent.last_stats.hit_step_limit
 
 
 def test_interrupt_leaves_a_valid_history(settings: Settings, tmp_path: Path) -> None:
