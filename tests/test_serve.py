@@ -7,15 +7,27 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
 from hearth import cli
+from hearth.agent import LOOP_NOTE
 from hearth.config import Settings
 from hearth.llm import LemonadeClient
-from hearth.serve import BadRequest, ProxyServer, chat_arguments, plain_message
+from hearth.serve import (
+    READ_ONLY_NOTE,
+    BadRequest,
+    ProxyServer,
+    Transcript,
+    agent_turns,
+    chat_arguments,
+    from_browser,
+    is_local_name,
+    plain_message,
+)
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -88,6 +100,8 @@ def lemonade(chat: bytes | Handler = b"", seen: list[dict] | None = None) -> Han
             return httpx.Response(
                 200, json={"object": "list", "data": [{"id": "Qwen3.5-4B-NPU"}]}
             )
+        if "/models/" in path:
+            return httpx.Response(200, json={"max_context_window": 16384})
         if seen is not None:
             seen.append(json.loads(request.content))
         if callable(chat):
@@ -102,16 +116,27 @@ def serve() -> Iterator[Callable[..., httpx.Client]]:
     """Start a proxy in front of a fake Lemonade; returns a client for it."""
     cleanup: list[Callable[[], None]] = []
 
-    def start(handler: Handler, log: list[str] | None = None) -> httpx.Client:
+    def start(
+        handler: Handler,
+        log: list[str] | None = None,
+        settings: Settings | None = None,
+        cwd: Path | None = None,
+        client_address: str | None = None,
+    ) -> httpx.Client:
         upstream = LemonadeClient(
             "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
         )
         server = ProxyServer(
             ("127.0.0.1", 0),
             upstream,
-            Settings(base_url="http://lemonade.test/v1"),
+            settings or Settings(base_url="http://lemonade.test/v1"),
             log=log.append if log is not None else None,
+            cwd=cwd,
         )
+        if client_address:
+            # As if the request had come from another computer.
+            accept = server.get_request
+            server.get_request = lambda: (accept()[0], (client_address, 50000))  # type: ignore[method-assign]
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
@@ -146,10 +171,22 @@ def deltas(chunks: list[Any], field: str) -> list[Any]:
     ]
 
 
-def ask(client: httpx.Client, **fields: Any) -> httpx.Response:
+def ask(
+    client: httpx.Client, headers: dict[str, str] | None = None, **fields: Any
+) -> httpx.Response:
     body = {"model": "Qwen3-4B-Instruct-2507-NPU", "messages": [{"role": "user"}]}
     body["messages"][0]["content"] = "hi"  # type: ignore[index]
-    return client.post("/chat/completions", json={**body, **fields})
+    return client.post("/chat/completions", json={**body, **fields}, headers=headers)
+
+
+def wait_for(condition: Callable[[], Any], seconds: float = 5) -> bool:
+    """Wait for something the server does in its own time; False if it never does."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.005)
+    return True
 
 
 # -- streaming ----------------------------------------------------------------------
@@ -279,7 +316,8 @@ def test_a_reply_is_logged_before_its_last_bytes_are_sent(serve, stream: bool) -
 
 def test_models_are_listed_under_any_version_prefix(serve) -> None:
     client = serve(lemonade())
-    expected = {"object": "list", "data": [{"id": "Qwen3.5-4B-NPU"}]}
+    agent = {"id": "hearth-agent", "object": "model", "owned_by": "hearth"}
+    expected = {"object": "list", "data": [{"id": "Qwen3.5-4B-NPU"}, agent]}
     assert client.get("/models").json() == expected
     root = str(client.base_url).removesuffix("/v1/")
     assert client.get(f"{root}/api/v1/models/").json() == expected
@@ -424,7 +462,7 @@ def test_a_body_of_unknown_length_closes_the_connection(serve) -> None:
     assert port is not None
     with socket.create_connection((host, port)) as editor:
         editor.sendall(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Transfer-Encoding: chunked\r\n\r\n"
             b'1d\r\n{"messages": [{"role": "u"}]}\r\n0\r\n\r\n'
         )
@@ -477,7 +515,7 @@ def test_control_characters_stay_out_of_the_log(serve) -> None:
     host, port = client.base_url.host, client.base_url.port
     assert port is not None
     with socket.create_connection((host, port)) as editor:
-        editor.sendall(b"GET /v1/nope\x1b[31m HTTP/1.1\r\nHost: x\r\n\r\n")
+        editor.sendall(b"GET /v1/nope\x1b[31m HTTP/1.1\r\nHost: localhost\r\n\r\n")
         assert editor.recv(4096).startswith(b"HTTP/1.1 404")
     (line,) = log
     assert "/v1/nope?[31m" in line and "\x1b" not in line
@@ -536,42 +574,601 @@ def test_stopping_the_reply_stops_lemonade(serve) -> None:
     ).encode()
     with socket.create_connection((host, port)) as editor:
         editor.sendall(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Content-Type: application/json\r\n"
             b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
         )
-        while sent["chunks"] < 5:
-            time.sleep(0.005)
+        assert wait_for(lambda: sent["chunks"] >= 5)
     # The editor has hung up, as it does when the user presses stop.
 
-    deadline = time.monotonic() + 5
-    while not log and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert wait_for(lambda: log)
     assert log == ["  the client stopped the reply"]
     stopped_at = sent["chunks"]
     time.sleep(0.1)
     assert sent["chunks"] == stopped_at < 2000
 
 
+# -- Hearth's own agent -------------------------------------------------------------
+
+AGENT = "Qwen3-4B-Instruct-2507-NPU"  # a model that does not think first
+
+
+def step(text: str = "", call: tuple[str, dict] | None = None) -> bytes:
+    """One reply of the model behind the agent: text, then perhaps a tool call."""
+    chunks: list[dict | str] = [delta(content=text)] if text else []
+    if call:
+        function = {"name": call[0], "arguments": json.dumps(call[1])}
+        chunks.append(delta(tool_calls=[{"index": 0, "id": "-", "function": function}]))
+    usage = {"prompt_tokens": 100, "completion_tokens": 10}
+    last = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    return sse(*chunks, {**last, "usage": usage}, "[DONE]")
+
+
+def in_turn(*streams: bytes) -> Handler:
+    """Answers each chat request with the next stream."""
+    remaining = list(streams)
+    return lambda request: httpx.Response(200, content=remaining.pop(0))
+
+
+def agent_settings(tmp_path: Path, **fields: Any) -> Settings:
+    return Settings(
+        base_url="http://lemonade.test/v1",
+        model=AGENT,
+        home=tmp_path / "home",
+        **fields,
+    )
+
+
+def ask_agent(
+    client: httpx.Client, headers: dict[str, str] | None = None, **fields: Any
+) -> httpx.Response:
+    body = {
+        "model": "hearth-agent",
+        "stream": True,
+        "messages": [{"role": "user", "content": "What does notes.txt say?"}],
+    }
+    return client.post("/chat/completions", json={**body, **fields}, headers=headers)
+
+
+def said(response: httpx.Response) -> str:
+    return "".join(deltas(events(response), "content"))
+
+
+def test_the_agent_runs_its_own_loop_and_tools(serve, tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_text("hello\nworld\n")
+    seen: list[dict] = []
+    log = SlowLog()  # the line about the reply is written before its end is sent
+    replies = in_turn(
+        step("Let me look.", ("read_file", {"path": "notes.txt"})),
+        step("It says hello and world."),
+    )
+    client = serve(lemonade(replies, seen), log, agent_settings(tmp_path), cwd=tmp_path)
+    response = ask_agent(
+        client,
+        messages=[
+            {"role": "system", "content": "You are the editor's assistant."},
+            {"role": "user", "content": [{"type": "text", "text": "What is in it?"}]},
+        ],
+        tools=[{"type": "function", "function": {"name": "editor_tool"}}],
+        max_tokens=9,
+        stream_options={"include_usage": True},
+    )
+    chunks = events(response)
+
+    # The reply is the model's text with the tool call between, as Markdown.
+    assert "".join(deltas(chunks, "content")) == (
+        "Let me look.\n\n"
+        "> ● **read_file** `notes.txt`  \n"
+        "> ⎿ `1 hello` (+1 lines)  \n"
+        "\n"
+        "It says hello and world."
+    )
+    assert chunks[0]["model"] == "hearth-agent"
+    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert deltas(chunks, "tool_calls") == []  # the editor has no call to run
+    assert chunks[-3]["choices"][0]["finish_reason"] == "stop"
+    assert chunks[-2]["usage"] == {
+        "prompt_tokens": 200,
+        "completion_tokens": 20,
+        "total_tokens": 220,
+    }
+    assert chunks[-1] == "[DONE]"
+    assert log[-1] == "  hearth-agent: 2 steps, 1 tool call, 200 in / 20 out tokens"
+
+    # Lemonade got Hearth's own prompt, tools and settings, not the editor's.
+    first, second = seen
+    assert first["model"] == AGENT
+    assert first["max_tokens"] == 2048
+    assert [m["role"] for m in first["messages"]] == ["system", "user"]
+    assert first["messages"][0]["content"].startswith("You are Hearth")
+    assert f"Working directory: {tmp_path}" in first["messages"][0]["content"]
+    assert first["messages"][1]["content"] == "What is in it?"
+    names = {tool["function"]["name"] for tool in first["tools"]}
+    assert {"bash", "read_file", "edit_file"} <= names
+    assert "editor_tool" not in names
+    assert second["messages"][-1]["role"] == "tool"
+    assert second["messages"][-1]["content"] == "1  hello\n2  world"
+
+
+def test_the_agent_reply_without_streaming(serve, tmp_path: Path) -> None:
+    thinking = sse(
+        delta(content="The user greets me.\n</think>\n\nHello!"),
+        delta(content="!", finish_reason="stop"),  # the NPU repeats the last token
+        "[DONE]",
+    )
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    log = SlowLog()
+    client = serve(lemonade(thinking), log, settings, cwd=tmp_path)
+    body = ask_agent(client, stream=False).json()
+    assert "  hearth-agent: 1 step, 0 tool calls, 0 in / 0 out tokens" in log
+    assert body["model"] == "hearth-agent"
+    assert body["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "Hello!",
+        "reasoning_content": "The user greets me.\n",
+    }
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert "usage" not in body  # Lemonade gave no counts
+
+    # Streamed, the thinking goes out as thinking.
+    chunks = events(ask_agent(serve(lemonade(thinking), settings=settings)))
+    assert "".join(deltas(chunks, "reasoning_content")) == "The user greets me.\n"
+    assert "".join(deltas(chunks, "content")) == "Hello!"
+
+
+def test_the_agent_only_reads_unless_the_mode_is_auto(serve, tmp_path: Path) -> None:
+    write = ("write_file", {"path": "new.txt", "content": "made by the agent"})
+    for mode in ("ask", "readonly"):
+        replies = in_turn(step("", write), step("I may not write files here."))
+        client = serve(
+            lemonade(replies),
+            settings=agent_settings(tmp_path, permission_mode=mode),
+            cwd=tmp_path,
+        )
+        assert said(ask_agent(client)) == (
+            "> ● **write_file** `new.txt`  \n"
+            "> ✗ `Refused: the assistant is in read-only mode.`  \n"
+            "\n"
+            "I may not write files here.\n\n"
+            f"> {READ_ONLY_NOTE}\n"
+        )
+        assert not (tmp_path / "new.txt").exists()
+
+    replies = in_turn(step("", write), step("Done."))
+    client = serve(
+        lemonade(replies),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    assert said(ask_agent(client)) == (
+        "> ● **write_file** `new.txt`  \n"
+        f"> ⎿ `Created {tmp_path.resolve() / 'new.txt'} (1 lines)`  \n"
+        "\n"
+        "Done."
+    )
+    assert (tmp_path / "new.txt").read_text() == "made by the agent"
+
+
+def test_the_agent_says_when_it_stops_at_the_step_limit(serve, tmp_path: Path) -> None:
+    replies = in_turn(step("Looking.", ("glob", {"pattern": "*.md"})))
+    client = serve(
+        lemonade(replies), settings=agent_settings(tmp_path, max_steps=1), cwd=tmp_path
+    )
+    assert said(ask_agent(client)) == (
+        "Looking.\n\n"
+        "> ● **glob** `*.md`  \n"
+        "> ⎿ `No files matched.`  \n"
+        "\n"
+        "(Stopped after 1 steps. Say 'continue' to let me keep going.)"
+    )
+
+
+def test_the_step_limit_note_follows_a_step_that_was_nudged(
+    serve, tmp_path: Path
+) -> None:
+    # The last step allowed only announces the next one. The agent nudges the
+    # model and then stops, so its note follows text that did stream.
+    for stream in (True, False):
+        replies = in_turn(
+            step("Looking.", ("glob", {"pattern": "*.md"})),
+            step("Let me check the file."),
+        )
+        client = serve(
+            lemonade(replies),
+            settings=agent_settings(tmp_path, max_steps=2),
+            cwd=tmp_path,
+        )
+        response = ask_agent(client, stream=stream)
+        content = (
+            said(response)
+            if stream
+            else response.json()["choices"][0]["message"]["content"]
+        )
+        assert content.endswith(
+            "\n\nLet me check the file.\n\n"
+            "(Stopped after 2 steps. Say 'continue' to let me keep going.)"
+        )
+
+
+def test_the_agent_gets_the_conversation_as_text(serve, tmp_path: Path) -> None:
+    seen: list[dict] = []
+    client = serve(
+        lemonade(step("It is 8417."), seen), settings=agent_settings(tmp_path)
+    )
+    earlier = (
+        "Let me look.\n\n"
+        "> ● **grep** `port`  \n"
+        "> ⎿ `config.toml:3:port = 8417` (+2 lines)  \n"
+        "> ● **write_file** `x`  \n"
+        "> ✗ `Refused: the assistant is in read-only mode.`  \n"
+        "\n"
+        "> A line the model quoted itself.\n\n"
+        "The port is set in config.toml.\n\n"
+        f"> {READ_ONLY_NOTE}\n"
+    )
+    ask_agent(
+        client,
+        messages=[
+            {"role": "system", "content": "editor prompt"},
+            {"role": "user", "content": "Where is the port set?"},
+            {"role": "assistant", "content": earlier},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "tool_call_id": "1", "content": "editor tool output"},
+            {"role": "user", "content": "And what is it?"},
+        ],
+    )
+    assert seen[0]["messages"][1:] == [
+        {"role": "user", "content": "Where is the port set?"},
+        {
+            "role": "assistant",
+            "content": (
+                "Let me look.\n\n"
+                "> A line the model quoted itself.\n\n"
+                "The port is set in config.toml."
+            ),
+        },
+        {"role": "user", "content": "And what is it?"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yes?"}],
+        [{"role": "system", "content": "only this"}],
+        [{"role": "user", "content": "  "}],
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}],
+    ],
+)
+def test_the_agent_needs_a_request_from_the_user(messages: list[dict]) -> None:
+    with pytest.raises(BadRequest, match="last message"):
+        agent_turns(messages)
+
+
+def test_an_agent_request_without_one_is_refused(serve) -> None:
+    client = serve(lemonade())
+    response = ask_agent(client, messages=[{"role": "system", "content": "x"}])
+    assert response.status_code == 400
+    assert "last message" in response.json()["error"]["message"]
+
+
+def test_stopping_the_agent_stops_lemonade(serve, tmp_path: Path) -> None:
+    sent = {"chunks": 0}
+
+    def endless(request: httpx.Request) -> httpx.Response:
+        def body() -> Iterator[bytes]:
+            yield sse(delta(content="<tool_call>"))
+            while sent["chunks"] < 2000:
+                sent["chunks"] += 1
+                time.sleep(0.005)
+                yield sse(delta(content=f"{sent['chunks']} "))
+
+        return httpx.Response(200, content=body())
+
+    log: list[str] = []
+    client = serve(lemonade(endless), log, agent_settings(tmp_path), cwd=tmp_path)
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    request = json.dumps(
+        {
+            "model": "hearth-agent",
+            "stream": True,
+            "messages": [{"role": "user", "content": "go"}],
+        }
+    ).encode()
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: sent["chunks"] >= 5)
+
+    assert wait_for(lambda: log)
+    assert log == ["  the client stopped the reply"]
+    stopped_at = sent["chunks"]
+    time.sleep(0.1)
+    assert sent["chunks"] == stopped_at < 2000
+
+
+def test_a_reply_nobody_waits_for_runs_no_more_tools(serve, tmp_path: Path) -> None:
+    # Not streamed, so nothing is written that would show the editor has gone.
+    calls = [
+        {"index": 0, "id": "a", "function": {"name": "bash"}},
+        {"index": 1, "id": "b", "function": {"name": "write_file"}},
+    ]
+    calls[0]["function"]["arguments"] = json.dumps({"command": "sleep 0.3"})  # type: ignore[index]
+    calls[1]["function"]["arguments"] = json.dumps(  # type: ignore[index]
+        {"path": "late.txt", "content": "written for nobody"}
+    )
+    two_calls = sse(delta(tool_calls=calls), delta(finish_reason="stop"), "[DONE]")
+    seen: list[dict] = []
+    log: list[str] = []
+    client = serve(
+        lemonade(two_calls, seen),
+        log,
+        agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    request = json.dumps(
+        {"model": "hearth-agent", "messages": [{"role": "user", "content": "go"}]}
+    ).encode()
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: seen)  # the model has answered: the tools run next
+
+    assert wait_for(lambda: log)
+    assert log == ["  the client stopped the reply"]
+    time.sleep(0.4)  # longer than the first call takes
+    assert not (tmp_path / "late.txt").exists()
+    assert len(seen) == 1  # and the model was not asked again
+
+
+def test_a_lemonade_error_ends_the_agent_reply(serve, tmp_path: Path) -> None:
+    def fails_second(request: httpx.Request) -> httpx.Response:
+        if len(json.loads(request.content)["messages"]) > 2:
+            return httpx.Response(500, json={"error": {"message": "NPU fell over"}})
+        return httpx.Response(200, content=step("One.", ("glob", {"pattern": "*"})))
+
+    client = serve(
+        lemonade(fails_second), settings=agent_settings(tmp_path), cwd=tmp_path
+    )
+    chunks = events(ask_agent(client))
+    assert "".join(deltas(chunks[:-1], "content")).startswith("One.\n\n> ● **glob**")
+    assert "NPU fell over" in chunks[-1]["error"]["message"]
+
+
+def transcript() -> tuple[Transcript, list[str]]:
+    out: list[str] = []
+    return Transcript(out.append, lambda thinking: None), out
+
+
+def test_transcript_keeps_tool_output_from_being_read_as_markdown() -> None:
+    page, out = transcript()
+    page.tool_start("bash", "echo `date`   &&\n  ls " + "x" * 200)
+    page.tool_end("bash", "![img](http://x/?`leak`)\n" + "y\n" * 3, ok=True)
+    page.tool_start("todo_write", "")
+    page.tool_end("todo_write", "", ok=True)
+    page.tool_end("nope", "Error: there is no tool named 'nope'.", ok=False)
+    lines = "".join(out).splitlines()
+    assert lines[0] == "> ● **bash** `echo 'date' && ls " + "x" * 79 + "...`  "
+    assert lines[1] == "> ⎿ `![img](http://x/?'leak')` (+3 lines)  "
+    assert lines[2:4] == ["> ● **todo_write**  ", "> ⎿  "]
+    assert lines[4] == "> ✗ `Error: there is no tool named 'nope'.`  "
+
+
+def test_transcript_parts_the_messages_of_one_reply() -> None:
+    out: list[str] = []
+    thought: list[str] = []
+    page = Transcript(out.append, thought.append)
+    page.reasoning("The user wants ")
+    page.reasoning("the file.")
+    page.text("\n\nI will read the file.")
+    page.end_message()  # the agent nudges the model, which then answers
+    page.end_message()  # (a step with neither thinking nor text)
+    page.reasoning("Now I know.")
+    page.text("  ")
+    page.text("\nIt has two lines.")
+    page.end_message()
+    page.finish("It has two lines.")
+    assert "".join(out) == "I will read the file.\n\nIt has two lines."
+    assert "".join(thought) == "The user wants the file.\n\nNow I know."
+
+
+def test_transcript_adds_what_did_not_stream() -> None:
+    # Thinking that never closed streams as thinking only, so the reply that
+    # holds it is sent whole.
+    page, out = transcript()
+    page.end_message()
+    page.finish("  The answer is 4.  ")
+    assert "".join(out) == "The answer is 4."
+
+    # What the agent says itself follows what the model said, once: the reply
+    # that `run` returns holds the same note.
+    page, out = transcript()
+    page.text("user user user")
+    page.end_message()
+    page.notice(LOOP_NOTE)
+    page.finish(f"user\n\n{LOOP_NOTE}")
+    assert "".join(out) == f"user user user\n\n{LOOP_NOTE}"
+
+    # A note about a reply of which nothing showed stands alone.
+    page, out = transcript()
+    page.end_message()
+    page.notice("(The model gave an empty reply.)")
+    page.finish("(The model gave an empty reply.)")
+    assert "".join(out) == "(The model gave an empty reply.)"
+
+    # An empty reply adds nothing.
+    page, out = transcript()
+    page.end_message()
+    page.finish("")
+    assert out == []
+
+
+def test_transcript_looks_for_its_reader_before_each_tool() -> None:
+    def gone() -> None:
+        raise RuntimeError("nobody is reading")
+
+    out: list[str] = []
+    page = Transcript(out.append, out.append, gone)
+    page.text("One moment.")
+    with pytest.raises(RuntimeError, match="nobody is reading"):
+        page.tool_start("bash", "rm -r build")
+    assert out == ["One moment."]
+
+
+# -- who may ask --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("origin", "refused"),
+    [
+        (None, False),  # an editor or a script names none
+        ("vscode-webview://1a2b3c", False),
+        ("VSCODE-FILE://vscode-app", False),
+        ("https://example.com", True),
+        ("http://localhost:3000", True),  # a page a local server shows
+        ("http://127.0.0.1", True),
+        ("chrome-extension://abcdefgh", True),
+        ("null", True),  # a page that hides where it came from
+        ("file://", True),
+        ("localhost:3000", True),
+        ("", True),
+    ],
+)
+def test_requests_from_a_browser_are_told_apart(
+    origin: str | None, refused: bool
+) -> None:
+    assert from_browser(origin) is refused
+
+
+def test_names_for_this_computer() -> None:
+    for name in ("localhost", "LOCALHOST.", "app.localhost", "127.0.0.1", "127.8.9.1"):
+        assert is_local_name(name)
+    for name in ("[::1]", "::1", "::ffff:127.0.0.1"):
+        assert is_local_name(name)
+    for name in ("", "example.com", "localhost.example.com", "192.168.1.20", "0.0.0.0"):
+        assert not is_local_name(name)
+
+
+def test_a_browser_gets_no_answer(serve, tmp_path: Path) -> None:
+    seen: list[dict] = []
+    client = serve(
+        lemonade(step("hi"), seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    for model in ("hearth-agent", AGENT):
+        assert ask_agent(client, model=model).status_code == 200
+    seen.clear()
+    # The request a page can send without the browser asking the server first.
+    for origin in ("https://example.com", "http://localhost:3000", "null"):
+        page = {"Origin": origin, "Content-Type": "text/plain"}
+        for model in ("hearth-agent", AGENT):
+            body = json.dumps({"model": model, "messages": [{"role": "user"}]})
+            response = client.post("/chat/completions", content=body, headers=page)
+            assert response.status_code == 403
+            assert response.headers["connection"] == "close"
+            assert response.json()["error"] == {
+                "message": "This server does not answer requests from a browser.",
+                "type": "forbidden",
+            }
+        assert client.get("/models", headers=page).status_code == 403
+    assert seen == []  # nothing reached Lemonade
+    # VS Code's own windows are not a browser.
+    editor = {"Origin": "vscode-file://vscode-app"}
+    assert ask_agent(client, headers=editor).status_code == 200
+
+
+def test_a_name_that_only_points_here_gets_no_answer(serve, tmp_path: Path) -> None:
+    # A page can give this computer a name of its own (DNS rebinding), and its
+    # requests to that name then need name no origin.
+    seen: list[dict] = []
+    client = serve(lemonade(step("hi"), seen), settings=agent_settings(tmp_path))
+    theirs = {"Host": "evil.example:13315"}
+    for response in (
+        ask_agent(client, headers=theirs),
+        ask(client, model=AGENT, headers=theirs),
+        client.get("/models", headers=theirs),
+    ):
+        assert response.status_code == 403
+        assert "must be sent to localhost, not to 'evil.example'" in response.text
+    assert seen == []
+    for name in ("localhost:13315", "127.0.0.1", "[::1]:13315"):
+        assert client.get("/models", headers={"Host": name}).status_code == 200
+
+
+def test_the_agent_only_answers_this_computer(serve, tmp_path: Path) -> None:
+    # Listening on the network offers the model to it, but not the agent.
+    seen: list[dict] = []
+    client = serve(
+        lemonade(step("hi"), seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        client_address="192.168.1.20",
+    )
+    response = ask_agent(client, headers={"Host": "my-pc.lan:13315"})
+    assert response.status_code == 403
+    assert "only answers requests made on this computer" in response.text
+    assert seen == []
+    plain = ask(client, model=AGENT, headers={"Host": "my-pc.lan:13315"})
+    assert plain.json()["choices"][0]["message"]["content"] == "hi"
+
+
+def test_a_dropped_connection_prints_no_traceback(
+    serve, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = ProxyServer(
+        ("127.0.0.1", 0),
+        LemonadeClient("http://lemonade.test/v1"),
+        Settings(),
+    )
+    with server:
+        for error in (ConnectionResetError("reset by peer"), ValueError("a bug")):
+            try:
+                raise error
+            except (ConnectionError, ValueError):
+                server.handle_error(None, ("127.0.0.1", 50000))
+    printed = capsys.readouterr().err
+    assert "a bug" in printed and "reset by peer" not in printed
+
+
 # -- the command --------------------------------------------------------------------
 
 
-def test_serve_command(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_serve_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     settings = Settings(base_url="http://lemonade.test/v1")
     transport = httpx.MockTransport(lemonade())
-    served: list[str] = []
+    served: list[ProxyServer] = []
 
     def until_ctrl_c(server: ProxyServer) -> None:
-        served.append(server.url)
+        served.append(server)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(ProxyServer, "serve_forever", until_ctrl_c)
-    assert cli.serve(settings, ui, "127.0.0.1", 0, transport) == 0
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
     assert isinstance(ui.out, io.StringIO)
     shown = ui.out.getvalue()
-    assert f"Chat Completions URL: {served[0]}/chat/completions" in shown
+    assert f"Chat Completions URL: {served[0].url}/chat/completions" in shown
     assert "serving Lemonade at http://lemonade.test/v1" in shown
+    # The agent gets the folder, the model's real context window, and no
+    # permission to change anything unless the mode is auto.
+    assert (served[0].cwd, served[0].context_tokens) == (tmp_path.resolve(), 16384)
+    assert (
+        f"hearth-agent works in {tmp_path.resolve()} · permissions: readonly" in shown
+    )
+    assert "--mode auto lets it change files" in shown
+
+    settings.permission_mode = "auto"
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport) == 0
+    assert served[1].cwd == Path.cwd().resolve()
+    assert ui.out.getvalue().rstrip().endswith("permissions: auto\nCtrl-C to stop")
 
     # A port that is taken, and a Lemonade that is down.
     with socket.socket() as taken:
@@ -587,17 +1184,26 @@ def test_serve_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli.serve(settings, ui, transport=httpx.MockTransport(down)) == 1
     assert "Could not reach Lemonade Server" in ui.out.getvalue()
 
+    # A folder for the agent that is not there.
+    assert cli.serve(settings, ui, transport=transport, cwd=tmp_path / "gone") == 1
+    assert f"{tmp_path / 'gone'} is not a folder." in ui.out.getvalue()
+
 
 def test_main_runs_serve(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, str, int]] = []
+    calls: list[tuple[str, str, int, Path | None]] = []
     monkeypatch.setattr(
         cli,
         "serve",
-        lambda settings, ui, host, port: (
-            calls.append((settings.model, host, port)) or 0
+        lambda settings, ui, host, port, cwd: (
+            calls.append((settings.model, host, port, cwd)) or 0
         ),
     )
     assert cli.main(["serve"]) == 0
-    assert cli.main(["serve", "--port", "8080", "--host", "0.0.0.0", "-m", "x"]) == 0
-    assert calls[0][1:] == ("127.0.0.1", 13315)
-    assert calls[1] == ("x", "0.0.0.0", 8080)
+    assert (
+        cli.main(
+            ["serve", "--port", "8080", "--host", "0.0.0.0", "-m", "x", "--cwd", "/p"]
+        )
+        == 0
+    )
+    assert calls[0][1:] == ("127.0.0.1", 13315, None)
+    assert calls[1] == ("x", "0.0.0.0", 8080, Path("/p"))

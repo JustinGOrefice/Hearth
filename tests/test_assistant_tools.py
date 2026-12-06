@@ -627,6 +627,7 @@ def test_todos(ctx: ToolContext) -> None:
     assert out == "[x] plan\n[>] build\n[ ] ship"
     assert len(ctx.todos) == 3
     assert tool.summary({"todos": [1, 2]}) == "2 items"
+    assert tool.summary({"todos": 5}) == ""  # not a list: `run` says so
     with pytest.raises(ToolError):
         tool.run({"todos": "nope"}, ctx)
     assert tool.run({"todos": []}, ctx) == "(no todos)"
