@@ -489,6 +489,7 @@ def test_no_confirm_callback_refuses_and_bad_mode_rejected() -> None:
         ("read_def", "read_file"),
         ("list_files", "glob"),
         ("run_command", "bash"),
+        ("python3", "bash"),  # Qwen3-4B-NPU, to add up numbers
         ("search_code", "grep"),
         ("fetch_url", "web_fetch"),
         ("Edit", "edit_file"),

@@ -129,24 +129,47 @@ def parse_text_tool_calls(content: str) -> list[ToolCall]:
         if body.startswith("<function="):
             calls.extend(_parse_xml_calls(body))
             continue
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
-            continue
-        raw = data.get("arguments", data.get("parameters", {}))
-        arguments, error = parse_arguments(raw)
-        calls.append(
-            ToolCall(
-                id=new_call_id(),
-                name=data["name"],
-                arguments=arguments,
-                raw_arguments=json.dumps(arguments),
-                parse_error=error,
-            )
-        )
+        if call := _parse_json_call(body):
+            calls.append(call)
     return calls
+
+
+# Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
+_NAME_KEYS = ("name", "function", "tool", "tool_name")
+_NAME_IN_TEXT = re.compile(r'"(?:name|function|tool|tool_name)"\s*:\s*"([\w.-]+)"')
+
+
+def _parse_json_call(body: str) -> ToolCall | None:
+    """One JSON tool call; None when no tool name can be found in it."""
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        # Broken JSON with a readable name: tell the model to try again.
+        if match := _NAME_IN_TEXT.search(body):
+            return ToolCall(
+                id=new_call_id(),
+                name=match.group(1),
+                arguments={},
+                raw_arguments=body,
+                parse_error=f"the tool call is not valid JSON ({exc.msg})",
+            )
+        return None
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("function"), dict):  # OpenAI's nested shape
+        data = data["function"]
+    name = next((data[k] for k in _NAME_KEYS if isinstance(data.get(k), str)), None)
+    if not name:
+        return None
+    raw = data.get("arguments", data.get("parameters", {}))
+    arguments, error = parse_arguments(raw)
+    return ToolCall(
+        id=new_call_id(),
+        name=name,
+        arguments=arguments,
+        raw_arguments=json.dumps(arguments),
+        parse_error=error,
+    )
 
 
 def _parse_xml_calls(body: str) -> list[ToolCall]:

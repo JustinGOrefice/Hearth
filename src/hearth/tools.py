@@ -147,7 +147,19 @@ _TOOL_BY_VERB = {
     **dict.fromkeys(["list", "find", "ls", "glob"], "glob"),
     **dict.fromkeys(["search", "grep", "rg"], "grep"),
     **dict.fromkeys(
-        ["run", "exec", "execute", "shell", "terminal", "command"], "bash"
+        [
+            "run",
+            "exec",
+            "execute",
+            "shell",
+            "terminal",
+            "command",
+            "python",
+            "python3",
+            "sh",
+            "node",
+        ],
+        "bash",
     ),  # fmt: skip
     **dict.fromkeys(["write", "create", "save"], "write_file"),
     **dict.fromkeys(["edit", "replace", "modify", "patch"], "edit_file"),
