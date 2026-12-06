@@ -8,28 +8,45 @@ with a standard stream: thinking in ``reasoning_content``, the reply in
 ``content``, and each tool call as a structured ``tool_calls`` entry with its
 own id.
 
-Only the model is shared. The editor runs its own agent loop and tools, so
-Hearth's tools, permissions, memory and nudges play no part.
+For a model Lemonade serves, only the model is shared: the editor runs its own
+agent loop and tools, and Hearth's tools, permissions, memory and nudges play
+no part.
+
+The model ``hearth-agent`` is Hearth's own agent instead. A request for it runs
+the agent loop here, in the folder the server works in, and the reply is the
+agent's text with a line for each tool call. It keeps nothing between
+requests: the editor sends the conversation each time, as text.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import select
 import socket
+import sys
 import time
 import uuid
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .agent import LOOP_NOTE, Agent, AgentUI
 from .config import Settings
-from .llm import REPETITION, Completion, LemonadeClient, LemonadeError
+from .llm import REPETITION, Completion, LemonadeClient, LemonadeError, ToolCall
+from .permissions import PermissionPolicy
 
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 13315
+# The model name that stands for Hearth's own agent.
+AGENT_MODEL = "hearth-agent"
+READ_ONLY_NOTE = (
+    "Hearth is read-only here. To let it change files and run commands, "
+    "restart it with `hearth serve --mode auto`."
+)
 # Request fields Lemonade documents, passed on unchanged. The model, messages,
 # tools, token limit and temperature are handled one by one; anything else an
 # editor sends is left out.
@@ -51,6 +68,10 @@ _VERSION_PREFIX = re.compile(r"^(/api)?(/v\d+)?(?=/)")
 
 class BadRequest(ValueError):
     """The request is not one this server can answer."""
+
+
+class Forbidden(Exception):
+    """The request comes from somewhere this server does not answer."""
 
 
 class ClientGone(Exception):
@@ -164,6 +185,11 @@ def _new_id() -> str:
     return f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
 
+def _wants_usage(body: dict[str, Any]) -> bool:
+    options = body.get("stream_options")
+    return isinstance(options, dict) and bool(options.get("include_usage"))
+
+
 class ChunkStream:
     """Sends a reply as Chat Completions chunks while it arrives."""
 
@@ -209,8 +235,185 @@ class ChunkStream:
         self._send({**self._base, "choices": [choice]})
 
 
+# The lines the agent's work leaves in a reply beside the model's own text,
+# which `agent_turns` takes out again.
+_STEP_LINE = re.compile(
+    rf"^> ([●⎿✗] .*|{re.escape(READ_ONLY_NOTE)})(\n|$)", re.MULTILINE
+)
+
+
+class Transcript(AgentUI):
+    """Writes the agent's work into one chat reply, as Markdown.
+
+    The model's text goes out as it arrives. Each tool call adds two quoted
+    lines, the ones the terminal shows:
+
+        > ● **read_file** `README.md`
+        > ⎿ `# Hearth` (+265 lines)
+    """
+
+    def __init__(
+        self, say: Callable[[str], None], think: Callable[[str], None]
+    ) -> None:
+        self._say = say
+        self._think = think
+        self._ends_with = ""  # "text" or "steps", once something has been said
+        self._in_message = False  # the model's current message has shown text
+        self._last_shown = False  # the message before this point showed text
+        self._called = False  # a tool was called after that message
+        self._thinking = False  # the current message has shown thinking
+        self._part_thinking = False  # an earlier message has
+        self.refused = False  # a call was refused for want of permission
+
+    def text(self, chunk: str) -> None:
+        if not self._in_message:
+            chunk = chunk.lstrip()  # such as the blank lines after </think>
+            if not chunk:
+                return
+            self._begin("text")
+            self._in_message = True
+        self._say(chunk)
+
+    def reasoning(self, chunk: str) -> None:
+        if self._part_thinking:
+            self._think("\n\n")  # between one step's thinking and the next's
+            self._part_thinking = False
+        self._thinking = True
+        self._think(chunk)
+
+    def end_message(self) -> None:
+        self._last_shown = self._in_message
+        self._part_thinking = self._part_thinking or self._thinking
+        self._in_message = self._called = self._thinking = False
+
+    def tool_start(self, tool: str, summary: str) -> None:
+        self._step(" ".join(filter(None, [f"● **{tool}**", _code(summary, 100)])))
+
+    def tool_end(self, tool: str, result: str, ok: bool) -> None:
+        self._called = True
+        lines = result.strip().splitlines() or [""]
+        more = f"(+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+        mark = "⎿" if ok else "✗"
+        self._step(" ".join(filter(None, [mark, _code(lines[0], 110), more])))
+
+    def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
+        if kind == "denied" and error.startswith("Refused"):
+            self.refused = True
+
+    def finish(self, reply: str) -> None:
+        """Add what the agent's reply holds beyond the text that streamed."""
+        reply = reply.strip()
+        if self._called or not self._last_shown:
+            # The agent's own note that it stopped at the step limit, or a
+            # reply that streamed only as thinking because it never closed it.
+            self._paragraph(reply)
+        elif reply.endswith(LOOP_NOTE):
+            self._paragraph(LOOP_NOTE)
+        if self.refused:
+            self._begin("steps")
+            self._say(f"> {READ_ONLY_NOTE}\n")
+
+    def _paragraph(self, text: str) -> None:
+        if text:
+            self._begin("text")
+            self._say(text)
+
+    def _step(self, line: str) -> None:
+        self._begin("steps")
+        # Two spaces end the line without ending the quote, so the calls of
+        # one step stay together.
+        self._say(f"> {line}  \n")
+
+    def _begin(self, kind: str) -> None:
+        """Part text from what came before it, and tool lines from text."""
+        if self._ends_with == "text":
+            self._say("\n\n")
+        elif self._ends_with == "steps" and kind == "text":
+            self._say("\n")  # the blank line that ends the quote
+        self._ends_with = kind
+
+
+def _code(text: str, limit: int) -> str:
+    """Text as one line of inline code, so that Markdown in it is not read."""
+    text = " ".join(text.split()).replace("`", "'")
+    if len(text) > limit:
+        text = text[: limit - 3] + "..."
+    return f"`{text}`" if text else ""
+
+
+def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """The conversation so far and the new request, as the agent takes them.
+
+    The agent brings its own system prompt and tools, so only what the user
+    and the assistant said is kept, as text. The tool lines of an earlier reply
+    go too: a model that reads them as its own words starts writing such lines
+    where it should call the tool, and takes the read-only note for still true.
+    """
+    turns: list[dict[str, Any]] = []
+    for message in messages:
+        role, content = message["role"], message.get("content")
+        if role not in ("user", "assistant"):
+            continue
+        if isinstance(content, list):
+            content = "\n".join(p["text"] for p in content if _is_text_part(p))
+        text = content if isinstance(content, str) else ""
+        if role == "assistant":
+            text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
+        if text.strip():
+            turns.append({"role": role, "content": text.strip()})
+    if not turns or turns[-1]["role"] != "user":
+        raise BadRequest("the last message must be the user's, and have text")
+    return turns[:-1], turns[-1]["content"]
+
+
+class _WatchedModel:
+    """Lemonade for one request, giving up once the editor has stopped reading."""
+
+    def __init__(self, client: LemonadeClient, check: Callable[[], None]) -> None:
+        self._client = client
+        self._check = check
+
+    def chat(self, messages: list[dict[str, Any]], **arguments: Any) -> Completion:
+        return self._client.chat(messages, **arguments, on_event=self._check)
+
+
+def is_local_name(host: str) -> bool:
+    """True for a name or address that means this computer."""
+    host = host.strip("[]").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def from_web_page(origin: str | None) -> bool:
+    """True for a request made by a page in a browser.
+
+    A browser names the page's origin on any request that can change
+    something. Editors and scripts send none. A page served from this
+    computer is the user's own, and an origin with a scheme of its own
+    (vscode-webview://) is an app, not a page. A page opened from a file, or
+    one that hides where it came from ("null"), could be anyone's.
+    """
+    if origin is None:
+        return False
+    try:
+        parts = urlsplit(origin.strip())
+        if parts.scheme in ("http", "https"):
+            return not is_local_name(parts.hostname or "")
+    except ValueError:  # not an origin at all
+        return True
+    return parts.scheme in ("", "file")
+
+
 class ProxyServer(ThreadingHTTPServer):
-    """Serves Lemonade's models to OpenAI-compatible clients, one thread each."""
+    """Serves Lemonade's models, and Hearth's agent, to OpenAI-compatible clients.
+
+    Each request runs on a thread of its own.
+    """
 
     daemon_threads = True
 
@@ -220,16 +423,30 @@ class ProxyServer(ThreadingHTTPServer):
         client: LemonadeClient,
         settings: Settings,
         log: Callable[[str], None] | None = None,
+        cwd: Path | None = None,
+        context_tokens: int = 32768,
     ) -> None:
         super().__init__(address, _Handler)
         self.client = client
         self.settings = settings
         self.log = log or (lambda line: None)
+        # What the agent works with: its folder, the model's context window,
+        # and what it may do. Nobody can be asked from here, so `ask` is
+        # `readonly`.
+        self.cwd = (cwd or Path.cwd()).resolve()
+        self.context_tokens = context_tokens
+        self.agent_mode = "auto" if settings.permission_mode == "auto" else "readonly"
 
     @property
     def url(self) -> str:
         host, port = self.server_address[:2]
         return f"http://{host!s}:{port}/v1"
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # An editor that drops its connection between requests is no fault of
+        # the server's, and not worth the traceback that is printed otherwise.
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -248,9 +465,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._streaming = False
         try:
             try:
+                if from_web_page(self.headers.get("Origin")):
+                    raise Forbidden("This server does not answer web pages.")
                 respond()
             except ClientGone:
                 raise
+            except Forbidden as exc:
+                # The request's body may not have been read, so nothing more
+                # can be read from this connection.
+                self.close_connection = True
+                self._fail(403, str(exc), "forbidden")
             except BadRequest as exc:
                 self._fail(400, str(exc), "invalid_request_error")
             except LemonadeError as exc:
@@ -266,7 +490,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(404, f"There is no GET {self.path} here.", "not_found")
             return
         models = self.server.client.list_models()
-        self._json(200, {"object": "list", "data": models})
+        agent = {"id": AGENT_MODEL, "object": "model", "owned_by": "hearth"}
+        self._json(200, {"object": "list", "data": [*models, agent]})
 
     def _post(self) -> None:
         # Read the body even for an unknown path, so that it is not taken for
@@ -280,6 +505,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _chat(self, body: Any) -> None:
         arguments = chat_arguments(body, self.server.settings)
         client, model = self.server.client, arguments["model"]
+        if model == AGENT_MODEL:
+            self._agent_chat(body, arguments["messages"])
+            return
         if body.get("stream"):
             stream = ChunkStream(self._event, model)
             completion = client.chat(
@@ -288,11 +516,7 @@ class _Handler(BaseHTTPRequestHandler):
                 on_reasoning=stream.reasoning,
                 on_event=self._check_client,
             )
-            options = body.get("stream_options")
-            stream.finish(
-                completion,
-                isinstance(options, dict) and bool(options.get("include_usage")),
-            )
+            stream.finish(completion, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
@@ -304,6 +528,69 @@ class _Handler(BaseHTTPRequestHandler):
             f"{completion.usage.get('completion_tokens', '?')} out tokens, "
             f"{calls} tool call{'s' if calls != 1 else ''}"
         )
+
+    def _agent_chat(self, body: dict[str, Any], messages: list[dict[str, Any]]) -> None:
+        """Answer with Hearth's own agent: its loop and tools run here."""
+        self._require_this_computer()
+        server = self.server
+        history, request = agent_turns(messages)
+        said: list[str] = []
+        thought: list[str] = []
+        stream = ChunkStream(self._event, AGENT_MODEL) if body.get("stream") else None
+        transcript = (
+            Transcript(stream.text, stream.reasoning)
+            if stream
+            else Transcript(said.append, thought.append)
+        )
+        agent = Agent(
+            client=_WatchedModel(server.client, self._check_client),
+            settings=server.settings,
+            policy=PermissionPolicy(mode=server.agent_mode),
+            cwd=server.cwd,
+            ui=transcript,
+            context_tokens=server.context_tokens,
+            messages=history,
+        )
+        transcript.finish(agent.run(request))
+        stats = agent.last_stats
+        usage = {
+            "prompt_tokens": stats.prompt_tokens,
+            "completion_tokens": stats.completion_tokens,
+        }
+        reply = Completion(
+            content="".join(said),
+            reasoning="".join(thought),
+            usage=usage if any(usage.values()) else {},
+        )
+        if stream:
+            stream.finish(reply, _wants_usage(body))
+            self._event("[DONE]")
+            self._end_events()
+        else:
+            self._json(200, completion_body(reply, AGENT_MODEL))
+        server.log(
+            f"  {AGENT_MODEL}: {stats.steps} step{'s' if stats.steps != 1 else ''}, "
+            f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
+            f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens"
+        )
+
+    def _require_this_computer(self) -> None:
+        """Refuse a request for the agent that was not made on this computer.
+
+        The agent reads files, and in auto mode changes them and runs
+        commands, so listening on another address must not offer it to the
+        network. The name the request was sent to is checked as well: a web
+        page can point a name of its own at this computer.
+        """
+        try:
+            host = urlsplit(f"//{self.headers.get('Host', '')}").hostname or ""
+        except ValueError:
+            host = ""
+        if not (is_local_name(str(self.client_address[0])) and is_local_name(host)):
+            raise Forbidden(
+                f"{AGENT_MODEL} only answers requests made on this computer, "
+                "to localhost."
+            )
 
     # -- reading ---------------------------------------------------------------
 
@@ -350,6 +637,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if self.close_connection:
+                # Tell the client, so that it does not send its next request
+                # on a connection that is about to close.
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
         except OSError as exc:

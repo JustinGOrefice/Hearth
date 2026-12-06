@@ -23,7 +23,7 @@ from .config import (
 )
 from .llm import LemonadeClient, LemonadeError
 from .permissions import PermissionPolicy
-from .serve import SERVE_HOST, SERVE_PORT, ProxyServer
+from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
 from .tools import Tool, format_todos
 
 HELP = """\
@@ -152,7 +152,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "command",
         nargs="?",
         choices=["serve"],
-        help="serve: offer the model to editors as an OpenAI-compatible server",
+        help="serve: offer the model, and Hearth's agent, to editors as an "
+        "OpenAI-compatible server",
     )
     parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
     parser.add_argument("-m", "--model", help="Lemonade model name")
@@ -242,8 +243,12 @@ def serve(
     host: str = SERVE_HOST,
     port: int = SERVE_PORT,
     transport: httpx.BaseTransport | None = None,
+    cwd: Path | None = None,
 ) -> int:
     """Run the OpenAI-compatible server until Ctrl-C."""
+    if cwd is not None and not cwd.is_dir():
+        ui.error(f"{cwd} is not a folder.")
+        return 1
     try:
         client = connect(settings, transport)
     except LemonadeError as exc:
@@ -251,15 +256,28 @@ def serve(
         return 1
     with client:
         try:
-            server = ProxyServer((host, port), client, settings, log=ui.info)
+            server = ProxyServer(
+                (host, port),
+                client,
+                settings,
+                log=ui.info,
+                cwd=cwd,
+                context_tokens=context_length(client, settings.model),
+            )
         except OSError as exc:
             ui.error(f"Cannot listen on {host}:{port}: {exc.strerror or exc}")
             return 1
         with server:
+            permissions = server.agent_mode
+            if permissions == "readonly":
+                permissions += " (--mode auto lets it change files and run commands)"
             ui.info(
                 f"Hearth {__version__} · serving Lemonade at {client.base_url}\n"
                 f"Chat Completions URL: {server.url}/chat/completions\n"
-                f"Default model: {settings.model} · Ctrl-C to stop"
+                f"Models: {settings.model} by default, and {AGENT_MODEL} for "
+                "Hearth's own agent\n"
+                f"{AGENT_MODEL} works in {server.cwd} · permissions: {permissions}\n"
+                "Ctrl-C to stop"
             )
             try:
                 server.serve_forever()
@@ -388,7 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.doctor:
         return doctor(settings, ui)
     if args.command == "serve":
-        return serve(settings, ui, args.host, args.port)
+        return serve(settings, ui, args.host, args.port, cwd=args.cwd)
     try:
         client = connect(settings)
     except LemonadeError as exc:
