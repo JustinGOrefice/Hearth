@@ -288,6 +288,7 @@ class _Handler(BaseHTTPRequestHandler):
                 on_reasoning=stream.reasoning,
                 on_event=self._check_client,
             )
+            self._log_usage(model, completion)
             options = body.get("stream_options")
             stream.finish(
                 completion,
@@ -297,7 +298,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._end_events()
         else:
             completion = client.chat(**arguments, on_event=self._check_client)
+            self._log_usage(model, completion)
             self._json(200, completion_body(completion, model))
+
+    def _log_usage(self, model: str, completion: Completion) -> None:
+        """Log what a reply cost, before the end of the reply is sent.
+
+        A client acts on a reply as soon as it has all of it. Nothing about
+        the request should still be happening here by then.
+        """
         calls = len(completion.tool_calls)
         self.server.log(
             f"  {model}: {completion.usage.get('prompt_tokens', '?')} in / "

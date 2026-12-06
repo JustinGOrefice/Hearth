@@ -257,6 +257,26 @@ def test_reply_without_streaming(serve) -> None:
     assert answer["choices"][0]["finish_reason"] == "stop"
 
 
+class SlowLog(list[str]):
+    """A log that takes a moment to write each line."""
+
+    def append(self, line: str) -> None:
+        time.sleep(0.05)
+        super().append(line)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_reply_is_logged_before_its_last_bytes_are_sent(serve, stream: bool) -> None:
+    # A client that has the whole reply can rely on the request being over.
+    # A line written after the reply's end would not be in this log yet.
+    log = SlowLog()
+    client = serve(lemonade(NPU_TOOL_STREAM), log)
+
+    assert ask(client, stream=stream).status_code == 200
+
+    assert any("154 in / 21 out tokens, 1 tool call" in line for line in log)
+
+
 def test_models_are_listed_under_any_version_prefix(serve) -> None:
     client = serve(lemonade())
     expected = {"object": "list", "data": [{"id": "Qwen3.5-4B-NPU"}]}
