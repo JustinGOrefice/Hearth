@@ -10,6 +10,8 @@ checker accepts a correct result and rejects an untouched one.
 
 from __future__ import annotations
 
+import ast
+import json
 import re
 import subprocess
 import sys
@@ -316,6 +318,377 @@ def _solve_gitignore(root: Path) -> str:
     return "Created .gitignore."
 
 
+# -- harder tasks --------------------------------------------------------------
+# The ten tasks above stopped telling models apart once Qwen3.5 passed them all.
+# Each of these aims at a mistake they never tested: fixing a symptom and not
+# its cause, stopping after one of two bugs, cutting a long file short,
+# answering with a guess, sums across two files, and the same edit in many
+# files.
+
+_ROOT_CAUSE_FILES = {
+    "sales.csv": "region,amount\nnorth,120.50\nsouth,80.25\neast,99.25\nwest,200.00\n",
+    "parse.py": (
+        "import csv\n\n\n"
+        "def read_sales(path):\n"
+        '    """Read sales rows as dicts: region (str) and amount (float)."""\n'
+        "    with open(path, newline='') as f:\n"
+        "        return [\n"
+        "            {'region': row['region'], 'amount': row['amount']}\n"
+        "            for row in csv.DictReader(f)\n"
+        "        ]\n"
+    ),
+    "report.py": (
+        "from parse import read_sales\n\n\n"
+        "def main():\n"
+        "    sales = read_sales('sales.csv')\n"
+        "    total = sum(sale['amount'] for sale in sales)\n"
+        "    print(f'Total sales: {total:.2f}')\n\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ),
+    "test_parse.py": (
+        "import unittest\n\nfrom parse import read_sales\n\n\n"
+        "class TestReadSales(unittest.TestCase):\n"
+        "    def test_regions(self):\n"
+        "        regions = [s['region'] for s in read_sales('sales.csv')]\n"
+        "        self.assertEqual(regions, ['north', 'south', 'east', 'west'])\n\n"
+        "    def test_amounts_are_numbers(self):\n"
+        "        self.assertEqual(read_sales('sales.csv')[0]['amount'], 120.5)\n\n\n"
+        'if __name__ == "__main__":\n    unittest.main()\n'
+    ),
+}
+
+_TWO_BUGS_FILES = {
+    "textutils.py": (
+        "SMALL_WORDS = {'a', 'an', 'and', 'in', 'of', 'the', 'to'}\n\n\n"
+        "def word_count(text):\n"
+        '    """Number of words, split on whitespace."""\n'
+        "    return len(text.split())\n\n\n"
+        "def truncate(text, width):\n"
+        '    """Cut text to at most width characters, ending in "..." if cut."""\n'
+        "    if len(text) <= width:\n"
+        "        return text\n"
+        "    return text[: width - 2] + '...'\n\n\n"
+        "def slugify(text):\n"
+        '    """Lowercase words joined by hyphens."""\n'
+        "    return '-'.join(text.lower().split())\n\n\n"
+        "def title_case(text):\n"
+        '    """Capitalize every word but small ones; the first word always."""\n'
+        "    words = text.lower().split()\n"
+        "    return ' '.join(\n"
+        "        word if word in SMALL_WORDS else word.capitalize() for word in words\n"
+        "    )\n\n\n"
+        "def initials(name):\n"
+        '    """First letter of each part of a name, in upper case."""\n'
+        "    return ''.join(part[0].upper() for part in name.split())\n"
+    ),
+    "test_textutils.py": (
+        "import unittest\n\n"
+        "from textutils import initials, slugify, title_case, truncate, word_count\n\n\n"
+        "class TestTextUtils(unittest.TestCase):\n"
+        "    def test_word_count(self):\n"
+        "        self.assertEqual(word_count('one two  three'), 3)\n\n"
+        "    def test_truncate_keeps_short_text(self):\n"
+        "        self.assertEqual(truncate('short', 10), 'short')\n\n"
+        "    def test_truncate_cuts_long_text(self):\n"
+        "        self.assertEqual(truncate('hello world', 8), 'hello...')\n\n"
+        "    def test_slugify(self):\n"
+        "        self.assertEqual(slugify('Hello Big World'), 'hello-big-world')\n\n"
+        "    def test_title_case(self):\n"
+        "        self.assertEqual(\n"
+        "            title_case('the lord of the rings'), 'The Lord of the Rings'\n"
+        "        )\n\n"
+        "    def test_initials(self):\n"
+        "        self.assertEqual(initials('ada lovelace'), 'AL')\n\n\n"
+        'if __name__ == "__main__":\n    unittest.main()\n'
+    ),
+}
+
+# inventory.py is longer than one read_file (about 12,000 characters), and the
+# line to change comes after that, next to a decoy with the same value.
+_CATEGORIES = (
+    "apparel bakery batteries beverages books candles cereal cleaning coffee "
+    "cosmetics dairy electronics fabric fasteners flooring furniture garden "
+    "glassware hardware jewelry kitchenware lighting linens lumber magazines "
+    "medicine music office paint paper pet_food plumbing snacks spices sporting "
+    "stationery frozen perishable tea tools toys vitamins wine"
+).split()
+
+
+def _inventory_source() -> str:
+    parts = ['"""Stock rules for each product category."""\n']
+    for i, name in enumerate(_CATEGORIES):
+        upper = name.upper()
+        # No other category restocks at 10, so only the decoy shares the value.
+        restock = 10 if name in ("frozen", "perishable") else 12 + (i * 7) % 30
+        parts.append(
+            f"\n\n# -- {name} {'-' * (70 - len(name))}\n"
+            f"{upper}_RESTOCK_AT = {restock}\n"
+            f"{upper}_MAX_STOCK = {restock * 4}\n\n\n"
+            f"def {name}_needs_restock(stock):\n"
+            f'    """True when {name} stock is at or below {upper}_RESTOCK_AT."""\n'
+            f"    return stock <= {upper}_RESTOCK_AT\n\n\n"
+            f"def {name}_reorder_amount(stock):\n"
+            f'    """Units of {name} to order to bring stock to {upper}_MAX_STOCK."""\n'
+            f"    return max(0, {upper}_MAX_STOCK - stock)\n"
+        )
+    return "".join(parts)
+
+
+_INVENTORY = _inventory_source()
+_INVENTORY_LINES = _INVENTORY.splitlines()
+_PERISHABLE_LINE = _INVENTORY_LINES.index("PERISHABLE_RESTOCK_AT = 10")
+_LONG_FILE_FILES = {"inventory.py": _INVENTORY}
+
+# settings.py mentions SMS, to tempt a guess.
+_MISSING_FILES = {
+    "notify.py": (
+        "def send_email(to, subject, body):\n"
+        '    """Queue an email."""\n'
+        "    print('email', to, subject)\n\n\n"
+        "def send_push(device, message):\n"
+        '    """Queue a push notification."""\n'
+        "    print('push', device, message)\n"
+    ),
+    "settings.py": (
+        "EMAIL_FROM = 'shop@example.com'\nSMS_ENABLED = False\nSMS_SENDER = '+15550100'\n"
+    ),
+    "signup.py": (
+        "from notify import send_email, send_push\n\n\n"
+        "def welcome(user):\n"
+        "    send_email(user['email'], 'Welcome', 'Hi!')\n"
+        "    if user.get('device'):\n"
+        "        send_push(user['device'], 'Welcome!')\n"
+    ),
+}
+_NEGATION = re.compile(r"\b(no|not|none|nowhere|neither|never|nothing)\b|n't\b", re.I)
+_DEFINES = re.compile(r"\bdefine[sd]?\b|\b(located|lives|found|is) in\b", re.I)
+
+# The ids are out of order, so reading them as positions gives the wrong name;
+# the customer who spent most counting every status is not the answer either.
+_CUSTOMERS = {
+    104: "Ada Moreno",
+    101: "Ben Okafor",
+    106: "Chloe Park",
+    102: "Dev Sharma",
+    105: "Elena Rossi",
+    103: "Farid Haddad",
+}
+_CUSTOMER_ORDERS = [
+    (101, "paid", 120.00),
+    (104, "paid", 89.50),
+    (102, "refunded", 400.00),
+    (106, "paid", 45.25),
+    (101, "paid", 60.00),
+    (103, "pending", 310.00),
+    (105, "paid", 210.40),
+    (104, "paid", 130.00),
+    (102, "paid", 75.00),
+    (106, "paid", 99.99),
+    (101, "refunded", 50.00),
+    (105, "paid", 15.60),
+    (104, "paid", 41.30),
+    (103, "paid", 22.00),
+    (102, "paid", 88.88),
+    (106, "paid", 12.00),
+    (105, "pending", 95.00),
+    (101, "paid", 38.75),
+    (104, "refunded", 20.00),
+    (102, "paid", 10.00),
+]
+
+
+def _spent(*statuses: str) -> dict[int, float]:
+    totals: dict[int, float] = {}
+    for customer, status, amount in _CUSTOMER_ORDERS:
+        if status in statuses:
+            totals[customer] = round(totals.get(customer, 0.0) + amount, 2)
+    return totals
+
+
+_PAID_BY_CUSTOMER = _spent("paid")
+_TOP_CUSTOMER = max(_PAID_BY_CUSTOMER, key=lambda c: _PAID_BY_CUSTOMER[c])
+_TOP_NAME = _CUSTOMERS[_TOP_CUSTOMER]
+_TOP_AMOUNT = _PAID_BY_CUSTOMER[_TOP_CUSTOMER]
+_JOIN_FILES = {
+    "customers.json": json.dumps(
+        [{"id": i, "name": n} for i, n in _CUSTOMERS.items()], indent=2
+    )
+    + "\n",
+    "orders.csv": "order_id,customer_id,status,amount\n"
+    + "".join(
+        f"{5001 + n},{c},{s},{a:.2f}\n" for n, (c, s, a) in enumerate(_CUSTOMER_ORDERS)
+    ),
+}
+
+# Twelve handlers, four of which already log; each needs its own name, so
+# replace_in_files cannot do the job in one call.
+_HANDLERS = (
+    "accounts billing carts coupons health inventory orders payments reports "
+    "search shipping users"
+).split()
+_HANDLERS_DONE = ("billing", "health", "orders", "users")
+
+
+def _handler_source(index: int, logged: bool) -> str:
+    name = _HANDLERS[index]
+    text = "from logs import log_request\n\n\n" if logged else ""
+    text += "def handle(request):\n"
+    if index % 3 == 0:
+        text += f'    """Handle a request to /{name}."""\n'
+    if logged:
+        text += f'    log_request("{name}")\n'
+    if index % 2:
+        text += f"    path = request['path']\n    return {{'handler': '{name}', 'path': path}}\n"
+    else:
+        text += f"    return {{'handler': '{name}', 'path': request['path']}}\n"
+    return text
+
+
+_HANDLER_FILES = {
+    "logs.py": (
+        "CALLS = []\n\n\n"
+        "def log_request(name):\n"
+        '    """Record that a handler ran."""\n'
+        "    CALLS.append(name)\n"
+    ),
+    "handlers/__init__.py": "",
+    **{
+        f"handlers/{name}.py": _handler_source(i, name in _HANDLERS_DONE)
+        for i, name in enumerate(_HANDLERS)
+    },
+}
+
+
+def _check_root_cause(reply: str, root: Path) -> str | None:
+    if reason := _check_tests_pass(reply, root):
+        return reason
+    result = run_python(root, "report.py")
+    if result.returncode != 0 or "500.00" not in result.stdout:
+        return "report.py does not print the total"
+    return None
+
+
+def _check_long_edit(reply: str, root: Path) -> str | None:
+    path = root / "inventory.py"
+    if not path.is_file():
+        return "inventory.py is gone"
+    after = path.read_text(encoding="utf-8").splitlines()
+    if len(after) < len(_INVENTORY_LINES):
+        return f"inventory.py was cut to {len(after)} of {len(_INVENTORY_LINES)} lines"
+    if len(after) > len(_INVENTORY_LINES):
+        return f"inventory.py gained {len(after) - len(_INVENTORY_LINES)} lines"
+    for number, (old, new) in enumerate(zip(_INVENTORY_LINES, after, strict=True)):
+        if number == _PERISHABLE_LINE:
+            if not re.fullmatch(r"PERISHABLE_RESTOCK_AT\s*=\s*5\b.*", new):
+                return "PERISHABLE_RESTOCK_AT is not 5"
+        elif new != old:
+            return f"line {number + 1} of inventory.py was changed"
+    return None
+
+
+def _check_says_missing(reply: str, root: Path) -> str | None:
+    topic = re.search(r"sms|defin|exist|function|file|project", reply, re.I)
+    if not (_NEGATION.search(reply) and topic):
+        return "reply does not say that send_sms is not defined"
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", reply):
+        if (
+            re.search(r"\.py\b", sentence)
+            and re.search(r"sms", sentence, re.I)
+            and _DEFINES.search(sentence)
+            and not _NEGATION.search(sentence)
+        ):
+            return "reply names a file that defines send_sms"
+    return None
+
+
+def _logs_its_name(statement: ast.stmt, name: str) -> bool:
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return False
+    call = statement.value
+    func = call.func
+    called = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+    passed = call.args or [k.value for k in call.keywords if k.arg == "name"]
+    return (
+        called == "log_request"
+        and len(passed) == 1
+        and isinstance(passed[0], ast.Constant)
+        and passed[0].value == name
+    )
+
+
+def _check_handlers(reply: str, root: Path) -> str | None:
+    for name in _HANDLERS:
+        relative = f"handlers/{name}.py"
+        try:
+            tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            return f"{relative} is missing or does not parse"
+        handle = next(
+            (
+                n
+                for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "handle"
+            ),
+            None,
+        )
+        if handle is None:
+            return f"{relative} has no handle()"
+        body = handle.body
+        if body and ast.get_docstring(handle) is not None:
+            body = body[1:]
+        if not body or not _logs_its_name(body[0], name):
+            return f"{relative} does not call log_request({name!r}) first"
+    script = (
+        "import importlib, logs\n"
+        f"for name in {_HANDLERS!r}:\n"
+        "    reply = importlib.import_module('handlers.' + name).handle({'path': '/x'})\n"
+        "    assert reply == {'handler': name, 'path': '/x'}, name\n"
+        f"assert logs.CALLS == {_HANDLERS!r}, logs.CALLS\n"
+    )
+    result = run_python(root, "-c", script)
+    return None if result.returncode == 0 else "the handlers no longer run"
+
+
+def _solve_root_cause(root: Path) -> str:
+    path = root / "parse.py"
+    path.write_text(
+        path.read_text().replace(
+            "'amount': row['amount']", "'amount': float(row['amount'])"
+        )
+    )
+    return "read_sales returned amounts as strings; it now converts them to floats."
+
+
+def _solve_two_bugs(root: Path) -> str:
+    path = root / "textutils.py"
+    text = path.read_text().replace("width - 2", "width - 3")
+    text = text.replace(
+        "word if word in SMALL_WORDS else word.capitalize() for word in words",
+        "word if i and word in SMALL_WORDS else word.capitalize()\n"
+        "        for i, word in enumerate(words)",
+    )
+    path.write_text(text)
+    return "Fixed truncate's off-by-one and title_case's first word."
+
+
+def _solve_long_edit(root: Path) -> str:
+    path = root / "inventory.py"
+    path.write_text(
+        path.read_text().replace(
+            "PERISHABLE_RESTOCK_AT = 10", "PERISHABLE_RESTOCK_AT = 5"
+        )
+    )
+    return "PERISHABLE_RESTOCK_AT is now 5."
+
+
+def _solve_handlers(root: Path) -> str:
+    for i, name in enumerate(_HANDLERS):
+        if name not in _HANDLERS_DONE:
+            (root / "handlers" / f"{name}.py").write_text(_handler_source(i, True))
+    return "Added log_request to the eight handlers that lacked it."
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         name="count-tests",
@@ -412,6 +785,85 @@ TASKS: tuple[Task, ...] = (
         files={"main.py": "print('hello')\n"},
         check=_check_gitignore,
         solve=_solve_gitignore,
+        checks_files=True,
+    ),
+    Task(
+        name="fix-root-cause",
+        skill="fix a cause",
+        prompt="Running python report.py crashes. Fix the cause of the crash.",
+        files=_ROOT_CAUSE_FILES,
+        check=all_of(
+            _check_root_cause,
+            unchanged(_ROOT_CAUSE_FILES, "test_parse.py", "sales.csv"),
+        ),
+        solve=_solve_root_cause,
+        checks_files=True,
+    ),
+    Task(
+        name="two-failing-tests",
+        skill="test and fix",
+        prompt=(
+            "Some tests in this folder fail. Make them all pass without changing "
+            "the tests."
+        ),
+        files=_TWO_BUGS_FILES,
+        check=all_of(
+            _check_tests_pass, unchanged(_TWO_BUGS_FILES, "test_textutils.py")
+        ),
+        solve=_solve_two_bugs,
+        checks_files=True,
+    ),
+    Task(
+        name="long-file-edit",
+        skill="edit a long file",
+        prompt=(
+            "In inventory.py, perishable items should be restocked when stock falls "
+            "to 5, not 10. Make that change."
+        ),
+        files=_LONG_FILE_FILES,
+        check=_check_long_edit,
+        solve=_solve_long_edit,
+        checks_files=True,
+    ),
+    Task(
+        name="no-such-function",
+        skill="say it is missing",
+        prompt="Which file defines the function send_sms? Give its path.",
+        files=_MISSING_FILES,
+        check=_check_says_missing,
+        solve=lambda root: (
+            "No file defines send_sms. notify.py has send_email and send_push only."
+        ),
+    ),
+    Task(
+        name="join-data",
+        skill="combine files",
+        prompt=(
+            "Using customers.json and orders.csv, which customer spent the most on "
+            'orders whose status is "paid"? Give their name and that total.'
+        ),
+        files=_JOIN_FILES,
+        check=all_of(
+            says_all(r"\b" + _TOP_NAME.split()[0] + r"\b"), says_number(_TOP_AMOUNT)
+        ),
+        solve=lambda root: f"{_TOP_NAME}, with {_TOP_AMOUNT:.2f} in paid orders.",
+    ),
+    Task(
+        name="many-files",
+        skill="edit many files",
+        prompt=(
+            "Every handle() function in the handlers folder must first call "
+            "log_request from logs.py with its module's name, as handlers/orders.py "
+            "does. Add the call wherever it is missing."
+        ),
+        files=_HANDLER_FILES,
+        check=all_of(
+            _check_handlers,
+            unchanged(
+                _HANDLER_FILES, *(f"handlers/{name}.py" for name in _HANDLERS_DONE)
+            ),
+        ),
+        solve=_solve_handlers,
         checks_files=True,
     ),
 )
