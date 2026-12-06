@@ -140,6 +140,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   nothing says how many files it searched and that it was case-sensitive.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
+- **Renames.** Asked to rename a function everywhere, the model made one edit
+  after another and did not get through them: it changed the import and not
+  the call below it, skipped a file, or cut the old name short and broke the
+  line. `replace_in_files` does the whole rename in one call. It replaces
+  whole words only, says what it changed and what it left alone (longer words
+  that contain the name, hidden folders), does not touch binary files or
+  links, and asks first like any other write.
 
 Less text in the conversation means less to read on every step:
 
@@ -175,11 +182,15 @@ script, fixing a bug, a multi-file rename and creating a file. On a Ryzen AI 9
 
 | Model | Passed | Median s per task | Notes |
 |---|---|---|---|
-| `Qwen3.5-4B-NPU` (default) | 27/30 | 33–41 | misses some bug fixes and renames |
+| `Qwen3.5-4B-NPU` (default) | 30/30 | 32 | renames go through `replace_in_files` |
 | `gpt-oss-20b-NPU` | 25/30 | 59 | never finished the rename; needs ~15 GB free |
 | `Qwen3-4B-Instruct-2507-NPU` | 18/30 | 30 | does sums in its head, won't read some files |
 
 Times vary with whatever else the machine is doing, so treat them as rough.
+The first row is one run of 30 with the current code. The other two models
+were measured before `replace_in_files` and the other changes under
+[Keeping steps few and short](#keeping-steps-few-and-short), and have not
+been run again.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
