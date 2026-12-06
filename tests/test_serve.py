@@ -1140,6 +1140,24 @@ def test_a_browser_gets_no_answer(serve, tmp_path: Path) -> None:
     assert ask_agent(client, headers=editor).status_code == 200
 
 
+def test_a_refusal_is_read_even_when_the_request_was_large(serve) -> None:
+    # The request is refused before its body is read. Were the connection
+    # closed with the body unread, it would be reset, and the reset can
+    # overtake the answer.
+    client = serve(lemonade())
+    body = json.dumps(
+        {"model": AGENT, "messages": [{"role": "user"}], "x": "y" * 4_000_000}
+    )
+    for _ in range(5):
+        response = client.post(
+            "/chat/completions",
+            content=body,
+            headers={"Origin": "https://example.com"},
+        )
+        assert response.status_code == 403
+        assert "browser" in response.json()["error"]["message"]
+
+
 def test_a_name_that_only_points_here_gets_no_answer(serve, tmp_path: Path) -> None:
     # A page can give this computer a name of its own (DNS rebinding), and its
     # requests to that name then need name no origin.

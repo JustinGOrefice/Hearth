@@ -475,6 +475,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: ProxyServer
     _streaming = False  # this request's event stream has started
+    _unread = False  # part of this request may not have been read
 
     def do_GET(self) -> None:  # noqa: N802 - the name http.server looks for
         self._answer(self._get)
@@ -484,7 +485,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _answer(self, respond: Callable[[], None]) -> None:
         """Run one request; whatever goes wrong, the editor is told."""
-        self._streaming = False
+        self._streaming = self._unread = False
         try:
             try:
                 self._check_caller()
@@ -494,7 +495,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Forbidden as exc:
                 # The request's body may not have been read, so nothing more
                 # can be read from this connection.
-                self.close_connection = True
+                self.close_connection = self._unread = True
                 self._fail(403, str(exc), "forbidden")
             except BadRequest as exc:
                 self._fail(400, str(exc), "invalid_request_error")
@@ -505,6 +506,24 @@ class _Handler(BaseHTTPRequestHandler):
         except ClientGone:
             self.close_connection = True
             self.server.log("  the client stopped the reply")
+        if self._unread:
+            self._let_the_client_finish()
+
+    def _let_the_client_finish(self) -> None:
+        """Take in what the client is still sending before the connection closes.
+
+        Closing with some of a request unread makes Windows reset the
+        connection, and the reset can reach the client before the answer it
+        was just sent, which is then lost.
+        """
+        deadline = time.monotonic() + 2
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the answer is complete
+            self.connection.settimeout(0.5)
+            while time.monotonic() < deadline and self.connection.recv(65536):
+                pass
+        except OSError:
+            pass  # it has gone, or has nothing more to send
 
     def _get(self) -> None:
         if self._route() != "/models":
@@ -655,7 +674,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             # Where the body ends is unknown, so whatever follows on this
             # connection cannot be read as the next request.
-            self.close_connection = True
+            self.close_connection = self._unread = True
             raise BadRequest("the request needs a Content-Length header") from None
         try:
             return json.loads(self.rfile.read(length))
