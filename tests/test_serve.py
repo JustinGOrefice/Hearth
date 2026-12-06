@@ -396,6 +396,35 @@ def test_lemonade_errors_are_passed_on(serve) -> None:
     assert serve(unreachable).get("/models").status_code == 502
 
 
+def test_a_bug_is_reported_and_not_left_hanging(serve) -> None:
+    def crash(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("unexpected")
+
+    log: list[str] = []
+    client = serve(lemonade(crash), log)
+    for stream in (False, True):
+        response = ask(client, stream=stream)
+        assert response.status_code == 500
+        assert response.json()["error"] == {
+            "message": "RuntimeError: unexpected",
+            "type": "server_error",
+        }
+    assert log.count("  RuntimeError: unexpected") == 2
+    assert client.get("/models").status_code == 200
+
+
+def test_control_characters_stay_out_of_the_log(serve) -> None:
+    log: list[str] = []
+    client = serve(lemonade(), log)
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(b"GET /v1/nope\x1b[31m HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert editor.recv(4096).startswith(b"HTTP/1.1 404")
+    (line,) = log
+    assert "/v1/nope?[31m" in line and "\x1b" not in line
+
+
 def test_an_error_after_the_stream_started_ends_it(serve) -> None:
     broken = sse(
         delta(content="The answer is"),

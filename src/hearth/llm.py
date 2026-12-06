@@ -234,8 +234,13 @@ def is_harmony_model(model: str) -> bool:
 
 
 def thinks_first(model: str) -> bool:
-    """True for models whose replies open with thinking and no ``<think>`` tag."""
-    return model.lower().startswith("qwen3.5")
+    """True for models whose replies open with thinking and no ``<think>`` tag.
+
+    Seen from Qwen3.5 on the NPU backend, which leaves the thinking in the
+    content.
+    """
+    name = model.lower()
+    return name.startswith("qwen3.5") and name.endswith("-npu")
 
 
 def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

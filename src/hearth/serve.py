@@ -234,43 +234,44 @@ class _Handler(BaseHTTPRequestHandler):
     _streaming = False  # this request's event stream has started
 
     def do_GET(self) -> None:  # noqa: N802 - the name http.server looks for
-        if self._route() != "/models":
-            self._error(404, f"There is no GET {self.path} here.", "not_found")
-            return
-        try:
-            models = self.server.client.list_models()
-        except LemonadeError as exc:
-            self._error(502, str(exc), "upstream_error")
-            return
-        self._json(200, {"object": "list", "data": models})
+        self._answer(self._get)
 
     def do_POST(self) -> None:  # noqa: N802 - the name http.server looks for
+        self._answer(self._post)
+
+    def _answer(self, respond: Callable[[], None]) -> None:
+        """Run one request; whatever goes wrong, the editor is told."""
         self._streaming = False
         try:
-            self._post()
+            try:
+                respond()
+            except ClientGone:
+                raise
+            except BadRequest as exc:
+                self._fail(400, str(exc), "invalid_request_error")
+            except LemonadeError as exc:
+                self._fail(502, str(exc), "upstream_error")
+            except Exception as exc:  # noqa: BLE001 - a bug must not hang the editor
+                self._fail(500, f"{type(exc).__name__}: {exc}", "server_error")
         except ClientGone:
             self.close_connection = True
             self.server.log("  the client stopped the reply")
 
+    def _get(self) -> None:
+        if self._route() != "/models":
+            self._fail(404, f"There is no GET {self.path} here.", "not_found")
+            return
+        models = self.server.client.list_models()
+        self._json(200, {"object": "list", "data": models})
+
     def _post(self) -> None:
-        try:
-            # Read the body even for an unknown path, so that it is not taken
-            # for the next request on this connection.
-            body = self._body()
-            if self._route() != "/chat/completions":
-                self._error(404, f"There is no POST {self.path} here.", "not_found")
-                return
-            self._chat(body)
-        except BadRequest as exc:
-            self._error(400, str(exc), "invalid_request_error")
-        except LemonadeError as exc:
-            if not self._streaming:
-                self._error(502, str(exc), "upstream_error")
-                return
-            # The status line has gone, so the error ends the stream, with no
-            # [DONE] after it: the way Lemonade reports one mid-stream.
-            self._event({"error": {"message": str(exc), "type": "upstream_error"}})
-            self._end_events()
+        # Read the body even for an unknown path, so that it is not taken for
+        # the next request on this connection.
+        body = self._body()
+        if self._route() != "/chat/completions":
+            self._fail(404, f"There is no POST {self.path} here.", "not_found")
+            return
+        self._chat(body)
 
     def _chat(self, body: Any) -> None:
         arguments = chat_arguments(body, self.server.settings)
@@ -319,6 +320,8 @@ class _Handler(BaseHTTPRequestHandler):
         Tool calls and Harmony thinking are hidden, so nothing is written
         while the model produces them, and a write is otherwise the only way
         to learn that nobody is reading. A closed connection reads as empty.
+        So does one whose client has only finished sending, which HTTP clients
+        do not do while they wait for a reply.
         """
         try:
             readable, _, _ = select.select([self.connection], [], [], 0)
@@ -340,8 +343,18 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             raise ClientGone from exc
 
-    def _error(self, status: int, message: str, kind: str) -> None:
-        self._json(status, {"error": {"message": message, "type": kind}})
+    def _fail(self, status: int, message: str, kind: str) -> None:
+        """Report an error: as the response, or in a stream that has started."""
+        if status >= 500:
+            self.server.log(f"  {message}")
+        error = {"error": {"message": message, "type": kind}}
+        if not self._streaming:
+            self._json(status, error)
+            return
+        # The status line has gone, so the error ends the stream, with no
+        # [DONE] after it: the way Lemonade reports one mid-stream.
+        self._event(error)
+        self._end_events()
 
     def _event(self, payload: dict[str, Any] | str) -> None:
         """Send one server-sent event, opening the stream at the first."""
@@ -369,4 +382,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        self.server.log(format % args)
+        # The request line is the client's text: keep its control characters
+        # out of the terminal.
+        line = format % args
+        self.server.log("".join(c if c.isprintable() else "?" for c in line))

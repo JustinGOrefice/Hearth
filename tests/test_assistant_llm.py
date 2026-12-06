@@ -20,6 +20,7 @@ from hearth.llm import (
     split_thinking,
     strip_leaked_turns,
     strip_tool_call_text,
+    thinks_first,
 )
 
 
@@ -481,6 +482,12 @@ def test_thinking_filter_splits_at_a_tag_cut_across_chunks() -> None:
     unfinished = ThinkingFilter()
     assert unfinished.feed("still thinking </th") == ("still thinking ", "")
     assert unfinished.flush() == "</th" and not unfinished.closed
+
+
+def test_only_qwen35_on_the_npu_opens_with_thinking() -> None:
+    assert thinks_first("Qwen3.5-4B-NPU")
+    assert not thinks_first("Qwen3.5-4B-GGUF")  # llama.cpp separates it itself
+    assert not thinks_first("Qwen3-4B-Instruct-2507-NPU")
 
 
 def test_qwen35_thinking_streams_apart_from_the_answer() -> None:
