@@ -95,6 +95,9 @@ class AgentUI:
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
         """A tool call failed, after tool_end. kind is one of FAILURE_KINDS."""
 
+    def notice(self, text: str) -> None:
+        """Something the user should know that the model did not say."""
+
 
 REPEATED_FAILURE = (
     "You already made this exact call and it failed. Do not repeat it: change "
@@ -168,6 +171,7 @@ class Agent:
                         self.messages.append({"role": "user", "content": LOOP_NUDGE})
                         continue
                     if looped:
+                        self.ui.notice(LOOP_NOTE)
                         return f"{completion.content}\n\n{LOOP_NOTE}".strip()
                     if (
                         stats.tool_calls
@@ -193,6 +197,7 @@ class Agent:
             "me keep going.)"
         )
         self.messages.append({"role": "assistant", "content": note})
+        self.ui.notice(note)
         return note
 
     # -- internals -------------------------------------------------------------

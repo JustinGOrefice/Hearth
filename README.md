@@ -41,6 +41,10 @@ machine unless you ask it to fetch a URL.
 Type a request in plain language. Tool calls show as `● tool summary`, with a
 one-line result underneath.
 
+A request stops after 25 steps, and a reply that gets stuck repeating itself
+is cut off. A note in parentheses says so each time; after the step limit, say
+`continue` to carry on.
+
 | Command | What it does |
 |---|---|
 | `/models` | list downloaded Lemonade models |

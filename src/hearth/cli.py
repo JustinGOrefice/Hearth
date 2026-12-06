@@ -129,6 +129,9 @@ class TerminalUI(AgentUI):
         except EOFError:
             return "n"
 
+    def notice(self, text: str) -> None:
+        self.info(text)
+
     def info(self, text: str) -> None:
         self._write(self.style.dim(text) + "\n")
 

@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from hearth import cli
-from hearth.agent import Agent
+from hearth.agent import LOOP_NOTE, Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, LemonadeError
 from hearth.permissions import PermissionPolicy
@@ -27,7 +27,11 @@ MODELS = {
 }
 
 
-def fake_lemonade(reply: str = "Hello from the NPU") -> httpx.MockTransport:
+def fake_lemonade(
+    reply: str = "Hello from the NPU", delta: dict[str, Any] | None = None
+) -> httpx.MockTransport:
+    """Lemonade answering every chat with one chunk: reply, or the delta given."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/health"):
@@ -37,7 +41,7 @@ def fake_lemonade(reply: str = "Hello from the NPU") -> httpx.MockTransport:
         if "/models/" in path:
             return httpx.Response(200, json={"context_length": 32768})
         if path.endswith("/chat/completions"):
-            chunk = {"choices": [{"index": 0, "delta": {"content": reply}}]}
+            chunk = {"choices": [{"index": 0, "delta": delta or {"content": reply}}]}
             body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
             return httpx.Response(200, content=body.encode())
         return httpx.Response(404)
@@ -127,8 +131,15 @@ def test_doctor(settings: Settings, ui: cli.TerminalUI) -> None:
     assert cli.doctor(settings, ui, down()) == 1
 
 
-def make_agent(settings: Settings, tmp_path: Path, ui: cli.TerminalUI):
-    client = LemonadeClient(settings.base_url or "", transport=fake_lemonade())
+def make_agent(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    transport: httpx.MockTransport | None = None,
+):
+    client = LemonadeClient(
+        settings.base_url or "", transport=transport or fake_lemonade()
+    )
     agent = Agent(
         client=client,
         settings=settings,
@@ -238,6 +249,57 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     assert cli.run_turn(Raises(KeyboardInterrupt()), "x", ui) is None
     assert cli.run_turn(Raises(LemonadeError("boom")), "x", ui) is None
     assert "(stopped)" in output(ui) and "boom" in output(ui)
+
+
+def test_repl_says_when_the_agent_stops_at_the_step_limit(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The agent writes this note itself, so it never streams from the model.
+    call = {"function": {"name": "glob", "arguments": '{"pattern": "*"}'}}
+    lemonade = fake_lemonade(delta={"tool_calls": [{"index": 0, **call}]})
+    settings.max_steps = 2
+    agent, client = make_agent(settings, tmp_path, ui, lemonade)
+    lines = iter(["tidy up", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    note = "(Stopped after 2 steps. Say 'continue' to let me keep going.)"
+    assert output(ui).count("● glob") == 2
+    assert output(ui).count(note) == 1
+    assert output(ui).endswith(note + "\n")
+
+
+# Without </think> the default model's whole reply streams as thinking.
+@pytest.mark.parametrize("start", ["</think>", ""])
+def test_one_shot_says_when_a_looping_reply_was_cut_off(
+    start: str,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    lemonade = fake_lemonade(start + "All done. " + "and again " * 100)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
+    shown = capsys.readouterr().out
+    assert shown.count(LOOP_NOTE) == 1
+    assert shown.endswith(LOOP_NOTE + "\n")
+
+
+def test_a_reply_that_never_closes_its_thinking_is_shown_once_as_thinking(
+    settings: Settings, tmp_path: Path
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=True)
+    agent, _ = make_agent(settings, tmp_path, ui)
+    assert agent.settings.model == "Qwen3.5-4B-NPU"  # its replies open with thinking
+    assert cli.run_turn(agent, "hi", ui) == "Hello from the NPU"
+    assert output(ui) == ui.style.dim("Hello from the NPU") + "\n"
 
 
 def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
