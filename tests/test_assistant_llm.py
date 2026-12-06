@@ -471,17 +471,63 @@ def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
 
 
 def test_thinking_filter_splits_at_a_tag_cut_across_chunks() -> None:
-    thinking_filter = ThinkingFilter()
+    thinking_filter = ThinkingFilter(opened=True)
     pieces = [
         thinking_filter.feed(p) for p in ("plan <b", "> it\n</thi", "nk>\n\nDone", ".")
     ]
     assert "".join(thinking for thinking, _ in pieces) == "plan <b> it\n"
     assert "".join(answer for _, answer in pieces) == "\n\nDone."
-    assert thinking_filter.closed and thinking_filter.flush() == ""
+    assert thinking_filter.flush() == ("", "")
 
-    unfinished = ThinkingFilter()
+    unfinished = ThinkingFilter(opened=True)
     assert unfinished.feed("still thinking </th") == ("still thinking ", "")
-    assert unfinished.flush() == "</th" and not unfinished.closed
+    assert unfinished.flush() == ("</th", "")
+
+
+def test_thinking_filter_finds_a_think_tag_at_the_start() -> None:
+    tagged = ThinkingFilter()
+    pieces = [tagged.feed(p) for p in ("\n<thi", "nk>plan", " it</think>Done")]
+    assert pieces == [("", ""), ("plan", ""), (" it", "Done")]
+
+    # Anything else at the start is the answer, and so is a tag further on.
+    plain = ThinkingFilter()
+    assert plain.feed("<") == ("", "")
+    assert plain.feed("b>Bold</b> and <think>") == ("", "<b>Bold</b> and <think>")
+    assert plain.feed("</think>") == ("", "</think>")
+
+    cut_short = ThinkingFilter()
+    assert cut_short.feed("<thi") == ("", "")
+    assert cut_short.flush() == ("", "<thi")
+
+
+def test_a_think_tag_streams_apart_from_the_answer_on_any_model() -> None:
+    body = sse(delta(content="<think>Greet"), delta(content=" them.</think>Hello!"))
+    shown: list[str] = []
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="m", on_text=shown.append, on_reasoning=thoughts.append
+    )
+    assert ("".join(thoughts), "".join(shown)) == ("Greet them.", "Hello!")
+    assert (result.reasoning, result.content) == ("Greet them.", "Hello!")
+
+
+def test_a_think_tag_after_the_thinking_is_left_alone() -> None:
+    assert split_thinking("a</think>b</think>c") == ("a", "b</think>c")
+    # Editing this very file: the tag is in the call's arguments.
+    body = sse(
+        delta(
+            content="Fix the constant.\n</think>\n\n<tool_call>\n<function=edit_file>"
+        ),
+        delta(content="\n<parameter=old_text>\nCLOSE = '</think>'\n</parameter>\n"),
+        delta(content="</function>\n</tool_call>", finish_reason="stop"),
+    )
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_reasoning=thoughts.append
+    )
+    (call,) = result.tool_calls
+    assert call.arguments == {"old_text": "CLOSE = '</think>'"}
+    assert result.reasoning == "".join(thoughts).strip() == "Fix the constant."
 
 
 def test_only_qwen35_on_the_npu_opens_with_thinking() -> None:
@@ -508,7 +554,7 @@ def test_qwen35_thinking_streams_apart_from_the_answer() -> None:
     assert result.reasoning == "The port is in config.toml."
 
 
-def test_thinking_that_never_closes_is_shown_as_the_answer() -> None:
+def test_thinking_that_never_closes_is_the_reply() -> None:
     # Qwen3.5-4B-NPU sometimes derails before it writes </think>.
     body = sse(
         delta(content="Now I'll rename it using edit_file."),
@@ -519,9 +565,11 @@ def test_thinking_that_never_closes_is_shown_as_the_answer() -> None:
     result = make_client(stream_response(body)).chat(
         [], model="Qwen3.5-4B-NPU", on_text=shown.append, on_reasoning=thoughts.append
     )
+    # It streamed once, as thinking, and the agent gets it as the reply.
     assert "".join(thoughts).startswith("Now I'll rename it using edit_file.")
-    assert shown == ["Now I'll rename it using edit_file."]
+    assert shown == []
     assert result.content == "Now I'll rename it using edit_file."
+    assert result.reasoning == ""
 
 
 @pytest.mark.parametrize(

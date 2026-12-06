@@ -1,5 +1,6 @@
 """Tests for `hearth serve`, replaying streams shaped like real NPU output."""
 
+import http.client
 import io
 import json
 import socket
@@ -213,6 +214,18 @@ def test_qwen35_answer_streams_without_thinking_or_the_repeated_token(serve) -> 
     assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
 
 
+def test_thinking_that_never_closes_is_sent_as_the_reply(serve) -> None:
+    derailed = sse(
+        delta(content="Now I'll rename it using edit_file."),
+        delta(content="\nuser\n\nuser\nuser", finish_reason="stop"),
+    )
+    chunks = events(ask(serve(lemonade(derailed)), model="Qwen3.5-4B-NPU", stream=True))
+    assert "".join(deltas(chunks, "reasoning_content")).startswith("Now I'll rename")
+    # The editor would otherwise get a reply with no text at all.
+    assert deltas(chunks, "content") == ["Now I'll rename it using edit_file."]
+    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+
+
 def test_a_looping_reply_ends_as_cut_off(serve) -> None:
     looping = sse(delta(content="Now I need to update api.py."), *[
         delta(content="\nuser\n") for _ in range(400)
@@ -364,19 +377,44 @@ def test_malformed_requests_are_refused(body: Any) -> None:
 
 def test_bad_requests_get_an_openai_style_error(serve) -> None:
     client = serve(lemonade())
+    # One connection for all of them: each answer must leave it usable.
+    editor = http.client.HTTPConnection(client.base_url.host, client.base_url.port)
 
-    not_json = client.post("/chat/completions", content=b"{nope")
-    assert not_json.status_code == 400
-    assert not_json.json()["error"]["type"] == "invalid_request_error"
+    def send(method: str, path: str, body: bytes | None = None) -> tuple[int, Any]:
+        editor.request(method, path, body)
+        response = editor.getresponse()
+        return response.status, json.loads(response.read())
 
-    no_messages = client.post("/chat/completions", json={"model": "m"})
-    assert no_messages.status_code == 400
-    assert "messages" in no_messages.json()["error"]["message"]
+    status, answer = send("POST", "/v1/chat/completions", b"{nope")
+    assert status == 400 and answer["error"]["type"] == "invalid_request_error"
+    status, answer = send("POST", "/v1/chat/completions", b'{"model": "m"}')
+    assert status == 400 and "messages" in answer["error"]["message"]
+    status, answer = send("POST", "/v1/embeddings", b'{"input": "x"}')
+    assert status == 404 and answer["error"]["type"] == "not_found"
+    status, answer = send("GET", "/v1/nothing")
+    assert status == 404 and answer["error"]["type"] == "not_found"
+    status, answer = send("GET", "/v1/models")
+    assert status == 200 and answer["data"]
+    editor.close()
 
-    # The connection is still usable after each of them.
-    assert client.post("/embeddings", json={"input": "x"}).status_code == 404
-    assert client.get("/nothing").json()["error"]["type"] == "not_found"
-    assert client.get("/models").status_code == 200
+
+def test_a_body_of_unknown_length_closes_the_connection(serve) -> None:
+    client = serve(lemonade())
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b'1d\r\n{"messages": [{"role": "u"}]}\r\n0\r\n\r\n'
+        )
+        editor.settimeout(5)
+        received = b""
+        while chunk := editor.recv(4096):  # until the server closes
+            received += chunk
+    # One answer, and the unread body is not taken for a second request.
+    assert received.count(b"HTTP/1.1") == 1
+    assert received.startswith(b"HTTP/1.1 400") and b"Content-Length" in received
 
 
 def test_lemonade_errors_are_passed_on(serve) -> None:
@@ -437,6 +475,21 @@ def test_an_error_after_the_stream_started_ends_it(serve) -> None:
             "message": "Lemonade error: backend crashed",
             "type": "upstream_error",
         }
+    }
+
+
+def test_a_bug_after_the_stream_started_ends_it(serve) -> None:
+    def breaks(request: httpx.Request) -> httpx.Response:
+        def body() -> Iterator[bytes]:
+            yield sse(delta(content="The answer is"))
+            raise RuntimeError("boom")
+
+        return httpx.Response(200, content=body())
+
+    chunks = events(ask(serve(lemonade(breaks)), stream=True))
+    assert "".join(deltas(chunks[:-1], "content")) == "The answer is"
+    assert chunks[-1] == {
+        "error": {"message": "RuntimeError: boom", "type": "server_error"}
     }
 
 

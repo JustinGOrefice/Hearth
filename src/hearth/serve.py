@@ -191,6 +191,10 @@ class ChunkStream:
 
     def finish(self, completion: Completion, include_usage: bool) -> None:
         """Send the tool calls, why the reply ended and the token counts."""
+        if not self._answering and completion.content:
+            # None of the reply streamed as its answer, as when thinking never
+            # reached </think>: send it now, so that the reply is not empty.
+            self.text(completion.content)
         for index, call in enumerate(completion.tool_calls):
             self._delta({"tool_calls": [{"index": index, **call.to_message()}]})
         self._delta({}, finish_reason(completion))
@@ -309,9 +313,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> Any:
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(self.headers.get("Content-Length", ""))
+            if length < 0:
+                raise ValueError
+        except ValueError:
+            # Where the body ends is unknown, so whatever follows on this
+            # connection cannot be read as the next request.
+            self.close_connection = True
+            raise BadRequest("the request needs a Content-Length header") from None
+        try:
             return json.loads(self.rfile.read(length))
-        except ValueError as exc:  # a bad length, bad UTF-8 or bad JSON
+        except ValueError as exc:  # bad UTF-8 or bad JSON
             raise BadRequest("the request body is not valid JSON") from exc
 
     def _check_client(self) -> None:
