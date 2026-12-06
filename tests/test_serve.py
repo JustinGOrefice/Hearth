@@ -698,6 +698,7 @@ def test_the_agent_reply_without_streaming(serve, tmp_path: Path) -> None:
     )
     settings = agent_settings(tmp_path)
     settings.model = "Qwen3.5-4B-NPU"
+    settings.thinking = True
     log = SlowLog()
     client = serve(lemonade(thinking), log, settings, cwd=tmp_path)
     body = ask_agent(client, stream=False).json()
@@ -844,6 +845,59 @@ def test_the_agent_gets_the_conversation_as_text(serve, tmp_path: Path) -> None:
 def test_the_agent_needs_a_request_from_the_user(messages: list[dict]) -> None:
     with pytest.raises(BadRequest, match="last message"):
         agent_turns(messages)
+
+
+def test_a_second_server_cannot_take_the_port() -> None:
+    # Windows would let it, were the address marked as free to use again, and
+    # the two servers would then share the editor's requests between them.
+    def server(port: int) -> ProxyServer:
+        return ProxyServer(
+            ("127.0.0.1", port), LemonadeClient("http://lemonade.test/v1"), Settings()
+        )
+
+    with server(0) as first, pytest.raises(OSError):
+        server(first.server_address[1])
+
+
+def test_an_editors_notes_are_left_out_of_the_users_messages() -> None:
+    # What VS Code 1.107 sends around a question in its chat: a reminder as a
+    # message of its own, then the time and a listing of the workspace.
+    reminder = (
+        "<system_reminder>\n<environment_limitations>\nYou are *not* operating "
+        "in a sandboxed environment.\n</environment_limitations>\n"
+        "</system_reminder>"
+    )
+    workspace = (
+        "<system_reminder>\n<workspace_info>\nInitial workspace structure:\n"
+        "```text\nREADME.md\nsrc/\n```\n</workspace_info>\n</system_reminder>"
+    )
+    stamp = "<current_datetime>2026-12-06T16:11:47.190-05:00</current_datetime>"
+    history, request = agent_turns(
+        [
+            {"role": "user", "content": reminder},
+            {
+                "role": "user",
+                "content": f"{stamp}\n\nWhere is the port set?\n\n{workspace}",
+            },
+            {"role": "assistant", "content": "In config.toml."},
+            {"role": "user", "content": reminder},
+            {
+                "role": "user",
+                "content": f"{stamp}\n\nAnd in <attachments>a.py</attachments>?\n\n"
+                f"{workspace}\n",
+            },
+        ]
+    )
+    assert history == [
+        {"role": "user", "content": "Where is the port set?"},
+        {"role": "assistant", "content": "In config.toml."},
+    ]
+    # What the user attached is theirs, and stays.
+    assert request == "And in <attachments>a.py</attachments>?"
+
+    # A message that is nothing but such notes is no request.
+    with pytest.raises(BadRequest, match="last message"):
+        agent_turns([{"role": "user", "content": reminder}])
 
 
 def test_an_agent_request_without_one_is_refused(serve) -> None:

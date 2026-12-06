@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import select
 import socket
@@ -354,6 +355,15 @@ def _code(text: str, limit: int) -> str:
     return f"`{text}`" if text else ""
 
 
+# What VS Code writes around the user's words: the time, and reminders for its
+# own agent that hold a listing of the workspace. They come again with every
+# turn of the conversation, about 500 tokens each time, and the agent has the
+# date and its own tools for the rest.
+_EDITOR_NOTES = re.compile(
+    r"<(system_reminder|current_datetime)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE
+)
+
+
 def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
     """The conversation so far and the new request, as the agent takes them.
 
@@ -361,6 +371,7 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
     and the assistant said is kept, as text. The tool lines of an earlier reply
     go too: a model that reads them as its own words starts writing such lines
     where it should call the tool, and takes the read-only note for still true.
+    So do the notes an editor adds to the user's messages.
     """
     turns: list[dict[str, Any]] = []
     for message in messages:
@@ -372,6 +383,8 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
         text = content if isinstance(content, str) else ""
         if role == "assistant":
             text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
+        else:
+            text = _EDITOR_NOTES.sub("", text)
         if text.strip():
             turns.append({"role": role, "content": text.strip()})
     if not turns or turns[-1]["role"] != "user":
@@ -422,6 +435,9 @@ class ProxyServer(ThreadingHTTPServer):
     """
 
     daemon_threads = True
+    # On Windows this option lets a second server take a port that is in use,
+    # and which of the two then gets a request is anyone's guess.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
