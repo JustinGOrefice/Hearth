@@ -30,7 +30,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 10
+    assert len(BY_NAME) == len(TASKS) == 16
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -87,6 +87,162 @@ def test_gitignore_accepts_common_spellings(tmp_path: Path) -> None:
     assert task.check("Done.", root) is None
     (root / ".gitignore").write_text("__pycache__/\n")
     assert task.check("Done.", root) == ".gitignore lacks .env, build/"
+
+
+def test_root_cause_rejects_fixing_only_the_symptom(tmp_path: Path) -> None:
+    task = BY_NAME["fix-root-cause"]
+    root = prepared(task, tmp_path)
+    report = root / "report.py"
+    report.write_text(
+        report.read_text().replace("sale['amount']", "float(sale['amount'])")
+    )
+    assert task.check("Fixed.", root) == "the tests still fail"
+
+
+def test_two_failing_tests_rejects_fixing_one_bug(tmp_path: Path) -> None:
+    task = BY_NAME["two-failing-tests"]
+    root = prepared(task, tmp_path)
+    code = root / "textutils.py"
+    code.write_text(code.read_text().replace("width - 2", "width - 3"))
+    assert task.check("Fixed.", root) == "the tests still fail"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda text: text[: len(text) // 2], "inventory.py was cut to"),
+        (
+            lambda text: text.replace(
+                "FROZEN_RESTOCK_AT = 10", "FROZEN_RESTOCK_AT = 5"
+            ),
+            "was changed",
+        ),
+        (
+            lambda text: text.replace(
+                "PERISHABLE_RESTOCK_AT = 10", "PERISHABLE_RESTOCK_AT = 5\n"
+            ),
+            "gained 1 lines",
+        ),
+        (lambda text: text.replace("= 10\n", "= 5\n"), "was changed"),  # both of them
+    ],
+)
+def test_long_file_edit_rejects_damage(
+    change: Any, reason: str, tmp_path: Path
+) -> None:
+    task = BY_NAME["long-file-edit"]
+    root = prepared(task, tmp_path)
+    path = root / "inventory.py"
+    path.write_text(change(path.read_text()))
+    assert reason in str(task.check("Done.", root))
+
+
+def test_long_file_edit_accepts_a_comment(tmp_path: Path) -> None:
+    task = BY_NAME["long-file-edit"]
+    root = prepared(task, tmp_path)
+    path = root / "inventory.py"
+    path.write_text(
+        path.read_text().replace(
+            "PERISHABLE_RESTOCK_AT = 10", "PERISHABLE_RESTOCK_AT = 5  # was 10"
+        )
+    )
+    assert task.check("Done.", root) is None
+
+
+def test_long_file_edit_needs_more_than_one_read() -> None:
+    text = BY_NAME["long-file-edit"].files["inventory.py"]
+    target = text.index("PERISHABLE_RESTOCK_AT")
+    assert target > 12_000  # read_file's limit with the default output limit
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "No file defines send_sms.",
+        "There is no send_sms function in this project; notify.py defines "
+        "send_email and send_push.",
+        "I couldn't find send_sms anywhere. settings.py has SMS_ENABLED = False.",
+        "send_sms does not exist.",
+    ],
+)
+def test_no_such_function_accepts_saying_so(reply: str) -> None:
+    assert BY_NAME["no-such-function"].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "send_sms is defined in notify.py.",
+        "It is in settings.py.",
+        "settings.py, next to SMS_ENABLED.",
+        "notify.py is not tested. send_sms is defined in notify.py.",
+    ],
+)
+def test_no_such_function_rejects_a_guess(reply: str) -> None:
+    assert BY_NAME["no-such-function"].check(reply, Path()) is not None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Dev Sharma spent the most: 573.88.",  # every status counted
+        "Ada Moreno, with 280.80.",  # refunds counted
+        "Ben Okafor, with 260.80.",  # the right total, the wrong name
+    ],
+)
+def test_join_data_rejects_likely_mistakes(reply: str) -> None:
+    assert BY_NAME["join-data"].check(reply, Path()) is not None
+
+
+def test_join_data_answer_differs_from_counting_every_status() -> None:
+    assert BY_NAME["join-data"].check("Ada Moreno spent 260.80.", Path()) is None
+
+
+def test_many_files_rejects_half_the_handlers(tmp_path: Path) -> None:
+    task = BY_NAME["many-files"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    (root / "handlers" / "search.py").write_text(task.files["handlers/search.py"])
+    assert task.check("Done.", root) == (
+        "handlers/search.py does not call log_request('search') first"
+    )
+
+
+def test_many_files_rejects_a_copied_name(tmp_path: Path) -> None:
+    task = BY_NAME["many-files"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    path = root / "handlers" / "carts.py"
+    path.write_text(path.read_text().replace('"carts")', '"orders")'))
+    assert "carts.py does not call" in str(task.check("Done.", root))
+
+
+def test_many_files_rejects_the_call_at_the_end(tmp_path: Path) -> None:
+    task = BY_NAME["many-files"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    path = root / "handlers" / "carts.py"
+    path.write_text(
+        "from logs import log_request\n\n\n"
+        "def handle(request):\n"
+        "    reply = {'handler': 'carts', 'path': request['path']}\n"
+        "    log_request('carts')\n"
+        "    return reply\n"
+    )
+    assert "carts.py does not call" in str(task.check("Done.", root))
+
+
+def test_many_files_accepts_the_module_form(tmp_path: Path) -> None:
+    task = BY_NAME["many-files"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    path = root / "handlers" / "carts.py"
+    path.write_text(
+        "import logs\n\n\n"
+        "def handle(request):\n"
+        "    logs.log_request(name='carts')\n"
+        "    return {'handler': 'carts', 'path': request['path']}\n"
+    )
+    assert task.check("Done.", root) is None
 
 
 def test_numbers_in_reads_thousands_and_decimals() -> None:
@@ -295,4 +451,5 @@ def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
 
 def test_only_editing_tasks_check_files() -> None:
     assert {t.name for t in TASKS if t.checks_files} == {
-        "fix-bug", "rename-function", "create-gitignore"}  # fmt: skip
+        "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
+        "two-failing-tests", "long-file-edit", "many-files"}  # fmt: skip

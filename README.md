@@ -176,10 +176,27 @@ Less text in the conversation means less to read on every step:
 
 ### Choosing a model
 
-`hearth-bench` runs the assistant on ten tasks, each in a scratch folder: finding
-files, searching code, reading config, arithmetic over JSON, explaining a
-script, fixing a bug, a multi-file rename and creating a file. On a Ryzen AI 9
-365 with 32 GB of RAM (each task three times, 15-step limit):
+`hearth-bench` runs the assistant on sixteen tasks, each in a scratch folder.
+The first ten are finding files, searching code, reading config, arithmetic
+over JSON, explaining a script, fixing a bug, a multi-file rename and creating
+a file. The default model passes all ten, so six harder ones aim at mistakes
+small models make:
+
+- `fix-root-cause`: a crash shows up in one file but is caused in another,
+  and a test fails until the cause is fixed.
+- `two-failing-tests`: two bugs in different functions; the tests have to be
+  run to find both.
+- `long-file-edit`: one line to change, past the end of the first
+  `read_file`, next to a line with the same value. Any other change, a file
+  cut short included, fails.
+- `no-such-function`: asked where a function is defined that does not exist,
+  the right answer is that it does not.
+- `join-data`: a total per customer across a JSON file and a CSV file.
+- `many-files`: the same call added to eight of twelve files, each with its
+  own name, so `replace_in_files` cannot do it in one go.
+
+On a Ryzen AI 9 365 with 32 GB of RAM (the first ten tasks, each three times,
+15-step limit):
 
 | Model | Passed | Median s per task | Notes |
 |---|---|---|---|
@@ -191,7 +208,7 @@ Times vary with whatever else the machine is doing, so treat them as rough.
 The first row is one run of 30 with the current code. The other two models
 were measured before `replace_in_files` and the other changes under
 [Keeping steps few and short](#keeping-steps-few-and-short), and have not
-been run again.
+been run again. None of the three has been run on the six harder tasks yet.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
