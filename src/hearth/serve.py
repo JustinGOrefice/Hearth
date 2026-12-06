@@ -285,7 +285,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             options = body.get("stream_options")
             stream.finish(
-                completion, isinstance(options, dict) and bool(options.get("include_usage"))
+                completion,
+                isinstance(options, dict) and bool(options.get("include_usage")),
             )
             self._event("[DONE]")
             self._end_events()
