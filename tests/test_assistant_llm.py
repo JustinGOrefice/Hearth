@@ -267,6 +267,31 @@ def test_parse_text_tool_calls_skips_garbage() -> None:
     assert [(c.name, c.arguments) for c in calls] == [("x", {"k": "v"})]
 
 
+def test_parse_text_tool_calls_accepts_other_name_keys() -> None:
+    # Recorded from Qwen3-4B-Instruct-2507-NPU, which wrote "function".
+    text = (
+        '<tool_call>\n{"function": "todo_write", "arguments": {"todos": []}}\n'
+        "</tool_call></tool_call>"
+        '<tool_call>{"tool": "glob", "arguments": {"pattern": "*"}}</tool_call>'
+        '<tool_call>{"type": "function", "function": {"name": "bash", '
+        '"arguments": "{\\"command\\": \\"ls\\"}"}}</tool_call>'
+    )
+    calls = parse_text_tool_calls(text)
+    assert [(c.name, c.arguments) for c in calls] == [
+        ("todo_write", {"todos": []}),
+        ("glob", {"pattern": "*"}),
+        ("bash", {"command": "ls"}),
+    ]
+
+
+def test_broken_json_call_with_a_name_is_reported_not_dropped() -> None:
+    text = '<tool_call>{"name": "write_file", "arguments": {"path" "x"}}</tool_call>'
+    (call,) = parse_text_tool_calls(text)
+    assert call.name == "write_file" and call.arguments == {}
+    assert call.parse_error and "not valid JSON" in call.parse_error
+    assert call.raw_arguments.startswith('{"name": "write_file"')
+
+
 def test_strip_tool_call_text() -> None:
     text = 'Before <tool_call>{"name": "x"}</tool_call></tool_call> after'
     assert strip_tool_call_text(text) == "Before  after"
