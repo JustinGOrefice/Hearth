@@ -14,6 +14,7 @@ from pathlib import Path
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
 DEFAULT_PORT = 13305
 PERMISSION_MODES = ("ask", "auto", "readonly")
+OFF = ("off", "0", "false", "no")
 
 
 @dataclass
@@ -33,6 +34,11 @@ class Settings:
     # The NPU reads all of it again on every step at about 400 tokens a second,
     # so this is a limit on waiting: 16,000 is at most about 40 seconds.
     context_budget: int = 16000
+    # Whether a model that can think before it answers does. The NPU writes
+    # under 10 tokens a second, so thinking is a good part of a reply's time.
+    # On hearth-bench (2026-12-06, Qwen3.5-4B-NPU, 20 runs each way) turning
+    # it off passed 20 runs against 18 and took 27.9 s a task against 34.5 s.
+    thinking: bool = False
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
@@ -66,6 +72,8 @@ class Settings:
             settings.max_tokens = int(max_tokens)
         if context_budget := env.get("HEARTH_CONTEXT_BUDGET"):
             settings.context_budget = int(context_budget)
+        if thinking := env.get("HEARTH_THINKING"):
+            settings.thinking = thinking.strip().lower() not in OFF
         return settings
 
 

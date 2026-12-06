@@ -115,6 +115,7 @@ class ChatModel(Protocol):
         on_text: Any = ...,
         on_reasoning: Any = ...,
         repair_final_chunk: bool = ...,
+        options: dict[str, Any] | None = ...,
     ) -> Completion: ...
 
 
@@ -320,6 +321,7 @@ class Agent:
                 on_reasoning=self.ui.reasoning,
                 # Lemonade's NPU backend repeats the last token when streaming.
                 repair_final_chunk=self.settings.model.endswith("-NPU"),
+                options=None if self.settings.thinking else {"enable_thinking": False},
             )
         finally:
             self.ui.end_message()

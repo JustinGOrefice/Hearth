@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import select
 import socket
@@ -354,6 +355,34 @@ def _code(text: str, limit: int) -> str:
     return f"`{text}`" if text else ""
 
 
+# What VS Code writes around the user's words: the time, and reminders for its
+# own agent that hold a listing of the workspace. They come again with every
+# turn of the conversation, about 500 tokens each time, and the agent has the
+# date and its own tools for the rest.
+EDITOR_NOTES = ("system_reminder", "current_datetime")
+
+
+def without_editor_notes(text: str) -> str:
+    """The text with each of an editor's notes cut out, tags and all.
+
+    A search from one tag to the next, and not a pattern: a pattern that
+    spans from an opening tag to its closing one takes time that grows with
+    the square of the text when the text is full of opening tags.
+    """
+    for name in EDITOR_NOTES:
+        opening, closing = f"<{name}>", f"</{name}>"
+        kept: list[str] = []
+        at = 0
+        while (start := text.find(opening, at)) >= 0:
+            end = text.find(closing, start + len(opening))
+            if end < 0:
+                break  # never closed: no later one is closed either
+            kept.append(text[at:start])
+            at = end + len(closing)
+        text = "".join([*kept, text[at:]])
+    return text
+
+
 def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
     """The conversation so far and the new request, as the agent takes them.
 
@@ -361,6 +390,7 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
     and the assistant said is kept, as text. The tool lines of an earlier reply
     go too: a model that reads them as its own words starts writing such lines
     where it should call the tool, and takes the read-only note for still true.
+    So do the notes an editor adds to the user's messages.
     """
     turns: list[dict[str, Any]] = []
     for message in messages:
@@ -372,6 +402,8 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
         text = content if isinstance(content, str) else ""
         if role == "assistant":
             text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
+        else:
+            text = without_editor_notes(text)
         if text.strip():
             turns.append({"role": role, "content": text.strip()})
     if not turns or turns[-1]["role"] != "user":
@@ -422,6 +454,9 @@ class ProxyServer(ThreadingHTTPServer):
     """
 
     daemon_threads = True
+    # On Windows this option lets a second server take a port that is in use,
+    # and which of the two then gets a request is anyone's guess.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -459,6 +494,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: ProxyServer
     _streaming = False  # this request's event stream has started
+    _unread = False  # part of this request may not have been read
 
     def do_GET(self) -> None:  # noqa: N802 - the name http.server looks for
         self._answer(self._get)
@@ -468,7 +504,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _answer(self, respond: Callable[[], None]) -> None:
         """Run one request; whatever goes wrong, the editor is told."""
-        self._streaming = False
+        self._streaming = self._unread = False
         try:
             try:
                 self._check_caller()
@@ -478,7 +514,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Forbidden as exc:
                 # The request's body may not have been read, so nothing more
                 # can be read from this connection.
-                self.close_connection = True
+                self.close_connection = self._unread = True
                 self._fail(403, str(exc), "forbidden")
             except BadRequest as exc:
                 self._fail(400, str(exc), "invalid_request_error")
@@ -489,6 +525,24 @@ class _Handler(BaseHTTPRequestHandler):
         except ClientGone:
             self.close_connection = True
             self.server.log("  the client stopped the reply")
+        if self._unread:
+            self._let_the_client_finish()
+
+    def _let_the_client_finish(self) -> None:
+        """Take in what the client is still sending before the connection closes.
+
+        Closing with some of a request unread makes Windows reset the
+        connection, and the reset can reach the client before the answer it
+        was just sent, which is then lost.
+        """
+        deadline = time.monotonic() + 2
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the answer is complete
+            self.connection.settimeout(0.5)
+            while time.monotonic() < deadline and self.connection.recv(65536):
+                pass
+        except OSError:
+            pass  # it has gone, or has nothing more to send
 
     def _get(self) -> None:
         if self._route() != "/models":
@@ -639,7 +693,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             # Where the body ends is unknown, so whatever follows on this
             # connection cannot be read as the next request.
-            self.close_connection = True
+            self.close_connection = self._unread = True
             raise BadRequest("the request needs a Content-Length header") from None
         try:
             return json.loads(self.rfile.read(length))

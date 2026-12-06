@@ -79,6 +79,7 @@ freely.
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
 | `HEARTH_CONTEXT_BUDGET` | `16000` | most tokens of conversation sent per step |
+| `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think before it answers. Off, a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
@@ -287,7 +288,10 @@ How it differs from the editor's own agent:
 - **Each message starts a new run.** The editor sends the conversation as
   text, without earlier tool output, so Hearth may read a file again.
 - **The editor's prompt, tools, temperature and token limit are left out.**
-  Text the editor adds to your message, such as an attached file, is passed on.
+  So are the notes VS Code writes around each message: the time, and reminders
+  for its own agent with a listing of the workspace. They cost about 500
+  tokens for every turn of the conversation. What you attach to a message,
+  such as a file, is passed on.
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.
 

@@ -848,6 +848,21 @@ def test_normalize_base_url(given: str, expected: str) -> None:
     assert normalize_base_url(given) == expected
 
 
+def test_thinking_is_off_unless_turned_on(settings: Settings, tmp_path: Path) -> None:
+    class Model(FakeModel):
+        def chat(self, messages, **kwargs):
+            self.options = kwargs.get("options")
+            return super().chat(messages, **kwargs)
+
+    model = Model(Completion("Hello."), Completion("Hello."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("hi")
+    assert model.options == {"enable_thinking": False}
+    settings.thinking = True
+    agent.run("hi")
+    assert model.options is None  # Lemonade decides: a thinking model thinks
+
+
 def test_settings_from_env(tmp_path: Path) -> None:
     settings = Settings.from_env(
         {
@@ -857,6 +872,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
             "HEARTH_HOME": str(tmp_path),
             "HEARTH_MAX_TOKENS": "512",
             "HEARTH_CONTEXT_BUDGET": "8000",
+            "HEARTH_THINKING": "On",
             "HEARTH_TEMPERATURE": "0.2",
             "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
         }
@@ -868,6 +884,9 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.history_path == tmp_path / "history"
     assert settings.max_tokens == 512
     assert settings.context_budget == 8000
+    assert settings.thinking is True
+    assert Settings.from_env({}).thinking is False
+    assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False
     assert settings.temperature == 0.2
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None
