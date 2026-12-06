@@ -27,6 +27,7 @@ from hearth.serve import (
     from_browser,
     is_local_name,
     plain_message,
+    without_editor_notes,
 )
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -894,6 +895,15 @@ def test_an_editors_notes_are_left_out_of_the_users_messages() -> None:
     ]
     # What the user attached is theirs, and stays.
     assert request == "And in <attachments>a.py</attachments>?"
+
+    # A note that is never closed is the user's text, and a message full of
+    # them takes no longer to read than any other.
+    assert without_editor_notes("a <system_reminder> b") == "a <system_reminder> b"
+    flood = "<system_reminder>" * 200_000
+    start = time.monotonic()
+    assert without_editor_notes(flood) == flood
+    assert without_editor_notes(flood + "</system_reminder>x") == "x"
+    assert time.monotonic() - start < 2
 
     # A message that is nothing but such notes is no request.
     with pytest.raises(BadRequest, match="last message"):

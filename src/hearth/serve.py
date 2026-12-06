@@ -359,9 +359,28 @@ def _code(text: str, limit: int) -> str:
 # own agent that hold a listing of the workspace. They come again with every
 # turn of the conversation, about 500 tokens each time, and the agent has the
 # date and its own tools for the rest.
-_EDITOR_NOTES = re.compile(
-    r"<(system_reminder|current_datetime)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE
-)
+EDITOR_NOTES = ("system_reminder", "current_datetime")
+
+
+def without_editor_notes(text: str) -> str:
+    """The text with each of an editor's notes cut out, tags and all.
+
+    A search from one tag to the next, and not a pattern: a pattern that
+    spans from an opening tag to its closing one takes time that grows with
+    the square of the text when the text is full of opening tags.
+    """
+    for name in EDITOR_NOTES:
+        opening, closing = f"<{name}>", f"</{name}>"
+        kept: list[str] = []
+        at = 0
+        while (start := text.find(opening, at)) >= 0:
+            end = text.find(closing, start + len(opening))
+            if end < 0:
+                break  # never closed: no later one is closed either
+            kept.append(text[at:start])
+            at = end + len(closing)
+        text = "".join([*kept, text[at:]])
+    return text
 
 
 def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
@@ -384,7 +403,7 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
         if role == "assistant":
             text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
         else:
-            text = _EDITOR_NOTES.sub("", text)
+            text = without_editor_notes(text)
         if text.strip():
             turns.append({"role": role, "content": text.strip()})
     if not turns or turns[-1]["role"] != "user":
