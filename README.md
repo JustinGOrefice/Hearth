@@ -351,9 +351,9 @@ its own workflow, which installs TensorFlow and runs only when the example, its
 tests or the dependencies change.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
-and leaves inline comments on problems it finds. It needs a repository secret:
-`CLAUDE_CODE_OAUTH_TOKEN` (run `claude setup-token`) or `ANTHROPIC_API_KEY`.
-Drafts and Dependabot's pull requests are skipped.
+and leaves inline comments on problems it finds. It runs on a Claude
+subscription through the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, made with
+`claude setup-token`. Drafts and Dependabot's pull requests are skipped.
 
 Install the Git hooks:
 ```bash

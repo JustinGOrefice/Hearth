@@ -3,9 +3,9 @@ name: Claude code review
 # Claude reviews each pull request when it is opened, marked ready, or pushed
 # to, and leaves a summary comment plus inline comments on specific lines.
 #
-# Needs one repository secret: CLAUDE_CODE_OAUTH_TOKEN (from `claude
-# setup-token`, billed to a Claude subscription) or ANTHROPIC_API_KEY (billed
-# to a Claude Console account). Dependabot's pull requests and drafts are
+# Runs on a Claude subscription: needs the repository secret
+# CLAUDE_CODE_OAUTH_TOKEN, made with `claude setup-token`, and the Claude GitHub
+# App installed on the repository. Dependabot's pull requests and drafts are
 # skipped, and the action itself skips pull requests from forks.
 
 on:
@@ -40,7 +40,6 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
