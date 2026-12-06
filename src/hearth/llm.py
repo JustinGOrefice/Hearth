@@ -551,6 +551,8 @@ class LemonadeClient:
         harmony = is_harmony_model(model)
         options = options or {}
         # Lemonade turns thinking off with enable_thinking, or thinking, false.
+        # Given tools, Qwen3.5 on the NPU thinks all the same, only for less
+        # long, and still ends its thinking with </think>.
         thinking = options.get("enable_thinking", options.get("thinking"))
         body: dict[str, Any] = {
             **options,
@@ -577,7 +579,8 @@ class LemonadeClient:
                     on_reasoning,
                     repair_final_chunk,
                     harmony=harmony,
-                    thinks_first=thinks_first(model) and thinking is not False,
+                    thinks_first=thinks_first(model)
+                    and (thinking is not False or bool(tools)),
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc

@@ -34,8 +34,10 @@ class Settings:
     # The NPU reads all of it again on every step at about 400 tokens a second,
     # so this is a limit on waiting: 16,000 is at most about 40 seconds.
     context_budget: int = 16000
-    # Whether a model that can think before it answers does. The NPU writes
-    # under 10 tokens a second, so thinking is a good part of a reply's time.
+    # Whether a model that can think before it answers is left to. The NPU
+    # writes under 10 tokens a second, so thinking is a good part of a reply's
+    # time. Off does not stop Qwen3.5 thinking when it has tools, as it always
+    # has here: it thinks for less long.
     # On hearth-bench (2026-12-06, Qwen3.5-4B-NPU, 20 runs each way) turning
     # it off passed 20 runs against 18 and took 27.9 s a task against 34.5 s.
     thinking: bool = False
