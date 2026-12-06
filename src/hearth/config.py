@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Best of the NPU models on hearth-bench (2026-12-05): 18 of 20 runs passed,
-# against 14 for gpt-oss-20b-NPU and 10 for Qwen3-4B-Instruct-2507-NPU.
+# Best of the NPU models on hearth-bench (2026-12-05): 27 of 30 runs passed,
+# against 25 for gpt-oss-20b-NPU and 18 for Qwen3-4B-Instruct-2507-NPU.
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
 DEFAULT_PORT = 13305
 PERMISSION_MODES = ("ask", "auto", "readonly")

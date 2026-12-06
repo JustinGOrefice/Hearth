@@ -110,13 +110,15 @@ file" and stop; the agent nudges them to continue, at most twice per request.
 `hearth-bench` runs the assistant on ten tasks, each in a scratch folder: finding
 files, searching code, reading config, arithmetic over JSON, explaining a
 script, fixing a bug, a multi-file rename and creating a file. On a Ryzen AI 9
-365 with 32 GB of RAM (each task twice, 15-step limit):
+365 with 32 GB of RAM (each task three times, 15-step limit):
 
 | Model | Passed | Median s per task | Notes |
 |---|---|---|---|
-| `Qwen3.5-4B-NPU` (default) | 18/20 | 39 | missed only the rename |
-| `gpt-oss-20b-NPU` | 14/20 | 40 | missed the bug fix and rename; needs ~15 GB free |
-| `Qwen3-4B-Instruct-2507-NPU` | 10/20 | 21 | fastest, but rarely finishes multi-step edits |
+| `Qwen3.5-4B-NPU` (default) | 27/30 | 33–41 | misses some bug fixes and renames |
+| `gpt-oss-20b-NPU` | 25/30 | 59 | never finished the rename; needs ~15 GB free |
+| `Qwen3-4B-Instruct-2507-NPU` | 18/30 | 30 | does sums in its head, won't read some files |
+
+Times vary with whatever else the machine is doing, so treat them as rough.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
