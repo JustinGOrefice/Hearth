@@ -7,13 +7,21 @@ from typing import Any, ClassVar
 import pytest
 
 from hearth.agent import (
+    COMPACT_OVER,
     DROPPED_OUTPUT,
+    EMPTY_NOTE,
+    EMPTY_NUDGE,
     KEEP_RECENT_TOOL_RESULTS,
     LOOP_NOTE,
     LOOP_NUDGE,
     MAX_NUDGES,
     NUDGE,
+    REPEAT_NOTE,
+    REPEAT_NUDGE,
     REPEATED_FAILURE,
+    SAME_AS_ABOVE,
+    SAME_RESULT,
+    SUPERSEDED,
     Agent,
     AgentUI,
     announces_step,
@@ -65,6 +73,9 @@ class RecordingUI(AgentUI):
 
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
         self.events.append(("failed", call.name, kind))
+
+    def notice(self, text: str) -> None:
+        self.events.append(("notice", text))
 
 
 def call(name: str, call_id: str = "c1", **arguments: Any) -> ToolCall:
@@ -127,7 +138,12 @@ def test_tool_loop_runs_tools_and_feeds_results_back(
     ("bad_call", "expected", "kind"),
     [
         (call("teleport"), "no tool named 'teleport'", "unknown-tool"),
-        (call("read_function", path="a.py"), "Did you mean read_file?", "unknown-tool"),
+        # Not a complete read_file call, so it is only suggested.
+        (
+            call("read_function", symbol="parse"),
+            "Did you mean read_file?",
+            "unknown-tool",
+        ),
         (ToolCall("c1", "glob", {}, parse_error="not JSON"), "valid JSON", "bad-json"),
         (call("read_file"), "missing required argument", "bad-args"),
         (call("read_file", path="nope.txt"), "no such file", "tool-error"),
@@ -170,7 +186,352 @@ def test_repeating_a_failed_call_is_pointed_out(
     assert REPEATED_FAILURE not in agent.messages[-2]["content"]
 
 
-def test_unexpected_os_error_is_reported(settings: Settings, tmp_path: Path) -> None:
+def tool_results(agent: Agent) -> list[str]:
+    return [m["content"] for m in agent.messages if m["role"] == "tool"]
+
+
+def test_a_made_up_tool_name_runs_the_tool_it_plainly_meant(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Qwen3.5-4B-NPU calls read_function when it wants read_file.
+    (tmp_path / "notes.txt").write_text("buy milk\n")
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_function", path="notes.txt")]),
+        Completion("Milk."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("what's in notes.txt?")
+
+    note, content = tool_results(agent)[0].split("\n", 1)
+    assert note == "(There is no tool named read_function; ran read_file instead.)"
+    assert "buy milk" in content
+    assert ("start", "read_file", "notes.txt") in agent.ui.events
+    assert not [e for e in agent.ui.events if e[0] == "failed"]
+
+
+def test_a_stand_in_tool_still_needs_permission(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = FakeModel(
+        Completion("", tool_calls=[call("create_file", path="x", content="y")]),
+        Completion("I can't."),
+    )
+    agent = make_agent(model, settings, tmp_path, mode="readonly")
+    agent.run("write x")
+    assert "read-only" in tool_results(agent)[0]
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_name_that_only_looks_like_a_tool_is_not_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # By spelling, remove_file is closest to read_file. That is a hint at most.
+    (tmp_path / "notes.txt").write_text("buy milk\n")
+    model = FakeModel(
+        Completion("", tool_calls=[call("remove_file", path="notes.txt")]),
+        Completion("ok"),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("delete notes.txt")
+    assert tool_results(agent)[0].startswith("Error: there is no tool named")
+    assert "buy milk" not in tool_results(agent)[0]
+    assert (tmp_path / "notes.txt").exists()
+
+
+def test_a_wrong_path_is_corrected_when_one_file_can_be_meant(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Both mistakes are from a Qwen3.5-4B-NPU run that was given the right path.
+    target = tmp_path / "backend" / "src" / "app" / "prefilter.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("KEYWORDS = []\n")
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[call("read_file", "a", path="/backend/src/app/prefilter.py")],
+        ),
+        Completion("", tool_calls=[call("read_file", "b", path="prefilter.py")]),
+        Completion("It holds the keywords."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("explain backend/src/app/prefilter.py")
+
+    first, second = tool_results(agent)
+    assert first.startswith("(There is no file at /backend/src/app/prefilter.py; ")
+    assert first.endswith("1  KEYWORDS = []")
+    assert second.startswith(
+        "(There is no file at prefilter.py; used backend/src/app/prefilter.py "
+        "instead.)\n1  KEYWORDS = []"
+    )
+    starts = [e for e in agent.ui.events if e[0] == "start"]
+    assert starts == [("start", "read_file", "backend/src/app/prefilter.py")] * 2
+    assert not [e for e in agent.ui.events if e[0] == "failed"]
+
+
+def test_a_call_that_cannot_be_read_or_repaired_is_still_answered(
+    settings: Settings, tmp_path: Path
+) -> None:
+    broken = ToolCall("a", "read_function", {}, parse_error="not JSON")
+    model = FakeModel(
+        Completion("", tool_calls=[broken, call("read_file", "b", path="a\0.py")]),
+        Completion("ok"),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("go")
+    unknown, null_byte = tool_results(agent)
+    assert unknown.startswith("Error: there is no tool named 'read_function'.")
+    assert null_byte.startswith("Error: ValueError")
+
+
+def test_a_wrong_path_with_several_matches_is_not_guessed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "x.py").write_text("")
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_file", path="x.py")]), Completion("?")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("read x.py")
+    assert tool_results(agent)[0].endswith("Files with that name: a/x.py, b/x.py")
+    assert ("failed", "read_file", "tool-error") in agent.ui.events
+
+
+def test_the_user_is_asked_about_the_corrected_path(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "api.py").write_text("old\n")
+    asked: list[dict[str, Any]] = []
+
+    def confirm(tool: Tool, args: dict[str, Any]) -> str:
+        asked.append(args)
+        return "y"
+
+    made_up = str(tmp_path.parent / "elsewhere" / "api.py")
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("edit_file", path=made_up, old_text="old", new_text="new")
+            ],
+        ),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.policy = PermissionPolicy("ask", confirm=confirm)
+
+    agent.run("change old to new in api.py")
+
+    assert [a["path"] for a in asked] == ["api.py"]
+    assert (tmp_path / "api.py").read_text() == "new\n"
+    assert (
+        f"(There is no file at {made_up}; used api.py instead.)"
+        in (tool_results(agent)[0])
+    )
+
+
+def test_the_same_call_three_times_in_a_row_gets_a_word_from_the_user(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Qwen3.5-4B-NPU often makes a call twice and then moves on by itself,
+    # as long as the first result is still there. Left alone after a third
+    # time, it has gone on for 25 steps: a remark in the tool result did not
+    # stop it, and the same words as a message from the user did.
+    (tmp_path / "feeds.py").write_text("")
+
+    def glob(n: int) -> Completion:
+        return Completion("", tool_calls=[call("glob", f"c{n}", pattern="*feed*")])
+
+    read = Completion("", tool_calls=[call("read_file", "r", path="feeds.py")])
+    model = FakeModel(glob(1), glob(2), glob(3), read, Completion("It is empty."))
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where are the feeds?") == "It is empty."
+
+    assert tool_results(agent)[:3] == ["feeds.py"] * 3
+    said = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert said == ["where are the feeds?", REPEAT_NUDGE]
+    assert [m["role"] for m in model.requests[3][-2:]] == ["tool", "user"]
+    assert agent.last_stats.nudges == 1
+    assert "final answer" not in SAME_RESULT + REPEAT_NUDGE
+
+    # Asking again in a later turn is not a loop. Results this short are left
+    # where they are: a note in their place would save nothing.
+    agent.client = FakeModel(glob(4), Completion("Still feeds.py"))
+    agent.run("check again")
+    assert [m["content"] for m in agent.messages if m["role"] == "tool"].count(
+        "feeds.py"
+    ) == 4
+
+
+def test_a_call_that_still_repeats_after_that_ends_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def grep(n: int) -> Completion:
+        return Completion("", tool_calls=[call("grep", f"c{n}", pattern="legistar")])
+
+    settings.max_steps = 25
+    model = FakeModel(*[grep(n) for n in range(25)])
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where do we call Legistar?") == REPEAT_NOTE
+
+    assert agent.last_stats.steps == 4  # not 25
+    assert ("notice", REPEAT_NOTE) in agent.ui.events
+    assert agent.messages[-1] == {"role": "assistant", "content": REPEAT_NOTE}
+    # Reminders to stop announcing steps do not use up this warning.
+    stalls = [Completion("Let me look."), Completion("Let me look again.")]
+    model = FakeModel(grep(0), *stalls, *[grep(n) for n in range(1, 9)])
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("where do we call Legistar?") == REPEAT_NOTE
+    assert agent.last_stats.steps == 6
+    said = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert said[1:] == [NUDGE, NUDGE, REPEAT_NUDGE]
+
+    # Going round a third call three times, after two warnings, ends it too.
+    def glob(n: int, pattern: str) -> Completion:
+        return Completion("", tool_calls=[call("glob", f"g{n}", pattern=pattern)])
+
+    rounds = [glob(n, pattern) for pattern in "abc" for n in range(3)]
+    agent = make_agent(FakeModel(*rounds, Completion("?")), settings, tmp_path)
+    assert agent.run("find it") == REPEAT_NOTE
+    assert agent.last_stats.steps == 9
+    # A failed call in between means the calls were not in a row.
+    bad = Completion("", tool_calls=[call("read_file", "x", path="nope.py")])
+    model = FakeModel(grep(1), grep(2), bad, grep(3), grep(4), Completion("No."))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("where do we call Legistar?") == "No."
+
+
+def test_a_long_result_is_not_shown_twice_in_a_row(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # read_function runs read_file, and the model often asks for the file
+    # again by the right name straight after.
+    (tmp_path / "big.py").write_text("x = 1  # padding\n" * 60)
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_function", "a", path="big.py")]),
+        Completion("", tool_calls=[call("read_file", "b", path="big.py")]),
+        Completion("", tool_calls=[call("write_file", "w", path="big.py", content="")]),
+        Completion("", tool_calls=[call("read_file", "c", path="big.py")]),
+        Completion("ok"),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("what is in big.py?")
+
+    # What the model saw after the second call: the file once, and a pointer.
+    seen = [m["content"] for m in model.requests[2] if m["role"] == "tool"]
+    assert len(seen[0]) > 900 and seen[0].endswith("60  x = 1  # padding")
+    assert seen[1] == SAME_AS_ABOVE
+    # Both are out of date once the file has changed and been read again.
+    first, second, _, third = tool_results(agent)
+    assert (first, second) == (SUPERSEDED, SUPERSEDED)
+    assert third == "(file has 0 lines; nothing at line 1)"
+
+
+def test_reading_a_file_again_before_editing_it_gets_no_remark(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The system prompt says to read a file before editing it, so a second
+    # look after other work is ordinary. Only one copy of a long file is kept.
+    (tmp_path / "a.txt").write_text("one\n" * 150)
+    reads = iter("abcd")
+
+    def read() -> Completion:
+        return Completion("", tool_calls=[call("read_file", next(reads), path="a.txt")])
+
+    def other(n: int) -> Completion:
+        return Completion("", tool_calls=[call("glob", f"g{n}", pattern=f"*{n}")])
+
+    failing = Completion("", tool_calls=[call("read_file", "x", path="nope.txt")])
+    model = FakeModel(
+        read(), other(1), read(), other(2), read(), failing, read(), Completion("ok")
+    )
+    settings.max_steps = 8
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("change a.txt")
+
+    first, _, second, _, third, _, fourth = tool_results(agent)
+    assert (first, second, third) == (SUPERSEDED, SUPERSEDED, SUPERSEDED)
+    # The third and fourth looks are pointed out, but still answered: they
+    # were not made straight after one another.
+    assert fourth.startswith("  1  one\n") and fourth.endswith(f"\n{SAME_RESULT}")
+    assert "final answer" not in SAME_RESULT
+
+
+def test_one_call_under_several_spellings_of_its_path_is_one_call(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked about something that was not in the project, Qwen3.5-4B-NPU ran
+    # the same search with the path left out, given in full and given as ".",
+    # 23 times in all, and no three of them were spelled alike in a row.
+    (tmp_path / "big.py").write_text("x = 1  # padding\n" * 60)
+    spellings: list[dict[str, Any]] = [{}, {"path": str(tmp_path)}, {"path": "."}]
+    searches = [
+        Completion("", tool_calls=[call("grep", f"g{n}", pattern="legistar", **path)])
+        for n, path in enumerate(spellings * 2)
+    ]
+    agent = make_agent(FakeModel(*searches), settings, tmp_path)
+    settings.max_steps = 10
+
+    assert agent.run("where do we call Legistar?") == REPEAT_NOTE
+    assert agent.last_stats.steps == 4
+
+    # The same goes for a file read again: one copy of a long file is kept.
+    reads = [
+        Completion("", tool_calls=[call("read_file", "a", path="big.py")]),
+        Completion("", tool_calls=[call("glob", "g", pattern="*.md")]),
+        Completion(
+            "", tool_calls=[call("read_file", "b", path=str(tmp_path / "big.py"))]
+        ),
+        Completion("ok"),
+    ]
+    agent = make_agent(FakeModel(*reads), settings, tmp_path)
+    agent.run("what is in big.py?")
+    first, _, second = tool_results(agent)
+    assert first == SUPERSEDED and second.startswith(" 1  x = 1")
+
+
+def test_reading_a_file_again_replaces_the_out_of_date_copy(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n" * 150)
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_file", "r1", path="a.txt")]),
+        Completion(
+            "", tool_calls=[call("write_file", "w", path="a.txt", content="two")]
+        ),
+        Completion("", tool_calls=[call("read_file", "r2", path="a.txt")]),
+        Completion("", tool_calls=[call("bash", "b1", command="cat a.txt; date +%N")]),
+        Completion("", tool_calls=[call("bash", "b2", command="cat a.txt; date +%N")]),
+        Completion(
+            "", tool_calls=[call("write_file", "x", path="a.txt", content="three")]
+        ),
+        Completion("", tool_calls=[call("read_file", "r3", path="a.txt")]),
+        Completion("Changed."),
+    )
+    settings.max_steps = 8
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("change a.txt")
+
+    first_read, _, second_read, first_bash, second_bash, _, third_read = tool_results(
+        agent
+    )
+    assert first_read == SUPERSEDED
+    # Changed, so no remark about repeating. This copy is out of date after
+    # the second write, but it is short: replacing it would save nothing,
+    # and a small model does worse with a note where a result was.
+    assert second_read == "1  two"
+    assert third_read == "1  three"
+    # A command's earlier output is history, not a stale view: both are kept.
+    assert first_bash != SUPERSEDED and second_bash != SUPERSEDED
+
     (tmp_path / "dir.txt").mkdir()
     model = FakeModel(
         Completion("", tool_calls=[call("write_file", path="dir.txt", content="x")]),
@@ -201,6 +562,9 @@ def test_stops_after_max_steps(settings: Settings, tmp_path: Path) -> None:
     ]
     agent = make_agent(FakeModel(*looping), settings, tmp_path)
     assert "Stopped after 2 steps" in agent.run("loop forever")
+    # The model did not write that, so the user has to be told another way.
+    assert agent.ui.events[-1][0] == "notice"
+    assert "Stopped after 2 steps" in agent.ui.events[-1][1]
 
 
 def test_interrupt_leaves_a_valid_history(settings: Settings, tmp_path: Path) -> None:
@@ -236,11 +600,61 @@ def test_lemonade_error_propagates_and_history_survives(
 
 
 def test_reset_clears_history_and_todos(settings: Settings, tmp_path: Path) -> None:
-    agent = make_agent(FakeModel(Completion("x")), settings, tmp_path)
+    model = FakeModel(Completion("", tool_calls=[call("glob", pattern="*")]))
+    model.replies.append(Completion("x"))
+    agent = make_agent(model, settings, tmp_path)
     agent.run("hi")
     agent.ctx.todos.append({"content": "a", "status": "pending"})
     agent.reset()
     assert agent.messages == [] and agent.ctx.todos == []
+    assert agent._latest == {}
+
+
+def test_long_tool_output_from_older_turns_is_dropped(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "big.txt").write_text("x" * (COMPACT_OVER + 100))
+    (tmp_path / "small.txt").write_text("tiny")
+
+    def turn(path: str, n: int) -> list[Completion]:
+        return [
+            Completion("", tool_calls=[call("read_file", f"c{n}", path=path)]),
+            Completion(f"Read {path}."),
+        ]
+
+    model = FakeModel(*turn("big.txt", 1), *turn("small.txt", 2))
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("read big.txt")
+    agent.run("read small.txt")
+    # The previous turn is kept whole: a follow-up usually builds on it.
+    assert len(tool_results(agent)[0]) > COMPACT_OVER
+
+    model.replies = [Completion("Sure.")]
+    agent.run("thanks")
+    assert tool_results(agent) == [DROPPED_OUTPUT, "1  tiny"]
+    assert agent.messages[3]["content"] == "Read big.txt."  # answers stay
+
+
+def test_context_budget_trims_before_the_window_is_full(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.context_budget = 300  # ~1050 characters
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    assert agent.context_tokens > 30000
+    big = "x" * 700
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "turn 1"},
+        {"role": "tool", "tool_call_id": "1", "content": big},
+        {"role": "assistant", "content": "done 1"},
+        {"role": "user", "content": "turn 2"},
+        {"role": "tool", "tool_call_id": "2", "content": big},
+    ]
+    trimmed = agent._fit_context(messages)
+    assert [m["content"] for m in trimmed if m["role"] == "tool"] == [
+        DROPPED_OUTPUT,
+        big,
+    ]
 
 
 def test_context_trimming(settings: Settings, tmp_path: Path) -> None:
@@ -267,6 +681,37 @@ def test_context_trimming(settings: Settings, tmp_path: Path) -> None:
     agent.context_tokens = 2048 + 100 + 220
     trimmed = agent._fit_context(messages)
     assert [m["content"] for m in trimmed[:2]] == ["sys", "turn 2"]
+
+
+def test_trimming_takes_long_results_first_and_spares_the_shortest(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # With a 9,007-token window, a Qwen3.5-4B-NPU run had "No files matched."
+    # replaced by a note four times its length.
+    settings.max_tokens = 100
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    big = "x" * 1400
+    medium = "y" * 300
+
+    def history() -> list[dict[str, Any]]:
+        return [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "tool", "tool_call_id": "1", "content": "No files matched."},
+            {"role": "tool", "tool_call_id": "2", "content": medium},
+            {"role": "tool", "tool_call_id": "3", "content": big},
+            {"role": "assistant", "content": "done 1"},
+            {"role": "user", "content": "turn 2"},
+        ]
+
+    agent.context_tokens = 2048 + 100 + 200  # the long result has to go
+    assert agent.budget == 200
+    kept = [m["content"] for m in agent._fit_context(history())[2:5]]
+    assert kept == ["No files matched.", medium, DROPPED_OUTPUT]
+
+    agent.context_tokens = 2048 + 100 + 90  # and then the medium one
+    kept = [m["content"] for m in agent._fit_context(history())[2:5]]
+    assert kept == ["No files matched.", DROPPED_OUTPUT, DROPPED_OUTPUT]
 
 
 def test_trimming_keeps_the_request_that_a_nudge_follows(
@@ -411,6 +856,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
             "HEARTH_PERMISSION_MODE": "readonly",
             "HEARTH_HOME": str(tmp_path),
             "HEARTH_MAX_TOKENS": "512",
+            "HEARTH_CONTEXT_BUDGET": "8000",
             "HEARTH_TEMPERATURE": "0.2",
             "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
         }
@@ -421,6 +867,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.memory_path == tmp_path / "memory.md"
     assert settings.history_path == tmp_path / "history"
     assert settings.max_tokens == 512
+    assert settings.context_budget == 8000
     assert settings.temperature == 0.2
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None
@@ -508,6 +955,29 @@ def test_announced_step_after_tool_use_gets_nudged(
     assert agent.run("check things") == "All done: nothing to fix."
     assert agent.last_stats.nudges == 1
     assert {"role": "user", "content": NUDGE} in agent.messages
+
+
+def test_an_empty_reply_gets_a_nudge_then_a_note(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A Qwen3.5-4B-NPU rename ended on an empty reply with a file still to do.
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion(""),
+        Completion("Renamed it in all three files."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("rename it") == "Renamed it in all three files."
+    assert {"role": "user", "content": EMPTY_NUDGE} in agent.messages
+    assert agent.last_stats.nudges == 1
+    assert not is_turn_start(agent.messages[-2])
+
+    # Even with no tool use yet, and when nudging does not help.
+    silent = FakeModel(*[Completion(" \n") for _ in range(MAX_NUDGES + 1)])
+    agent = make_agent(silent, settings, tmp_path)
+    assert agent.run("hello") == EMPTY_NOTE
+    assert agent.ui.events[-1] == ("notice", EMPTY_NOTE)
+    assert agent.last_stats.nudges == MAX_NUDGES
 
 
 def test_a_looping_reply_gets_a_nudge_then_a_note(

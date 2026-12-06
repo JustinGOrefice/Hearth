@@ -24,7 +24,7 @@ jobs:
         run: uv python install 3.13
 
       - name: Install project and development dependencies
-        run: uv sync --locked --dev --all-extras
+        run: uv sync --locked --dev
 
       - name: Lint
         run: uv run ruff check .
@@ -36,4 +36,4 @@ jobs:
         run: uv run mypy
 
       - name: Test with coverage
-        run: uv run pytest --cov=hearth --cov=mnist_classifier --cov-report=term-missing --cov-fail-under=80
+        run: uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80

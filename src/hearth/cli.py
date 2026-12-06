@@ -129,6 +129,9 @@ class TerminalUI(AgentUI):
         except EOFError:
             return "n"
 
+    def notice(self, text: str) -> None:
+        self.info(text)
+
     def info(self, text: str) -> None:
         self._write(self.style.dim(text) + "\n")
 
@@ -345,12 +348,26 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
     return None
 
 
+def small_window_note(agent: Agent) -> str | None:
+    """A warning when the model was loaded with less room than Hearth uses."""
+    if agent.budget >= agent.settings.context_budget:
+        return None
+    return (
+        f"Note: Lemonade loaded {agent.settings.model} with a context window of "
+        f"{agent.context_tokens:,} tokens. That leaves about {max(agent.budget, 0):,} "
+        "for the conversation, so earlier tool results will be dropped sooner "
+        "than usual. Lemonade's ctx_size setting controls the window."
+    )
+
+
 def repl(agent: Agent, client: LemonadeClient, ui: TerminalUI) -> int:
     _setup_readline(agent.settings.history_path)
     ui.info(
         f"Hearth {__version__} · {agent.settings.model} · {client.base_url}\n"
         f"Working in {agent.ctx.cwd} · permissions: {agent.policy.mode} · /help for commands"
     )
+    if note := small_window_note(agent):
+        ui.info(note)
     prompt = ui.style.bold("\n› ")
     while True:
         try:

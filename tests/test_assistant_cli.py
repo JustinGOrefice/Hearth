@@ -212,6 +212,25 @@ def test_repl_session(
     assert cli.repl(agent, client, ui) == 0
     text = output(ui)
     assert "Hearth" in text and "Hello from the NPU" in text
+    assert "context window" not in text
+
+
+def test_repl_says_when_the_model_was_loaded_with_a_small_window(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lemonade picks the window when it loads the model: 31,535 tokens one
+    # day and 9,007 the next on the same machine.
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    agent.context_tokens = 9007
+    assert agent.budget == 9007 - settings.max_tokens - 2048
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+    assert cli.repl(agent, client, ui) == 0
+    text = " ".join(output(ui).split())
+    assert "with a context window of 9,007 tokens" in text
+    assert f"leaves about {agent.budget:,} for the conversation" in text
+    agent.context_tokens = 32768
+    assert cli.small_window_note(agent) is None
 
 
 def test_repl_exits_on_eof(
@@ -247,7 +266,9 @@ def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
     ui.tool_start("bash", "ls   -la " + "x" * 200)
     ui.tool_end("bash", "one\ntwo\nthree", ok=True)
     ui.tool_end("bash", "Error: nope", ok=False)
+    ui.notice("(Stopped after 25 steps.)")
     text = output(ui)
+    assert text.endswith("(Stopped after 25 steps.)\n")
     assert "hmm\nAnswer\n" in text
     assert "● bash ls -la" in text and "..." in text
     assert "⎿ one (+2 lines)" in text

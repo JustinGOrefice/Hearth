@@ -29,6 +29,10 @@ class Settings:
     permission_mode: str = "ask"
     max_steps: int = 25
     tool_output_chars: int = 6000
+    # Most tokens of conversation to send, however large the model's window.
+    # The NPU reads all of it again on every step at about 400 tokens a second,
+    # so this is a limit on waiting: 16,000 is at most about 40 seconds.
+    context_budget: int = 16000
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
@@ -60,6 +64,8 @@ class Settings:
             settings.temperature = float(temperature)
         if max_tokens := env.get("HEARTH_MAX_TOKENS"):
             settings.max_tokens = int(max_tokens)
+        if context_budget := env.get("HEARTH_CONTEXT_BUDGET"):
+            settings.context_budget = int(context_budget)
         return settings
 
 

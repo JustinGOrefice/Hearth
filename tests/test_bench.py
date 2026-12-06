@@ -151,26 +151,39 @@ def test_run_task_runs_tools_in_a_scratch_folder_and_checks(tmp_path: Path) -> N
     assert "hearth-bench" not in failure["error"]  # the scratch folder is dropped
 
 
+class BesideTheFolder(ScriptedModel):
+    """Reads a file one level above the working directory, as Qwen did."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            Completion(
+                "", tool_calls=[ToolCall(id="1", name="read_file", arguments={})]
+            ),
+            Completion("Done."),
+        )
+        self.name = name
+
+    def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+        reply = super().chat(messages, **kwargs)
+        prompt = messages[0]["content"]
+        work = Path(prompt.split("Working directory: ")[1].splitlines()[0])
+        for call in reply.tool_calls:
+            call.arguments = {"path": str(work.parent / self.name)}
+        return reply
+
+
 def test_failures_hide_the_random_scratch_folder_name() -> None:
-    class BesideTheFolder(ScriptedModel):
-        """Reads calc.py one level above the working directory, as Qwen did."""
-
-        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
-            reply = super().chat(messages, **kwargs)
-            prompt = messages[0]["content"]
-            work = Path(prompt.split("Working directory: ")[1].splitlines()[0])
-            for call in reply.tool_calls:
-                call.arguments = {"path": str(work.parent / "calc.py")}
-            return reply
-
-    model = BesideTheFolder(
-        Completion("", tool_calls=[ToolCall(id="1", name="read_file", arguments={})]),
-        Completion("Done."),
-    )
-    [failure] = run_task(model, "m", BY_NAME["fix-bug"]).failures
-    assert failure["arguments"] == '{"path": "<scratch>/calc.py"}'
-    assert failure["error"].startswith("Error: no such file: <scratch>/calc.py. ")
+    result = run_task(BesideTheFolder("helpers.py"), "m", BY_NAME["fix-bug"])
+    [failure] = result.failures
+    assert failure["arguments"] == '{"path": "<scratch>/helpers.py"}'
+    assert failure["error"].startswith("Error: no such file: <scratch>/helpers.py. ")
     assert "working directory is .;" in failure["error"]
+
+
+def test_a_made_up_path_to_a_real_file_is_not_a_failure() -> None:
+    # The task has a calc.py, so the assistant reads that one.
+    result = run_task(BesideTheFolder("calc.py"), "m", BY_NAME["fix-bug"])
+    assert result.failures == [] and result.tools_used == ["read_file"]
 
 
 def test_failures_keep_the_raw_arguments_of_unparsable_calls() -> None:

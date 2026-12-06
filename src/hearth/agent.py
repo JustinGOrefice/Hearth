@@ -12,10 +12,32 @@ from .config import Settings
 from .llm import REPETITION, Completion, LemonadeClient, ToolCall
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
-from .tools import Tool, ToolContext, ToolError, default_tools, suggest_tool
+from .tools import (
+    Tool,
+    ToolContext,
+    ToolError,
+    default_tools,
+    suggest_tool,
+    tool_for_verb,
+)
 
 CHARS_PER_TOKEN = 3.5
-DROPPED_OUTPUT = "[older tool output removed to save context]"
+DROPPED_OUTPUT = (
+    "[older tool output removed to save context; call the tool again if you need it]"
+)
+# An earlier result of a call that has since been made again.
+SUPERSEDED = "[removed: this same call was made again later; see its result there]"
+STUBS = (DROPPED_OUTPUT, SUPERSEDED)
+# Only tool results longer than this are ever removed or left out. The NPU
+# reads the whole conversation again on every step, so a long result that is
+# no longer needed costs seconds each time. A short one costs next to nothing,
+# and a note in its place can throw a small model off: when 12 steps of
+# benchmark runs were replayed with one more short result replaced, Qwen3.5
+# made up file contents in 2 of them.
+COMPACT_OVER = 500
+# When a new request arrives, long results in turns before the previous one
+# are dropped: those turns' answers already say what the results showed.
+KEEP_WHOLE_TURNS = 1
 MAX_NUDGES = 2
 # When the current turn alone is too big, this many of its newest tool results
 # are kept whole.
@@ -29,7 +51,29 @@ LOOP_NUDGE = (
     "task: make the next tool call, or give the final answer."
 )
 LOOP_NOTE = "(The reply was cut off because it kept repeating itself.)"
-NUDGES = (NUDGE, LOOP_NUDGE)
+EMPTY_NUDGE = (
+    "Your reply was empty. Make the next tool call, or, if the task is "
+    "finished, give the final answer."
+)
+EMPTY_NOTE = "(The model gave an empty reply. Try asking again in other words.)"
+# Sent after the same call has been made three times in a row with the same
+# result. A remark in the tool result does not stop a small model: asked about
+# something that was not in the project, Qwen3.5 ran one search 25 times, each
+# time reading that the result was no longer shown. Said by the user, this
+# made it change its search, or go on to read the file it kept finding.
+REPEAT_NUDGE = (
+    "You have made the same call three times in a row and the result has not "
+    "changed. Do not make it again. Use the result you have: take the next step "
+    "with a different tool or different arguments, or, if you can already "
+    "answer, give the answer. If you cannot find what was asked for, say what "
+    "you searched and that you did not find it."
+)
+REPEAT_NOTE = (
+    "(Stopped: the model kept making the same call and getting the same result. "
+    "Try asking again in other words.)"
+)
+REPEATS_BEFORE_NUDGE = 2
+NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
@@ -95,11 +139,26 @@ class AgentUI:
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
         """A tool call failed, after tool_end. kind is one of FAILURE_KINDS."""
 
+    def notice(self, text: str) -> None:
+        """Something the user should know that the model did not say."""
+
 
 REPEATED_FAILURE = (
     "You already made this exact call and it failed. Do not repeat it: change "
     "the arguments, use another tool, or tell the user what is blocking you."
 )
+# Added to a result when the call is made for the third time in a turn with
+# nothing changed. Reading a file once more before editing it is ordinary and
+# gets no remark. The wording must not suggest the task is over: a model told
+# it may "give the final answer" in the middle of a job tends to do so.
+SAME_RESULT = (
+    "(This is the same result as the last time you made this exact call: "
+    "nothing has changed. Repeating it will not help. Try different arguments "
+    "or another tool, or carry on with what you have.)"
+)
+# The result of a call made again straight away, when it is too long to show
+# twice.
+SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has changed."
 
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
 # missing arguments, refused by the permission policy, the tool reported an
@@ -130,6 +189,17 @@ class Agent:
     last_stats: TurnStats = field(default_factory=TurnStats)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
+    # Per call (tool and arguments): the tool messages holding its newest
+    # result, and that result as the tool gave it.
+    _latest: dict[str, tuple[list[dict[str, Any]], str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # Per call made this turn: how many times it has repeated its result.
+    _repeats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    # The last call that succeeded this turn with nothing failing since, and
+    # how many times in a row it has now repeated its result.
+    _last_call: str | None = field(default=None, init=False, repr=False)
+    _in_a_row: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -140,17 +210,32 @@ class Agent:
 
     # -- public ----------------------------------------------------------------
 
+    @property
+    def budget(self) -> int:
+        """How many tokens of conversation are sent to the model at most.
+
+        The margin covers the tool schemas (~1k tokens) and estimation error.
+        Lemonade decides the window when it loads the model, and it can be far
+        smaller than the model allows: 9,007 tokens one day, 31,535 another.
+        """
+        room = self.context_tokens - self.settings.max_tokens - 2048
+        return min(room, self.settings.context_budget)
+
     def reset(self) -> None:
         self.messages.clear()
         self.ctx.todos.clear()
+        self._latest.clear()
 
     def run(self, user_text: str) -> str:
         """Handle one user message; returns the assistant's final reply."""
+        self._compact_old_turns()
         self.messages.append({"role": "user", "content": user_text})
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
+        self._repeats.clear()
+        self._last_call, self._in_a_row = None, 0
         schemas = [tool.schema() for tool in self.tools.values()]
-        nudges = 0
+        nudges = circles = 0
         try:
             for _ in range(self.settings.max_steps):
                 stats.steps += 1
@@ -168,23 +253,42 @@ class Agent:
                         self.messages.append({"role": "user", "content": LOOP_NUDGE})
                         continue
                     if looped:
+                        self.ui.notice(LOOP_NOTE)
                         return f"{completion.content}\n\n{LOOP_NOTE}".strip()
-                    if (
-                        stats.tool_calls
-                        and nudges < MAX_NUDGES
-                        and announces_step(completion.content)
-                    ):
+                    # An empty reply is never an answer. A reply that only
+                    # promises a step is not one either, once work has begun.
+                    empty = not completion.content.strip()
+                    stalled = empty or (
+                        stats.tool_calls > 0 and announces_step(completion.content)
+                    )
+                    if stalled and nudges < MAX_NUDGES:
                         nudges += 1
                         stats.nudges += 1
-                        self.messages.append({"role": "user", "content": NUDGE})
+                        self.messages.append(
+                            {"role": "user", "content": EMPTY_NUDGE if empty else NUDGE}
+                        )
                         continue
+                    if empty:
+                        self.ui.notice(EMPTY_NOTE)
+                        return EMPTY_NOTE
                     return completion.content
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
-                    result = self._run_tool(call)
-                    self.messages.append(
-                        {"role": "tool", "tool_call_id": call.id, "content": result}
-                    )
+                    message = {"role": "tool", "tool_call_id": call.id, "content": ""}
+                    message["content"] = self._run_tool(call, message)
+                    self.messages.append(message)
+                if self._in_a_row >= REPEATS_BEFORE_NUDGE:
+                    # Going round in circles. Say so once; if the call comes
+                    # again all the same, more steps would only repeat it.
+                    if self._in_a_row > REPEATS_BEFORE_NUDGE or circles >= MAX_NUDGES:
+                        self.messages.append(
+                            {"role": "assistant", "content": REPEAT_NOTE}
+                        )
+                        self.ui.notice(REPEAT_NOTE)
+                        return REPEAT_NOTE
+                    circles += 1
+                    stats.nudges += 1
+                    self.messages.append({"role": "user", "content": REPEAT_NUDGE})
         except BaseException:
             self._repair_history()
             raise
@@ -193,6 +297,7 @@ class Agent:
             "me keep going.)"
         )
         self.messages.append({"role": "assistant", "content": note})
+        self.ui.notice(note)
         return note
 
     # -- internals -------------------------------------------------------------
@@ -219,18 +324,33 @@ class Agent:
         finally:
             self.ui.end_message()
 
-    def _run_tool(self, call: ToolCall) -> str:
+    def _run_tool(self, call: ToolCall, message: dict[str, Any]) -> str:
+        """Run one tool call; returns the text for `message`, its tool message."""
+        notes: list[str] = []
         tool = self.tools.get(call.name)
         if tool is None:
-            guess = suggest_tool(call.name, self.tools)
-            hint = f" Did you mean {guess}?" if guess else ""
-            return self._fail(
-                call,
-                "unknown-tool",
-                f"Error: there is no tool named {call.name!r}.{hint} Available: "
-                + ", ".join(self.tools),
+            tool = self._stand_in(call)
+            if tool is None:
+                guess = suggest_tool(call.name, self.tools)
+                hint = f" Did you mean {guess}?" if guess else ""
+                return self._fail(
+                    call,
+                    "unknown-tool",
+                    f"Error: there is no tool named {call.name!r}.{hint} Available: "
+                    + ", ".join(self.tools),
+                )
+            notes.append(
+                f"(There is no tool named {call.name}; ran {tool.name} instead.)"
             )
-        self.ui.tool_start(call.name, tool.summary(call.arguments))
+        args = call.arguments
+        if not call.parse_error:
+            try:
+                args, note = tool.repair(args, self.ctx)
+            except (OSError, ValueError):  # an unreadable folder, a broken path
+                note = ""
+            if note:
+                notes.append(note)
+        self.ui.tool_start(tool.name, tool.summary(args))
         if call.parse_error:
             return self._fail(
                 call,
@@ -238,20 +358,85 @@ class Agent:
                 f"Error: {call.parse_error}. Call {call.name} again with valid JSON.",
             )
         try:
-            tool.check_args(call.arguments)
+            tool.check_args(args)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}")
         try:
-            decision = self.policy.check(tool, call.arguments)
+            decision = self.policy.check(tool, args)
             if not decision.allowed:
                 return self._fail(call, "denied", decision.reason)
-            result = tool.run(call.arguments, self.ctx)
+            result = tool.run(args, self.ctx)
         except ToolError as exc:
             return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(call, "crash", f"Error: {type(exc).__name__}: {exc}")
-        self.ui.tool_end(call.name, result, ok=True)
+        result = "\n".join([*notes, self._settle(tool, args, result, message)])
+        self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _stand_in(self, call: ToolCall) -> Tool | None:
+        """The real tool to run for a made-up name, when there is no doubt.
+
+        Qwen3.5 asks for read_function or read_project when it wants read_file.
+        Answering with an error costs a whole step, so when the name's first
+        word picks a tool and the arguments are a complete call of that tool,
+        it runs. The permission check still applies, to the real tool.
+        """
+        if call.parse_error:
+            return None
+        guess = tool_for_verb(call.name, self.tools)
+        tool = self.tools.get(guess) if guess else None
+        return tool if tool is not None and tool.fits(call.arguments) else None
+
+    def _settle(
+        self, tool: Tool, args: dict[str, Any], result: str, message: dict[str, Any]
+    ) -> str:
+        """Keep one copy of a repeated call's result, and break repeat loops.
+
+        Every copy of a result would be read again on each later step, so when
+        a call is made again after other work, its older result, which may be
+        out of date, is removed if it is long.
+
+        A small model also makes the same call over and over. Twice in a row
+        is common and it then usually moves on by itself, provided the first
+        result is left where it is: Qwen3.5 repeated the call a third time
+        when that result was replaced by a note, and not when it stayed. So
+        a result that repeats straight away is given plainly, or as a pointer
+        to the first when it is long. run() counts the repeats and steps in.
+        """
+        key = self._call_key(tool, args)
+        earlier = self._latest.get(key)
+        same = earlier is not None and earlier[1] == result
+        # Absent: the call is new this turn.
+        repeats = self._repeats.get(key, -1) + 1 if same else 0
+        in_a_row = self._in_a_row + 1 if same and key == self._last_call else 0
+        self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
+        if earlier is not None and in_a_row:
+            earlier[0].append(message)
+            return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
+        if earlier and (same or tool.shows_state):
+            for copy in earlier[0]:
+                text = copy["content"]
+                if len(text) > COMPACT_OVER or text == SAME_AS_ABOVE:
+                    copy["content"] = SUPERSEDED
+        self._latest[key] = ([message], result)
+        return f"{result}\n{SAME_RESULT}" if repeats >= 2 else result
+
+    def _call_key(self, tool: Tool, args: dict[str, Any]) -> str:
+        """What identifies a call: the tool and its arguments.
+
+        The model spells one path several ways (api.py, ./api.py, the full
+        path, or no path at all for the working directory), and went round
+        the same search under each in turn, so the path is made absolute.
+        """
+        if tool.path_kind is not None:
+            try:
+                where = self.ctx.resolve(str(args.get("path") or "."))
+            except (OSError, ValueError):
+                pass
+            else:
+                args = {**args, "path": str(where)}
+        return f"{tool.name} {json.dumps(args, sort_keys=True, default=str)}"
 
     def _fail(self, call: ToolCall, kind: str, result: str) -> str:
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
@@ -259,6 +444,8 @@ class Agent:
         if key in self._failed_calls:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
+        # Something else happened: the next call is not one in a row.
+        self._last_call, self._in_a_row = None, 0
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
@@ -288,14 +475,26 @@ class Agent:
                 self.messages[index + 1 : index + 1] = missing
                 break
 
+    def _compact_old_turns(self) -> None:
+        """Drop long tool results from turns before the previous one.
+
+        Called when a new request arrives. The previous turn stays whole, as a
+        follow-up usually builds on it.
+        """
+        starts = [i for i, m in enumerate(self.messages) if is_turn_start(m)]
+        if len(starts) <= KEEP_WHOLE_TURNS:
+            return
+        for message in self.messages[: starts[-KEEP_WHOLE_TURNS]]:
+            if message["role"] == "tool" and len(message["content"]) > COMPACT_OVER:
+                message["content"] = DROPPED_OUTPUT
+
     def _fit_context(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Trim history to fit the model's context window.
+        """Trim history to the context budget, and to the model's context window.
 
         First old tool output is blanked, then the oldest whole turns are dropped.
         The system prompt and the latest turn are always kept.
         """
-        # The margin covers the tool schemas (~1k tokens) and estimation error.
-        budget = self.context_tokens - self.settings.max_tokens - 2048
+        budget = self.budget
         if estimate_tokens(messages) <= budget:
             return messages
 
@@ -325,12 +524,18 @@ class Agent:
     def _blank_tool_output(
         messages: list[dict[str, Any]], candidates: list[dict[str, Any]], budget: int
     ) -> bool:
-        """Blank tool results, oldest first, until messages fit; True if they do."""
-        for message in candidates:
-            if message["role"] == "tool" and message["content"] != DROPPED_OUTPUT:
-                message["content"] = DROPPED_OUTPUT
-                if estimate_tokens(messages) <= budget:
-                    return True
+        """Blank tool results, oldest first, until messages fit; True if they do.
+
+        Long results go first. Short ones follow only if that was not enough,
+        and never one that the note replacing it would not make shorter.
+        """
+        results = [m for m in candidates if m["role"] == "tool"]
+        for over in (COMPACT_OVER, len(DROPPED_OUTPUT)):
+            for message in results:
+                if len(message["content"]) > over and message["content"] not in STUBS:
+                    message["content"] = DROPPED_OUTPUT
+                    if estimate_tokens(messages) <= budget:
+                        return True
         return estimate_tokens(messages) <= budget
 
 
