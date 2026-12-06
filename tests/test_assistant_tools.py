@@ -13,6 +13,7 @@ from hearth.tools import (
     GrepTool,
     ReadFileTool,
     RememberTool,
+    ReplaceInFilesTool,
     TodoTool,
     ToolContext,
     ToolError,
@@ -246,6 +247,146 @@ def test_edit_matches_despite_blank_line_counts(ctx: ToolContext) -> None:
         "from users import get_user\n\n\ndef show(user_id):\n"
         "    return get_user(user_id)\n"
     )
+
+
+# -- replace_in_files ----------------------------------------------------------
+
+
+def replace(ctx: ToolContext, old: str, new: str, path: str | None = None) -> list[str]:
+    args = {"old": old, "new": new} | ({"path": path} if path else {})
+    return ReplaceInFilesTool().run(args, ctx).splitlines()
+
+
+def test_replace_in_files_renames_a_name_in_every_file(ctx: ToolContext) -> None:
+    # The benchmark's rename. With edit_file alone Qwen3.5 passed it in about
+    # one run of three: it changed the import and not the call below it,
+    # skipped a file, or cut the old name short and broke the line.
+    (ctx.cwd / "users.py").write_text("def fetch_user(user_id):\n    return 1\n")
+    (ctx.cwd / "api.py").write_text(
+        "from users import fetch_user\n\n\ndef show(user_id):\n"
+        "    return fetch_user(user_id)\n"
+    )
+    (ctx.cwd / "pkg").mkdir()
+    (ctx.cwd / "pkg" / "jobs.py").write_text("x = [users.fetch_user(i) for i in y]\n")
+
+    assert replace(ctx, "fetch_user", "get_user") == [
+        "Replaced fetch_user with get_user in 4 places in 3 files:",
+        "api.py: 2",
+        "users.py: 1",
+        "pkg/jobs.py: 1",
+    ]
+    assert (ctx.cwd / "api.py").read_text() == (
+        "from users import get_user\n\n\ndef show(user_id):\n"
+        "    return get_user(user_id)\n"
+    )
+    assert (ctx.cwd / "users.py").read_text().startswith("def get_user(user_id):")
+    assert (ctx.cwd / "pkg" / "jobs.py").read_text().startswith("x = [users.get_user(")
+    # Nothing is left to replace, and the model is told so.
+    with pytest.raises(ToolError, match=r"^fetch_user was not found in 3 files$"):
+        replace(ctx, "fetch_user", "get_user")
+
+
+def test_replace_in_files_leaves_longer_words_and_hidden_folders_alone(
+    ctx: ToolContext,
+) -> None:
+    source = ctx.cwd / "a.py"
+    source.write_text("load(1)\nreload(2)\nload_all()\n")
+    for folder in (".runs", "node_modules"):
+        (ctx.cwd / folder).mkdir()
+        (ctx.cwd / folder / "log.txt").write_text("load(1)\n")
+
+    assert replace(ctx, "load", "fetch") == [
+        "Replaced load with fetch in 1 place in 1 file:",
+        "a.py: 1",
+        "Left alone: 2 places where load is part of a longer word. "
+        "Use grep to see them.",
+        "Left alone: 1 place in hidden folders.",
+    ]
+    assert source.read_text() == "fetch(1)\nreload(2)\nload_all()\n"
+    assert (ctx.cwd / ".runs" / "log.txt").read_text() == "load(1)\n"
+    assert (ctx.cwd / "node_modules" / "log.txt").read_text() == "load(1)\n"
+    # A hidden folder is changed when it is the one asked for.
+    assert replace(ctx, "load", "fetch", ".runs")[1:] == ["log.txt: 1"]
+
+
+def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
+    ctx: ToolContext,
+) -> None:
+    untouched = {
+        "data.bin": b"\0old_name",
+        "latin.txt": "old_name caf\xe9".encode("latin-1"),
+        "big.txt": b"old_name\n" + b"x" * (2 * 1024 * 1024),
+    }
+    for name, data in untouched.items():
+        (ctx.cwd / name).write_bytes(data)
+    (ctx.cwd / "win.txt").write_bytes(b"old_name\r\nold_name\r\n")
+    outside = ctx.cwd.parent / "outside.txt"
+    outside.write_text("old_name\n")
+    (ctx.cwd / "link.txt").symlink_to(outside)
+
+    assert replace(ctx, "old_name", "new_name") == [
+        "Replaced old_name with new_name in 2 places in 1 file:",
+        "win.txt: 2",
+    ]
+    assert (ctx.cwd / "win.txt").read_bytes() == b"new_name\r\nnew_name\r\n"
+    assert outside.read_text() == "old_name\n"
+    for name, data in untouched.items():
+        assert (ctx.cwd / name).read_bytes() == data
+
+
+def test_replace_in_files_takes_one_file_and_text_that_is_not_a_name(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.py").write_text("port = 8080\nurl = 'x:8080/y'\nn = 18080\n")
+    (ctx.cwd / "b.py").write_text("port = 8080\nusers.get(1)\nsuperusers.get(2)\n")
+
+    assert replace(ctx, "8080", "9090", "a.py") == [
+        "Replaced 8080 with 9090 in 2 places in 1 file:",
+        "a.py: 2",
+        "Left alone: 1 place where 8080 is part of a longer word. "
+        "Use grep to see them.",
+    ]
+    assert (ctx.cwd / "a.py").read_text() == (
+        "port = 9090\nurl = 'x:9090/y'\nn = 18080\n"
+    )
+    # Text that ends in punctuation is matched as a whole word where it has one.
+    assert replace(ctx, "users.get(", "users.find(")[1] == "b.py: 1"
+    assert (ctx.cwd / "b.py").read_text() == (
+        "port = 8080\nusers.find(1)\nsuperusers.get(2)\n"
+    )
+
+
+def test_replace_in_files_lists_only_the_first_files(ctx: ToolContext) -> None:
+    for n in range(23):
+        (ctx.cwd / f"f{n:02}.py").write_text("old_name\n")
+    out = replace(ctx, "old_name", "new_name")
+    assert out[0] == "Replaced old_name with new_name in 23 places in 23 files:"
+    assert out[1:] == [
+        *[f"f{n:02}.py: 1" for n in range(20)],
+        "... and 3 more files",
+    ]
+    assert (ctx.cwd / "f22.py").read_text() == "new_name\n"
+
+
+def test_replace_in_files_errors_and_permission(ctx: ToolContext) -> None:
+    (ctx.cwd / "a.py").write_text("reload()\n")
+    with pytest.raises(ToolError, match="part of a longer word. Use grep to see them$"):
+        replace(ctx, "load", "fetch")
+    with pytest.raises(ToolError, match="old is empty"):
+        replace(ctx, " ", "x")
+    with pytest.raises(ToolError, match="are the same, so nothing would change"):
+        replace(ctx, "reload", "reload")
+    with pytest.raises(ToolError, match="no such file or folder"):
+        replace(ctx, "reload", "x", "missing")
+    assert (ctx.cwd / "a.py").read_text() == "reload()\n"
+    # It changes files, so it asks first and never runs in read-only mode.
+    tool, args = ReplaceInFilesTool(), {"old": "reload", "new": "x"}
+    assert not PermissionPolicy(mode="readonly").check(tool, args).allowed
+    asked: list[str] = []
+    policy = PermissionPolicy(
+        mode="ask", confirm=lambda t, a: asked.append(t.name) or "n"
+    )
+    assert not policy.check(tool, args).allowed and asked == ["replace_in_files"]
 
 
 def test_loose_edit_keeps_windows_line_endings_and_needs_one_match(
@@ -654,8 +795,8 @@ def test_truncate_keeps_head_and_tail() -> None:
 def test_schemas_and_missing_args() -> None:
     tools = default_tools()
     assert set(tools) == {
-        "bash", "read_file", "write_file", "edit_file", "glob", "grep",
-        "web_fetch", "todo_write", "remember",
+        "bash", "read_file", "write_file", "edit_file", "replace_in_files", "glob",
+        "grep", "web_fetch", "todo_write", "remember",
     }  # fmt: skip
     for tool in tools.values():
         schema = tool.schema()["function"]
@@ -664,6 +805,8 @@ def test_schemas_and_missing_args() -> None:
     with pytest.raises(ToolError, match="missing required argument"):
         tools["edit_file"].check_args({"path": "x"})
     assert tools["read_file"].summary({"path": "a.txt"}) == "a.txt"
+    rename = {"old": "fetch_user", "new": "get_user"}
+    assert tools["replace_in_files"].summary(rename) == "fetch_user -> get_user"
 
 
 # -- permissions ---------------------------------------------------------------

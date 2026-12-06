@@ -559,6 +559,122 @@ class EditFileTool(Tool):
         return f"Edited {path} ({count} replacement{plural}{loose})"
 
 
+class ReplaceInFilesTool(Tool):
+    """Replace a name in every file under a folder, in one call.
+
+    Asked to rename a function everywhere, Qwen3.5 has to write the old name
+    in one edit after another, and it does not manage to: it changes the
+    import and not the call below it, skips a file, or cuts the name short
+    ("return fetch_") and breaks the line. It passed the benchmark's
+    three-file rename in about one run of three. Here it names old and new
+    once and the tool does the repeating.
+    """
+
+    name = "replace_in_files"
+    description = (
+        "Replace a name in every file at once. Use it to rename something everywhere."
+    )
+    parameters = _obj(
+        ["old", "new"],
+        old=_str("Text to find, matched as a whole word"),
+        new=_str("Replacement"),
+        path=_str("File or folder (default: working directory)"),
+    )
+    default_kind = "write"
+    path_kind = "file or folder"
+    files_listed = 20
+
+    def summary(self, args: dict[str, Any]) -> str:
+        return f"{args.get('old', '')} -> {args.get('new', '')}"
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        old, new = str(args["old"]), str(args["new"])
+        if not old.strip():
+            raise ToolError("old is empty")
+        if old == new:
+            raise ToolError("old and new are the same, so nothing would change")
+        root = ctx.resolve(str(args.get("path") or "."))
+        if not root.exists():
+            raise ctx.missing("file or folder", root)
+        base = root.parent if root.is_file() else root
+        word = _whole_word(old)
+        changed: list[str] = []
+        places = searched = in_longer = in_hidden = 0
+        failed: list[str] = []
+        for file in [root] if root.is_file() else _walk_files(root):
+            text = _whole_text(file)
+            if text is None:
+                continue
+            searched += 1
+            found = len(word.findall(text))
+            in_longer += text.count(old) - found
+            if not found:
+                continue
+            name = file.relative_to(base)
+            if any(part.startswith(".") for part in name.parts[:-1]):
+                in_hidden += found  # saved runs and tool data, not the project
+                continue
+            try:
+                with file.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write(word.sub(lambda _: new, text))
+            except OSError as exc:
+                failed.append(f"{name}: {exc.strerror or exc}")
+                continue
+            changed.append(f"{name}: {found}")
+            places += found
+        left = []
+        if in_longer:
+            left.append(
+                f"Left alone: {_count(in_longer, 'place')} where {old} is part of "
+                "a longer word. Use grep to see them."
+            )
+        if in_hidden:
+            left.append(f"Left alone: {_count(in_hidden, 'place')} in hidden folders.")
+        left += [f"Could not write {line}" for line in failed]
+        if not changed:
+            nothing = f"{old} was not found in {_count(searched, 'file')}"
+            raise ToolError(". ".join([nothing, *left]).rstrip("."))
+        head = (
+            f"Replaced {old} with {new} in {_count(places, 'place')} "
+            f"in {_count(len(changed), 'file')}:"
+        )
+        more = len(changed) - self.files_listed
+        if more > 0:
+            changed = [*changed[: self.files_listed], f"... and {more} more files"]
+        return "\n".join([head, *changed, *left])
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+def _whole_word(text: str) -> re.Pattern[str]:
+    """A pattern for text that does not match inside a longer name."""
+    start = r"(?<!\w)" if text[:1].isalnum() or text[:1] == "_" else ""
+    end = r"(?!\w)" if text[-1:].isalnum() or text[-1:] == "_" else ""
+    return re.compile(start + re.escape(text) + end)
+
+
+def _whole_text(path: Path) -> str | None:
+    """A file's text as it is on disk, or None for one that should not be rewritten.
+
+    That is a link, a file over 2 MB, a binary file, and one that is not
+    UTF-8. Line endings are kept as they are.
+    """
+    try:
+        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\0" in data[:2048]:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _loose_pattern(old: str) -> re.Pattern[str] | None:
     """A regex for old that allows any number of blank lines between its lines.
 
@@ -918,6 +1034,7 @@ DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     ReadFileTool,
     WriteFileTool,
     EditFileTool,
+    ReplaceInFilesTool,
     GlobTool,
     GrepTool,
     WebFetchTool,
