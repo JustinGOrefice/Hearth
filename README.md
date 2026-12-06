@@ -63,6 +63,7 @@ sandbox: use `auto` only in folders you can afford to lose.
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
+Keep it short: it is read again on every step.
 
 **Memory.** Facts saved with the `remember` tool live in
 `~/.hearth/memory.md` and load in every session. Edit or delete the file
@@ -77,6 +78,7 @@ freely.
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
+| `HEARTH_CONTEXT_BUDGET` | `16000` | most tokens of conversation sent per step |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
@@ -86,7 +88,13 @@ Flags `--model`, `--base-url`, `--mode` and `--cwd` override these.
 
 Measured on a Ryzen AI 9 365 with `Qwen3-4B-Instruct-2507-NPU`: about 450
 tokens/s prefill and 10 tokens/s generation, so a multi-step task takes a
-minute or so. Lemonade's NPU backend has some quirks the client handles:
+minute or so. The backend reads the whole conversation again on every step
+(with `Qwen3.5-4B-NPU`, three steps in a row of about 1,700 tokens each took
+4.4 s to the first token), so a step costs about 15 s and everything left in
+the conversation is paid for again on each later step.
+[Keeping steps few and short](#keeping-steps-few-and-short) is how Hearth
+deals with that. Lemonade's NPU backend also has some quirks the client
+handles:
 
 - It streams tool calls as `<tool_call>` text before the structured call, so
   that text is hidden.
@@ -104,8 +112,59 @@ minute or so. Lemonade's NPU backend has some quirks the client handles:
   gpt-oss-20b failed to load with "Not enough video memory".
 
 Temperature defaults to 0. In testing, the model made real tool calls 9 of 9
-times at 0, and 6 of 9 at 0.3. Small models also sometimes say "Let me read the
-file" and stop; the agent nudges them to continue, at most twice per request.
+times at 0, and 6 of 9 at 0.3.
+
+### Keeping steps few and short
+
+Small models waste steps in a few regular ways, and the agent handles each:
+
+- **Stopping early.** A reply that only announces a step ("Let me read the
+  file"), or an empty one, gets a nudge to continue, at most twice per request.
+- **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
+  the arguments are a complete call of it. Permissions apply to the real tool.
+- **Wrong paths.** A path that does not exist (a relative path with a leading
+  slash, a pieced-together absolute path, a bare file name, a name cut short
+  as in `calc.` for `calc.py`) is corrected when exactly one file in the
+  project can be meant. The correction is made before you are asked for
+  permission, and the model is told.
+- **Repeated calls.** The model often makes a call twice in a row and then
+  moves on, so the second call is answered like the first. After a third time
+  in a row with the same result it is told to do something else, in a message
+  like one from you: a remark in the tool result did not stop it. If the same
+  call comes yet again, the request ends with a note instead of using up its
+  steps. A path spelled another way (`api.py`, `./api.py`, the full path)
+  does not make it a different call. Reading a file once more before editing
+  it gets no remark.
+- **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
+  choice, as a shell does, where it used to match nothing. A `grep` that finds
+  nothing says how many files it searched and that it was case-sensitive.
+  `edit_file` refuses an edit whose old and new text are the same, where it
+  used to report an edit.
+
+Less text in the conversation means less to read on every step:
+
+- `grep`, `glob`, `bash` and `web_fetch` return about 6,000 characters at
+  most. `read_file` returns 12,000, cut between lines, and says which line to
+  continue from.
+- When `grep` searches a folder, no file gets more than a quarter of the
+  output, so a data file full of matches cannot hide the source file after it.
+- Hidden folders such as `.claude/` and `.github/` are searched after
+  everything else, so data kept there does not come before the source files.
+- When a call is made again after other work, the earlier copy of a long
+  result is removed. A long result is not shown twice in a row either: the
+  second time the model is pointed to the first. Results under 500 characters
+  are left alone, because a note in place of a result can confuse a small
+  model and removing a short one saves nothing.
+- When you send a new request, long tool results from before the previous
+  request are dropped; the answers they led to stay.
+- History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading
+  at the default), not only when the model's window is full. Long tool results
+  are dropped first, and a result shorter than the note that would replace it
+  is never dropped.
+- Lemonade picks the context window when it loads the model, unless its
+  `ctx_size` setting says otherwise. On the test machine that was 31,535
+  tokens one day and 9,007 the next. When the window leaves less room than
+  `HEARTH_CONTEXT_BUDGET`, Hearth says so at start-up.
 
 ### Choosing a model
 
@@ -255,7 +314,9 @@ uv sync --dev
 ```
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
-coverage minimum on pull requests and pushes to `main`.
+coverage minimum on pull requests and pushes to `main`. The MNIST example has
+its own workflow, which installs TensorFlow and runs only when the example, its
+tests or the dependencies change.
 
 Install the Git hooks:
 ```bash

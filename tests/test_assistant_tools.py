@@ -18,10 +18,13 @@ from hearth.tools import (
     ToolError,
     WebFetchTool,
     WriteFileTool,
+    _expand_braces,
+    _walk_files,
     default_tools,
     html_to_text,
     is_read_only_command,
     suggest_tool,
+    tool_for_verb,
     truncate,
 )
 
@@ -133,6 +136,36 @@ def test_read_file_numbers_lines_and_pages(ctx: ToolContext) -> None:
     )
 
 
+def test_read_file_stops_between_lines_and_says_where_to_go_on(
+    ctx: ToolContext,
+) -> None:
+    ctx.output_limit = 500  # a file gets twice this
+    lines = [f"value_{n:04} = {n}" for n in range(1, 301)]
+    (ctx.cwd / "big.py").write_text("\n".join(lines))
+    read = ReadFileTool()
+
+    first = read.run({"path": "big.py"}, ctx)
+
+    body, _, pointer = first.rpartition("\n")
+    assert len(body) <= 1000
+    shown = len(body.splitlines())
+    assert body.splitlines()[-1].endswith(f"value_{shown:04} = {shown}")  # whole
+    assert pointer == (
+        f"... ({300 - shown} more lines; read again with offset {shown + 1})"
+    )
+    rest = read.run({"path": "big.py", "offset": shown + 1}, ctx)
+    assert rest.splitlines()[0].endswith(f"value_{shown + 1:04} = {shown + 1}")
+
+
+def test_read_file_cuts_a_line_longer_than_the_whole_budget(ctx: ToolContext) -> None:
+    ctx.output_limit = 100
+    (ctx.cwd / "min.js").write_text("x" * 5000 + "\nlast\n")
+    out = ReadFileTool().run({"path": "min.js"}, ctx)
+    assert len(out) < 400
+    assert "[line cut: 5000 characters]" in out
+    assert out.endswith("(1 more lines; read again with offset 2)")
+
+
 def test_read_file_errors(ctx: ToolContext) -> None:
     with pytest.raises(ToolError, match="no such file"):
         ReadFileTool().run({"path": "missing"}, ctx)
@@ -181,6 +214,14 @@ def test_edit_errors(ctx: ToolContext) -> None:
         edit.run({"path": "a", "old_text": "zzz", "new_text": "b"}, ctx)
     with pytest.raises(ToolError, match="empty"):
         edit.run({"path": "a", "old_text": "", "new_text": "b"}, ctx)
+    # An edit that changes nothing is not reported as an edit.
+    with pytest.raises(ToolError, match="are the same, so nothing would change"):
+        edit.run({"path": "a", "old_text": "abc", "new_text": "abc"}, ctx)
+    assert (ctx.cwd / "a").read_text() == "abc"
+    # Qwen3.5 sends such an edit when it believes the file already has the
+    # new text. If it does not, that is what the model needs to hear.
+    with pytest.raises(ToolError, match="old_text was not found"):
+        edit.run({"path": "a", "old_text": "xyz", "new_text": "xyz"}, ctx)
 
 
 def test_edit_matches_despite_blank_line_counts(ctx: ToolContext) -> None:
@@ -248,6 +289,120 @@ def test_missing_absolute_path_points_back_to_the_working_directory(
     assert "working directory" not in str(inside.value)  # a plain miss
 
 
+def make_tree(root: Path, *names: str) -> None:
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x = 1\n")
+
+
+@pytest.mark.parametrize(
+    ("given", "kind", "expected"),
+    [
+        # The longest tail of the path that exists under the working directory.
+        ("/backend/src/app/prefilter.py", "file", ["backend/src/app/prefilter.py"]),
+        ("/made/up/backend/src/app/prefilter.py", "file",
+         ["backend/src/app/prefilter.py"]),
+        ("~/project/README.md", "file", ["README.md"]),
+        ("/home/someone/project/backend", "folder", ["backend"]),
+        ("/elsewhere/backend/src", "file or folder", ["backend/src"]),
+        # Only a name: the one file called that, wherever it is.
+        ("prefilter.py", "file", ["backend/src/app/prefilter.py"]),
+        ("app/prefilter.py", "file or folder", ["backend/src/app/prefilter.py"]),
+        # Several files called that: the folders given pick one, or none do.
+        ("tests/conftest.py", "file", ["backend/tests/conftest.py"]),
+        ("conftest.py", "file", ["backend/tests/conftest.py", "tools/conftest.py"]),
+        # A longer match deeper down beats a shorter one at the top...
+        ("/made/up/app/mod.py", "file", ["pkg/app/mod.py"]),
+        # ...and among equals, the file the path names from the top wins.
+        ("/made/up/mod.py", "file", ["mod.py"]),
+        # Nothing like it, and folders are not searched for by name.
+        ("nowhere.py", "file", []),
+        ("/nowhere/app", "folder", []),
+        (".venv/hidden.py", "file", [".venv/hidden.py"]),  # named outright
+        ("hidden.py", "file", []),  # but skipped folders are not searched
+        # A name that stops at the dot is the file that begins with it...
+        ("prefilter.", "file", ["backend/src/app/prefilter.py"]),
+        ("/made/up/work/README.", "file", ["README.md"]),
+        ("tests/conftest.", "file", ["backend/tests/conftest.py"]),
+        # ...when one does, and a dot alone names nothing.
+        ("conftest.", "file", ["backend/tests/conftest.py", "tools/conftest.py"]),
+        ("prefilter", "file", []),
+        ("/made/up/mod.", "file", ["mod.py"]),
+    ],
+)  # fmt: skip
+def test_candidates_for_a_path_that_does_not_exist(
+    given: str, kind: str, expected: list[str], ctx: ToolContext
+) -> None:
+    make_tree(
+        ctx.cwd,
+        "README.md",
+        "backend/src/app/prefilter.py",
+        "backend/tests/conftest.py",
+        "tools/conftest.py",
+        ".venv/hidden.py",
+        "mod.py",
+        "pkg/app/mod.py",
+        "pkg/mod.py",
+    )
+    found = ctx.candidates(given, kind)  # type: ignore[arg-type]
+    assert [p.relative_to(ctx.cwd).as_posix() for p in found] == expected
+
+
+def test_repair_corrects_only_a_missing_path_with_one_match(ctx: ToolContext) -> None:
+    make_tree(ctx.cwd, "pkg/mod.py", "a/x.py", "b/x.py")
+    read = ReadFileTool()
+    assert read.repair({"path": "/pkg/mod.py", "limit": 5}, ctx) == (
+        {"path": "pkg/mod.py", "limit": 5},
+        "(There is no file at /pkg/mod.py; used pkg/mod.py instead.)",
+    )
+    for untouched in [
+        {"path": "pkg/mod.py"},  # exists
+        {"path": "x.py"},  # two files have that name
+        {"path": "gone.py"},
+        {"path": ""},
+        {"path": 7},
+        {},
+    ]:
+        assert read.repair(untouched, ctx) == (untouched, "")
+    # A folder is not a file: read_file looks for the file, glob for the folder.
+    assert read.repair({"path": "/x/pkg"}, ctx)[1] == ""
+    assert GlobTool().repair({"pattern": "*", "path": "/x/pkg"}, ctx)[0] == {
+        "pattern": "*",
+        "path": "pkg",
+    }
+    assert GrepTool().repair({"pattern": "x", "path": "mod.py"}, ctx)[1] == (
+        "(There is no file or folder at mod.py; used pkg/mod.py instead.)"
+    )
+    edit = {"path": "/tmp/made-up/mod.py", "old_text": "x = 1", "new_text": "x = 2"}
+    assert EditFileTool().repair(edit, ctx)[0]["path"] == "pkg/mod.py"
+    # Qwen3.5 sometimes drops what follows the dot.
+    assert read.repair({"path": "./mod."}, ctx) == (
+        {"path": "pkg/mod.py"},
+        "(There is no file at ./mod.; used pkg/mod.py instead.)",
+    )
+    assert read.repair({"path": "x."}, ctx)[1] == ""  # a/x.py or b/x.py?
+    # Tools whose path need not exist leave it alone.
+    write = {"path": "/pkg/new.py", "content": ""}
+    assert WriteFileTool().repair(write, ctx) == (write, "")
+
+
+def test_the_search_for_a_file_gives_up_in_a_huge_project(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, "a/one.py", "b/two.py", "c/three.py")
+    assert len(ctx.candidates("three.py", "file")) == 1
+    monkeypatch.setattr("hearth.tools._SEARCH_LIMIT", 2)
+    assert ctx.candidates("three.py", "file") == []
+
+
+def test_missing_file_error_lists_files_with_that_name(ctx: ToolContext) -> None:
+    make_tree(ctx.cwd, "a/x.py", "b/x.py")
+    with pytest.raises(ToolError, match=r"Files with that name: a/x\.py, b/x\.py$"):
+        ReadFileTool().run({"path": "x.py"}, ctx)
+    with pytest.raises(ToolError, match=r"no such folder: \S+/x\.py$"):
+        GlobTool().run({"pattern": "*", "path": "x.py"}, ctx)
+
+
 def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
     for name in ["a.py", "pkg/b.py", "pkg/c.txt", ".venv/d.py", "node_modules/e.py"]:
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +430,15 @@ def test_grep(ctx: ToolContext) -> None:
     assert grep.run({"pattern": "foo"}, ctx) == "a.py:1: def foo():"
     out = grep.run({"pattern": "foo", "ignore_case": True}, ctx)
     assert sorted(out.splitlines()) == ["a.py:1: def foo():", "b.txt:1: FOO here"]
-    assert grep.run({"pattern": "foo", "include": "*.txt"}, ctx) == "No matches."
+    # Nothing found: say what was searched, and that case matters.
+    assert grep.run({"pattern": "foo", "include": "*.txt"}, ctx) == (
+        "No matches in 1 file. The search is case-sensitive; set ignore_case to "
+        "match other capitalisations."
+    )
+    quiet = {"pattern": "zzz", "ignore_case": True}
+    assert grep.run(quiet, ctx).startswith("No matches in ")
+    assert grep.run(quiet, ctx).endswith(" files.")
+    assert grep.run({"pattern": "[0-9]{9}"}, ctx).endswith(" files.")  # no letters
     assert grep.run({"pattern": "return", "path": "a.py"}, ctx) == ("a.py:2: return 1")
     with pytest.raises(ToolError, match="invalid regular expression"):
         grep.run({"pattern": "("}, ctx)
@@ -285,9 +448,93 @@ def test_grep(ctx: ToolContext) -> None:
 
 def test_grep_stops_at_limit(ctx: ToolContext) -> None:
     (ctx.cwd / "many.txt").write_text("hit\n" * 150)
-    lines = GrepTool().run({"pattern": "hit"}, ctx).splitlines()
+    lines = GrepTool().run({"pattern": "hit", "path": "many.txt"}, ctx).splitlines()
     assert len(lines) == 101
     assert "more matches" in lines[-1]
+
+
+def test_grep_in_a_folder_gives_no_file_more_than_a_quarter_of_the_output(
+    ctx: ToolContext,
+) -> None:
+    # A search of a real project matched 102 long lines in data files that
+    # sort first, and never reached the nine lines in the source file.
+    ctx.output_limit = 2000
+    (ctx.cwd / "a_data.jsonl").write_text(
+        "\n".join(f'{{"n": {n}, "text": "rss {"x" * 300}"}}' for n in range(90))
+    )
+    (ctx.cwd / "sources.py").write_text("RSS = ['rss one', 'rss two']\n# rss\n")
+
+    lines = GrepTool().run({"pattern": "rss", "ignore_case": True}, ctx).splitlines()
+
+    data = [line for line in lines if line.startswith("a_data.jsonl:")]
+    assert 1 < len(data) - 1 < 10 and len("\n".join(data[:-1])) <= 500
+    assert data[-1] == (
+        f"a_data.jsonl: ... {90 - (len(data) - 1)} more matching lines in this file"
+    )
+    assert lines[-2:] == [
+        "sources.py:1: RSS = ['rss one', 'rss two']",
+        "sources.py:2: # rss",
+    ]
+    # Asked about that one file, it gets the whole output.
+    alone = GrepTool().run({"pattern": "rss", "path": "a_data.jsonl"}, ctx)
+    assert len(alone.splitlines()) > len(data)
+
+
+def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> None:
+    # A Qwen3.5-4B-NPU run asked a project where its feeds were. The project
+    # keeps saved articles in .claude/, and those filled grep's output, so
+    # the model never saw the source file and summarized the news instead.
+    article = "feed " + "words " * 60
+    (ctx.cwd / ".claude" / "runs").mkdir(parents=True)
+    (ctx.cwd / ".claude" / "runs" / "fresh.jsonl").write_text(f"{article}\n" * 400)
+    (ctx.cwd / ".claude" / "more.jsonl").write_text(f"{article}\n" * 400)
+    make_tree(ctx.cwd, "src/.cache/x.py", ".github/ci.yml", "src/sources.py", "z.py")
+    (ctx.cwd / ".loop").symlink_to(ctx.cwd, target_is_directory=True)
+
+    walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
+    assert walked == [
+        "z.py",
+        "src/sources.py",
+        ".claude/more.jsonl",
+        ".claude/runs/fresh.jsonl",
+        ".github/ci.yml",
+        "src/.cache/x.py",
+    ]
+    files = [
+        line.split(":")[0]
+        for line in GrepTool().run({"pattern": "x|feed"}, ctx).splitlines()
+    ]
+    assert files[:2] == ["z.py", "src/sources.py"]
+    # Hidden folders are still found, by grep and by name.
+    assert (
+        GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
+        == "ci.yml:1: x = 1"
+    )
+    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml"
+    assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
+
+
+def test_grep_and_glob_stay_within_the_output_limit(ctx: ToolContext) -> None:
+    # One broad grep over a data file with long lines returned 31,000
+    # characters, which a small model then took for the subject.
+    ctx.output_limit = 1000
+    (ctx.cwd / "feeds.json").write_text(
+        "\n".join(f'{{"title": "rss item {n} {"x" * 400}"}}' for n in range(200))
+    )
+    out = GrepTool().run({"pattern": "rss", "path": "feeds.json"}, ctx)
+    *matches, last = out.splitlines()
+    assert last == (
+        f"feeds.json: ... {200 - len(matches)} more matching lines in this file"
+    )
+    assert 1 < len(matches) < 100 and len("\n".join(matches)) <= 1000
+    assert all(len(line) <= len("feeds.json:200: ") + 200 for line in matches)
+
+    for n in range(100):
+        (ctx.cwd / f"module_with_quite_a_long_name_{n:03}.py").write_text("")
+    out = GlobTool().run({"pattern": "*.py"}, ctx)
+    *files, last = out.splitlines()
+    assert len("\n".join(files)) <= 1000
+    assert last == f"... and {100 - len(files)} more"
 
 
 # -- web, todos, memory --------------------------------------------------------
@@ -318,6 +565,24 @@ def test_glob_survives_broken_symlinks(ctx: ToolContext) -> None:
     (ctx.cwd / "dangling.py").symlink_to(ctx.cwd / "missing.py")
     out = GlobTool().run({"pattern": "*.py"}, ctx)
     assert "a.py" in out.splitlines()
+
+
+def test_glob_reads_braces_as_a_choice(ctx: ToolContext) -> None:
+    make_tree(ctx.cwd, "a.json", "conf/b.toml", "conf/c.yml", "d.py")
+    glob = GlobTool()
+
+    def found(pattern: str) -> list[str]:
+        return sorted(glob.run({"pattern": pattern}, ctx).splitlines())
+
+    assert found("**/*.{json,toml,ini}") == ["a.json", "conf/b.toml"]
+    assert found("{conf,src}/*.{toml,y{a,}ml}") == ["conf/b.toml", "conf/c.yml"]
+    assert found("*.{rs,go}") == ["No files matched."]
+    # Braces without a comma are not a choice.
+    assert found("*.{py}") == ["No files matched."]
+    assert _expand_braces("a{b,c}d{e,f}") == ["abde", "abdf", "acde", "acdf"]
+    assert _expand_braces("{,x}") == ["", "x"]
+    # A pattern with very many choices is not expanded without end.
+    assert len(_expand_braces("{a,b}" * 12)) < 200
 
 
 def test_glob_double_star_in_the_middle_matches_zero_folders(ctx: ToolContext) -> None:
@@ -504,3 +769,16 @@ def test_suggest_tool(name: str, expected: str | None) -> None:
 
 def test_suggest_tool_only_names_available_tools() -> None:
     assert suggest_tool("fetch_url", ["bash", "read_file"]) is None
+
+
+def test_only_a_name_whose_first_word_picks_a_tool_can_stand_in() -> None:
+    tools = default_tools()
+    assert tool_for_verb("read_function", tools) == "read_file"
+    assert tool_for_verb("create_file", tools) == "write_file"
+    assert tool_for_verb("remove_file", tools) is None  # read_file by spelling only
+    assert tool_for_verb("read_function", ["bash"]) is None
+
+    read = tools["read_file"]
+    assert read.fits({"path": "a.py"}) and read.fits({"path": "a.py", "limit": 9})
+    assert not read.fits({})  # nothing to read
+    assert not read.fits({"path": "a.py", "symbol": "parse"})  # asks for more

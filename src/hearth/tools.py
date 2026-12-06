@@ -13,7 +13,7 @@ import re
 import shlex
 import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
@@ -67,6 +67,10 @@ READ_ONLY_GIT_LISTING = {
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 _CWD_MARKER = "__HEARTH_CWD__"
+# What a path argument must point at: a file, a folder, or either.
+PathKind = Literal["file", "folder", "file or folder"]
+# The search for a file a wrong path meant gives up after this many files.
+_SEARCH_LIMIT = 20000
 
 
 class ToolError(Exception):
@@ -93,6 +97,7 @@ class ToolContext:
         Small models often make up an absolute path from the working directory
         (dropping a folder, or inventing one), so a missing path outside it
         gets a pointer back, and to a file of the same name if there is one.
+        When several files in the project have that name, they are listed.
         """
         message = f"no such {what}: {path}"
         if not path.is_relative_to(self.cwd):
@@ -101,7 +106,64 @@ class ToolContext:
             )
             if (self.cwd / path.name).exists():
                 message += f", such as {path.name}"
+        elif what != "folder":
+            found = self.candidates(str(path.relative_to(self.cwd)), "file")
+            if len(found) > 1:
+                names = ", ".join(str(p.relative_to(self.cwd)) for p in found[:5])
+                message += f". Files with that name: {names}"
         return ToolError(message)
+
+    def candidates(self, path: str, kind: PathKind) -> list[Path]:
+        """What a path that does not exist most likely meant, inside the project.
+
+        Small models add a leading slash to a relative path, piece together an
+        absolute path that drops or invents a folder, or give only a file's
+        name. A file is looked for by name; one result means the answer is
+        clear, several that it is not. A folder is the longest tail of the
+        path that exists under the working directory.
+        """
+        given = Path(os.path.expanduser(path))
+        parts = [p for p in given.parts if p not in (given.anchor, ".", "..")]
+        if kind != "folder" and (files := self._files_like(parts)):
+            return files
+        # A folder, or a file the search could not reach (a huge project, a
+        # folder the search skips).
+        for size in range(len(parts), 0, -1):
+            candidate = self.cwd.joinpath(*parts[-size:])
+            if _is_kind(candidate, kind):
+                return [candidate]
+        return []
+
+    def _files_like(self, parts: Sequence[str]) -> list[Path]:
+        """Files with the path's name whose folders match the most of the path.
+
+        `/made/up/app/mod.py` is `pkg/app/mod.py` before it is `mod.py`. Among
+        equals, the file that the end of the path names in full from the
+        working directory wins: `/made/up/mod.py` is `mod.py`, not
+        `pkg/mod.py`. Empty when the project is too big to be sure.
+
+        Qwen3.5 sometimes stops a name at the dot (`calc.` for `calc.py`), so
+        a name that ends with a dot stands for the files that begin with it.
+        """
+        if not parts:
+            return []
+        name = parts[-1]
+        cut_short = name.endswith(".")
+        best: list[Path] = []
+        score = 0
+        for seen, file in enumerate(_walk_files(self.cwd)):
+            if seen >= _SEARCH_LIMIT:
+                return []
+            if file.name != name and not (cut_short and file.name.startswith(name)):
+                continue
+            folders = file.relative_to(self.cwd).parts[:-1]
+            shared = 1 + _shared_tail(folders, parts[:-1])
+            if shared > score:
+                best, score = [file], shared
+            elif shared == score:
+                best.append(file)
+        folder = self.cwd.joinpath(*parts[len(parts) - score : -1])
+        return [f for f in best if f.parent == folder] or best
 
 
 class Tool(ABC):
@@ -109,6 +171,11 @@ class Tool(ABC):
     description: ClassVar[str]
     parameters: ClassVar[dict[str, Any]]
     default_kind: ClassVar[Kind] = "read"
+    # What the `path` argument must point at, for tools that need it to exist.
+    path_kind: ClassVar[PathKind | None] = None
+    # True when the output shows how things are now (a file's contents, a
+    # search), so an older result of the same call is out of date.
+    shows_state: ClassVar[bool] = False
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -135,6 +202,33 @@ class Tool(ABC):
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
+
+    def fits(self, args: dict[str, Any]) -> bool:
+        """True when args are a complete call of this tool and nothing else."""
+        known = self.parameters.get("properties", {})
+        required = self.parameters.get("required", [])
+        return all(k in args for k in required) and all(k in known for k in args)
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Correct a path that does not exist when it is clear what was meant.
+
+        Returns the arguments to use and a note for the model, empty when
+        nothing was changed. This runs before the permission check, so the
+        user is asked about the file that will really be touched.
+        """
+        given = args.get("path")
+        if self.path_kind is None or not isinstance(given, str) or not given:
+            return args, ""
+        if _is_kind(ctx.resolve(given), self.path_kind):
+            return args, ""
+        found = ctx.candidates(given, self.path_kind)
+        if len(found) != 1:
+            return args, ""
+        relative = found[0].relative_to(ctx.cwd).as_posix() or "."
+        note = f"(There is no {self.path_kind} at {given}; used {relative} instead.)"
+        return {**args, "path": relative}, note
 
     @abstractmethod
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str: ...
@@ -167,14 +261,40 @@ _TOOL_BY_VERB = {
 }
 
 
-def suggest_tool(name: str, available: Iterable[str]) -> str | None:
-    """The tool a call to an unknown tool most likely meant, if any."""
-    available = list(available)
+def tool_for_verb(name: str, available: Iterable[str]) -> str | None:
+    """The tool an unknown name asks for by its first word (read_function)."""
     verb = re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
-    if (guess := _TOOL_BY_VERB.get(verb)) in available:
+    guess = _TOOL_BY_VERB.get(verb)
+    return guess if guess in list(available) else None
+
+
+def suggest_tool(name: str, available: Iterable[str]) -> str | None:
+    """The tool a call to an unknown tool most likely meant, if any.
+
+    A guess from the name's first word is sure enough to run in its place. A
+    guess from the spelling alone is not: remove_file is closest to read_file.
+    """
+    available = list(available)
+    if guess := tool_for_verb(name, available):
         return guess
     close = difflib.get_close_matches(name.lower(), available, n=1, cutoff=0.6)
     return close[0] if close else None
+
+
+def _is_kind(path: Path, kind: PathKind) -> bool:
+    if kind == "file":
+        return path.is_file()
+    return path.is_dir() if kind == "folder" else path.exists()
+
+
+def _shared_tail(one: Sequence[str], other: Sequence[str]) -> int:
+    """How many trailing parts two paths have in common."""
+    count = 0
+    for a, b in zip(reversed(one), reversed(other), strict=False):
+        if a != b:
+            break
+        count += 1
+    return count
 
 
 def _obj(required: list[str], **props: dict[str, Any]) -> dict[str, Any]:
@@ -307,6 +427,8 @@ class ReadFileTool(Tool):
         limit=_int("Most lines to read (default 400)"),
     )
     max_bytes = 5 * 1024 * 1024
+    path_kind = "file"
+    shows_state = True
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
@@ -323,14 +445,28 @@ class ReadFileTool(Tool):
         chosen = lines[offset - 1 : offset - 1 + limit]
         if not chosen:
             return f"(file has {len(lines)} lines; nothing at line {offset})"
+        # Everything read stays in the conversation, and the NPU reads the
+        # whole conversation again on every step, so a file gets twice the
+        # usual output limit and no more. The cut falls between lines.
+        budget = ctx.output_limit * 2
         width = len(str(offset + len(chosen)))
-        body = "\n".join(
-            f"{n:>{width}}  {line}" for n, line in enumerate(chosen, start=offset)
-        )
-        remaining = len(lines) - (offset - 1 + len(chosen))
-        if remaining > 0:
-            body += f"\n... ({remaining} more lines; read again with offset)"
-        return truncate(body, max(ctx.output_limit * 3, 12000))
+        shown: list[str] = []
+        size = 0
+        for number, line in enumerate(chosen, start=offset):
+            entry = f"{number:>{width}}  {line}"
+            if len(entry) > budget:
+                entry = f"{entry[:budget]} ... [line cut: {len(line)} characters]"
+            if shown and size + len(entry) > budget:
+                break
+            shown.append(entry)
+            size += len(entry) + 1
+        body = "\n".join(shown)
+        next_line = offset + len(shown)
+        if remaining := len(lines) - (next_line - 1):
+            body += (
+                f"\n... ({remaining} more lines; read again with offset {next_line})"
+            )
+        return body
 
 
 class WriteFileTool(Tool):
@@ -370,6 +506,7 @@ class EditFileTool(Tool):
         replace_all={"type": "boolean", "description": "Replace every match"},
     )
     default_kind = "write"
+    path_kind = "file"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
@@ -397,6 +534,13 @@ class EditFileTool(Tool):
                     "old_text was not found; read the file and copy it exactly"
                 )
             loose = ", matched ignoring blank lines"
+        if old == new:
+            # Checked after the search: when old_text is not in the file,
+            # that is the more useful thing to say.
+            raise ToolError(
+                "old_text and new_text are the same, so nothing would change; "
+                "the file was not edited"
+            )
         if count > 1 and not args.get("replace_all"):
             raise ToolError(
                 f"old_text appears {count} times; add surrounding lines to make it "
@@ -449,10 +593,23 @@ def _mtime(path: Path) -> float:
 
 
 def _walk_files(root: Path) -> Iterator[Path]:
+    """The files under root, with those in hidden folders after all the rest.
+
+    A project can keep bulky data in a hidden folder (.claude/ with saved
+    runs). Searched first, as the alphabet puts it, such a folder fills
+    grep's output before a source file is reached. Hidden folders are still
+    searched: .github/ is worth finding.
+    """
+    hidden: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        wanted = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        hidden += [Path(dirpath) / d for d in wanted if d.startswith(".")]
+        dirnames[:] = [d for d in wanted if not d.startswith(".")]
         for filename in sorted(filenames):
             yield Path(dirpath) / filename
+    for folder in hidden:
+        if not folder.is_symlink():  # like os.walk, which does not follow links
+            yield from _walk_files(folder)
 
 
 class GlobTool(Tool):
@@ -464,24 +621,57 @@ class GlobTool(Tool):
         path=_str("Folder to search (default: working directory)"),
     )
     limit = 200
+    path_kind = "folder"
+    shows_state = True
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.is_dir():
             raise ctx.missing("folder", root)
-        pattern = str(args["pattern"])
+        patterns = _expand_braces(str(args["pattern"]))
         matches = [
             p
             for p in _walk_files(root)
-            if _glob_match(p.relative_to(root).as_posix(), pattern)
+            if any(_glob_match(p.relative_to(root).as_posix(), q) for q in patterns)
         ]
         if not matches:
             return "No files matched."
         matches.sort(key=_mtime, reverse=True)
-        lines = [str(p.relative_to(root)) for p in matches[: self.limit]]
-        if len(matches) > self.limit:
-            lines.append(f"... and {len(matches) - self.limit} more")
+        lines: list[str] = []
+        size = 0
+        for match in matches[: self.limit]:
+            line = str(match.relative_to(root))
+            if lines and size + len(line) > ctx.output_limit:
+                break
+            lines.append(line)
+            size += len(line) + 1
+        if len(matches) > len(lines):
+            lines.append(f"... and {len(matches) - len(lines)} more")
         return "\n".join(lines)
+
+
+_BRACES = re.compile(r"\{([^{}]*,[^{}]*)\}")
+
+
+def _expand_braces(pattern: str, most: int = 64) -> list[str]:
+    """One pattern per choice in `*.{json,toml}`, as a shell would read it.
+
+    Models write such patterns, and without this they match nothing.
+    """
+    patterns = [pattern]
+    while len(patterns) <= most:
+        expanded: list[str] = []
+        for item in patterns:
+            found = _BRACES.search(item)
+            if found is None:
+                expanded.append(item)
+                continue
+            head, tail = item[: found.start()], item[found.end() :]
+            expanded += [head + choice + tail for choice in found[1].split(",")]
+        if expanded == patterns:
+            break
+        patterns = expanded
+    return patterns
 
 
 def _glob_match(relative: str, pattern: str) -> bool:
@@ -508,6 +698,9 @@ class GrepTool(Tool):
         ignore_case={"type": "boolean", "description": "Case-insensitive"},
     )
     limit = 100
+    line_preview = 200  # characters of each matching line shown
+    path_kind = "file or folder"
+    shows_state = True
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         try:
@@ -521,22 +714,54 @@ class GrepTool(Tool):
             raise ctx.missing("file or folder", root)
         include = args.get("include")
         files = [root] if root.is_file() else _walk_files(root)
+        searched = 0
         base = root.parent if root.is_file() else root
+        more = "... (more matches not shown; narrow the search)"
+        # In a folder search no file gets more than a quarter of the output:
+        # one data file full of long matching lines would otherwise leave no
+        # room for the source file the search was really for.
+        share = ctx.output_limit // 4 if root.is_dir() else ctx.output_limit
         results: list[str] = []
+        size = 0
         for file in files:
             if include and not fnmatch.fnmatch(file.name, str(include)):
                 continue
+            name = file.relative_to(base)
+            searched += 1
+            used = left_out = 0
             for number, line in _text_lines(file):
-                if regex.search(line):
-                    results.append(
-                        f"{file.relative_to(base)}:{number}: {line.strip()[:300]}"
-                    )
-                    if len(results) >= self.limit:
-                        results.append(
-                            "... (more matches not shown; narrow the search)"
-                        )
-                        return "\n".join(results)
-        return "\n".join(results) if results else "No matches."
+                if not regex.search(line):
+                    continue
+                entry = f"{name}:{number}: {line.strip()[: self.line_preview]}"
+                if left_out or (used and used + len(entry) > share):
+                    left_out += 1
+                    continue
+                if results and size + len(entry) > ctx.output_limit:
+                    return "\n".join([*results, more])
+                results.append(entry)
+                size += len(entry) + 1
+                used += len(entry) + 1
+                if len(results) >= self.limit:
+                    return "\n".join([*results, more])
+            if left_out:
+                results.append(
+                    f"{name}: ... {left_out} more matching lines in this file"
+                )
+                size += len(results[-1]) + 1
+        if results:
+            return "\n".join(results)
+        # Say what was searched: after a bare "No matches." Qwen3.5 ran the
+        # same search again, and with this it tried another.
+        nothing = f"No matches in {searched} file{'' if searched == 1 else 's'}."
+        if (
+            not args.get("ignore_case")
+            and regex.pattern.lower() != regex.pattern.upper()
+        ):
+            nothing += (
+                " The search is case-sensitive; set ignore_case to match other "
+                "capitalisations."
+            )
+        return nothing
 
 
 def _text_lines(path: Path) -> Iterator[tuple[int, str]]:

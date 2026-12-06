@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent import LOOP_NOTE, Agent, AgentUI
+from .agent import Agent, AgentUI
 from .config import Settings
 from .llm import REPETITION, Completion, LemonadeClient, LemonadeError, ToolCall
 from .permissions import PermissionPolicy
@@ -267,6 +267,7 @@ class Transcript(AgentUI):
         self._ends_with = ""  # "text" or "steps", once something has been said
         self._in_message = False  # the model's current message has shown text
         self._last_shown = False  # the message before this point showed text
+        self._noticed = False  # the agent has added a note of its own
         self._thinking = False  # the current message has shown thinking
         self._part_thinking = False  # an earlier message has
         self.refused = False  # a call was refused for want of permission
@@ -308,19 +309,19 @@ class Transcript(AgentUI):
         if kind == "denied" and error.startswith("Refused"):
             self.refused = True
 
-    def finish(self, reply: str, own_note: bool = False) -> None:
-        """Add what the agent's reply holds beyond the text that streamed.
+    def notice(self, text: str) -> None:
+        # Such as the agent's note that it stopped at the step limit.
+        self._noticed = True
+        self._paragraph(text)
 
-        own_note: the reply is the agent's note that it stopped at the step
-        limit, which no message of the model's held.
+    def finish(self, reply: str) -> None:
+        """Send a reply of which nothing has shown, and the read-only note.
+
+        A reply that never closed its thinking streamed only as thinking, so
+        the chat would show no answer at all.
         """
-        reply = reply.strip()
-        if own_note or not self._last_shown:
-            # Without the note, a reply of which nothing showed streamed only
-            # as thinking, because the model never closed it.
-            self._paragraph(reply)
-        elif reply.endswith(LOOP_NOTE):
-            self._paragraph(LOOP_NOTE)
+        if not (self._last_shown or self._noticed):
+            self._paragraph(reply.strip())
         if self.refused:
             self._begin("steps")
             self._say(f"> {READ_ONLY_NOTE}\n")
@@ -520,12 +521,21 @@ class _Handler(BaseHTTPRequestHandler):
                 on_reasoning=stream.reasoning,
                 on_event=self._check_client,
             )
+            self._log_usage(model, completion)
             stream.finish(completion, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
             completion = client.chat(**arguments, on_event=self._check_client)
+            self._log_usage(model, completion)
             self._json(200, completion_body(completion, model))
+
+    def _log_usage(self, model: str, completion: Completion) -> None:
+        """Log what a reply cost, before the end of the reply is sent.
+
+        A client acts on a reply as soon as it has all of it. Nothing about
+        the request should still be happening here by then.
+        """
         calls = len(completion.tool_calls)
         self.server.log(
             f"  {model}: {completion.usage.get('prompt_tokens', '?')} in / "
@@ -555,9 +565,8 @@ class _Handler(BaseHTTPRequestHandler):
             context_tokens=server.context_tokens,
             messages=history,
         )
-        reply = agent.run(request)
+        transcript.finish(agent.run(request))
         stats = agent.last_stats
-        transcript.finish(reply, own_note=stats.hit_step_limit)
         usage = {
             "prompt_tokens": stats.prompt_tokens,
             "completion_tokens": stats.completion_tokens,
@@ -567,17 +576,18 @@ class _Handler(BaseHTTPRequestHandler):
             reasoning="".join(thought),
             usage=usage if any(usage.values()) else {},
         )
+        # Before the end of the reply is sent, as for a model's own reply.
+        server.log(
+            f"  {AGENT_MODEL}: {stats.steps} step{'s' if stats.steps != 1 else ''}, "
+            f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
+            f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens"
+        )
         if stream:
             stream.finish(whole, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
             self._json(200, completion_body(whole, AGENT_MODEL))
-        server.log(
-            f"  {AGENT_MODEL}: {stats.steps} step{'s' if stats.steps != 1 else ''}, "
-            f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
-            f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens"
-        )
 
     def _check_caller(self) -> None:
         """Refuse what a page or an extension in the user's browser sends.

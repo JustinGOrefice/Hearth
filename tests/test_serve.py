@@ -189,11 +189,6 @@ def wait_for(condition: Callable[[], Any], seconds: float = 5) -> bool:
     return True
 
 
-def logged(log: list[str], text: str) -> bool:
-    """Wait for a line of the server's log: it writes them after the reply."""
-    return wait_for(lambda: any(text in line for line in log))
-
-
 # -- streaming ----------------------------------------------------------------------
 
 
@@ -220,7 +215,7 @@ def test_npu_tool_call_becomes_a_standard_streamed_call(serve) -> None:
         "choices": [],
         "usage": {"prompt_tokens": 154, "completion_tokens": 21, "total_tokens": 175},
     }
-    assert logged(log, "154 in / 21 out tokens, 1 tool call")
+    assert any("154 in / 21 out tokens, 1 tool call" in line for line in log)
 
 
 def test_usage_is_only_streamed_when_asked_for(serve) -> None:
@@ -297,6 +292,26 @@ def test_reply_without_streaming(serve) -> None:
     answer = ask(serve(lemonade(QWEN35_ANSWER_STREAM)), model="Qwen3.5-4B-NPU").json()
     assert answer["choices"][0]["message"]["content"] == "It listens on 8417."
     assert answer["choices"][0]["finish_reason"] == "stop"
+
+
+class SlowLog(list[str]):
+    """A log that takes a moment to write each line."""
+
+    def append(self, line: str) -> None:
+        time.sleep(0.05)
+        super().append(line)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_reply_is_logged_before_its_last_bytes_are_sent(serve, stream: bool) -> None:
+    # A client that has the whole reply can rely on the request being over.
+    # A line written after the reply's end would not be in this log yet.
+    log = SlowLog()
+    client = serve(lemonade(NPU_TOOL_STREAM), log)
+
+    assert ask(client, stream=stream).status_code == 200
+
+    assert any("154 in / 21 out tokens, 1 tool call" in line for line in log)
 
 
 def test_models_are_listed_under_any_version_prefix(serve) -> None:
@@ -622,7 +637,7 @@ def said(response: httpx.Response) -> str:
 def test_the_agent_runs_its_own_loop_and_tools(serve, tmp_path: Path) -> None:
     (tmp_path / "notes.txt").write_text("hello\nworld\n")
     seen: list[dict] = []
-    log: list[str] = []
+    log = SlowLog()  # the line about the reply is written before its end is sent
     replies = in_turn(
         step("Let me look.", ("read_file", {"path": "notes.txt"})),
         step("It says hello and world."),
@@ -658,7 +673,7 @@ def test_the_agent_runs_its_own_loop_and_tools(serve, tmp_path: Path) -> None:
         "total_tokens": 220,
     }
     assert chunks[-1] == "[DONE]"
-    assert logged(log, "  hearth-agent: 2 steps, 1 tool call, 200 in / 20 out tokens")
+    assert log[-1] == "  hearth-agent: 2 steps, 1 tool call, 200 in / 20 out tokens"
 
     # Lemonade got Hearth's own prompt, tools and settings, not the editor's.
     first, second = seen
@@ -683,8 +698,10 @@ def test_the_agent_reply_without_streaming(serve, tmp_path: Path) -> None:
     )
     settings = agent_settings(tmp_path)
     settings.model = "Qwen3.5-4B-NPU"
-    client = serve(lemonade(thinking), settings=settings, cwd=tmp_path)
+    log = SlowLog()
+    client = serve(lemonade(thinking), log, settings, cwd=tmp_path)
     body = ask_agent(client, stream=False).json()
+    assert "  hearth-agent: 1 step, 0 tool calls, 0 in / 0 out tokens" in log
     assert body["model"] == "hearth-agent"
     assert body["choices"][0]["message"] == {
         "role": "assistant",
@@ -971,25 +988,27 @@ def test_transcript_adds_what_did_not_stream() -> None:
     page.finish("  The answer is 4.  ")
     assert "".join(out) == "The answer is 4."
 
-    # A reply cut off for repeating itself gets the agent's note.
+    # What the agent says itself follows what the model said, once: the reply
+    # that `run` returns holds the same note.
     page, out = transcript()
     page.text("user user user")
     page.end_message()
+    page.notice(LOOP_NOTE)
     page.finish(f"user\n\n{LOOP_NOTE}")
     assert "".join(out) == f"user user user\n\n{LOOP_NOTE}"
+
+    # A note about a reply of which nothing showed stands alone.
+    page, out = transcript()
+    page.end_message()
+    page.notice("(The model gave an empty reply.)")
+    page.finish("(The model gave an empty reply.)")
+    assert "".join(out) == "(The model gave an empty reply.)"
 
     # An empty reply adds nothing.
     page, out = transcript()
     page.end_message()
     page.finish("")
     assert out == []
-
-    # The agent's note that it stopped follows whatever the last step showed.
-    page, out = transcript()
-    page.text("Let me check.")
-    page.end_message()
-    page.finish("(Stopped after 2 steps.)", own_note=True)
-    assert "".join(out) == "Let me check.\n\n(Stopped after 2 steps.)"
 
 
 def test_transcript_looks_for_its_reader_before_each_tool() -> None:
