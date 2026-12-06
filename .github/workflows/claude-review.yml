@@ -6,7 +6,9 @@ name: Claude code review
 # Runs on a Claude subscription: needs the repository secret
 # CLAUDE_CODE_OAUTH_TOKEN, made with `claude setup-token`, and the Claude GitHub
 # App installed on the repository. Dependabot's pull requests and drafts are
-# skipped, and the action itself skips pull requests from forks.
+# skipped, and the action itself skips pull requests from forks. A pull request
+# that changes this file is skipped too: the action runs only the version on
+# main.
 
 on:
   pull_request:
