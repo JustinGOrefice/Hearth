@@ -79,7 +79,7 @@ freely.
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
 | `HEARTH_CONTEXT_BUDGET` | `16000` | most tokens of conversation sent per step |
-| `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think before it answers. Off, a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
+| `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 

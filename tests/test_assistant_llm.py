@@ -593,6 +593,33 @@ def test_qwen35_reply_without_thinking_streams_as_the_answer(
     assert result.content == "Hello there."
 
 
+def test_qwen35_with_tools_thinks_even_when_thinking_is_off() -> None:
+    # Recorded from Qwen3.5-4B-NPU with enable_thinking false: shorter
+    # thinking, still closed by </think>, and sometimes the tag alone.
+    tool = {"type": "function", "function": {"name": "read_file", "parameters": {}}}
+    for stream, thinking in (
+        (("I can see the requirement on line 6.\n</th", "ink>\n\n**Python"), True),
+        (("</think>\n\n**Python",), False),
+    ):
+        body = sse(
+            *(delta(content=part) for part in stream), delta(content=" >= 3.13**")
+        )
+        shown: list[str] = []
+        thoughts: list[str] = []
+        result = make_client(stream_response(body)).chat(
+            [],
+            model="Qwen3.5-4B-NPU",
+            tools=[tool],
+            on_text=shown.append,
+            on_reasoning=thoughts.append,
+            options={"enable_thinking": False},
+        )
+        assert "".join(shown).strip() == "**Python >= 3.13**"
+        assert result.content == "**Python >= 3.13**"
+        assert bool("".join(thoughts).strip()) is thinking
+        assert "think>" not in "".join(shown) + "".join(thoughts)
+
+
 def test_options_join_the_request_without_replacing_its_own_fields() -> None:
     seen: dict = {}
 
