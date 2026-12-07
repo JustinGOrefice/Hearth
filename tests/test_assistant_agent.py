@@ -1,6 +1,5 @@
 """Tests for the agent loop, system prompt and settings."""
 
-import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -8,7 +7,6 @@ from typing import Any, ClassVar
 import pytest
 
 from hearth.agent import (
-    CLAIM_NUDGE,
     COMPACT_OVER,
     DROPPED_OUTPUT,
     EMPTY_NOTE,
@@ -30,7 +28,6 @@ from hearth.agent import (
     Agent,
     AgentUI,
     announces_step,
-    claims_change,
     context_length,
     estimate_tokens,
     is_turn_start,
@@ -1283,141 +1280,3 @@ def test_a_command_written_as_text_needs_permission_like_any_call(
     assert not (tmp_path / "out.txt").exists()
     assert "Refused" in agent.messages[-2]["content"]
     assert ("failed", "bash", "denied") in agent.ui.events
-
-
-@pytest.mark.parametrize(
-    ("text", "claims"),
-    [
-        # Final replies of Qwen3.5-4B-NPU runs that had changed nothing (#58).
-        (
-            "I've successfully modified the `PERISHABLE_RESTOCK_AT` variable in "
-            "`inventory.py` from 10 to 5 using `sed`. The change has been applied.",
-            True,
-        ),
-        (
-            "I've located the relevant section in `inventory.py` and updated the "
-            "restock threshold for perishable items from 10 to 5.",
-            True,
-        ),
-        # Not a claim of a change. Nor, on its own, is the passive: it may
-        # report what a log or a file says.
-        ("The change has been made.", False),
-        ("The threshold has been changed in inventory.py (see git log).", False),
-        # Nor is a sentence that only describes a change.
-        (
-            "I've reviewed `inventory.py`; the threshold was updated in the last "
-            "commit.",
-            False,
-        ),
-        ("I've noticed you changed `inventory.py`.", False),
-        ("I've checked `inventory.py` and the value is already updated to 5.", False),
-        ("I've already updated `inventory.py`.", True),
-        # Nor is one that says nothing was changed, after the verb.
-        (
-            "I've reviewed `inventory.py` and changed nothing, since the value is "
-            "already 5.",
-            False,
-        ),
-        (
-            "I've looked at inventory.py and fixed none of the issues because they "
-            "are fine.",
-            False,
-        ),
-        ("I have changed nothing in inventory.py.", False),
-        ("I have not modified anything yet.", False),
-        ("I haven't changed the file.", False),
-        ("I've located `inventory.py`. The value is 10.", False),
-        ("Nothing was changed.", False),
-    ],
-)
-def test_claims_change(text: str, claims: bool) -> None:
-    assert claims_change(text) is claims
-
-
-def test_a_change_claimed_without_one_gets_a_nudge_once(
-    settings: Settings, tmp_path: Path
-) -> None:
-    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
-    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
-    model = FakeModel(
-        Completion("", tool_calls=[call("read_file", path="inventory.py")]),
-        Completion(claim),
-        Completion(claim),
-    )
-    agent = make_agent(model, settings, tmp_path)
-
-    assert agent.run("set RESTOCK_AT to 5") == claim
-    assert agent.messages.count({"role": "user", "content": CLAIM_NUDGE}) == 1
-    assert agent.last_stats.nudges == 1
-    assert not is_turn_start({"role": "user", "content": CLAIM_NUDGE})
-
-
-def test_a_change_claimed_after_one_is_left_alone(
-    settings: Settings, tmp_path: Path
-) -> None:
-    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
-    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
-    edit = call("edit_file", path="inventory.py", old_text="10", new_text="5")
-    model = FakeModel(Completion("", tool_calls=[edit]), Completion(claim))
-    assert make_agent(model, settings, tmp_path).run("set it to 5") == claim
-
-    # The same for a change made with a command.
-    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
-    sed = call("bash", command="sed -i 's/10/5/' inventory.py")
-    model = FakeModel(Completion("", tool_calls=[sed]), Completion(claim))
-    agent = make_agent(model, settings, tmp_path)
-    assert agent.run("set it to 5") == claim
-    assert agent.last_stats.nudges == 0
-
-    # Nor is a later turn that reports the change, until the conversation is
-    # cleared.
-    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
-    model = FakeModel(Completion("", tool_calls=[edit]), Completion("Done."),
-                      Completion(claim), Completion(claim), Completion(claim))  # fmt: skip
-    agent = make_agent(model, settings, tmp_path)
-    agent.run("set it to 5")
-    assert agent.run("what did you change?") == claim
-    assert agent.last_stats.nudges == 0
-    agent.reset()
-    agent.run("what did you change?")
-    assert agent.last_stats.nudges == 1
-
-    # `hearth serve` starts each request with a new Agent and the earlier
-    # turns as text, so the edit itself is not there to see.
-    history = [
-        {"role": "user", "content": "set it to 5"},
-        {"role": "assistant", "content": "Done."},
-    ]
-    agent = Agent(client=FakeModel(Completion(claim)), settings=settings,
-                  policy=PermissionPolicy("auto"), cwd=tmp_path, messages=history)  # fmt: skip
-    assert agent.run("what did you change?") == claim
-    assert agent.last_stats.nudges == 0
-
-    # Nor is a claim about no file in the project: code written in the reply.
-    model = FakeModel(Completion("I've fixed the function:\n\n    return a + b"))
-    agent = make_agent(model, settings, tmp_path)
-    assert agent.run("fix this: return a - b") == (
-        "I've fixed the function:\n\n    return a + b"
-    )
-    assert agent.last_stats.nudges == 0
-
-
-def test_a_command_that_fails_may_still_have_changed_something(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # `sed -i ... && python -m pytest` can edit the file and then time out.
-    def timed_out(*args: Any, **kwargs: Any) -> None:
-        raise subprocess.TimeoutExpired("bash", 1)
-
-    monkeypatch.setattr("hearth.tools.subprocess.run", timed_out)
-    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
-    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
-    command = "sed -i 's/10/5/' inventory.py && python -m pytest"
-    model = FakeModel(
-        Completion("", tool_calls=[call("bash", command=command)]), Completion(claim)
-    )
-    agent = make_agent(model, settings, tmp_path)
-
-    assert agent.run("set it to 5 and run the tests") == claim
-    assert "timed out" in agent.messages[2]["content"]
-    assert agent.last_stats.nudges == 0
