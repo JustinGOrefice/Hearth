@@ -157,6 +157,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   nothing says how many files it searched and that it was case-sensitive.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
+- **Edits with the wrong indentation.** `read_file` puts two spaces between
+  the line number and the line, so the model can misjudge how far a line is
+  indented. In `fix-root-cause` it sent a line with 8 spaces where the file
+  has 4, in every run, and repeated the failing edit until it ran out of
+  steps. When `old_text` is not found as written, `edit_file` now also accepts
+  whole lines that are all indented by the same amount more or less than the
+  file's, if that matches in one place only. It shifts `new_text` by the same
+  amount and says so in its result.
 - **Renames.** Asked to rename a function everywhere, the model made one edit
   after another and did not get through them: it changed the import and not
   the call below it, skipped a file, or cut the old name short and broke the

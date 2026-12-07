@@ -397,6 +397,91 @@ def test_edit_matches_despite_blank_line_counts(ctx: ToolContext) -> None:
     )
 
 
+REPORT = (
+    "def summarize(sales):\n"
+    "    total = sum(sale['amount'] for sale in sales)\n"
+    "    return total\n"
+)
+
+
+def test_edit_matches_despite_extra_indentation(ctx: ToolContext) -> None:
+    # In the fix-root-cause benchmark task, Qwen3.5 sent this line with 8
+    # spaces where the file has 4, in every run, and never got past it.
+    path = ctx.cwd / "report.py"
+    path.write_text(REPORT)
+    out = EditFileTool().run(
+        {
+            "path": "report.py",
+            "old_text": "        total = sum(sale['amount'] for sale in sales)\n",
+            "new_text": "        total = sum(float(sale['amount']) for sale in sales)\n",
+        },
+        ctx,
+    )
+    assert out.endswith(
+        "(1 replacement, matched ignoring indentation: the file has 4 spaces "
+        "where old_text has 8 spaces, and new_text was re-indented to match)"
+    )
+    assert path.read_text() == REPORT.replace(
+        "sum(sale['amount']", "sum(float(sale['amount'])"
+    )
+
+
+def test_edit_reindents_a_block_and_keeps_its_shape(ctx: ToolContext) -> None:
+    path = ctx.cwd / "loop.py"
+    path.write_bytes(b"def f(xs):\r\n    for x in xs:\r\n        print(x)\r\n")
+    EditFileTool().run(
+        {
+            "path": "loop.py",
+            "old_text": "for x in xs:\n    print(x)",
+            "new_text": "for x in xs:\n    if x:\n        print(x)",
+        },
+        ctx,
+    )
+    assert path.read_bytes() == (
+        b"def f(xs):\r\n    for x in xs:\r\n        if x:\r\n            print(x)\r\n"
+    )
+
+
+def test_edit_refuses_an_uneven_or_ambiguous_indentation_match(
+    ctx: ToolContext,
+) -> None:
+    edit = EditFileTool()
+    path = ctx.cwd / "report.py"
+    path.write_text(REPORT)
+    # The lines are 4 and 4 spaces in the file but 8 and 4 here: not one shift.
+    with pytest.raises(ToolError, match="old_text was not found"):
+        edit.run(
+            {
+                "path": "report.py",
+                "old_text": "        total = sum(sale['amount'] for sale in sales)\n"
+                "    return total",
+                "new_text": "        return 0",
+            },
+            ctx,
+        )
+    # The same line at two depths: which one was meant is not known.
+    path.write_text("if a:\n    x = 1\nif b:\n        x = 1\n")
+    with pytest.raises(ToolError, match="appears 2 times"):
+        edit.run(
+            {"path": "report.py", "old_text": "  x = 1", "new_text": "  x = 2"}, ctx
+        )
+    # Part of a line is matched exactly or not at all.
+    with pytest.raises(ToolError, match="old_text was not found"):
+        edit.run({"path": "report.py", "old_text": "\tx =", "new_text": "\ty ="}, ctx)
+    # new_text cannot lose 4 spaces from a line that has 2.
+    path.write_text(REPORT)
+    with pytest.raises(ToolError, match="could not be re-indented"):
+        edit.run(
+            {
+                "path": "report.py",
+                "old_text": "        return total",
+                "new_text": "  return total + 1",
+            },
+            ctx,
+        )
+    assert path.read_text() == REPORT
+
+
 # -- replace_in_files ----------------------------------------------------------
 
 

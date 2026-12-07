@@ -630,16 +630,25 @@ class EditFileTool(Tool):
                 old, new = crlf_old, _to_crlf(new)
         count = text.count(old)
         loose = ""
+        reindent: Callable[[re.Match[str]], str] | None = None
         if count == 0:
             # Small models miscount blank lines (PEP 8 puts two between
             # functions), so try again ignoring them, and trailing spaces.
             pattern = _loose_pattern(old)
             count = len(pattern.findall(text)) if pattern else 0
+            loose = ", matched ignoring blank lines"
+        if count == 0:
+            # They also misjudge indentation: read_file puts two spaces after
+            # the line number, so 4 spaces of indentation can look like 6 or
+            # 8. Allow the same shift on every line, and shift new_text too.
+            pattern = _indent_pattern(old)
+            matches = list(pattern.finditer(text)) if pattern else []
+            count = len(matches)
             if count == 0:
                 raise ToolError(
                     "old_text was not found; read the file and copy it exactly"
                 )
-            loose = ", matched ignoring blank lines"
+            reindent, loose = _reindenter(old, new, matches)
         if old == new:
             # Checked after the search: when old_text is not in the file,
             # that is the more useful thing to say.
@@ -654,9 +663,13 @@ class EditFileTool(Tool):
             )
         if loose:
             assert pattern is not None
-            if "\r\n" in text:
-                new = _to_crlf(new)
-            text = pattern.sub(lambda _: new, text)
+            crlf = "\r\n" in text
+
+            def fill(match: re.Match[str]) -> str:
+                out = reindent(match) if reindent else new
+                return _to_crlf(out) if crlf else out
+
+            text = pattern.sub(fill, text)
         else:
             text = text.replace(old, new)
         with path.open("w", encoding="utf-8", newline="") as handle:
@@ -793,6 +806,109 @@ def _loose_pattern(old: str) -> re.Pattern[str] | None:
         return None
     line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
     return re.compile(line_break.join(re.escape(line) for line in lines))
+
+
+def _indent_pattern(old: str) -> re.Pattern[str] | None:
+    """A regex for old's lines indented by some other amount, the same for all.
+
+    Only whole lines match. Group 1 is what the file has in place of the
+    indentation old's lines share, so lines indented by different amounts
+    relative to old do not match. Blank lines and trailing spaces are allowed,
+    as in _loose_pattern. Returns None when old has no non-blank line.
+    """
+    lines = _content_lines(old)
+    if not lines:
+        return None
+    common = _shared_indent(lines)
+    line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
+    body = (line_break + r"\1").join(re.escape(line[len(common) :]) for line in lines)
+    return re.compile(r"^([ \t]*)" + body + r"[ \t]*(?=\r?$)", re.MULTILINE)
+
+
+def _reindenter(
+    old: str, new: str, matches: list[re.Match[str]]
+) -> tuple[Callable[[re.Match[str]], str], str]:
+    """How to replace each match of _indent_pattern(old), and what to report.
+
+    new_text is shifted as old_text was: the indentation old's lines share is
+    swapped for the match's. Raises ToolError when that would take a line of
+    new_text below no indentation, or mixes tabs and spaces in a way that has
+    no clear answer.
+    """
+    common = _shared_indent(_content_lines(old))
+    # A match covers old's first to last non-blank line, without the line
+    # break after it, so blank lines at new's ends that old has too would
+    # add to the file instead of replacing something.
+    old_lines = old.replace("\r\n", "\n").split("\n")
+    new_lines = new.replace("\r\n", "\n").split("\n")
+    head = next(i for i, line in enumerate(old_lines) if line.strip())
+    tail = next(i for i, line in enumerate(reversed(old_lines)) if line.strip())
+    for end, blanks in ((0, head), (-1, tail)):
+        for _ in range(blanks):
+            if len(new_lines) > 1 and not new_lines[end].strip():
+                new_lines.pop(end)
+    found = {match.group(1) for match in matches}
+    texts = {indent: _shift(new_lines, common, indent) for indent in found}
+    if found == {common}:
+        note = ", matched ignoring blank lines"
+    elif len(found) == 1:
+        note = (
+            f", matched ignoring indentation: the file has {_describe(*found)} "
+            f"where old_text has {_describe(common)}, and new_text was "
+            "re-indented to match"
+        )
+    else:
+        note = ", matched ignoring indentation, and new_text was re-indented"
+    return lambda match: texts[match.group(1)], note
+
+
+def _shift(lines: list[str], common: str, indent: str) -> str:
+    out = []
+    for line in lines:
+        rest = line.lstrip(" \t")
+        lead = line[: len(line) - len(rest)]
+        if not rest:
+            out.append(line)
+        elif lead.startswith(common):
+            out.append(indent + lead[len(common) :] + rest)
+        elif not (lead + common + indent).strip(" "):
+            size = len(lead) + len(indent) - len(common)
+            if size < 0:
+                raise ToolError(_cannot_shift(common, indent))
+            out.append(" " * size + rest)
+        else:
+            raise ToolError(_cannot_shift(common, indent))
+    return "\n".join(out)
+
+
+def _cannot_shift(common: str, indent: str) -> str:
+    return (
+        f"old_text was found only with {_describe(indent)} where it has "
+        f"{_describe(common)}, and new_text could not be re-indented to match; "
+        "copy the indentation from the file"
+    )
+
+
+def _content_lines(text: str) -> list[str]:
+    lines = (line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
+    return [line for line in lines if line]
+
+
+def _shared_indent(lines: list[str]) -> str:
+    leads = [line[: len(line) - len(line.lstrip(" \t"))] for line in lines]
+    return os.path.commonprefix(leads)
+
+
+def _describe(indent: str) -> str:
+    if not indent:
+        return "no indentation"
+    spaces, tabs = indent.count(" "), indent.count("\t")
+    parts = [
+        f"{n} {word}{'s' if n > 1 else ''}"
+        for n, word in ((spaces, "space"), (tabs, "tab"))
+        if n
+    ]
+    return " and ".join(parts)
 
 
 def uses_crlf(path: Path) -> bool:
