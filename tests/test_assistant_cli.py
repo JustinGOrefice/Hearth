@@ -2,6 +2,7 @@
 
 import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -293,3 +294,19 @@ def test_color_codes() -> None:
     style = cli.Style(True)
     assert style.green("x") == "\033[32mx\033[0m"
     assert cli.Style(False).green("x") == "x"
+
+
+def test_output_is_utf8_when_redirected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Sent to a file or pipe on Windows, Python writes cp1252, and hearth-bench
+    # stopped at the first ✗ it printed, before it saved its results.
+    out, err = io.BytesIO(), io.BytesIO()
+    for name, buffer in (("stdout", out), ("stderr", err)):
+        stream = io.TextIOWrapper(buffer, encoding="cp1252", newline="\n")
+        monkeypatch.setattr(f"sys.{name}", stream)
+    with pytest.raises(UnicodeEncodeError):
+        print("✗", flush=True)
+    cli.write_utf8()
+    print("● read_file ⎿ ✗", flush=True)
+    print("✗", file=sys.stderr, flush=True)
+    assert out.getvalue().endswith("● read_file ⎿ ✗\n".encode())
+    assert err.getvalue() == "✗\n".encode()
