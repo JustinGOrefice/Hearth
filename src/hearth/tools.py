@@ -551,10 +551,13 @@ class ReadFileTool(Tool):
         chosen = lines[offset - 1 : offset - 1 + limit]
         if not chosen:
             return f"(file has {len(lines)} lines; nothing at line {offset})"
-        # Everything read stays in the conversation, and the NPU reads the
-        # whole conversation again on every step, so a file gets twice the
-        # usual output limit and no more. The cut falls between lines.
-        budget = ctx.output_limit * 2
+        # A file gets the usual output limit, cut between lines. Given more,
+        # Qwen3.5-4B forgot the request: after the first 12,000 characters of
+        # a 646-line file it carried on writing the code where the read
+        # stopped. Replayed with the read cut shorter, it searched for what
+        # it was asked about at up to 6,760 characters; at 8,458 it edited a
+        # line it had not seen, and at 10,159 it made no call (#58).
+        budget = ctx.output_limit
         width = len(str(offset + len(chosen)))
         shown: list[str] = []
         size = 0

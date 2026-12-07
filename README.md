@@ -176,9 +176,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
 
 Less text in the conversation means less to read on every step:
 
-- `grep`, `glob`, `bash` and `web_fetch` return about 6,000 characters at
-  most. `read_file` returns 12,000, cut between lines, and says which line to
-  continue from.
+- `grep`, `glob`, `bash`, `web_fetch` and `read_file` return about 6,000
+  characters at most. `read_file` cuts between lines and says which line to
+  continue from. It used to return 12,000, and after reading that much of a
+  long file Qwen3.5 forgot what it had been asked: it described the last
+  part it read instead of making the change. In replays it stayed on task
+  with up to about 6,800 characters.
 - When `grep` searches a folder, no file gets more than a quarter of the
   output, so a data file full of matches cannot hide the source file after it.
 - Hidden folders such as `.claude/` and `.github/` are searched after

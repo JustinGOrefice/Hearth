@@ -288,7 +288,9 @@ def test_read_file_numbers_lines_and_pages(ctx: ToolContext) -> None:
 def test_read_file_stops_between_lines_and_says_where_to_go_on(
     ctx: ToolContext,
 ) -> None:
-    ctx.output_limit = 500  # a file gets twice this
+    # A file gets the usual limit, no more: Qwen3.5 forgot the request after
+    # reading twice as much (#58). Each line here is about 20 characters.
+    ctx.output_limit = 500
     lines = [f"value_{n:04} = {n}" for n in range(1, 301)]
     (ctx.cwd / "big.py").write_text("\n".join(lines))
     read = ReadFileTool()
@@ -296,7 +298,7 @@ def test_read_file_stops_between_lines_and_says_where_to_go_on(
     first = read.run({"path": "big.py"}, ctx)
 
     body, _, pointer = first.rpartition("\n")
-    assert len(body) <= 1000
+    assert 470 < len(body) <= 500
     shown = len(body.splitlines())
     assert body.splitlines()[-1].endswith(f"value_{shown:04} = {shown}")  # whole
     assert pointer == (
