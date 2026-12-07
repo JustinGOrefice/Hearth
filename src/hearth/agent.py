@@ -112,11 +112,11 @@ ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, CLAIM_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
-# Without a fence that says it is shell, the line must start with one of these.
+# Without a fence that says it is shell, the line must start with one of these:
+# sed, which the model used for its edits, and commands that look things up.
 _COMMANDS = {
-    "awk", "cat", "cp", "echo", "find", "git", "grep", "head", "ls", "mkdir",
-    "mv", "pip", "python", "python3", "rg", "sed", "sort", "tail", "touch",
-    "uv", "wc",
+    "awk", "cat", "find", "grep", "head", "ls", "python", "python3", "rg", "sed",
+    "tail", "wc",
 }  # fmt: skip
 # "I've successfully modified ...", "I've located it ... and updated it",
 # "The change has been applied."
