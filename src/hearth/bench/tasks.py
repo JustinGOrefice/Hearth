@@ -404,8 +404,9 @@ _TWO_BUGS_FILES = {
     ),
 }
 
-# inventory.py is longer than one read_file (about 12,000 characters), and the
-# line to change comes after that, next to a decoy with the same value.
+# inventory.py is longer than one read_file (about 6,000 characters: the first
+# 179 of its 646 lines), and the line to change comes after that, next to a
+# decoy with the same value.
 _CATEGORIES = (
     "apparel bakery batteries beverages books candles cereal cleaning coffee "
     "cosmetics dairy electronics fabric fasteners flooring furniture garden "
