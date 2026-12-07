@@ -21,13 +21,16 @@ from hearth.agent import (
     REPEATED_FAILURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
+    SEARCHES_BEFORE_NUDGE,
     SUPERSEDED,
+    UNFOUND_NOTE,
     Agent,
     AgentUI,
     announces_step,
     context_length,
     estimate_tokens,
     is_turn_start,
+    unfound_nudge,
 )
 from hearth.config import (
     Settings,
@@ -404,6 +407,105 @@ def test_a_call_that_still_repeats_after_that_ends_the_turn(
     model = FakeModel(grep(1), grep(2), bad, grep(3), grep(4), Completion("No."))
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("where do we call Legistar?") == "No."
+
+
+def test_searches_in_a_row_that_find_nothing_get_a_word_from_the_user(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked about something that was not in the project, Qwen3.5-4B-NPU went
+    # round four spellings of one search 16 times. No two in a row were the
+    # same call, and the results differed too, so the check above missed it.
+    (tmp_path / "api.py").write_text("print('hello')\n")
+    spellings: list[dict[str, Any]] = [
+        {"pattern": "x|X"},
+        {"pattern": "x", "ignore_case": True},
+        {"pattern": "x|X", "ignore_case": "True"},
+    ]
+    searches = [
+        Completion("", tool_calls=[call("grep", f"g{n}", **args)])
+        for n, args in enumerate(spellings)
+    ]
+    model = FakeModel(*searches, Completion("Nothing mentions X."))
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where do we call the X API?") == "Nothing mentions X."
+
+    said = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert said[1] == unfound_nudge(
+        [
+            'grep {"pattern": "x|X"}',
+            'grep {"pattern": "x", "ignore_case": true}',
+            'grep {"pattern": "x|X", "ignore_case": "True"}',
+        ]
+    )
+    assert said[1].startswith("Your last 3 searches found nothing:\n- grep ")
+    assert not is_turn_start({"role": "user", "content": said[1]})
+    assert is_turn_start({"role": "user", "content": "Your last 3 searches?"})
+    assert "final answer" not in said[1]
+    assert agent.last_stats.nudges == 1
+
+
+def test_a_search_that_finds_something_starts_the_count_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "feeds.py").write_text("FEEDS = []\n")
+
+    def search(n: int, tool: str, pattern: str) -> Completion:
+        return Completion("", tool_calls=[call(tool, f"c{n}", pattern=pattern)])
+
+    model = FakeModel(
+        search(1, "glob", "*rss*"),
+        search(2, "grep", "rss"),
+        search(3, "grep", "FEEDS"),  # found
+        search(4, "glob", "*allow*"),
+        # A failed call neither counts nor ends the run.
+        Completion("", tool_calls=[call("web_apis", "w", path="x")]),
+        search(5, "grep", "allowlist"),
+        # Reading a file does end it: the model is getting somewhere.
+        Completion("", tool_calls=[call("read_file", "r", path="feeds.py")]),
+        search(6, "grep", "allowed"),
+        Completion("In feeds.py."),
+    )
+    settings.max_steps = 10
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where are the feeds allowlisted?") == "In feeds.py."
+    assert agent.last_stats.nudges == 0
+    # The third search in a row that found nothing, failure aside, is.
+    model = FakeModel(
+        search(1, "glob", "*allow*"),
+        Completion("", tool_calls=[call("web_apis", "w", path="x")]),
+        search(2, "grep", "allowlist"),
+        search(3, "grep", "allowed"),
+        Completion("Not found."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("where are the feeds allowlisted?") == "Not found."
+    assert agent.last_stats.nudges == 1
+
+
+def test_searching_on_after_two_words_from_the_user_ends_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    searches = [
+        Completion("", tool_calls=[call("grep", f"g{n}", pattern=f"x{n}")])
+        for n in range(20)
+    ]
+    settings.max_steps = 20
+    agent = make_agent(FakeModel(*searches), settings, tmp_path)
+
+    assert agent.run("where do we call the X API?") == UNFOUND_NOTE
+
+    assert agent.last_stats.steps == 3 * SEARCHES_BEFORE_NUDGE
+    said = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert [is_turn_start({"role": "user", "content": s}) for s in said] == [
+        True,
+        False,
+        False,
+    ]
+    # Each word lists only the searches since the one before.
+    assert said[2].count("\n- ") == SEARCHES_BEFORE_NUDGE
+    assert ("notice", UNFOUND_NOTE) in agent.ui.events
 
 
 def test_a_long_result_is_not_shown_twice_in_a_row(

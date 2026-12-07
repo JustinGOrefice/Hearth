@@ -144,6 +144,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   steps. A path spelled another way (`api.py`, `./api.py`, the full path)
   does not make it a different call. Reading a file once more before editing
   it gets no remark.
+- **Searches that find nothing.** Asked about something that is not in the
+  project, the model searches for it under one spelling after another
+  (`stripe|Stripe`, then with `ignore_case`, then `"True"` for `true`), which
+  the check above does not catch. After three searches in a row that find
+  nothing (`grep`, `glob`, or a `grep` or `find` in `bash`), whatever their
+  arguments, it gets a message like one from you that lists them and says to
+  look for something different or say it did not find it. After two such
+  messages, a third run of empty searches ends the request with a note.
 - **The wrong Python.** Models type `python` and `python3` as if both
   always existed. Run from PowerShell, `bash` is often WSL's, where only
   `python3` exists; in Git Bash, `python3` can be the Microsoft Store stub.
