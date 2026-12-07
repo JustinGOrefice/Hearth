@@ -1281,9 +1281,10 @@ def test_the_next_command_written_after_a_written_one_is_run(
             "restock threshold for perishable items from 10 to 5.",
             True,
         ),
-        ("The change has been made.", True),
-        ("Done. The config has now been updated.", True),
-        # Not a claim of a change.
+        # Not a claim of a change. Nor, on its own, is the passive: it may
+        # report what a log or a file says.
+        ("The change has been made.", False),
+        ("The threshold has been changed in inventory.py (see git log).", False),
         ("I have not modified anything yet.", False),
         ("I haven't changed the file.", False),
         ("I've located `inventory.py`. The value is 10.", False),
@@ -1320,6 +1321,19 @@ def test_a_change_claimed_after_one_is_left_alone(
     edit = call("edit_file", path="inventory.py", old_text="10", new_text="5")
     model = FakeModel(Completion("", tool_calls=[edit]), Completion(claim))
     assert make_agent(model, settings, tmp_path).run("set it to 5") == claim
+
+    # Nor is a later turn that reports the change, until the conversation is
+    # cleared.
+    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    model = FakeModel(Completion("", tool_calls=[edit]), Completion("Done."),
+                      Completion(claim), Completion(claim), Completion(claim))  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("set it to 5")
+    assert agent.run("what did you change?") == claim
+    assert agent.last_stats.nudges == 0
+    agent.reset()
+    agent.run("what did you change?")
+    assert agent.last_stats.nudges == 1
 
     # Nor is a claim about no file in the project: code written in the reply.
     model = FakeModel(Completion("I've fixed the function:\n\n    return a + b"))

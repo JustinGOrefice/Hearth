@@ -57,12 +57,18 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         (f"{SED} inventory.", f"{SED} inventory.py"),
         (f'{SED} "inventory."', f'{SED} "inventory.py"'),
         (f"{SED} ./src/stock. && cat src/stock.", f"{SED} ./src/stock.py && cat src/stock.py"),
-        # Left alone: names that exist, more than one match, no match, prose.
+        (f"{SED} 'inventory.'", f"{SED} 'inventory.py'"),
+        # Left alone: names that exist, more than one match, no match, and a
+        # word inside a quoted message or pattern, though a file matches it.
         (f"{SED} inventory.py", None),
         (f"{SED} notes.", None),
         (f"{SED} missing.", None),
         ('echo "All done."', None),
         ("grep -n 'RESTOCK_AT.' inventory.py", None),
+        ('git commit -m "Lower the threshold in inventory."', None),
+        ('echo "Updated inventory."', None),
+        ('grep -rn "def inventory." .', None),
+        ("echo inventory.:", None),
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(

@@ -69,9 +69,9 @@ READ_ONLY_GIT_LISTING = {
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 _CWD_MARKER = "__HEARTH_CWD__"
-# A word in a command that ends in a dot, such as `inventory.`, on its own or
-# in quotes.
-_CUT_NAME = re.compile(r"(?<![^\s'\"])[\w./-]*\w\.(?=$|[\s'\";|&)])")
+# A whole argument of a command that ends in a dot, such as `inventory.` or
+# "inventory.", but not a word inside a quoted message or pattern.
+_CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
 # What a path argument must point at: a file, a folder, or either.
 PathKind = Literal["file", "folder", "file or folder"]
 # The search for a file a wrong path meant gives up after this many files.
@@ -459,9 +459,9 @@ class BashTool(Tool):
         """Complete a file name the model stopped at the dot.
 
         Qwen3.5 wrote `sed -i 's/X = 10/X = 5/' inventory.` for inventory.py
-        (#58), as it does in the file tools' paths. A word that ends in a dot
-        and names no file gets the rest of the one file whose name begins
-        with it, in the folder the word points to.
+        (#58), as it does in the file tools' paths. An argument that ends in
+        a dot and names no file gets the rest of the one file whose name
+        begins with it, in the folder the argument points to.
         """
         command = args.get("command")
         if not isinstance(command, str):
@@ -469,20 +469,21 @@ class BashTool(Tool):
         done: list[str] = []
 
         def complete(match: re.Match[str]) -> str:
-            word = match[0]
+            quote, word = match[1], match[2]
             folder, _, name = word.rpartition("/")
             try:
                 where = ctx.resolve(folder) if folder else ctx.cwd
                 if (where / name).exists():
-                    return word
+                    return match[0]
                 found = [n for n in os.listdir(where)
                          if n.startswith(name) and (where / n).is_file()]  # fmt: skip
             except (OSError, ValueError):
-                return word
+                return match[0]
             if len(found) != 1:
-                return word
-            done.append(f"{word} as {word}{found[0][len(name) :]}")
-            return word + found[0][len(name) :]
+                return match[0]
+            full = word + found[0][len(name) :]
+            done.append(f"{word} as {full}")
+            return f"{quote}{full}{quote}"
 
         fixed = _CUT_NAME.sub(complete, command)
         if not done:
