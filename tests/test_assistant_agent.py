@@ -832,7 +832,7 @@ def test_hearth_md_takes_priority(tmp_path: Path) -> None:
          "python3 -c"),  # WSL's bash, run from Windows
         (("python",), "- Python: run it as python in bash; python3 does not exist",
          "python -c"),  # Git Bash, where python3 is the Store stub
-        ((), "- Python: not installed in bash", "python3 -c"),
+        ((), "- Python: not installed in bash", "awk 'BEGIN"),  # no python3 example
     ],
 )  # fmt: skip
 def test_system_prompt_names_the_python_that_works(
@@ -845,7 +845,8 @@ def test_system_prompt_names_the_python_that_works(
     python_lines = [ln for ln in prompt.splitlines() if ln.startswith("- Python:")]
     assert python_lines == ([line] if line else [])
     assert f"({example} " in prompt
-    assert "{python}" not in prompt
+    assert "{arithmetic}" not in prompt
+    assert ("python" in prompt.split("Environment:")[0]) == (pythons != ())
 
 
 def test_agent_tells_the_model_which_python_works(
