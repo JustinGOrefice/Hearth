@@ -61,6 +61,14 @@ everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
 `mkfs` are always blocked, but that list is a last-resort safety net, not a
 sandbox: use `auto` only in folders you can afford to lose.
 
+**Commands on Windows.** Run natively on Windows, the `bash` tool uses
+whichever `bash` comes first on the PATH. When that is Git Bash, commands run
+there. When it is WSL's `bash.exe`, they run in WSL through
+`wsl.exe --exec bash`, because `bash.exe` expanded `$` variables before bash
+saw the command: exit codes were lost, `cd` did not carry over, and the
+model's own variables came out empty. Either way, `cd` carries over as a
+Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step.

@@ -12,6 +12,7 @@ import functools
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -325,10 +326,48 @@ def truncate(text: str, limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+# On Windows, `bash` is often WSL's bash.exe (in WindowsApps, or System32 on
+# older systems). It hands its arguments to a shell of its own first, which
+# expands $ variables before bash sees the script: exit codes were lost, `cd`
+# did not carry over, and a model's `for f in *.py; do ... $f` got nothing.
+# `wsl.exe --exec` starts bash without that shell, so the script arrives as
+# written. Git Bash, and bash on Linux or in WSL itself, need none of this.
+_WSL_LAUNCHER_FOLDERS = {"windowsapps", "system32"}
+
+
+@dataclass(frozen=True)
+class BashLauncher:
+    argv: tuple[str, ...]  # run as [*argv, "-c", script]
+    wsl: bool = False
+    # Shell code that prints the folder as a path Hearth can start in next.
+    # On Windows, $PWD is /mnt/c/... in WSL and /c/... in Git Bash.
+    pwd: str = '"$PWD"'
+
+
+def find_bash(
+    which: Callable[[str], str | None] = shutil.which, windows: bool | None = None
+) -> BashLauncher:
+    """How to start bash for the bash tool."""
+    windows = os.name == "nt" if windows is None else windows
+    found = which("bash")
+    if not windows or found is None:
+        return BashLauncher(("bash",))
+    if Path(found).parent.name.lower() in _WSL_LAUNCHER_FOLDERS:
+        wsl = which("wsl") or "wsl.exe"
+        return BashLauncher(
+            (wsl, "--exec", "bash"), wsl=True, pwd='"$(wslpath -w "$PWD")"'
+        )
+    return BashLauncher((found,), pwd='"$(cygpath -w "$PWD")"')  # Git Bash
+
+
+@functools.cache
+def bash_launcher() -> BashLauncher:
+    return find_bash()
+
+
 # Small models type python or python3 as if both always existed. On Windows,
 # `bash` is often WSL's, where only python3 exists, or Git Bash, where python3
 # can be the Microsoft Store stub; on Linux, python may be missing.
-# No shell variables: WSL's bash.exe expands them before bash sees the script.
 _PYTHON_CHECK = "-c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
 _PYTHON_PROBE = (
     f"python3 {_PYTHON_CHECK} && echo python3; python {_PYTHON_CHECK} && echo python"
@@ -346,7 +385,7 @@ def bash_pythons() -> tuple[str, ...] | None:
     """
     try:
         proc = subprocess.run(
-            ["bash", "-c", _PYTHON_PROBE],
+            [*bash_launcher().argv, "-c", _PYTHON_PROBE],
             capture_output=True,
             text=True,
             errors="replace",
@@ -402,13 +441,14 @@ class BashTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         command = str(args["command"])
         timeout = int(args.get("timeout") or 120)
+        launcher = bash_launcher()
         script = (
             f"{command}\n__gf_status=$?\n"
-            f"printf '\\n{_CWD_MARKER}%s' \"$PWD\"\nexit $__gf_status"
+            f"printf '\\n{_CWD_MARKER}%s' {launcher.pwd}\nexit $__gf_status"
         )
         try:
             proc = subprocess.run(
-                ["bash", "-c", script],
+                [*launcher.argv, "-c", script],
                 cwd=ctx.cwd,
                 capture_output=True,
                 text=True,
@@ -430,7 +470,8 @@ class BashTool(Tool):
             parts.append(f"[stderr]\n{proc.stderr.rstrip()}")
         if proc.returncode != 0:
             parts.append(f"[exit code {proc.returncode}]")
-        # Not only on a failure: through WSL's bash.exe the exit code is lost.
+        # Also without a failing exit code: some shells, such as an old
+        # Windows bash.exe, lose it.
         if _PYTHON_MISSING.search(proc.stderr) and (
             hint := python_hint(proc.stderr, bash_pythons())
         ):

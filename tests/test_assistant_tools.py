@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 
 from hearth.permissions import PermissionPolicy
 from hearth.tools import (
+    BashLauncher,
     BashTool,
     EditFileTool,
     GlobTool,
@@ -22,8 +24,10 @@ from hearth.tools import (
     WriteFileTool,
     _expand_braces,
     _walk_files,
+    bash_launcher,
     bash_pythons,
     default_tools,
+    find_bash,
     html_to_text,
     is_read_only_command,
     python_hint,
@@ -92,6 +96,69 @@ def test_bash_says_which_python_to_use(
     command = "echo 'bash: line 1: python: command not found' >&2"
     out = BashTool().run({"command": command}, ctx)
     assert out.endswith("run Python as python3]")
+
+
+@pytest.mark.parametrize(
+    ("windows", "bash", "argv", "wsl"),
+    [
+        (False, "/usr/bin/bash", ("bash",), False),  # Linux, or inside WSL
+        (True, r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.EXE",
+         (r"C:\Windows\system32\wsl.EXE", "--exec", "bash"), True),
+        (True, r"C:\Windows\System32\bash.exe",
+         (r"C:\Windows\system32\wsl.EXE", "--exec", "bash"), True),  # older Windows
+        (True, r"C:\Program Files\Git\usr\bin\bash.exe",
+         (r"C:\Program Files\Git\usr\bin\bash.exe",), False),  # Git Bash
+        (True, None, ("bash",), False),  # none: fail when it is used, as before
+    ],
+)  # fmt: skip
+def test_find_bash(
+    windows: bool, bash: str | None, argv: tuple[str, ...], wsl: bool
+) -> None:
+    found = {"bash": bash, "wsl": r"C:\Windows\system32\wsl.EXE"}
+    launcher = find_bash(which=found.get, windows=windows)
+    assert (launcher.argv, launcher.wsl) == (argv, wsl)
+    converter = {"wslpath": wsl, "cygpath": windows and bash and not wsl}
+    for program, used in converter.items():
+        assert (program in launcher.pwd) == bool(used)
+
+
+def test_bash_asks_wsl_for_a_windows_path(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="hi\n", stderr="")
+
+    monkeypatch.setattr(
+        "hearth.tools.bash_launcher",
+        lambda: BashLauncher(
+            ("wsl.exe", "--exec", "bash"), wsl=True, pwd='"$(wslpath -w "$PWD")"'
+        ),
+    )
+    monkeypatch.setattr("hearth.tools.subprocess.run", run)
+    assert BashTool().run({"command": "echo hi"}, ctx) == "hi"
+    argv = seen[0]
+    assert argv[:4] == ["wsl.exe", "--exec", "bash", "-c"]
+    assert 'wslpath -w "$PWD"' in argv[4]
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not bash_launcher().wsl,
+    reason="only where bash is WSL's bash.exe",
+)
+def test_bash_through_wsl_keeps_variables_exit_codes_and_cd(ctx: ToolContext) -> None:
+    bash = BashTool()
+    assert bash.run({"command": 'x=hi; echo "[$x]"'}, ctx) == "[hi]"
+    assert bash.run({"command": "for n in 1 2; do echo n$n; done"}, ctx) == "n1\nn2"
+    assert bash.run({"command": "false"}, ctx) == "[exit code 1]"
+    (ctx.cwd / "sub dir").mkdir()
+    start = ctx.cwd
+    bash.run({"command": 'cd "sub dir"'}, ctx)
+    assert ctx.cwd == start / "sub dir"
+    bash.run({"command": "cd ~"}, ctx)
+    assert str(ctx.cwd).startswith("\\\\wsl")  # \\wsl.localhost\<distro>\home\...
 
 
 def test_bash_pythons_reads_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
