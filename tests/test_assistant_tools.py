@@ -75,6 +75,11 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         (f"pushd src; {SED} inventory.", None),
         ("git -C src diff inventory.", None),
         (f"echo abcd && {SED} inventory.", f"echo abcd && {SED} inventory.py"),
+        # In a search the word may be the pattern: uses of the module.
+        ('grep -n "inventory." main.py', None),
+        ("grep -rn inventory. --include=*.py .", None),
+        ("rg inventory. src", None),
+        (f"grep -c x notes.md; {SED} inventory.", f"grep -c x notes.md; {SED} inventory.py"),
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(
