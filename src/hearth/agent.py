@@ -95,24 +95,14 @@ UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
     "in other words.)"
 )
-# Sent once, in a conversation's first request, when a reply says it made a
-# change though nothing that could make one has run. (A later request may
-# report an earlier change, which `hearth serve`, starting each request with
-# a new Agent, could not tell.) Asked to change a setting, Qwen3.5-4B replied "I've
-# successfully modified the `PERISHABLE_RESTOCK_AT` variable ... using `sed`.
-# The change has been applied." having run no command at all (#58).
-CLAIM_NUDGE = (
-    "Nothing has been changed yet: no edit or command has run. Make the change "
-    "now with a tool call."
-)
-NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE, CLAIM_NUDGE)
+NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
 # Rewording the nudge did not change that (#58). A reply like this straight
 # after one of these nudges is run as the bash call it stands for. So is the
 # next one, straight after the result: when its command failed, the model
 # wrote the corrected command as text again.
-ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, CLAIM_NUDGE)
+ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
@@ -122,25 +112,6 @@ _COMMANDS = {
     "awk", "cat", "find", "grep", "head", "ls", "python", "python3", "rg", "sed",
     "tail", "wc",
 }  # fmt: skip
-# "I've successfully modified ...", "I've located it ... and updated it": the
-# verb straight after "I've", or joined to it by "and" within the sentence.
-# Not "I've checked it and the value is updated", nor "it has been changed",
-# which may report what a file or a log says.
-_CHANGE_VERB = (
-    r"(modified|updated|changed|edited|replaced|applied|fixed|renamed|removed|"
-    r"deleted|created|saved|wrote|written)"
-)
-_ADVERB = r"((successfully|just|now|already|also) )?"
-# "... and changed nothing" says no change was made.
-_NOTHING_AFTER = r"(?! (nothing|none|no|anything)\b)"
-# A dot inside a name such as inventory.py does not end the sentence.
-_CLAIMS_CHANGE = re.compile(
-    rf"\b(i've|i have) {_ADVERB}{_CHANGE_VERB}\b{_NOTHING_AFTER}|"
-    rf"\b(i've|i have)\b([^.!?;\n]|\.(?=\S)){{0,80}}? and {_ADVERB}{_CHANGE_VERB}\b"
-    rf"{_NOTHING_AFTER}",
-    re.IGNORECASE,
-)
-_NEGATED = re.compile(r"\b(not|never|no)\b|n't\b", re.IGNORECASE)
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
@@ -271,9 +242,6 @@ class Agent:
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
-    # Whether a call that could change something (a write, or a command that
-    # is not read-only) has run this turn.
-    _changed: bool = field(default=False, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
 
@@ -305,18 +273,15 @@ class Agent:
     def run(self, user_text: str) -> str:
         """Handle one user message; returns the assistant's final reply."""
         self._compact_old_turns()
-        first_request = not any(m.get("role") == "assistant" for m in self.messages)
         self.messages.append({"role": "user", "content": user_text})
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
-        self._changed = False
         self._written.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
-        claimed = not first_request  # only the first request is checked
         try:
             for _ in range(self.settings.max_steps):
                 stats.steps += 1
@@ -359,16 +324,6 @@ class Agent:
                     if empty:
                         self.ui.notice(EMPTY_NOTE)
                         return EMPTY_NOTE
-                    if (
-                        not claimed
-                        and not self._changed
-                        and claims_change(completion.content)
-                        and names_a_file(completion.content, self.ctx.cwd)
-                    ):
-                        claimed = True
-                        stats.nudges += 1
-                        self.messages.append({"role": "user", "content": CLAIM_NUDGE})
-                        continue
                     return completion.content
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
@@ -476,9 +431,6 @@ class Agent:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
                 return self._fail(call, "denied", decision.reason)
-            # Before running: a command can change a file and then fail, for
-            # example by timing out.
-            self._changed |= tool.kind(args) in ("write", "exec")
             result = tool.run(args, self.ctx)
         except ToolError as exc:
             return self._fail(call, "tool-error", f"Error: {exc}")
@@ -731,27 +683,6 @@ def written_command(text: str) -> str | None:
     if label not in _SHELL_FENCES and command.split()[0] not in _COMMANDS:
         return None
     return command
-
-
-def claims_change(text: str) -> bool:
-    """True when a reply says something was changed: "I've updated ..."."""
-    return any(not _NEGATED.search(found[0]) for found in _CLAIMS_CHANGE.finditer(text))
-
-
-def names_a_file(text: str, cwd: Path) -> bool:
-    """True when the text names a file that exists, relative to cwd or not."""
-    # Words split at spaces, quotes and brackets, which a path rarely holds;
-    # a pattern that finds the name inside longer text took quadratic time.
-    for word in re.findall(r"[^\s`'\"()<>,;*]+", text):
-        name = word.rstrip(".:!?")
-        if "." not in name or len(name) > 260:
-            continue
-        try:
-            if (cwd / name).is_file():
-                return True
-        except (OSError, ValueError):
-            continue
-    return False
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
