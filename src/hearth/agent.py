@@ -131,10 +131,13 @@ _CHANGE_VERB = (
     r"deleted|created|saved|wrote|written)"
 )
 _ADVERB = r"((successfully|just|now|already|also) )?"
+# "... and changed nothing" says no change was made.
+_NOTHING_AFTER = r"(?! (nothing|none|no|anything)\b)"
 # A dot inside a name such as inventory.py does not end the sentence.
 _CLAIMS_CHANGE = re.compile(
-    rf"\b(i've|i have) {_ADVERB}{_CHANGE_VERB}\b|"
-    rf"\b(i've|i have)\b([^.!?;\n]|\.(?=\S)){{0,80}}? and {_ADVERB}{_CHANGE_VERB}\b",
+    rf"\b(i've|i have) {_ADVERB}{_CHANGE_VERB}\b{_NOTHING_AFTER}|"
+    rf"\b(i've|i have)\b([^.!?;\n]|\.(?=\S)){{0,80}}? and {_ADVERB}{_CHANGE_VERB}\b"
+    rf"{_NOTHING_AFTER}",
     re.IGNORECASE,
 )
 _NEGATED = re.compile(r"\b(not|never|no)\b|n't\b", re.IGNORECASE)

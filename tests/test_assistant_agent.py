@@ -1311,6 +1311,18 @@ def test_a_command_written_as_text_needs_permission_like_any_call(
         ("I've noticed you changed `inventory.py`.", False),
         ("I've checked `inventory.py` and the value is already updated to 5.", False),
         ("I've already updated `inventory.py`.", True),
+        # Nor is one that says nothing was changed, after the verb.
+        (
+            "I've reviewed `inventory.py` and changed nothing, since the value is "
+            "already 5.",
+            False,
+        ),
+        (
+            "I've looked at inventory.py and fixed none of the issues because they "
+            "are fine.",
+            False,
+        ),
+        ("I have changed nothing in inventory.py.", False),
         ("I have not modified anything yet.", False),
         ("I haven't changed the file.", False),
         ("I've located `inventory.py`. The value is 10.", False),
