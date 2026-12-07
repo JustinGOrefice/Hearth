@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import Settings
-from .llm import REPETITION, Completion, LemonadeClient, ToolCall
+from .llm import REPETITION, Completion, LemonadeClient, ToolCall, new_call_id
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -95,7 +95,42 @@ UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
     "in other words.)"
 )
-NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
+# Sent once a turn when a reply says a change was made, though nothing that
+# could make one has run. Asked to change a setting, Qwen3.5-4B replied "I've
+# successfully modified the `PERISHABLE_RESTOCK_AT` variable ... using `sed`.
+# The change has been applied." having run no command at all (#58).
+CLAIM_NUDGE = (
+    "Nothing has been changed yet: no edit or command has run in this request. "
+    "Make the change now with a tool call."
+)
+NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE, CLAIM_NUDGE)
+# Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
+# only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
+# Rewording the nudge did not change that (#58). A reply like this straight
+# after one of these nudges is run as the bash call it stands for.
+ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, CLAIM_NUDGE)
+WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
+_FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
+_SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
+# Without a fence that says it is shell, the line must start with one of these.
+_COMMANDS = {
+    "awk", "cat", "cp", "echo", "find", "git", "grep", "head", "ls", "mkdir",
+    "mv", "pip", "python", "python3", "rg", "sed", "sort", "tail", "touch",
+    "uv", "wc",
+}  # fmt: skip
+# "I've successfully modified ...", "I've located it ... and updated it",
+# "The change has been applied."
+_CHANGE_VERB = (
+    r"(modified|updated|changed|edited|replaced|applied|fixed|renamed|removed|"
+    r"deleted|created|saved|wrote|written)"
+)
+# Within one sentence; a dot inside a name such as inventory.py does not end it.
+_CLAIMS_CHANGE = re.compile(
+    rf"\b(i've|i have)\b([^.!?\n]|\.(?=\S)){{0,80}}?\b{_CHANGE_VERB}\b|"
+    rf"\b(has|have) (now )?been (successfully )?({_CHANGE_VERB}|made)\b",
+    re.IGNORECASE,
+)
+_NEGATED = re.compile(r"\b(not|never|no)\b|n't\b", re.IGNORECASE)
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
@@ -226,6 +261,9 @@ class Agent:
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
+    # Whether a call that could change something (a write, or a command that
+    # is not read-only) has run this turn.
+    _changed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -261,8 +299,10 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
+        self._changed = False
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
+        claimed = False
         try:
             for _ in range(self.settings.max_steps):
                 stats.steps += 1
@@ -273,6 +313,12 @@ class Agent:
                 )
                 self.messages.append(_assistant_message(completion))
                 looped = completion.finish_reason == REPETITION
+                written = None
+                if not (completion.tool_calls or looped) and self._asked_for_a_call():
+                    if command := written_command(completion.content):
+                        written = ToolCall(new_call_id(), "bash", {"command": command})
+                        completion.tool_calls = [written]
+                        self.messages[-1] = _assistant_message(completion)
                 if not completion.tool_calls:
                     if looped and nudges < MAX_NUDGES:
                         nudges += 1
@@ -298,11 +344,25 @@ class Agent:
                     if empty:
                         self.ui.notice(EMPTY_NOTE)
                         return EMPTY_NOTE
+                    if (
+                        not claimed
+                        and not self._changed
+                        and claims_change(completion.content)
+                        and names_a_file(completion.content, self.ctx.cwd)
+                    ):
+                        claimed = True
+                        stats.nudges += 1
+                        self.messages.append({"role": "user", "content": CLAIM_NUDGE})
+                        continue
                     return completion.content
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
                     message["content"] = self._run_tool(call, message)
+                    if call is written:
+                        message["content"] = (
+                            f"{WRITTEN_COMMAND_NOTE}\n{message['content']}"
+                        )
                     self.messages.append(message)
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
@@ -402,6 +462,7 @@ class Agent:
             if not decision.allowed:
                 return self._fail(call, "denied", decision.reason)
             result = tool.run(args, self.ctx)
+            self._changed |= tool.kind(args) in ("write", "exec")
         except ToolError as exc:
             return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
@@ -413,6 +474,13 @@ class Agent:
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
         self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _asked_for_a_call(self) -> bool:
+        """Whether the reply just added answers a nudge to make a tool call."""
+        if len(self.messages) < 2:
+            return False
+        before = self.messages[-2]
+        return before["role"] == "user" and before.get("content") in ASKED_FOR_A_CALL
 
     def _stand_in(self, call: ToolCall) -> Tool | None:
         """The real tool to run for a made-up name, when there is no doubt.
@@ -616,6 +684,49 @@ def announces_step(text: str) -> bool:
     return bool(
         _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
     )
+
+
+def written_command(text: str) -> str | None:
+    """The shell command a reply consists of, if that is all it is.
+
+    One line, either in a ```bash (or sh, shell, console) block, or bare or in
+    an unlabelled block when it starts with a common command such as sed. A
+    ```bash block may follow a few words, as long as it is the only block and
+    ends the reply: "... here is the tool call to modify it:" and the block.
+    """
+    text = text.strip()
+    if text.count("```") == 2 and text.endswith("```") and not text.startswith("```"):
+        block = _FENCED.match(text[text.index("```") :])
+        if not block or block[1].lower() not in _SHELL_FENCES:
+            return None
+        text = block[0]
+    fenced = _FENCED.match(text)
+    label, body = (fenced[1].lower(), fenced[2]) if fenced else ("", text)
+    if fenced and label and label not in _SHELL_FENCES:
+        return None
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    command = lines[0].removeprefix("$ ").strip()
+    if label not in _SHELL_FENCES and command.split()[0] not in _COMMANDS:
+        return None
+    return command
+
+
+def claims_change(text: str) -> bool:
+    """True when a reply says something was changed: "I've updated ..."."""
+    return any(not _NEGATED.search(found[0]) for found in _CLAIMS_CHANGE.finditer(text))
+
+
+def names_a_file(text: str, cwd: Path) -> bool:
+    """True when the text names a file that exists, relative to cwd or not."""
+    for name in re.findall(r"[\w./\\:-]*\w\.\w+", text):
+        try:
+            if (cwd / name).is_file():
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:

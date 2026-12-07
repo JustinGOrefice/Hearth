@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 import pytest
 
 from hearth.agent import (
+    CLAIM_NUDGE,
     COMPACT_OVER,
     DROPPED_OUTPUT,
     EMPTY_NOTE,
@@ -24,13 +25,16 @@ from hearth.agent import (
     SEARCHES_BEFORE_NUDGE,
     SUPERSEDED,
     UNFOUND_NOTE,
+    WRITTEN_COMMAND_NOTE,
     Agent,
     AgentUI,
     announces_step,
+    claims_change,
     context_length,
     estimate_tokens,
     is_turn_start,
     unfound_nudge,
+    written_command,
 )
 from hearth.config import (
     Settings,
@@ -1166,3 +1170,137 @@ def test_nudges_are_capped_and_skipped_without_tool_use(
     agent = make_agent(stubborn, settings, tmp_path)
     assert agent.run("go") == "Let me check again."
     assert agent.last_stats.nudges == MAX_NUDGES
+
+
+SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/' inventory.py"
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        # Replies from Qwen3.5-4B-NPU after it was told to make the call (#58).
+        (SED, SED),
+        (f"```bash\n{SED}\n```", SED),
+        ('```bash\ngrep -n "RESTOCK_AT" inventory.py\n```',
+         'grep -n "RESTOCK_AT" inventory.py'),
+        (
+            "I apologize for the confusion. Based on your instruction to make the "
+            "change **now** without further delay, here is the tool call to modify "
+            f"`RESTOCK_AT` from 10 to 5 in `inventory.py`:\n\n```bash\n{SED}\n```",
+            SED,
+        ),
+        (f"```\n{SED}\n```", SED),
+        ("$ ls -la", "ls -la"),
+        # Not one shell command.
+        ('```python\nedit_file(path="inventory.py", old_text="a", new_text="b")\n```',
+         None),
+        ("Here it is:\n```python\nprint(1)\n```", None),
+        (f"Here it is:\n```\n{SED}\n```", None),
+        ("```bash\nls\npwd\n```", None),
+        (f"```bash\n{SED}\n```\nThat makes the change.", None),
+        (f"Either\n```bash\n{SED}\n```\nor\n```bash\nls\n```", None),
+        ("I'll update the value now.", None),
+        ("Done. Changed it in inventory.py.", None),
+    ],
+)  # fmt: skip
+def test_written_command(text: str, command: str | None) -> None:
+    assert written_command(text) == command
+
+
+def test_a_command_written_after_a_nudge_is_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion("Let me write the file."),
+        Completion("```bash\necho made > out.txt\n```"),
+        Completion("Wrote out.txt."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write out.txt") == "Wrote out.txt."
+    assert (tmp_path / "out.txt").read_text().strip() == "made"
+    reply, result = agent.messages[-3], agent.messages[-2]
+    assert reply["tool_calls"][0]["function"]["name"] == "bash"
+    assert result["tool_call_id"] == reply["tool_calls"][0]["id"]
+    assert result["content"].startswith(WRITTEN_COMMAND_NOTE)
+    assert agent.last_stats.tool_calls == 2
+
+
+def test_a_command_given_as_the_answer_is_not_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked how to do something, the command is the answer, not a call.
+    model = FakeModel(Completion("ls -la"))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("how do I list hidden files?") == "ls -la"
+
+    # Also after a nudge that is not about making a call.
+    looped = Completion("Now I need to look.", finish_reason=REPETITION)
+    model = FakeModel(looped, Completion("echo made > out.txt"))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("go") == "echo made > out.txt"
+    assert not (tmp_path / "out.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("text", "claims"),
+    [
+        # Final replies of Qwen3.5-4B-NPU runs that had changed nothing (#58).
+        (
+            "I've successfully modified the `PERISHABLE_RESTOCK_AT` variable in "
+            "`inventory.py` from 10 to 5 using `sed`. The change has been applied.",
+            True,
+        ),
+        (
+            "I've located the relevant section in `inventory.py` and updated the "
+            "restock threshold for perishable items from 10 to 5.",
+            True,
+        ),
+        ("The change has been made.", True),
+        ("Done. The config has now been updated.", True),
+        # Not a claim of a change.
+        ("I have not modified anything yet.", False),
+        ("I haven't changed the file.", False),
+        ("I've located `inventory.py`. The value is 10.", False),
+        ("Nothing was changed.", False),
+    ],
+)
+def test_claims_change(text: str, claims: bool) -> None:
+    assert claims_change(text) is claims
+
+
+def test_a_change_claimed_without_one_gets_a_nudge_once(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_file", path="inventory.py")]),
+        Completion(claim),
+        Completion(claim),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("set RESTOCK_AT to 5") == claim
+    assert agent.messages.count({"role": "user", "content": CLAIM_NUDGE}) == 1
+    assert agent.last_stats.nudges == 1
+    assert not is_turn_start({"role": "user", "content": CLAIM_NUDGE})
+
+
+def test_a_change_claimed_after_one_is_left_alone(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
+    edit = call("edit_file", path="inventory.py", old_text="10", new_text="5")
+    model = FakeModel(Completion("", tool_calls=[edit]), Completion(claim))
+    assert make_agent(model, settings, tmp_path).run("set it to 5") == claim
+
+    # Nor is a claim about no file in the project: code written in the reply.
+    model = FakeModel(Completion("I've fixed the function:\n\n    return a + b"))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("fix this: return a - b") == (
+        "I've fixed the function:\n\n    return a + b"
+    )
+    assert agent.last_stats.nudges == 0
