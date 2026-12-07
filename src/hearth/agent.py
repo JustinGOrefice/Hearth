@@ -729,7 +729,12 @@ def claims_change(text: str) -> bool:
 
 def names_a_file(text: str, cwd: Path) -> bool:
     """True when the text names a file that exists, relative to cwd or not."""
-    for name in re.findall(r"[\w./\\:-]*\w\.\w+", text):
+    # Words split at spaces, quotes and brackets, which a path rarely holds;
+    # a pattern that finds the name inside longer text took quadratic time.
+    for word in re.findall(r"[^\s`'\"()<>,;*]+", text):
+        name = word.rstrip(".:!?")
+        if "." not in name or len(name) > 260:
+            continue
         try:
             if (cwd / name).is_file():
                 return True
