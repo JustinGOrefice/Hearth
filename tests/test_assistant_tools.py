@@ -103,10 +103,17 @@ def test_bash_pythons_reads_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
         return run
 
-    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing("python3\n"))
+    monkeypatch.setattr(
+        "hearth.tools.subprocess.run", run_printing("python3\nprobed\n")
+    )
     assert probe() == ("python3",)
-    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing(""))
+    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing("probed\n"))
     assert probe() == ()
+    # The script never ran: WSL's bash.exe with no distribution prints a
+    # message in UTF-16 instead, which says nothing about Python.
+    no_distro = "W\x00i\x00n\x00d\x00o\x00w\x00s\x00 python\x00"
+    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing(no_distro))
+    assert probe() is None
 
     def no_bash(*args, **kwargs):
         raise FileNotFoundError("bash")

@@ -330,8 +330,11 @@ def truncate(text: str, limit: int) -> str:
 # can be the Microsoft Store stub; on Linux, python may be missing.
 # No shell variables: WSL's bash.exe expands them before bash sees the script.
 _PYTHON_CHECK = "-c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
+# "probed" at the end shows the script ran: a bash that cannot start, such as
+# WSL's bash.exe with no distribution installed, says nothing about Python.
 _PYTHON_PROBE = (
     f"python3 {_PYTHON_CHECK} && echo python3; python {_PYTHON_CHECK} && echo python"
+    "; echo probed"
 )
 _PYTHON_MISSING = re.compile(
     r"\b(python3?): (?:command )?not found|^(Python) was not found", re.MULTILINE
@@ -355,7 +358,10 @@ def bash_pythons() -> tuple[str, ...] | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return tuple(w for w in proc.stdout.split() if w in ("python3", "python"))
+    words = proc.stdout.split()
+    if "probed" not in words:
+        return None
+    return tuple(w for w in words if w in ("python3", "python"))
 
 
 def python_hint(output: str, pythons: tuple[str, ...] | None) -> str:
