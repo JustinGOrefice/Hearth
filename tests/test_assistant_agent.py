@@ -823,6 +823,40 @@ def test_hearth_md_takes_priority(tmp_path: Path) -> None:
     assert "agents" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("pythons", "line", "example"),
+    [
+        (None, None, "python3 -c"),  # could not tell: say nothing
+        (("python3", "python"), None, "python3 -c"),  # both work: nothing to say
+        (("python3",), "- Python: run it as python3 in bash; python does not exist",
+         "python3 -c"),  # WSL's bash, run from Windows
+        (("python",), "- Python: run it as python in bash; python3 does not exist",
+         "python -c"),  # Git Bash, where python3 is the Store stub
+        ((), "- Python: not installed in bash", "python3 -c"),
+    ],
+)  # fmt: skip
+def test_system_prompt_names_the_python_that_works(
+    tmp_path: Path,
+    pythons: tuple[str, ...] | None,
+    line: str | None,
+    example: str,
+) -> None:
+    prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", pythons=pythons)
+    python_lines = [ln for ln in prompt.splitlines() if ln.startswith("- Python:")]
+    assert python_lines == ([line] if line else [])
+    assert f"({example} " in prompt
+    assert "{python}" not in prompt
+
+
+def test_agent_tells_the_model_which_python_works(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hearth.agent.bash_pythons", lambda: ("python3",))
+    model = FakeModel(Completion("ok"))
+    make_agent(model, settings, tmp_path).run("hello")
+    assert "run it as python3 in bash" in model.requests[0][0]["content"]
+
+
 def test_read_limited(tmp_path: Path) -> None:
     path = tmp_path / "f"
     path.write_text("abcdefghij")

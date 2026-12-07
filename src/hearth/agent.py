@@ -16,6 +16,7 @@ from .tools import (
     Tool,
     ToolContext,
     ToolError,
+    bash_pythons,
     default_tools,
     suggest_tool,
     tool_for_verb,
@@ -305,7 +306,10 @@ class Agent:
 
     def _complete(self, schemas: list[dict[str, Any]]) -> Completion:
         system = build_system_prompt(
-            self.ctx.cwd, self.settings.memory_path, self.settings.model
+            self.ctx.cwd,
+            self.settings.memory_path,
+            self.settings.model,
+            pythons=bash_pythons(),
         )
         messages = self._fit_context(
             [{"role": "system", "content": system}, *self.messages]

@@ -136,6 +136,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   steps. A path spelled another way (`api.py`, `./api.py`, the full path)
   does not make it a different call. Reading a file once more before editing
   it gets no remark.
+- **The wrong Python.** Models type `python` and `python3` as if both
+  always existed. Run from PowerShell, `bash` is often WSL's, where only
+  `python3` exists; in Git Bash, `python3` can be the Microsoft Store stub.
+  In the first benchmark run from PowerShell, the model ran `python report.py`
+  until it was stopped for repeating itself. At start-up Hearth asks the shell
+  which of the two runs Python 3, and when only one does, the system prompt
+  names it. A command that fails with `python: command not found` also gets a
+  note saying which one to use.
 - **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
   choice, as a shell does, where it used to match nothing. A `grep` that finds
   nothing says how many files it searched and that it was case-sensitive.

@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -21,9 +22,11 @@ from hearth.tools import (
     WriteFileTool,
     _expand_braces,
     _walk_files,
+    bash_pythons,
     default_tools,
     html_to_text,
     is_read_only_command,
+    python_hint,
     suggest_tool,
     tool_for_verb,
     truncate,
@@ -45,6 +48,71 @@ def test_bash_runs_and_reports_stderr_and_exit_code(ctx: ToolContext) -> None:
     assert out.splitlines()[0] == "hi"
     assert "[stderr]\noops" in out
     assert "[exit code 3]" in out
+
+
+@pytest.mark.parametrize(
+    ("output", "pythons", "hint"),
+    [
+        ("/bin/bash: line 1: python: command not found", ("python3",),
+         "[python is not installed in this shell; run Python as python3]"),
+        ("bash: python3: command not found", ("python",),
+         "[python3 is not installed in this shell; run Python as python]"),
+        ("sh: 1: python: not found", ("python3", "python"), ""),  # it works here
+        ("Python was not found; run without arguments to install from the "
+         "Microsoft Store", ("python3",),
+         "[python is not installed in this shell; run Python as python3]"),
+        ("bash: python: command not found", (), ""),  # nothing to suggest
+        ("bash: python: command not found", None, ""),  # could not tell
+        ("Traceback (most recent call last):", ("python3",), ""),
+    ],
+)  # fmt: skip
+def test_python_hint(output: str, pythons: tuple[str, ...] | None, hint: str) -> None:
+    assert python_hint(output, pythons) == hint
+
+
+def test_bash_says_which_python_to_use(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first benchmark run on Windows: bash was WSL's, without python, and
+    # the model ran `python report.py` until it was stopped for repeating.
+    monkeypatch.setattr("hearth.tools.bash_pythons", lambda: ("python3",))
+    command = "echo 'bash: line 1: python: command not found' >&2; exit 127"
+    out = BashTool().run({"command": command}, ctx)
+    assert out.endswith(
+        "[exit code 127]\n"
+        "[python is not installed in this shell; run Python as python3]"
+    )
+    # Through WSL's bash.exe the exit code is lost, so the note cannot wait for one.
+    command = "echo 'bash: line 1: python: command not found' >&2"
+    out = BashTool().run({"command": command}, ctx)
+    assert out.endswith("run Python as python3]")
+
+
+def test_bash_pythons_reads_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = bash_pythons.__wrapped__  # without the cache
+
+    def run_printing(stdout: str):
+        def run(*args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+        return run
+
+    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing("python3\n"))
+    assert probe() == ("python3",)
+    monkeypatch.setattr("hearth.tools.subprocess.run", run_printing(""))
+    assert probe() == ()
+
+    def no_bash(*args, **kwargs):
+        raise FileNotFoundError("bash")
+
+    monkeypatch.setattr("hearth.tools.subprocess.run", no_bash)
+    assert probe() is None
+
+
+def test_bash_pythons_finds_a_python_in_real_bash() -> None:
+    # Tests run under uv, so its python is on the PATH for bash to find; when
+    # bash is WSL's (on Windows), Ubuntu's python3 is.
+    assert bash_pythons.__wrapped__()
 
 
 def test_bash_keeps_working_directory_between_calls(ctx: ToolContext) -> None:

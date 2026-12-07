@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import functools
 import os
 import re
 import shlex
@@ -324,6 +325,51 @@ def truncate(text: str, limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Small models type python or python3 as if both always existed. On Windows,
+# `bash` is often WSL's, where only python3 exists, or Git Bash, where python3
+# can be the Microsoft Store stub; on Linux, python may be missing.
+# No shell variables: WSL's bash.exe expands them before bash sees the script.
+_PYTHON_CHECK = "-c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
+_PYTHON_PROBE = (
+    f"python3 {_PYTHON_CHECK} && echo python3; python {_PYTHON_CHECK} && echo python"
+)
+_PYTHON_MISSING = re.compile(
+    r"\b(python3?): (?:command )?not found|^(Python) was not found", re.MULTILINE
+)
+
+
+@functools.cache
+def bash_pythons() -> tuple[str, ...] | None:
+    """The commands that run Python 3 in the bash tool's shell, python3 first.
+
+    None when that could not be found out (no bash, or it hung).
+    """
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", _PYTHON_PROBE],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return tuple(w for w in proc.stdout.split() if w in ("python3", "python"))
+
+
+def python_hint(output: str, pythons: tuple[str, ...] | None) -> str:
+    """A note for a command that failed because its Python command is missing."""
+    match = _PYTHON_MISSING.search(output)
+    if not match or not pythons:
+        return ""
+    missing = (match.group(1) or match.group(2)).lower()
+    working = next((p for p in pythons if p != missing), None)
+    if missing in pythons or working is None:
+        return ""
+    return f"[{missing} is not installed in this shell; run Python as {working}]"
+
+
 class BashTool(Tool):
     name = "bash"
     description = (
@@ -377,6 +423,11 @@ class BashTool(Tool):
             parts.append(f"[stderr]\n{proc.stderr.rstrip()}")
         if proc.returncode != 0:
             parts.append(f"[exit code {proc.returncode}]")
+        # Not only on a failure: through WSL's bash.exe the exit code is lost.
+        if _PYTHON_MISSING.search(proc.stderr) and (
+            hint := python_hint(proc.stderr, bash_pythons())
+        ):
+            parts.append(hint)
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
 

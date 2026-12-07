@@ -24,7 +24,7 @@ output; read or run it.
 - Give file paths relative to the working directory (src/app.py), not as \
 full paths you have pieced together.
 - Take one step at a time and check each result before the next.
-- Do arithmetic on more than two numbers with a command (python3 -c \
+- Do arithmetic on more than two numbers with a command ({python} -c \
 "print(19.99 + 7.25 + 42.5)"), not in your head.
 - Act, don't announce. If you decide to do something, make the tool call in \
 the same reply. Before a tool call, write one short sentence at most. Never \
@@ -46,17 +46,27 @@ def build_system_prompt(
     memory_path: Path,
     model: str,
     now: datetime | None = None,
+    pythons: tuple[str, ...] | None = None,
 ) -> str:
+    """pythons: the commands that run Python in bash (see tools.bash_pythons)."""
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
-    sections = [
-        IDENTITY,
+    python = pythons[0] if pythons else "python3"
+    environment = (
         "Environment:\n"
         f"- Working directory: {cwd}\n"
         f"- OS: {system}\n"
         f"- Date: {now:%A, %B %d, %Y %H:%M}\n"
-        f"- Model: {model}",
-    ]
+        f"- Model: {model}"
+    )
+    # Said only when it matters: with both names working there is no mistake
+    # to prevent, and every line here is read again on each step.
+    if pythons == ():
+        environment += "\n- Python: not installed in bash"
+    elif pythons is not None and len(pythons) == 1:
+        other = "python" if python == "python3" else "python3"
+        environment += f"\n- Python: run it as {python} in bash; {other} does not exist"
+    sections = [IDENTITY.replace("{python}", python), environment]
     if project := read_project_instructions(cwd):
         name, text = project
         sections.append(f"Project instructions from {name}:\n{text}")
