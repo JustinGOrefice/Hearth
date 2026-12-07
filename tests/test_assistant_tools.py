@@ -442,6 +442,38 @@ def test_edit_reindents_a_block_and_keeps_its_shape(ctx: ToolContext) -> None:
     )
 
 
+def _indent_more(text: str) -> str:
+    return "\n".join(
+        "    " + line if line.strip() else line for line in text.split("\n")
+    )
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("    a = 1\n", ""),  # delete a line
+        ("    a = 1\n    b = 2\n", ""),  # delete two
+        ("\n    a = 1", ""),  # delete a line, line break first
+        ("    a = 1\n", "    a = 10\n"),
+        ("    b = 2", "    b = 20\n    b2 = 21"),
+    ],
+)
+def test_edit_with_extra_indentation_does_what_an_exact_edit_does(
+    ctx: ToolContext, old: str, new: str, line_end: str
+) -> None:
+    text = "def f():\n    a = 1\n    b = 2\n    c = 3\n".replace("\n", line_end)
+    path = ctx.cwd / "f.py"
+    path.write_bytes(text.encode())
+    exact = text.replace(old.replace("\n", line_end), new.replace("\n", line_end))
+    out = EditFileTool().run(
+        {"path": "f.py", "old_text": _indent_more(old), "new_text": _indent_more(new)},
+        ctx,
+    )
+    assert "matched ignoring indentation" in out
+    assert path.read_bytes().decode() == exact
+
+
 def test_edit_refuses_an_uneven_or_ambiguous_indentation_match(
     ctx: ToolContext,
 ) -> None:

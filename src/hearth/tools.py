@@ -814,15 +814,21 @@ def _indent_pattern(old: str) -> re.Pattern[str] | None:
     Only whole lines match. Group 1 is what the file has in place of the
     indentation old's lines share, so lines indented by different amounts
     relative to old do not match. Blank lines and trailing spaces are allowed,
-    as in _loose_pattern. Returns None when old has no non-blank line.
+    as in _loose_pattern. When old starts or ends with a line break, the match
+    takes in the file's line break there, as an exact match would: otherwise
+    deleting lines would leave an empty line. Returns None when old has no
+    non-blank line.
     """
     lines = _content_lines(old)
     if not lines:
         return None
     common = _shared_indent(lines)
+    head, tail = _blank_ends(old)
     line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
     body = (line_break + r"\1").join(re.escape(line[len(common) :]) for line in lines)
-    return re.compile(r"^([ \t]*)" + body + r"[ \t]*(?=\r?$)", re.MULTILINE)
+    start = r"\r?\n" if head else ""
+    end = r"[ \t]*(?:\r?\n|\Z)" if tail else r"[ \t]*(?=\r?$)"
+    return re.compile(start + r"^([ \t]*)" + body + end, re.MULTILINE)
 
 
 def _reindenter(
@@ -836,14 +842,12 @@ def _reindenter(
     no clear answer.
     """
     common = _shared_indent(_content_lines(old))
-    # A match covers old's first to last non-blank line, without the line
-    # break after it, so blank lines at new's ends that old has too would
-    # add to the file instead of replacing something.
-    old_lines = old.replace("\r\n", "\n").split("\n")
+    # A match takes in at most one line break at each end of old's lines,
+    # and none of the blank lines beyond it. Blank lines that old has beyond
+    # that, new_text drops too, or they would add to the file.
+    head, tail = _blank_ends(old)
     new_lines = new.replace("\r\n", "\n").split("\n")
-    head = next(i for i, line in enumerate(old_lines) if line.strip())
-    tail = next(i for i, line in enumerate(reversed(old_lines)) if line.strip())
-    for end, blanks in ((0, head), (-1, tail)):
+    for end, blanks in ((0, head - 1), (-1, tail - 1)):
         for _ in range(blanks):
             if len(new_lines) > 1 and not new_lines[end].strip():
                 new_lines.pop(end)
@@ -892,6 +896,15 @@ def _cannot_shift(common: str, indent: str) -> str:
 def _content_lines(text: str) -> list[str]:
     lines = (line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
     return [line for line in lines if line]
+
+
+def _blank_ends(text: str) -> tuple[int, int]:
+    """How many line breaks text has before its first and after its last
+    non-blank line. text must have a non-blank line."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    head = next(i for i, line in enumerate(lines) if line.strip())
+    tail = next(i for i, line in enumerate(reversed(lines)) if line.strip())
+    return head, tail
 
 
 def _shared_indent(lines: list[str]) -> str:
