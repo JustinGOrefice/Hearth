@@ -338,19 +338,7 @@ src/hearth/
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
 └── config.py        # settings and Lemonade discovery
-src/mnist_classifier/  # the original MNIST example (optional)
 ```
-
-## The MNIST example
-
-The original TensorFlow MNIST classifier is still here as an optional extra:
-
-```bash
-uv sync --extra mnist
-uv run mnist-train
-```
-
-Its tests are skipped when TensorFlow isn't installed.
 
 ## Development
 
@@ -360,9 +348,7 @@ uv sync --dev
 ```
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
-coverage minimum on pull requests and pushes to `main`. The MNIST example has
-its own workflow, which installs TensorFlow and runs only when the example, its
-tests or the dependencies change.
+coverage minimum on pull requests and pushes to `main`.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
 and leaves inline comments on problems it finds. It runs on a Claude
