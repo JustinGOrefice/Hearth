@@ -1235,12 +1235,36 @@ def test_a_command_given_as_the_answer_is_not_run(
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("how do I list hidden files?") == "ls -la"
 
-    # Also after a nudge that is not about making a call.
+    # Also after a nudge that is not about making a call, or after a result.
+    written = "```bash\necho made > out.txt\n```"
     looped = Completion("Now I need to look.", finish_reason=REPETITION)
-    model = FakeModel(looped, Completion("echo made > out.txt"))
+    model = FakeModel(looped, Completion(written))
     agent = make_agent(model, settings, tmp_path)
-    assert agent.run("go") == "echo made > out.txt"
+    assert agent.run("go") == written
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]), Completion(written)
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("how would I write out.txt?") == written
     assert not (tmp_path / "out.txt").exists()
+
+
+def test_the_next_command_written_after_a_written_one_is_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The first command failed; the model wrote the corrected one as text too.
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion("Let me write the file."),
+        Completion("```bash\ncat missing.txt\n```"),
+        Completion("```bash\necho made > out.txt\n```"),
+        Completion("Wrote out.txt."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write out.txt") == "Wrote out.txt."
+    assert (tmp_path / "out.txt").read_text().strip() == "made"
+    assert agent.last_stats.tool_calls == 3
 
 
 @pytest.mark.parametrize(

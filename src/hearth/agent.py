@@ -107,7 +107,9 @@ NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE, CLAIM_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
 # Rewording the nudge did not change that (#58). A reply like this straight
-# after one of these nudges is run as the bash call it stands for.
+# after one of these nudges is run as the bash call it stands for. So is the
+# next one, straight after the result: when its command failed, the model
+# wrote the corrected command as text again.
 ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, CLAIM_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
@@ -264,6 +266,8 @@ class Agent:
     # Whether a call that could change something (a write, or a command that
     # is not read-only) has run this turn.
     _changed: bool = field(default=False, init=False, repr=False)
+    # The ids of calls made this turn from commands written as text.
+    _written: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -300,6 +304,7 @@ class Agent:
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
         self._changed = False
+        self._written.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         claimed = False
@@ -317,6 +322,7 @@ class Agent:
                 if not (completion.tool_calls or looped) and self._asked_for_a_call():
                     if command := written_command(completion.content):
                         written = ToolCall(new_call_id(), "bash", {"command": command})
+                        self._written.add(written.id)
                         completion.tool_calls = [written]
                         self.messages[-1] = _assistant_message(completion)
                 if not completion.tool_calls:
@@ -476,10 +482,13 @@ class Agent:
         return result
 
     def _asked_for_a_call(self) -> bool:
-        """Whether the reply just added answers a nudge to make a tool call."""
+        """Whether the reply just added answers a nudge to make a tool call,
+        or the result of a command it wrote as text."""
         if len(self.messages) < 2:
             return False
         before = self.messages[-2]
+        if before["role"] == "tool":
+            return before.get("tool_call_id") in self._written
         return before["role"] == "user" and before.get("content") in ASKED_FOR_A_CALL
 
     def _stand_in(self, call: ToolCall) -> Tool | None:

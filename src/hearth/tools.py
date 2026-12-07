@@ -69,6 +69,9 @@ READ_ONLY_GIT_LISTING = {
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 _CWD_MARKER = "__HEARTH_CWD__"
+# A word in a command that ends in a dot, such as `inventory.`, on its own or
+# in quotes.
+_CUT_NAME = re.compile(r"(?<![^\s'\"])[\w./-]*\w\.(?=$|[\s'\";|&)])")
 # What a path argument must point at: a file, a folder, or either.
 PathKind = Literal["file", "folder", "file or folder"]
 # The search for a file a wrong path meant gives up after this many files.
@@ -449,6 +452,42 @@ class BashTool(Tool):
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Complete a file name the model stopped at the dot.
+
+        Qwen3.5 wrote `sed -i 's/X = 10/X = 5/' inventory.` for inventory.py
+        (#58), as it does in the file tools' paths. A word that ends in a dot
+        and names no file gets the rest of the one file whose name begins
+        with it, in the folder the word points to.
+        """
+        command = args.get("command")
+        if not isinstance(command, str):
+            return args, ""
+        done: list[str] = []
+
+        def complete(match: re.Match[str]) -> str:
+            word = match[0]
+            folder, _, name = word.rpartition("/")
+            try:
+                where = ctx.resolve(folder) if folder else ctx.cwd
+                if (where / name).exists():
+                    return word
+                found = [n for n in os.listdir(where)
+                         if n.startswith(name) and (where / n).is_file()]  # fmt: skip
+            except (OSError, ValueError):
+                return word
+            if len(found) != 1:
+                return word
+            done.append(f"{word} as {word}{found[0][len(name) :]}")
+            return word + found[0][len(name) :]
+
+        fixed = _CUT_NAME.sub(complete, command)
+        if not done:
+            return args, ""
+        return {**args, "command": fixed}, f"(Ran it with {', '.join(done)}.)"
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
         # grep exits with 1 when nothing matched. After `| head` it exits with

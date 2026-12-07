@@ -47,6 +47,40 @@ def ctx(tmp_path: Path) -> ToolContext:
 # -- bash ----------------------------------------------------------------------
 
 
+SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
+
+
+@pytest.mark.parametrize(
+    ("command", "fixed"),
+    [
+        # As Qwen3.5-4B-NPU wrote it (#58).
+        (f"{SED} inventory.", f"{SED} inventory.py"),
+        (f'{SED} "inventory."', f'{SED} "inventory.py"'),
+        (f"{SED} ./src/stock. && cat src/stock.", f"{SED} ./src/stock.py && cat src/stock.py"),
+        # Left alone: names that exist, more than one match, no match, prose.
+        (f"{SED} inventory.py", None),
+        (f"{SED} notes.", None),
+        (f"{SED} missing.", None),
+        ('echo "All done."', None),
+        ("grep -n 'RESTOCK_AT.' inventory.py", None),
+    ],
+)  # fmt: skip
+def test_bash_completes_a_name_cut_at_the_dot(
+    ctx: ToolContext, command: str, fixed: str | None
+) -> None:
+    (ctx.cwd / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    (ctx.cwd / "notes.md").write_text("")
+    (ctx.cwd / "notes.txt").write_text("")
+    (ctx.cwd / "src").mkdir()
+    (ctx.cwd / "src" / "stock.py").write_text("")
+
+    args, note = BashTool().repair({"command": command}, ctx)
+    assert args["command"] == (fixed or command)
+    assert bool(note) is bool(fixed)
+    if fixed:
+        assert "inventory.py" in note or "stock.py" in note
+
+
 def test_bash_runs_and_reports_stderr_and_exit_code(ctx: ToolContext) -> None:
     out = BashTool().run({"command": "echo hi; echo oops >&2; exit 3"}, ctx)
     assert out.splitlines()[0] == "hi"
