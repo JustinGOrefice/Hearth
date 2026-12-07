@@ -11,6 +11,12 @@ collect_ignore = (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_python_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep agent tests from starting bash to find out which Python it has."""
+    monkeypatch.setattr("hearth.agent.bash_pythons", lambda: None)
+
+
 @pytest.fixture
 def sample_data():
     """Create sample MNIST-like data for testing."""
