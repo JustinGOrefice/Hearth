@@ -163,8 +163,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   has 4, in every run, and repeated the failing edit until it ran out of
   steps. When `old_text` is not found as written, `edit_file` now also accepts
   whole lines that are all indented by the same amount more or less than the
-  file's, if that matches in one place only. It shifts `new_text` by the same
-  amount and says so in its result.
+  file's. It shifts `new_text` by the same amount and says so in its result.
+  As with an exact match, a match in more than one place is refused unless
+  `replace_all` is set; then each place gets `new_text` at its own depth.
 - **Renames.** Asked to rename a function everywhere, the model made one edit
   after another and did not get through them: it changed the import and not
   the call below it, skipped a file, or cut the old name short and broke the
