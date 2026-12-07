@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Literal
 
 import httpx
@@ -352,7 +352,8 @@ def find_bash(
     found = which("bash")
     if not windows or found is None:
         return BashLauncher(("bash",))
-    if Path(found).parent.name.lower() in _WSL_LAUNCHER_FOLDERS:
+    # PureWindowsPath: found is a Windows path, and the tests run on Linux too.
+    if PureWindowsPath(found).parent.name.lower() in _WSL_LAUNCHER_FOLDERS:
         wsl = which("wsl") or "wsl.exe"
         return BashLauncher(
             (wsl, "--exec", "bash"), wsl=True, pwd='"$(wslpath -w "$PWD")"'
