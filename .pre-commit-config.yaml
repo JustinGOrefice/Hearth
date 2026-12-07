@@ -25,5 +25,4 @@ repos:
     hooks:
       - id: mypy
         files: ^src/
-        additional_dependencies: [types-tensorflow]
         args: [--ignore-missing-imports]

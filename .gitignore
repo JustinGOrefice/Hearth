@@ -137,4 +137,3 @@ Thumbs.db
 # Benchmark results (hearth-bench)
 bench-results/
 # Copies made before deleting files (see AGENTS.md)
-operation_backups/
