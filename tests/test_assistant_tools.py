@@ -69,6 +69,7 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ('echo "Updated inventory."', None),
         ('grep -rn "def inventory." .', None),
         ("echo inventory.:", None),
+        (f"{SED} /inventory.", None),  # the root folder has no inventory.py
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(

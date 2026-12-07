@@ -470,9 +470,10 @@ class BashTool(Tool):
 
         def complete(match: re.Match[str]) -> str:
             quote, word = match[1], match[2]
-            folder, _, name = word.rpartition("/")
+            folder, slash, name = word.rpartition("/")
             try:
-                where = ctx.resolve(folder) if folder else ctx.cwd
+                # `/inventory.` is in the root folder, not the working one.
+                where = ctx.resolve(folder or slash) if slash else ctx.cwd
                 if (where / name).exists():
                     return match[0]
                 found = [n for n in os.listdir(where)

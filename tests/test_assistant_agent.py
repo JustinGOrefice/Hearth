@@ -1267,6 +1267,23 @@ def test_the_next_command_written_after_a_written_one_is_run(
     assert agent.last_stats.tool_calls == 3
 
 
+def test_a_command_written_as_text_needs_permission_like_any_call(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion("Let me write the file."),
+        Completion("```bash\necho made > out.txt\n```"),
+        Completion("I could not write out.txt."),
+    )
+    agent = make_agent(model, settings, tmp_path, mode="readonly")
+
+    assert agent.run("write out.txt") == "I could not write out.txt."
+    assert not (tmp_path / "out.txt").exists()
+    assert "Refused" in agent.messages[-2]["content"]
+    assert ("failed", "bash", "denied") in agent.ui.events
+
+
 @pytest.mark.parametrize(
     ("text", "claims"),
     [
@@ -1321,6 +1338,14 @@ def test_a_change_claimed_after_one_is_left_alone(
     edit = call("edit_file", path="inventory.py", old_text="10", new_text="5")
     model = FakeModel(Completion("", tool_calls=[edit]), Completion(claim))
     assert make_agent(model, settings, tmp_path).run("set it to 5") == claim
+
+    # The same for a change made with a command.
+    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    sed = call("bash", command="sed -i 's/10/5/' inventory.py")
+    model = FakeModel(Completion("", tool_calls=[sed]), Completion(claim))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("set it to 5") == claim
+    assert agent.last_stats.nudges == 0
 
     # Nor is a later turn that reports the change, until the conversation is
     # cleared.
