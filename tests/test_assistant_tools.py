@@ -866,6 +866,22 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "x", "path": "missing"}, ctx)
 
 
+def test_searches_say_when_they_found_nothing(ctx: ToolContext) -> None:
+    (ctx.cwd / "a.py").write_text("def foo():\n")
+    grep, glob, bash = GrepTool(), GlobTool(), BashTool()
+    for tool, args in [(grep, {"pattern": "zzz"}), (glob, {"pattern": "*.zzz"})]:
+        assert tool.found_nothing(args, tool.run(args, ctx))
+    for tool, args in [(grep, {"pattern": "foo"}), (glob, {"pattern": "*.py"})]:
+        assert not tool.found_nothing(args, tool.run(args, ctx))
+    # A shell search that prints nothing; grep alone also exits with 1.
+    for command in ["grep -rn zzz . | head", "grep -rn zzz ."]:
+        assert bash.found_nothing({"command": command}, "(no output)")
+        assert bash.found_nothing({"command": command}, "[exit code 1]")
+    assert not bash.found_nothing({"command": "grep -rn foo ."}, "a.py:1:def foo():")
+    # Other commands often print nothing when they work.
+    assert not bash.found_nothing({"command": "mkdir build"}, "(no output)")
+
+
 def test_grep_stops_at_limit(ctx: ToolContext) -> None:
     (ctx.cwd / "many.txt").write_text("hit\n" * 150)
     lines = GrepTool().run({"pattern": "hit", "path": "many.txt"}, ctx).splitlines()

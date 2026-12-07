@@ -200,6 +200,10 @@ class Tool(ABC):
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         return None
 
+    def found_nothing(self, args: dict[str, Any], result: str) -> bool:
+        """True when this call was a search and its result says it found nothing."""
+        return False
+
     def check_args(self, args: dict[str, Any]) -> None:
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
@@ -376,6 +380,8 @@ _PYTHON_PROBE = (
     f"python3 {_PYTHON_CHECK} && echo python3; python {_PYTHON_CHECK} && echo python"
     "; echo probed"
 )
+# A shell command that searches, for counting searches that found nothing.
+_SEARCH_COMMAND = re.compile(r"\b(grep|egrep|rg|ag|ack|find|fd)\b")
 _PYTHON_MISSING = re.compile(
     r"\b(python3?): (?:command )?not found|^(Python) was not found", re.MULTILINE
 )
@@ -438,6 +444,11 @@ class BashTool(Tool):
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
+
+    def found_nothing(self, args: dict[str, Any], result: str) -> bool:
+        # grep exits with 1 when nothing matched; after `| head` it exits with 0.
+        searched = _SEARCH_COMMAND.search(str(args.get("command", "")))
+        return bool(searched) and result in ("(no output)", "[exit code 1]")
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
@@ -966,6 +977,10 @@ def _walk_files(root: Path) -> Iterator[Path]:
             yield from _walk_files(folder)
 
 
+NO_FILES = "No files matched."
+NO_MATCHES = "No matches in "
+
+
 class GlobTool(Tool):
     name = "glob"
     description = "Find files by name pattern, such as **/*.py. Newest first."
@@ -978,6 +993,9 @@ class GlobTool(Tool):
     path_kind = "folder"
     shows_state = True
 
+    def found_nothing(self, args: dict[str, Any], result: str) -> bool:
+        return result == NO_FILES
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.is_dir():
@@ -989,7 +1007,7 @@ class GlobTool(Tool):
             if any(_glob_match(p.relative_to(root).as_posix(), q) for q in patterns)
         ]
         if not matches:
-            return "No files matched."
+            return NO_FILES
         matches.sort(key=_mtime, reverse=True)
         lines: list[str] = []
         size = 0
@@ -1056,6 +1074,9 @@ class GrepTool(Tool):
     path_kind = "file or folder"
     shows_state = True
 
+    def found_nothing(self, args: dict[str, Any], result: str) -> bool:
+        return result.startswith(NO_MATCHES)
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         try:
             regex = re.compile(
@@ -1106,7 +1127,7 @@ class GrepTool(Tool):
             return "\n".join(results)
         # Say what was searched: after a bare "No matches." Qwen3.5 ran the
         # same search again, and with this it tried another.
-        nothing = f"No matches in {searched} file{'' if searched == 1 else 's'}."
+        nothing = f"{NO_MATCHES}{searched} file{'' if searched == 1 else 's'}."
         if (
             not args.get("ignore_case")
             and regex.pattern.lower() != regex.pattern.upper()

@@ -74,6 +74,27 @@ REPEAT_NOTE = (
     "Try asking again in other words.)"
 )
 REPEATS_BEFORE_NUDGE = 2
+# Sent after this many searches in a row have found nothing, whatever their
+# arguments. Asked about something that was not in the project, Qwen3.5 went
+# round four spellings of one search (x|X, x with ignore_case, ...) 16 times:
+# no two in a row were the same call, so the check above never fired.
+#
+# Replayed against the model at five points where it was stuck, this made it
+# answer that the thing was not there when it was not (Stripe, twice), and
+# search for another word when it was (an allowlist of feeds). A shorter
+# version, "Do not search for the same thing again. If you cannot find what
+# was asked for, say ...", made it give up on the feeds that were there.
+SEARCHES_BEFORE_NUDGE = 3
+_UNFOUND_NUDGE = re.compile(r"Your last \d+ searches found nothing:\n")
+UNFOUND_NUDGE_END = (
+    "Searching again for the same thing, spelled another way, will not find "
+    "it. If there is something different to look for, search for that. If "
+    "not, say what you searched and that you did not find it."
+)
+UNFOUND_NOTE = (
+    "(Stopped: the model kept searching and finding nothing. Try asking again "
+    "in other words.)"
+)
 NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
@@ -202,6 +223,9 @@ class Agent:
     # how many times in a row it has now repeated its result.
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
+    # The searches in a row this turn that found nothing, as the model made
+    # them. A failed call in between neither ends the run nor counts.
+    _unfound: list[str] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -236,6 +260,7 @@ class Agent:
         self._failed_calls.clear()
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
+        self._unfound.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -279,18 +304,23 @@ class Agent:
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
                     message["content"] = self._run_tool(call, message)
                     self.messages.append(message)
-                if self._in_a_row >= REPEATS_BEFORE_NUDGE:
-                    # Going round in circles. Say so once; if the call comes
+                stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
+                lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
+                if stuck or lost:
+                    # Going round in circles. Say so; if the same call comes
                     # again all the same, more steps would only repeat it.
-                    if self._in_a_row > REPEATS_BEFORE_NUDGE or circles >= MAX_NUDGES:
-                        self.messages.append(
-                            {"role": "assistant", "content": REPEAT_NOTE}
-                        )
-                        self.ui.notice(REPEAT_NOTE)
-                        return REPEAT_NOTE
+                    if (stuck and self._in_a_row > REPEATS_BEFORE_NUDGE) or (
+                        circles >= MAX_NUDGES
+                    ):
+                        note = REPEAT_NOTE if stuck else UNFOUND_NOTE
+                        self.messages.append({"role": "assistant", "content": note})
+                        self.ui.notice(note)
+                        return note
                     circles += 1
                     stats.nudges += 1
-                    self.messages.append({"role": "user", "content": REPEAT_NUDGE})
+                    nudge = REPEAT_NUDGE if stuck else unfound_nudge(self._unfound)
+                    self._unfound.clear()
+                    self.messages.append({"role": "user", "content": nudge})
         except BaseException:
             self._repair_history()
             raise
@@ -376,6 +406,10 @@ class Agent:
             return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(call, "crash", f"Error: {type(exc).__name__}: {exc}")
+        if tool.found_nothing(args, result):
+            self._unfound.append(f"{tool.name} {json.dumps(args)}")
+        else:
+            self._unfound.clear()
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
         self.ui.tool_end(tool.name, result, ok=True)
         return result
@@ -552,9 +586,23 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
+def unfound_nudge(searches: list[str]) -> str:
+    """The message sent when searches in a row have found nothing."""
+    listing = "\n".join(f"- {search}" for search in searches)
+    return (
+        f"Your last {len(searches)} searches found nothing:\n{listing}\n"
+        + UNFOUND_NUDGE_END
+    )
+
+
 def is_turn_start(message: dict[str, Any]) -> bool:
     """A message from the user, not a nudge the agent added itself."""
-    return message["role"] == "user" and message.get("content") not in NUDGES
+    content = message.get("content")
+    return (
+        message["role"] == "user"
+        and content not in NUDGES
+        and not (isinstance(content, str) and _UNFOUND_NUDGE.match(content))
+    )
 
 
 def announces_step(text: str) -> bool:
