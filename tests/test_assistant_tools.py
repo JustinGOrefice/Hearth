@@ -878,8 +878,22 @@ def test_searches_say_when_they_found_nothing(ctx: ToolContext) -> None:
         assert bash.found_nothing({"command": command}, "(no output)")
         assert bash.found_nothing({"command": command}, "[exit code 1]")
     assert not bash.found_nothing({"command": "grep -rn foo ."}, "a.py:1:def foo():")
-    # Other commands often print nothing when they work.
-    assert not bash.found_nothing({"command": "mkdir build"}, "(no output)")
+    hidden_errors = "grep -rn zzz . 2>/dev/null | head"
+    assert bash.found_nothing({"command": hidden_errors}, "(no output)")
+    # Other commands often print nothing when they work, and so do these
+    # searches when they find something.
+    for command in [
+        "mkdir build",
+        "grep -q foo a.py",
+        "grep -rqi foo .",
+        "grep --quiet foo a.py",
+        "grep -rl foo . > hits.txt",
+        "find . -name '*.pyc' -delete",
+        "find . -name '*.py' -exec touch {} +",
+    ]:
+        assert not bash.found_nothing({"command": command}, "(no output)"), command
+    # grep -q exits with 1 when it finds nothing, which still counts.
+    assert bash.found_nothing({"command": "grep -q zzz a.py"}, "[exit code 1]")
 
 
 def test_grep_stops_at_limit(ctx: ToolContext) -> None:

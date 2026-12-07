@@ -382,6 +382,11 @@ _PYTHON_PROBE = (
 )
 # A shell command that searches, for counting searches that found nothing.
 _SEARCH_COMMAND = re.compile(r"\b(grep|egrep|rg|ag|ack|find|fd)\b")
+# Options and redirections after which a command prints nothing when it works.
+_SILENT_ON_SUCCESS = re.compile(
+    r"(?<!\S)(-[A-Za-z]*q[A-Za-z]*|--quiet|--silent|-delete|-exec\w*|-ok\w*)(?!\S)"
+    r"|(?<!2)>"  # 2>/dev/null only hides errors
+)
 _PYTHON_MISSING = re.compile(
     r"\b(python3?): (?:command )?not found|^(Python) was not found", re.MULTILINE
 )
@@ -446,9 +451,15 @@ class BashTool(Tool):
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
-        # grep exits with 1 when nothing matched; after `| head` it exits with 0.
-        searched = _SEARCH_COMMAND.search(str(args.get("command", "")))
-        return bool(searched) and result in ("(no output)", "[exit code 1]")
+        # grep exits with 1 when nothing matched. After `| head` it exits with
+        # 0, so printing nothing counts too, unless the command prints nothing
+        # when it works: grep -q, output sent to a file, find -delete.
+        command = str(args.get("command", ""))
+        if not _SEARCH_COMMAND.search(command):
+            return False
+        return result == "[exit code 1]" or (
+            result == "(no output)" and not _SILENT_ON_SUCCESS.search(command)
+        )
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
