@@ -1,5 +1,6 @@
 """Tests for the agent loop, system prompt and settings."""
 
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -1398,4 +1399,25 @@ def test_a_change_claimed_after_one_is_left_alone(
     assert agent.run("fix this: return a - b") == (
         "I've fixed the function:\n\n    return a + b"
     )
+    assert agent.last_stats.nudges == 0
+
+
+def test_a_command_that_fails_may_still_have_changed_something(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `sed -i ... && python -m pytest` can edit the file and then time out.
+    def timed_out(*args: Any, **kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired("bash", 1)
+
+    monkeypatch.setattr("hearth.tools.subprocess.run", timed_out)
+    (tmp_path / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    claim = "I've updated RESTOCK_AT in `inventory.py` from 10 to 5."
+    command = "sed -i 's/10/5/' inventory.py && python -m pytest"
+    model = FakeModel(
+        Completion("", tool_calls=[call("bash", command=command)]), Completion(claim)
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("set it to 5 and run the tests") == claim
+    assert "timed out" in agent.messages[2]["content"]
     assert agent.last_stats.nudges == 0

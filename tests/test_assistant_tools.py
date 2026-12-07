@@ -79,6 +79,8 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ('grep -n "inventory." main.py', None),
         ("grep -rn inventory. --include=*.py .", None),
         ("rg inventory. src", None),
+        ("git grep -n inventory.", None),
+        ('find . -name "*.py" | xargs grep -l inventory.', None),
         (f"grep -c x notes.md; {SED} inventory.", f"grep -c x notes.md; {SED} inventory.py"),
     ],
 )  # fmt: skip

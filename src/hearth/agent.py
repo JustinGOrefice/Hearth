@@ -476,8 +476,10 @@ class Agent:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
                 return self._fail(call, "denied", decision.reason)
-            result = tool.run(args, self.ctx)
+            # Before running: a command can change a file and then fail, for
+            # example by timing out.
             self._changed |= tool.kind(args) in ("write", "exec")
+            result = tool.run(args, self.ctx)
         except ToolError as exc:
             return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
