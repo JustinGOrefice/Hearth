@@ -491,12 +491,24 @@ def test_edit_refuses_an_uneven_or_ambiguous_indentation_match(
             },
             ctx,
         )
-    # The same line at two depths: which one was meant is not known.
-    path.write_text("if a:\n    x = 1\nif b:\n        x = 1\n")
+    # The same line at two depths: which one was meant is not known. Indented
+    # more deeply than either, it is found only by the indentation fallback.
+    two_depths = "if a:\n    x = 1\nif b:\n        x = 1\n"
+    path.write_text(two_depths)
+    deep = {
+        "path": "report.py",
+        "old_text": "            x = 1",
+        "new_text": "            x = 2",
+    }
     with pytest.raises(ToolError, match="appears 2 times"):
-        edit.run(
-            {"path": "report.py", "old_text": "  x = 1", "new_text": "  x = 2"}, ctx
-        )
+        edit.run(deep, ctx)
+    assert path.read_text() == two_depths
+    # With replace_all, each is re-indented to its own depth.
+    out = edit.run({**deep, "replace_all": True}, ctx)
+    assert out.endswith(
+        "(2 replacements, matched ignoring indentation, and new_text was re-indented)"
+    )
+    assert path.read_text() == "if a:\n    x = 2\nif b:\n        x = 2\n"
     # Part of a line is matched exactly or not at all.
     with pytest.raises(ToolError, match="old_text was not found"):
         edit.run({"path": "report.py", "old_text": "\tx =", "new_text": "\ty ="}, ctx)
