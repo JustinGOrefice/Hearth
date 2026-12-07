@@ -129,13 +129,23 @@ Small models waste steps in a few regular ways, and the agent handles each:
 
 - **Stopping early.** A reply that only announces a step ("Let me read the
   file"), or an empty one, gets a nudge to continue, at most twice per request.
+  A reply that says it changed a file of the project, when nothing that could
+  change one has run, is told so once.
+- **Commands written as text.** Told to make the call, the model often writes
+  the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
+  reply that is only one such command, or some words and then a
+  ```` ```bash ```` block of one command, is run as a `bash` call when it comes
+  straight after that nudge or after the result of the last command run this
+  way. The usual permission check applies, and the model is told. A command
+  given as an answer is never run.
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
 - **Wrong paths.** A path that does not exist (a relative path with a leading
   slash, a pieced-together absolute path, a bare file name, a name cut short
   as in `calc.` for `calc.py`) is corrected when exactly one file in the
   project can be meant. The correction is made before you are asked for
-  permission, and the model is told.
+  permission, and the model is told. A name cut short in a `bash` command
+  (`sed ... inventory.`) gets the rest of the one file it can be.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message
