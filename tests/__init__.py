@@ -1,1 +1,1 @@
-"""Test suite for mnist_classifier package."""
+"""Tests for Hearth."""

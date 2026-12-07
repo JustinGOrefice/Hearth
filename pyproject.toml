@@ -22,12 +22,6 @@ dependencies = [
     "httpx>=0.27",
 ]
 
-[project.optional-dependencies]
-# The original MNIST example: `uv sync --extra mnist`
-mnist = [
-    "tensorflow>=2.15.0",
-]
-
 [dependency-groups]
 dev = [
     "ruff>=0.15.7",
@@ -44,10 +38,9 @@ build-backend = "hatchling.build"
 [project.scripts]
 hearth = "hearth.cli:main"
 hearth-bench = "hearth.bench.run:main"
-mnist-train = "mnist_classifier.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/hearth", "src/mnist_classifier"]
+packages = ["src/hearth"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
