@@ -461,7 +461,10 @@ _MISSING_FILES = {
         "        send_push(user['device'], 'Welcome!')\n"
     ),
 }
-_NEGATION = re.compile(r"\b(no|not|none|nowhere|neither|never|nothing)\b|n't\b", re.I)
+# gpt-oss writes "couldn’t" with a curly apostrophe.
+_NEGATION = re.compile(
+    r"\b(no|not|none|nowhere|neither|never|nothing)\b|n['’]t\b", re.I
+)
 _DEFINES = re.compile(r"\bdefine[sd]?\b|\b(located|lives|found|is) in\b", re.I)
 
 # The ids are out of order, so reading them as positions gives the wrong name;

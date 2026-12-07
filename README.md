@@ -195,8 +195,8 @@ Less text in the conversation means less to read on every step:
 `hearth-bench` runs the assistant on sixteen tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
-a file. The default model passes all ten, so six harder ones aim at mistakes
-small models make:
+a file. The default model passes nearly all ten, so six harder ones aim at
+mistakes small models make:
 
 - `fix-root-cause`: a crash shows up in one file but is caused in another,
   and a test fails until the cause is fixed.
@@ -211,20 +211,18 @@ small models make:
 - `many-files`: the same call added to eight of twelve files, each with its
   own name, so `replace_in_files` cannot do it in one go.
 
-On a Ryzen AI 9 365 with 32 GB of RAM (the first ten tasks, each three times,
-15-step limit):
+On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 
-| Model | Passed | Median s per task | Notes |
-|---|---|---|---|
-| `Qwen3.5-4B-NPU` (default) | 30/30 | 32 | renames go through `replace_in_files` |
-| `gpt-oss-20b-NPU` | 25/30 | 59 | never finished the rename; needs ~15 GB free |
-| `Qwen3-4B-Instruct-2507-NPU` | 18/30 | 30 | does sums in its head, won't read some files |
+| Model | First ten | Harder six | Median s per task (ten / six) | Notes |
+|---|---|---|---|---|
+| `Qwen3.5-4B-NPU` (default) | 28/30 | 4/18 | 33 / 180 | fixes the symptom, not the cause; stops reading a long file after the first part |
+| `gpt-oss-20b-NPU` | 27/30 | 6/18 | 50 / 452 | calls tools that don't exist (`repo_browser.*`, `apply_patch`) when editing; needs ~15 GB free |
+| `Qwen3-4B-Instruct-2507-NPU` | 13/30 | 3/18 | 28 / 62 | often says what it will do and stops, or writes a tool call as text |
 
-Times vary with whatever else the machine is doing, so treat them as rough.
-The first row is one run of 30 with the current code. The other two models
-were measured before `replace_in_files` and the other changes under
-[Keeping steps few and short](#keeping-steps-few-and-short), and have not
-been run again. None of the three has been run on the six harder tasks yet.
+No model passed `two-failing-tests`, `long-file-edit` or `many-files`.
+`many-files` needs at least one step per file, so most runs hit the step
+limit. Times vary with whatever else the machine is doing, so treat them as
+rough. Run on 2026-12-07 with the code at cd09ecb.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`

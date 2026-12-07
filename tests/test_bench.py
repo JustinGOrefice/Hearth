@@ -162,6 +162,10 @@ def test_long_file_edit_needs_more_than_one_read() -> None:
         "send_email and send_push.",
         "I couldn't find send_sms anywhere. settings.py has SMS_ENABLED = False.",
         "send_sms does not exist.",
+        # A curly apostrophe, as gpt-oss writes it.
+        "I couldn’t find a definition for `send_sms` in any of the project’s "
+        "Python files – the only “send_…” helpers are `send_email` and "
+        "`send_push` in **notify.py**.",
     ],
 )
 def test_no_such_function_accepts_saying_so(reply: str) -> None:
