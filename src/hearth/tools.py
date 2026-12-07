@@ -363,7 +363,14 @@ def python_hint(output: str, pythons: tuple[str, ...] | None) -> str:
     match = _PYTHON_MISSING.search(output)
     if not match or not pythons:
         return ""
-    missing = (match.group(1) or match.group(2)).lower()
+    if match.group(1):
+        missing = match.group(1)
+    elif len(pythons) == 1:
+        # The Store stub's message does not say which name was typed; when
+        # only one name works, the other one was.
+        missing = "python3" if pythons[0] == "python" else "python"
+    else:
+        return ""
     working = next((p for p in pythons if p != missing), None)
     if missing in pythons or working is None:
         return ""

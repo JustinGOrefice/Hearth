@@ -61,6 +61,12 @@ def test_bash_runs_and_reports_stderr_and_exit_code(ctx: ToolContext) -> None:
         ("Python was not found; run without arguments to install from the "
          "Microsoft Store", ("python3",),
          "[python is not installed in this shell; run Python as python3]"),
+        # Git Bash: python3 is the Store stub and only python works.
+        ("Python was not found; run without arguments to install from the "
+         "Microsoft Store", ("python",),
+         "[python3 is not installed in this shell; run Python as python]"),
+        ("Python was not found; run without arguments to install from the "
+         "Microsoft Store", ("python3", "python"), ""),  # cannot tell which
         ("bash: python: command not found", (), ""),  # nothing to suggest
         ("bash: python: command not found", None, ""),  # could not tell
         ("Traceback (most recent call last):", ("python3",), ""),
