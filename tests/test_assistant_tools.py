@@ -47,6 +47,59 @@ def ctx(tmp_path: Path) -> ToolContext:
 # -- bash ----------------------------------------------------------------------
 
 
+SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
+
+
+@pytest.mark.parametrize(
+    ("command", "fixed"),
+    [
+        # As Qwen3.5-4B-NPU wrote it (#58).
+        (f"{SED} inventory.", f"{SED} inventory.py"),
+        (f'{SED} "inventory."', f'{SED} "inventory.py"'),
+        (f"{SED} ./src/stock. && cat src/stock.", f"{SED} ./src/stock.py && cat src/stock.py"),
+        (f"{SED} 'inventory.'", f"{SED} 'inventory.py'"),
+        # Left alone: names that exist, more than one match, no match, and a
+        # word inside a quoted message or pattern, though a file matches it.
+        (f"{SED} inventory.py", None),
+        (f"{SED} notes.", None),
+        (f"{SED} missing.", None),
+        ('echo "All done."', None),
+        ("grep -n 'RESTOCK_AT.' inventory.py", None),
+        ('git commit -m "Lower the threshold in inventory."', None),
+        ('echo "Updated inventory."', None),
+        ('grep -rn "def inventory." .', None),
+        ("echo inventory.:", None),
+        (f"{SED} /inventory.", None),  # the root folder has no inventory.py
+        # After a change of folder, which folder the name is in is not known.
+        (f"cd src && {SED} inventory.", None),
+        (f"pushd src; {SED} inventory.", None),
+        ("git -C src diff inventory.", None),
+        (f"echo abcd && {SED} inventory.", f"echo abcd && {SED} inventory.py"),
+        # In a search the word may be the pattern: uses of the module.
+        ('grep -n "inventory." main.py', None),
+        ("grep -rn inventory. --include=*.py .", None),
+        ("rg inventory. src", None),
+        ("git grep -n inventory.", None),
+        ('find . -name "*.py" | xargs grep -l inventory.', None),
+        (f"grep -c x notes.md; {SED} inventory.", f"grep -c x notes.md; {SED} inventory.py"),
+    ],
+)  # fmt: skip
+def test_bash_completes_a_name_cut_at_the_dot(
+    ctx: ToolContext, command: str, fixed: str | None
+) -> None:
+    (ctx.cwd / "inventory.py").write_text("RESTOCK_AT = 10\n")
+    (ctx.cwd / "notes.md").write_text("")
+    (ctx.cwd / "notes.txt").write_text("")
+    (ctx.cwd / "src").mkdir()
+    (ctx.cwd / "src" / "stock.py").write_text("")
+
+    args, note = BashTool().repair({"command": command}, ctx)
+    assert args["command"] == (fixed or command)
+    assert bool(note) is bool(fixed)
+    if fixed:
+        assert "inventory.py" in note or "stock.py" in note
+
+
 def test_bash_runs_and_reports_stderr_and_exit_code(ctx: ToolContext) -> None:
     out = BashTool().run({"command": "echo hi; echo oops >&2; exit 3"}, ctx)
     assert out.splitlines()[0] == "hi"

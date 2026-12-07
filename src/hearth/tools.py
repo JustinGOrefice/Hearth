@@ -69,6 +69,18 @@ READ_ONLY_GIT_LISTING = {
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 _CWD_MARKER = "__HEARTH_CWD__"
+# A whole argument of a command that ends in a dot, such as `inventory.` or
+# "inventory.", but not a word inside a quoted message or pattern.
+_CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
+# Before such a name, something that runs in another folder: `cd src && ...`,
+# `pushd`, `git -C dir`, `make -C dir`.
+_CHANGES_FOLDER = re.compile(r"(?<![\w-])(cd|pushd)(?!\S)|(?<!\S)-C(?!\S)")
+# A search, whose pattern `inventory.` is meant as written, anywhere in the
+# command that the name is part of (after the last ; & | or opening bracket),
+# so `git grep` and `xargs grep` too.
+_SEARCH_PROGRAM = re.compile(
+    r"(^|[;&|(])[^;&|()]*(?<![\w./-])(grep|egrep|fgrep|rg|ag)(?!\S)[^;&|()]*$"
+)
 # What a path argument must point at: a file, a folder, or either.
 PathKind = Literal["file", "folder", "file or folder"]
 # The search for a file a wrong path meant gives up after this many files.
@@ -449,6 +461,48 @@ class BashTool(Tool):
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Complete a file name the model stopped at the dot.
+
+        Qwen3.5 wrote `sed -i 's/X = 10/X = 5/' inventory.` for inventory.py
+        (#58), as it does in the file tools' paths. An argument that ends in
+        a dot and names no file gets the rest of the one file whose name
+        begins with it, in the folder the argument points to.
+        """
+        command = args.get("command")
+        if not isinstance(command, str):
+            return args, ""
+        done: list[str] = []
+
+        def complete(match: re.Match[str]) -> str:
+            if _CHANGES_FOLDER.search(command, 0, match.start()):
+                return match[0]  # not known which folder the name is in
+            if _SEARCH_PROGRAM.search(command, 0, match.start()):
+                return match[0]  # may be the pattern, not a file
+            quote, word = match[1], match[2]
+            folder, slash, name = word.rpartition("/")
+            try:
+                # `/inventory.` is in the root folder, not the working one.
+                where = ctx.resolve(folder or slash) if slash else ctx.cwd
+                if (where / name).exists():
+                    return match[0]
+                found = [n for n in os.listdir(where)
+                         if n.startswith(name) and (where / n).is_file()]  # fmt: skip
+            except (OSError, ValueError):
+                return match[0]
+            if len(found) != 1:
+                return match[0]
+            full = word + found[0][len(name) :]
+            done.append(f"{word} as {full}")
+            return f"{quote}{full}{quote}"
+
+        fixed = _CUT_NAME.sub(complete, command)
+        if not done:
+            return args, ""
+        return {**args, "command": fixed}, f"(Ran it with {', '.join(done)}.)"
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
         # grep exits with 1 when nothing matched. After `| head` it exits with
