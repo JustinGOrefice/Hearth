@@ -1302,6 +1302,15 @@ def test_a_command_written_as_text_needs_permission_like_any_call(
         # report what a log or a file says.
         ("The change has been made.", False),
         ("The threshold has been changed in inventory.py (see git log).", False),
+        # Nor is a sentence that only describes a change.
+        (
+            "I've reviewed `inventory.py`; the threshold was updated in the last "
+            "commit.",
+            False,
+        ),
+        ("I've noticed you changed `inventory.py`.", False),
+        ("I've checked `inventory.py` and the value is already updated to 5.", False),
+        ("I've already updated `inventory.py`.", True),
         ("I have not modified anything yet.", False),
         ("I haven't changed the file.", False),
         ("I've located `inventory.py`. The value is 10.", False),
@@ -1359,6 +1368,17 @@ def test_a_change_claimed_after_one_is_left_alone(
     agent.reset()
     agent.run("what did you change?")
     assert agent.last_stats.nudges == 1
+
+    # `hearth serve` starts each request with a new Agent and the earlier
+    # turns as text, so the edit itself is not there to see.
+    history = [
+        {"role": "user", "content": "set it to 5"},
+        {"role": "assistant", "content": "Done."},
+    ]
+    agent = Agent(client=FakeModel(Completion(claim)), settings=settings,
+                  policy=PermissionPolicy("auto"), cwd=tmp_path, messages=history)  # fmt: skip
+    assert agent.run("what did you change?") == claim
+    assert agent.last_stats.nudges == 0
 
     # Nor is a claim about no file in the project: code written in the reply.
     model = FakeModel(Completion("I've fixed the function:\n\n    return a + b"))

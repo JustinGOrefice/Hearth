@@ -129,8 +129,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
 
 - **Stopping early.** A reply that only announces a step ("Let me read the
   file"), or an empty one, gets a nudge to continue, at most twice per request.
-  A reply that says "I've changed" a file of the project, when nothing that
-  could change one has run in the conversation, is told so once.
+  In the first request of a conversation, a reply that says "I've changed" a
+  file of the project, when nothing that could change one has run, is told so
+  once.
 - **Commands written as text.** Told to make the call, the model often writes
   the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
   reply that is only one such command, or some words and then a

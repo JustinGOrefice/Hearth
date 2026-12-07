@@ -70,6 +70,11 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ('grep -rn "def inventory." .', None),
         ("echo inventory.:", None),
         (f"{SED} /inventory.", None),  # the root folder has no inventory.py
+        # After a change of folder, which folder the name is in is not known.
+        (f"cd src && {SED} inventory.", None),
+        (f"pushd src; {SED} inventory.", None),
+        ("git -C src diff inventory.", None),
+        (f"echo abcd && {SED} inventory.", f"echo abcd && {SED} inventory.py"),
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(

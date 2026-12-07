@@ -72,6 +72,9 @@ _CWD_MARKER = "__HEARTH_CWD__"
 # A whole argument of a command that ends in a dot, such as `inventory.` or
 # "inventory.", but not a word inside a quoted message or pattern.
 _CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
+# Before such a name, something that runs in another folder: `cd src && ...`,
+# `pushd`, `git -C dir`, `make -C dir`.
+_CHANGES_FOLDER = re.compile(r"(?<![\w-])(cd|pushd)(?!\S)|(?<!\S)-C(?!\S)")
 # What a path argument must point at: a file, a folder, or either.
 PathKind = Literal["file", "folder", "file or folder"]
 # The search for a file a wrong path meant gives up after this many files.
@@ -469,6 +472,8 @@ class BashTool(Tool):
         done: list[str] = []
 
         def complete(match: re.Match[str]) -> str:
+            if _CHANGES_FOLDER.search(command, 0, match.start()):
+                return match[0]  # not known which folder the name is in
             quote, word = match[1], match[2]
             folder, slash, name = word.rpartition("/")
             try:

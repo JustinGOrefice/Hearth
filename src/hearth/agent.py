@@ -95,9 +95,10 @@ UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
     "in other words.)"
 )
-# Sent once a turn when a reply says it made a change, though nothing that
-# could make one has run in the conversation. (A later turn may well report
-# an earlier change.) Asked to change a setting, Qwen3.5-4B replied "I've
+# Sent once, in a conversation's first request, when a reply says it made a
+# change though nothing that could make one has run. (A later request may
+# report an earlier change, which `hearth serve`, starting each request with
+# a new Agent, could not tell.) Asked to change a setting, Qwen3.5-4B replied "I've
 # successfully modified the `PERISHABLE_RESTOCK_AT` variable ... using `sed`.
 # The change has been applied." having run no command at all (#58).
 CLAIM_NUDGE = (
@@ -121,15 +122,19 @@ _COMMANDS = {
     "awk", "cat", "find", "grep", "head", "ls", "python", "python3", "rg", "sed",
     "tail", "wc",
 }  # fmt: skip
-# "I've successfully modified ...", "I've located it ... and updated it". Only
-# in the first person: "it has been changed" may report what a log says.
+# "I've successfully modified ...", "I've located it ... and updated it": the
+# verb straight after "I've", or joined to it by "and" within the sentence.
+# Not "I've checked it and the value is updated", nor "it has been changed",
+# which may report what a file or a log says.
 _CHANGE_VERB = (
     r"(modified|updated|changed|edited|replaced|applied|fixed|renamed|removed|"
     r"deleted|created|saved|wrote|written)"
 )
-# Within one sentence; a dot inside a name such as inventory.py does not end it.
+_ADVERB = r"((successfully|just|now|already|also) )?"
+# A dot inside a name such as inventory.py does not end the sentence.
 _CLAIMS_CHANGE = re.compile(
-    rf"\b(i've|i have)\b([^.!?\n]|\.(?=\S)){{0,80}}?\b{_CHANGE_VERB}\b",
+    rf"\b(i've|i have) {_ADVERB}{_CHANGE_VERB}\b|"
+    rf"\b(i've|i have)\b([^.!?;\n]|\.(?=\S)){{0,80}}? and {_ADVERB}{_CHANGE_VERB}\b",
     re.IGNORECASE,
 )
 _NEGATED = re.compile(r"\b(not|never|no)\b|n't\b", re.IGNORECASE)
@@ -264,7 +269,7 @@ class Agent:
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
     # Whether a call that could change something (a write, or a command that
-    # is not read-only) has run in this conversation.
+    # is not read-only) has run this turn.
     _changed: bool = field(default=False, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
@@ -293,21 +298,22 @@ class Agent:
         self.messages.clear()
         self.ctx.todos.clear()
         self._latest.clear()
-        self._changed = False
 
     def run(self, user_text: str) -> str:
         """Handle one user message; returns the assistant's final reply."""
         self._compact_old_turns()
+        first_request = not any(m.get("role") == "assistant" for m in self.messages)
         self.messages.append({"role": "user", "content": user_text})
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
+        self._changed = False
         self._written.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
-        claimed = False
+        claimed = not first_request  # only the first request is checked
         try:
             for _ in range(self.settings.max_steps):
                 stats.steps += 1
