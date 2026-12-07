@@ -189,6 +189,21 @@ def build_settings(args: argparse.Namespace) -> Settings:
     return settings
 
 
+def write_utf8() -> None:
+    """Have standard output and error write UTF-8, wherever they go.
+
+    Sent to a file or a pipe on Windows, they use the ANSI code page, which
+    has no ●, ⎿ or ✗: the first one stopped the program with
+    UnicodeEncodeError, after the work but before anything was saved. A
+    console already gets UTF-8, as does everything on Python 3.15 and later.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower()
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure and encoding.replace("-", "").replace("_", "") != "utf8":
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def connect(
     settings: Settings, transport: httpx.BaseTransport | None = None
 ) -> LemonadeClient:
@@ -413,6 +428,7 @@ def repl(agent: Agent, client: LemonadeClient, ui: TerminalUI) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    write_utf8()
     args = parse_args(argv)
     ui = TerminalUI()
     try:

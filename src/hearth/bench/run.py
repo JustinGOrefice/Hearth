@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agent import Agent, AgentUI, ChatModel, context_length
-from ..cli import connect
+from ..cli import connect, write_utf8
 from ..config import Settings
 from ..llm import LemonadeClient, LemonadeError, ToolCall
 from ..permissions import PermissionPolicy
@@ -352,6 +352,7 @@ def load_results(paths: Sequence[Path]) -> list[TaskResult]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    write_utf8()
     args = parse_args(argv)
     if args.report:
         saved = load_results(args.report)
