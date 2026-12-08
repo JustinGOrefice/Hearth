@@ -127,6 +127,13 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         ("project-feeds", "**9 feeds** are allowlisted, in `newsdesk/feeds/sources.py`."
                           " Note: the README says \"an allowlist of 12 hand-picked "
                           "feeds,\" which is out of date."),
+        # The README as a model names it.
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "README.md says 12 feeds."),
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "`README` says 12 feeds."),
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "README\u2019s says 12 feeds."),
         # The cited count's window ends at a number, before the reply's own.
         ("project-feeds", "The README claims 12 feeds but lists 9 feeds. In "
                           "newsdesk/feeds/sources.py."),

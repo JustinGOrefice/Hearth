@@ -106,7 +106,10 @@ _CITED = re.compile(
     # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
     # "says" and "states" only after a document: "grep says there are 3 calls"
     # is the reply's own count.
-    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:'s)?\s+(?:says|said|states|stated))\b"
+    # The document as a model names it: "README.md says", "the `README` says",
+    # "the README\u2019s says".
+    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:\.\w+)?{_QUOTE}*(?:['\u2019]s)?\s+"
+    rf"(?:says|said|states|stated))\b"
     rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
     rf"{_QUOTE}*$|\bnot{_QUOTE}*$",
     re.IGNORECASE,
@@ -158,9 +161,8 @@ def says_count(expected: float, noun: str) -> Check:
     def check(reply: str, root: Path) -> str | None:
         given, cited = _counts(reply, noun)
         if not given and cited:
-            # "grep says there are 3 calls": with no count of its own beside
-            # them, the cited counts are the reply's own finding, and the
-            # largest is its answer, as for any other counts.
+            # Every count is cited ("the docstring says 3 calls"): with none of
+            # its own beside them, the largest cited count is its answer.
             if abs(max(cited) - expected) < 0.005:
                 return None
             return f"reply gives {max(cited):g}, not {expected:g}"
