@@ -100,6 +100,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   is made but the answer is "Stopped after 15 steps". `fix-bug` still passed
   5 of 5 in each set, and `two-failing-tests` passed 0 of 5 against 1 of 5
   without the nudge.
+- **Changing the test to pass.** Even told "not the test", the model then
+  changed the failing test so it passed: it made the expected value a
+  string, or wrapped the result in `float()`. So after the nudge, its first
+  edit to a test the nudge named is refused, with the words "leave it as it
+  is. The code it tests is what is wrong." Resumed at that edit in 12 runs,
+  it fixed the code each time. A second edit to the same test goes through,
+  for a change that does need the test to follow, and a request that speaks
+  of tests is not refused at all. Words that let it say the test was wrong
+  instead had it do just that.
 - **Renames.** Asked to rename a function everywhere, the model made one edit
   after another and did not get through them: it changed the import and not
   the call below it, skipped a file, or cut the old name short and broke the

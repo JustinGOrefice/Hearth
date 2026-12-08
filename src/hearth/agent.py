@@ -120,6 +120,21 @@ UNFOUND_NOTE = (
 # parse.py in 3 of 6 runs resumed there, and ran out of steps in 2 more (#73).
 # "Not the test": told only to fix what fails, it changed the test in 2 of 6.
 TEST_NUDGE_START = "You changed code, and this folder has tests you have not run"
+# The test then failed, and the model changed the test to pass, not the code
+# it tests: it made the expected value '120.50', or wrapped the result in
+# float(), in 3 of 8 runs, though the nudge says "not the test" (#73). Resumed
+# at that edit with it refused in these words, it went on to fix parse.py in
+# 12 of 12, and never tried the edit again. Words that let it say in its
+# answer that the test was wrong made it do that, or try the edit again, in 2
+# of 6. So the first edit to each test the nudge named is refused, and a
+# second goes through, for a change that does need the test to follow (a
+# renamed function). A request that speaks of tests is not refused at all.
+TEST_EDIT_REFUSED = (
+    "Error: {name} is the test that checks this code: leave it as it is. The "
+    "code it tests is what is wrong. Read that code, fix it, and run the test "
+    "again."
+)
+_MENTIONS_TESTS = re.compile(r"\btest", re.IGNORECASE)
 # A bash command that runs tests: a test runner run as a command or a module,
 # not merely named (pip install pytest), or a test file run by an interpreter,
 # not read (cat test_parse.py): reading the failing test is a usual step.
@@ -332,6 +347,8 @@ class Agent:
     # the tool does not say which file), and whether run_tests_nudge was sent.
     _untested: set[str] = field(default_factory=set, init=False, repr=False)
     _test_nudged: bool = field(default=False, init=False, repr=False)
+    # The test files run_tests_nudge named, until an edit to each is refused.
+    _guarded_tests: set[Path] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -372,6 +389,7 @@ class Agent:
         self._written.clear()
         self._untested.clear()
         self._test_nudged = False
+        self._guarded_tests.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -430,6 +448,8 @@ class Agent:
                     last = step == self.settings.max_steps - 1
                     if not last and (tests := self._tests_not_run()):
                         self._test_nudged = True
+                        if not _MENTIONS_TESTS.search(user_text):
+                            self._guard(tests)
                         stats.nudges += 1
                         self.messages.append(
                             {"role": "user", "content": run_tests_nudge(tests)}
@@ -560,6 +580,11 @@ class Agent:
             return self._fail(call, "bad-args", f"Error: {exc}")
         if self._copies_note(args):
             return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
+        if test := self._guarded_test(tool, args):
+            self._guarded_tests.discard(test)
+            return self._fail(
+                call, "test-edit", TEST_EDIT_REFUSED.format(name=test.name)
+            )
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
@@ -641,6 +666,27 @@ class Agent:
         if "*" in self._untested:
             return tests
         return [t for t in tests if Path(t).suffix in self._untested]
+
+    def _guard(self, tests: list[str]) -> None:
+        """Refuse the next edit to each of these test files: TEST_EDIT_REFUSED."""
+        for test in tests:
+            try:
+                self._guarded_tests.add(self.ctx.resolve(test))
+            except (OSError, ValueError):
+                pass
+
+    def _guarded_test(self, tool: Tool, args: dict[str, Any]) -> Path | None:
+        """The guarded test file a call would change, if it would change one."""
+        path = args.get("path")
+        if not self._guarded_tests or tool.kind(args) != "write":
+            return None
+        if tool.path_kind != "file" or not isinstance(path, str) or not path:
+            return None
+        try:
+            target = self.ctx.resolve(path)
+        except (OSError, ValueError):
+            return None
+        return target if target in self._guarded_tests else None
 
     def _asked_for_a_call(self) -> bool:
         """Whether the reply just added answers a nudge to make a tool call,

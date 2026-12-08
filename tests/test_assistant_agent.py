@@ -27,6 +27,7 @@ from hearth.agent import (
     SAME_RESULT,
     SEARCHES_BEFORE_NUDGE,
     SUPERSEDED,
+    TEST_EDIT_REFUSED,
     TEST_NUDGE_START,
     UNFOUND_NOTE,
     WRITTEN_COMMAND_NOTE,
@@ -547,6 +548,62 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
 
     assert agent.run("fix add") == "Fixed."
     assert agent.last_stats.nudges == 0
+
+
+def test_the_first_edit_to_a_test_the_nudge_named_is_refused(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Sent to run the tests, Qwen3.5 changed the failing test to pass instead
+    # of the code it tests (#73).
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
+    to_test = call("edit_file", "t", path="./test_calc.py", old_text="3", new_text="-1")
+    model = edit_then(
+        Completion("Fixed."),
+        Completion("", tool_calls=[to_test]),
+        Completion("", tool_calls=[to_test]),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("fix add") == "Done."
+    refused = tool_results(agent)[1]
+    assert refused == TEST_EDIT_REFUSED.format(name="test_calc.py")
+    assert refused == (
+        "Error: test_calc.py is the test that checks this code: leave it as it "
+        "is. The code it tests is what is wrong. Read that code, fix it, and run "
+        "the test again."
+    )
+    assert ("failed", "edit_file", "test-edit") in agent.ui.events
+    # Asked again, the edit is made: the change may need the test to follow.
+    assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == -1\n"
+
+
+def test_a_test_edit_is_not_refused_before_the_nudge_or_when_asked_for(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
+    to_test = call("edit_file", "t", path="test_calc.py", old_text="3", new_text="4")
+
+    # Before the nudge, a test is the model's to change.
+    model = FakeModel(
+        Completion("", tool_calls=[to_test]), Completion("Done."), Completion("Ok.")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("change the 3 to 4") == "Ok."
+    assert agent.last_stats.nudges == 1
+    assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == 4\n"
+
+    # A request that speaks of tests may want them changed after it too.
+    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
+    model = edit_then(
+        Completion("Fixed."), Completion("", tool_calls=[to_test]), Completion("Ok.")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("fix add, and its Tests") == "Ok."
+    assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == 4\n"
+    assert not any(event[-1] == "test-edit" for event in agent.ui.events)
 
 
 @pytest.mark.parametrize(
