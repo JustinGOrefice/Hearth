@@ -4,7 +4,7 @@ natively in WSL or Linux, so there is no Windows setup and no networking step:
 Install Ollama from [ollama.com/download](https://ollama.com/download), then:
 
 ```bash
-ollama pull gpt-oss:20b
+ollama pull bonsai-2:27b
 uv sync
 uv run hearth --doctor
 ```
@@ -12,10 +12,11 @@ uv run hearth --doctor
 With no `HEARTH_BACKEND` set, Hearth tries Lemonade first and then Ollama, on
 `localhost` and then on the Windows host. Set `HEARTH_BACKEND=ollama` to go
 straight to Ollama: probing a Windows host where nothing listens can take a
-few seconds. On Ollama the default model is `gpt-oss:20b`, which needs about
-12 GB of video memory with Hearth's window. `/models` lists what Ollama has
-downloaded, and `ollama pull` adds more; a model needs Ollama's `tools`
-capability to be of use.
+few seconds. On Ollama the default model is `bonsai-2:27b`, which needs about
+8.5 GiB of video memory with Hearth's window; [Comparing
+models](#comparing-models) below says why it was chosen. `/models` lists what
+Ollama has downloaded, and `ollama pull` adds more; a model needs Ollama's
+`tools` capability to be of use.
 
 Hearth uses Ollama's own `/api/chat`, not its OpenAI-compatible `/v1`
 endpoint. `/v1` cannot set the context window: each request there loaded the
@@ -39,7 +40,7 @@ then waits for it to load again: 7.7 s in all, 6.6 s of it loading
 `gpt-oss:20b`, where it would otherwise have taken about 1 s. Hearth asks
 Ollama to keep it 30 minutes instead (`HEARTH_KEEP_ALIVE`). The cost is video
 memory: a loaded `gpt-oss:20b` holds 11.9 GiB that games and other programs
-can't use until it unloads. `ollama stop gpt-oss:20b` frees it at once.
+can't use until it unloads. `ollama stop <model>` frees it at once.
 `hearth-bench` leaves Ollama's 5 minutes, since it loads and unloads models
 itself.
 
@@ -73,3 +74,42 @@ prompts at about 9,000 tokens/s and wrote at about 150, against about 450 and
 passed 3 of 3, then 0 of 3; `two-failing-tests` 1 of 3, then 3 of 3), so treat
 any one task's result as rough. `count-tests` failed every time: the model
 counts the four files `glob` lists as three.
+
+## Comparing models
+
+Four models with Ollama's `tools` capability that fit a 16 GB card, each run
+through `hearth-bench --repeat 3` three times on an RTX 4080 SUPER, Ollama
+0.40.19, at 6b3799a on 2026-12-08. Each run tries every task three times, so a
+group of ten tasks scores out of 30. The answers were checked with the counting
+fix of #132 (a count a reply cites from a document is not its answer).
+
+| Model | Video memory | First ten | Harder six | `project-*` six | Passed | Median s per task | Failed tool calls |
+|---|---|---|---|---|---|---|---|
+| `bonsai-2:27b` | 8.5 GiB | 27, 27, 27 | 18, 18, 17 | 17, 18, 18 | 62, 63, 62 | 4.2, 4.7, 4.2 | 0, 0, 0 |
+| `ornith-1.5:9b` | 5.8 GiB | 29, 27, 30 | 17, 17, 17 | 18, 16, 16 | 64, 60, 63 | 3.0, 3.5, 3.2 | 0, 2, 4 |
+| `mimo-v2.6:9b-q8_0` | 8.9 GiB | 30, 30, 30 | 16, 15, 16 | 18, 17, 18 | 64, 62, 64 | 5.2, 5.0, 5.3 | 5, 10, 7 |
+| `gpt-oss:20b` | 11.9 GiB | 30, 30, 29 | 13, 14, 12 | 10, 11, 12 | 53, 55, 53 | 1.8, 1.8, 2.0 | 24, 16, 19 |
+
+Video memory is with Hearth's 20,096-token window, all of it on the GPU.
+Passed is out of 66.
+
+All four nearly always pass the first ten. The other twelve tasks are where
+they differ, and there `bonsai-2:27b` passed the most in every run (35, 36, 35
+of 36; `ornith-1.5:9b` tied it in the first). It never failed a tool call or
+hit the step limit, so it is the default on Ollama. Its one steady failure is
+`count-calls`: it first says 4 calls, or 5 with the imports, and only then 3.
+
+- `ornith-1.5:9b` is the fastest of the three leaders and the smallest, and a
+  good choice beside a game or another large program. Once, asked for a
+  function that doesn't exist, it searched the whole disk with `grep -r /`
+  until the 120 s timeout stopped it.
+- `mimo-v2.6:9b-q8_0` passed the most in all (190 of 198, against 187 for each
+  of the two above) but is the slowest, and in `two-failing-tests` it keeps
+  calling `edit_file` with the same old and new text.
+- `gpt-oss:20b`, the default before, is the fastest by far and writes about
+  175 tokens a second against about 105, but it fails more of the harder
+  tasks: its edits copy `old_text` wrongly, it looks for a `src` folder that
+  isn't there, and it writes `bash` arguments that are not valid JSON.
+
+Every model wrote at about the same speed except `gpt-oss:20b`, so the
+differences in time come from how many steps and how many tokens each takes.

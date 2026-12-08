@@ -31,7 +31,7 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
 4. Pick the model in the chat's model picker.
 
 `id` is the Lemonade model name. On Ollama it is the Ollama name, such as
-`gpt-oss:20b`, and the window is always Hearth's (20,096 at the defaults), so
+`bonsai-2:27b`, and the window is always Hearth's (20,096 at the defaults), so
 set `maxInputTokens` to 18048. The two token limits must add up to no more
 than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
 Lemonade does not report one. If the terminal assistant or `hearth --doctor`
