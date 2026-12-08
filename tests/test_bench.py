@@ -519,9 +519,10 @@ def test_run_task_records_edits_that_matched_only_loosely() -> None:
             ],
         ),
         Completion("Fixed."),
+        Completion("Fixed."),  # after being asked to run test_calc.py
     )
     result = run_task(model, "m", BY_NAME["fix-bug"])
-    assert result.passed and result.failures == []
+    assert result.passed and result.failures == [] and result.nudges == 1
     assert result.loose_edits == [
         "indentation: the file has 4 spaces where old_text has 8 spaces, and "
         "new_text was re-indented to match"
