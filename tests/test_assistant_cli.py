@@ -383,6 +383,35 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     assert cli.run_turn(Raises(KeyboardInterrupt()), "x", ui) is None
     assert cli.run_turn(Raises(ServerError("boom")), "x", ui) is None
     assert "(stopped)" in output(ui) and "boom" in output(ui)
+    # Any other error is shown and the session goes on (#89).
+    assert cli.run_turn(Raises(AttributeError("no strip")), "x", ui) is None
+    assert "AttributeError: no strip (the conversation is kept)" in output(ui)
+
+
+def test_the_session_goes_on_after_an_unexpected_error(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before #89 a bug in one turn ended the session and lost the conversation.
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    calls = 0
+    complete = agent._complete
+
+    def breaks_once(schemas: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("bug")
+        return complete(schemas)
+
+    monkeypatch.setattr(agent, "_complete", breaks_once)
+    lines = iter(["first", "second", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    assert "RuntimeError: bug (the conversation is kept)" in output(ui)
+    asked = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert asked[:2] == ["first", "second"]
+    assert agent.messages[-1]["role"] == "assistant"
 
 
 def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:

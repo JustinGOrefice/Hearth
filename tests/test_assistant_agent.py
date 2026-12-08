@@ -1596,6 +1596,19 @@ def test_thinking_is_off_unless_turned_on(settings: Settings, tmp_path: Path) ->
     assert model.options is None  # Lemonade decides: a thinking model thinks
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("HEARTH_MAX_TOKENS", "2k"), ("HEARTH_MAX_TOKENS", "0"),
+     ("HEARTH_CONTEXT_BUDGET", "16,000"), ("HEARTH_CONTEXT_BUDGET", "-1"),
+     ("HEARTH_TEMPERATURE", "warm"), ("HEARTH_TEMPERATURE", "-0.5"),
+     ("HEARTH_TEMPERATURE", "nan")],
+)  # fmt: skip
+def test_a_bad_number_names_the_setting(name: str, value: str) -> None:
+    # Before #93 the error was only "invalid literal for int()...".
+    with pytest.raises(ValueError, match=f"^{name}={value!r}: give "):
+        Settings.from_env({name: value})
+
+
 def test_settings_from_env(tmp_path: Path) -> None:
     settings = Settings.from_env(
         {

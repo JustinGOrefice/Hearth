@@ -558,6 +558,11 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
     except ServerError as exc:
         ui.end_message()
         ui.error(str(exc))
+    except Exception as exc:  # noqa: BLE001 - a bug must not end the session (#89)
+        # Agent.run has already given every unanswered tool call a result,
+        # so the conversation can go on.
+        ui.end_message()
+        ui.error(f"{type(exc).__name__}: {exc} (the conversation is kept)")
     return None
 
 
