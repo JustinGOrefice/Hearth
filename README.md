@@ -379,9 +379,12 @@ GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
-and leaves inline comments on problems it finds. It runs on a Claude
+and leaves inline comments on problems it finds, or approves the pull request
+if it finds none. Merging into `main` waits for that review: it needs one
+approval and every review thread resolved. It runs on a Claude
 subscription through the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, made with
-`claude setup-token`. Drafts and Dependabot's pull requests are skipped.
+`claude setup-token`. Drafts and Dependabot's pull requests are skipped, and
+Dependabot's pull requests don't need the approval.
 
 Install the Git hooks:
 ```bash
