@@ -127,6 +127,9 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         ("project-feeds", "**9 feeds** are allowlisted, in `newsdesk/feeds/sources.py`."
                           " Note: the README says \"an allowlist of 12 hand-picked "
                           "feeds,\" which is out of date."),
+        # The cited count first, and the answer without its noun.
+        ("project-feeds", "The README says 12 feeds, but `newsdesk/feeds/sources.py` "
+                          "lists 9."),
         # 30 is seconds, not attempts; "1st" is not a count.
         ("project-retries", "It tries **5 times**. The waits are 2\u202fs, 4\u202fs, "
                             "8\u202fs, 16\u202fs: **30\u202fseconds** between attempts."),
@@ -141,16 +144,25 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "reply",
+    ("name", "reply"),
     [
         # The README's number taken for the answer still fails.
-        "There are 12 feeds, in `newsdesk/feeds/sources.py`, as the README says.",
-        "The README says 12 feeds; `newsdesk/feeds/sources.py` has 10 feeds.",
-        "Not 9: there are 10 feeds, in `newsdesk/feeds/sources.py`.",
+        ("project-feeds", "There are 12 feeds, in `newsdesk/feeds/sources.py`, as "
+                          "the README says."),
+        ("project-feeds", "The README says 12 feeds; `newsdesk/feeds/sources.py` "
+                          "has 10 feeds."),
+        ("project-feeds", "Not 9: there are 10 feeds, in "
+                          "`newsdesk/feeds/sources.py`."),
+        # "says" can report the model's own finding: its count is the answer,
+        # and a line number is not.
+        ("count-calls", "grep says there are 4 calls to send_email, starting at "
+                        "line 3 of signup.py"),
+        ("count-calls", "My search says send_email has 4 calls, at signup.py:3, "
+                        "signup.py:20 and billing.py:30."),
     ],
-)
-def test_a_wrong_count_beside_a_cited_one_fails(reply: str) -> None:
-    assert BY_NAME["project-feeds"].check(reply, Path()) is not None
+)  # fmt: skip
+def test_a_wrong_count_beside_a_cited_one_fails(name: str, reply: str) -> None:
+    assert BY_NAME[name].check(reply, Path()) is not None
 
 
 def test_fix_bug_rejects_editing_the_tests(tmp_path: Path) -> None:
