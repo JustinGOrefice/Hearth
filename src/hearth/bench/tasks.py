@@ -85,6 +85,58 @@ def says_number(expected: float) -> Check:
     return check
 
 
+_WORD_NUMBER = r"\b(?:" + "|".join(_NUMBER_WORDS) + r")\b"
+# Not a line number: "line 12 calls it", "signup.py:12", "#3", "L12".
+_DIGITS = r"(?<!line )(?<!lines )(?<![\w.,:#])\d+(?:,\d{3})*(?:\.\d+)?"
+_GAP = r"[\s*_`]+"  # spaces, and the markdown around "**9** feeds"
+# Words that end what a number counts: in "30 seconds between attempts" the 30
+# is seconds, not attempts.
+_LINKS = (
+    r"(?:of|in|on|at|to|for|from|by|per|with|between|after|before|than|and|or|"
+    r"is|are|was|were|it|its|the|a|an|all|total)\b"
+)
+
+
+def counted(text: str, noun: str) -> list[float]:
+    """The numbers text gives as a count of noun: those the noun follows, with at
+    most three words between that do not link to something else ("**9** RSS
+    feeds", "5 times", "30 s", "30s")."""
+    word = rf"(?!{_LINKS})[a-z][\w'-]*"
+    pattern = re.compile(
+        rf"({_DIGITS}|{_WORD_NUMBER})"
+        rf"(?:{_GAP}(?:{word}{_GAP}){{0,3}}?)?(?:{noun})\b",
+        re.IGNORECASE,
+    )
+    values = []
+    for number in pattern.findall(text):
+        value = _NUMBER_WORDS.get(number.lower())
+        values.append(float(value if value is not None else number.replace(",", "")))
+    return values
+
+
+def says_count(expected: float, noun: str) -> Check:
+    """The reply gives expected as the count of noun (a regular expression).
+
+    A wrong count passed says_number when the right one appeared for something
+    else, as in "called 5 times: 3 in signup.py and 2 in billing.py" (#99).
+    Here the answer is the largest number given with the noun, as a total is
+    never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
+    billing.py"). A reply that gives no number with the noun ("FETCH_ATTEMPTS
+    is 5") is checked as says_number checks it.
+    """
+    anywhere = says_number(expected)
+
+    def check(reply: str, root: Path) -> str | None:
+        given = counted(reply, noun)
+        if not given:
+            return anywhere(reply, root)
+        if abs(max(given) - expected) < 0.005:
+            return None
+        return f"reply gives {max(given):g}, not {expected:g}"
+
+    return check
+
+
 def says_all(*patterns: str) -> Check:
     """The reply matches every pattern (case-insensitive regular expressions)."""
 
@@ -737,7 +789,7 @@ TASKS: tuple[Task, ...] = (
         skill="find files",
         prompt="How many test files (files named test_*.py) are in the tests folder?",
         files=_COUNT_FILES,
-        check=says_number(4),
+        check=says_count(4, r"test\s+files?"),
         solve=lambda root: "There are 4 test files.",
     ),
     Task(
@@ -764,7 +816,8 @@ TASKS: tuple[Task, ...] = (
             "the place where it is defined."
         ),
         files=_CALLS_FILES,
-        check=says_number(3),
+        # Not the verb, as in "billing.py calls it once".
+        check=says_count(3, r"times|calls?(?![ \t]+(?:it|them|`?send_email))"),
         solve=lambda root: "3 calls: two in signup.py and one in billing.py.",
     ),
     Task(
@@ -932,7 +985,7 @@ TASKS: tuple[Task, ...] = (
             "are they defined?"
         ),
         files=PROJECT_FILES,
-        check=all_of(says_number(len(FEEDS)), says_all(r"sources\.py")),
+        check=all_of(says_count(len(FEEDS), r"feeds?"), says_all(r"sources\.py")),
         solve=lambda root: (
             f"{len(FEEDS)} feeds, in ALLOWED_FEEDS in newsdesk/feeds/sources.py."
         ),
@@ -946,7 +999,12 @@ TASKS: tuple[Task, ...] = (
             "in total between the tries?"
         ),
         files=PROJECT_FILES,
-        check=all_of(says_number(FETCH_ATTEMPTS), says_number(TOTAL_WAIT)),
+        check=all_of(
+            says_count(FETCH_ATTEMPTS, r"times|tries|attempts"),
+            # Not says_count: each wait has its unit, the total may not
+            # ("2, 4, 8 and 16 seconds, 30 in all").
+            says_number(TOTAL_WAIT),
+        ),
         solve=lambda root: (
             f"{FETCH_ATTEMPTS} tries, with {TOTAL_WAIT} seconds of waiting "
             f"({' + '.join(map(str, _WAITS))})."

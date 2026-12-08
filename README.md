@@ -397,6 +397,20 @@ the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
 column, generated tokens over all the task's seconds, mixed them up with the
 time tools took, and showed 6.5 when decoding ran at about 10.
 
+The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
+(`-dirty` when files differ from it), the server and its version, each model's
+window as loaded, and the settings the tasks ran with, which are Hearth's
+defaults whatever `HEARTH_` variables are set. It is written after every run,
+so a run stopped with Ctrl-C or ended by a crash keeps what it finished, and
+it marks such a run `"stopped": true`. A task that crashes is recorded as a
+failed run, `crashed`, and the benchmark goes on.
+
+A count is checked as the number the reply gives with the thing counted ("3
+calls", "**9** RSS feeds"), the largest when it gives several, so the right
+number given for something else no longer passes ("called 5 times: 3 in
+signup.py"). `--report` checks saved replies again, so older results use the
+new check too.
+
 ### In VS Code
 
 `hearth serve` offers the model to any editor that speaks OpenAI's Chat
