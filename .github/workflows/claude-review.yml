@@ -1,7 +1,10 @@
 name: Claude code review
 
 # Claude reviews each pull request when it is opened, marked ready, or pushed
-# to, and leaves a summary comment plus inline comments on specific lines.
+# to. For problems it leaves inline comments on specific lines plus a summary
+# comment; if it finds none, it approves the pull request. The ruleset on main
+# requires this check and one approval, and its threads to be resolved, so a
+# pull request merges (or auto-merges) only once Claude has reviewed it.
 #
 # Runs on a Claude subscription: needs the repository secret
 # CLAUDE_CODE_OAUTH_TOKEN, made with `claude setup-token`, and the Claude GitHub
@@ -62,9 +65,13 @@ jobs:
             post an inline comment on the line with
             `mcp__github_inline_comment__create_inline_comment` (with
             `confirmed: true`), saying what goes wrong and how to fix it. Then
-            post one short summary with `gh pr comment`; if you found nothing,
-            say so in one line. Only post GitHub comments - don't reply with
-            review text as messages.
+            post one short summary with `gh pr comment`.
+
+            If you found nothing, don't comment: approve the pull request with
+            `gh pr review --approve --body "<one line>" <PR NUMBER>`, the one
+            line saying what you checked. Approve only then: never after
+            posting an inline comment in this run. Only post on GitHub - don't
+            reply with review text as messages.
           claude_args: |
             --model claude-opus-5-5
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr review --approve:*)"
