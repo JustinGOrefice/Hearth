@@ -275,6 +275,29 @@ def test_a_looping_reply_ends_as_cut_off(serve) -> None:
     assert len("".join(deltas(chunks, "content"))) < 1500
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_call_cut_off_by_the_token_limit_is_not_passed_on(serve, stream) -> None:
+    # The editor would run it, and write the first part of a file over all of it.
+    cut_off = sse(
+        delta(content="<tool_call>\n<function=create_file>\n<parameter=path>\nbig.py"),
+        delta(content="\n</parameter>\n<parameter=content>\ndef a():\n    retu"),
+        delta(finish_reason="length"),
+        "[DONE]",
+    )
+    tool = {"type": "function", "function": {"name": "create_file"}}
+    response = ask(
+        serve(lemonade(cut_off)), model="Qwen3.5-4B-NPU", stream=stream, tools=[tool]
+    )
+    if stream:
+        chunks = events(response)
+        assert deltas(chunks, "tool_calls") == []
+        assert chunks[-2]["choices"][0]["finish_reason"] == "length"
+    else:
+        (choice,) = response.json()["choices"]
+        assert "tool_calls" not in choice["message"]
+        assert choice["finish_reason"] == "length"
+
+
 # -- whole replies ------------------------------------------------------------------
 
 

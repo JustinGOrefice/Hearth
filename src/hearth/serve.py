@@ -146,6 +146,17 @@ def _is_text_part(part: Any) -> bool:
     )
 
 
+def without_cut_off_calls(completion: Completion) -> Completion:
+    """Leave out a call that the token limit cut short.
+
+    An editor would run it with what there is of its arguments, and write
+    the first part of a file over the whole of it. Without the call the
+    reply ends as "length", which says what happened.
+    """
+    completion.tool_calls = [c for c in completion.tool_calls if not c.cut_off]
+    return completion
+
+
 def finish_reason(completion: Completion) -> str:
     if completion.tool_calls:
         return "tool_calls"  # the NPU backend reports "stop" for these
@@ -642,18 +653,22 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if body.get("stream"):
             stream = ChunkStream(self._event, model)
-            completion = client.chat(
-                **arguments,
-                on_text=stream.text,
-                on_reasoning=stream.reasoning,
-                on_event=self._check_client,
+            completion = without_cut_off_calls(
+                client.chat(
+                    **arguments,
+                    on_text=stream.text,
+                    on_reasoning=stream.reasoning,
+                    on_event=self._check_client,
+                )
             )
             self._log_usage(model, completion)
             stream.finish(completion, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
-            completion = client.chat(**arguments, on_event=self._check_client)
+            completion = without_cut_off_calls(
+                client.chat(**arguments, on_event=self._check_client)
+            )
             self._log_usage(model, completion)
             self._json(200, completion_body(completion, model))
 

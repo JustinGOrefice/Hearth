@@ -58,10 +58,15 @@ one-line result underneath.
 `> file` is not. File writes, commands that can change things, web requests
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. For `bash`, `a` covers one program (or one subcommand,
-such as `git commit`), and never a command that chains, pipes, redirects or
-nests others. `auto` runs everything; `readonly` refuses all changes. Commands
-such as `rm -rf /` or `mkfs` are always blocked, but that list is a last-resort
-safety net, not a sandbox: use `auto` only in folders you can afford to lose.
+such as `git commit`; for a subcommand that runs a program, such as
+`uv run pytest`, that program too). It never covers a command that chains,
+pipes, redirects or nests others, one with an option before its subcommand
+(`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
+`env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
+`docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
+everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
+`mkfs` are always blocked, but that list is a last-resort safety net, not a
+sandbox: use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
 whichever `bash` comes first on the PATH. When that is Git Bash, commands run
@@ -117,7 +122,10 @@ handles:
 - Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
   XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
   client reads all three, and moves streamed `</think>` thinking out of the
-  reply.
+  reply. An XML-style value has no quotes to tell text from a number, so it
+  is read as the type the tool declares: `20` for a line number is a number,
+  and the content of a file stays text even when it is JSON (it used to be
+  written as Python's `{'debug': True}`).
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
@@ -153,6 +161,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **Calls cut off by the token limit.** A reply that reaches
+  `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
+  with the arguments it got to: a long `write_file` wrote the first part of
+  the file over the whole of it and reported success. Such a call is not run.
+  The model is told that its reply was cut off and to send less at once, and
+  `hearth serve` leaves the call out, so an editor sees a reply that ended at
+  its length limit.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message
@@ -222,6 +237,14 @@ Less text in the conversation means less to read on every step:
   at the default), not only when the model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
+- One long request can fill the budget alone, and most of what it sends is
+  in its calls, not their results: `write_file` holds a whole file. Twelve
+  files written in one request came to 23,000 tokens with a window of 20,096.
+  When a request is still too big after its older results are dropped, the
+  long text in its older calls is replaced by a note, oldest first, and the
+  path stays. The calls that the two newest results answer are kept whole. A
+  call that sends that note as its text is refused, so no file is overwritten
+  with it.
 - Left to choose, Lemonade sizes the context window to the memory free when
   it loads the model: on the test machine that was 31,535 tokens one day and
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load

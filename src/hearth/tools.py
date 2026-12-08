@@ -51,13 +51,23 @@ READ_ONLY_COMMANDS = {
     "ps", "free", "uptime", "nproc", "id", "basename", "dirname", "realpath",
 }  # fmt: skip
 # Options that make an otherwise read-only program write files or run commands.
+# `rg --hostname-bin` runs the program it names, and `tree -R` writes a
+# 00Tree.html into each folder.
 UNSAFE_OPTIONS = {
     "date": ("-s", "--set"),
     "file": ("-C", "--compile"),
-    "rg": ("--pre",),
-    "tree": ("-o",),
+    "rg": ("--pre", "--hostname-bin"),
+    "tree": ("-o", "-R"),
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
     "git": ("--output",),
+}
+# One-letter options that take what follows them in the same word as their
+# value: `date -Iseconds` asks for a format, and has no `-s` in it.
+_VALUE_OPTIONS = {"date": "dfIr"}
+# Options whose value is the next word when none is attached. That word is
+# not read as options: the `-2 weeks` of `date -d "-2 weeks"` gives no `-s`.
+_NEXT_WORD_VALUES = {
+    "date": ("-d", "-f", "-r", "--date", "--file", "--reference", "--rfc-3339"),
 }
 READ_ONLY_GIT = {"status", "log", "diff", "show", "blame", "rev-parse"}
 # These git subcommands only read when given no arguments other than these.
@@ -614,10 +624,68 @@ def is_read_only_command(command: str) -> bool:
     return True
 
 
+def _is_unsafe_option(arg: str, option: str, takes_value: str = "") -> bool:
+    """Whether arg gives option, however it is spelled.
+
+    `-o` is also the o of `tree -ao out.txt`: programs read several one-letter
+    options from one word. `--set` is also `date --se`: GNU programs take a
+    long option cut short.
+    """
+    if arg.startswith(option):
+        return True
+    if option.startswith("--"):
+        name = arg.partition("=")[0]
+        return len(name) > 2 and option.startswith(name)
+    if len(option) != 2 or not arg.startswith("-") or arg.startswith("--"):
+        return False
+    for letter in arg[1:]:
+        if letter == option[1]:
+            return True
+        if letter in takes_value:
+            return False  # the rest of the word is this option's value
+    return False
+
+
+def _option_words(program: str, args: list[str]) -> Iterator[str]:
+    """args without the words that are the value of the option before them."""
+    separate = _NEXT_WORD_VALUES.get(program, ())
+    attached = _VALUE_OPTIONS.get(program, "")
+    is_value = False
+    for arg in args:
+        if not is_value:
+            yield arg
+        is_value = not is_value and _wants_next_word(arg, separate, attached)
+
+
+def _wants_next_word(arg: str, separate: tuple[str, ...], attached: str) -> bool:
+    """Whether arg ends in an option that takes the next word as its value."""
+    if arg.startswith("--"):
+        # Cut short as well (`--da`). A name that could be two options is
+        # refused by the program, so it does not matter what follows it.
+        return (
+            len(arg) > 2
+            and "=" not in arg
+            and any(o.startswith(arg) for o in separate if o.startswith("--"))
+        )
+    if not arg.startswith("-"):
+        return False
+    for position, letter in enumerate(arg[1:], start=2):
+        if letter in attached:
+            # The first option with a value takes the rest of the word, and
+            # the next word only when nothing is left of this one.
+            return position == len(arg) and f"-{letter}" in separate
+    return False
+
+
 def _is_read_only_program(words: list[str]) -> bool:
     program, args = words[0], words[1:]
     unsafe = UNSAFE_OPTIONS.get(program, ())
-    if any(a == u or a.startswith(u) for a in args for u in unsafe):
+    takes_value = _VALUE_OPTIONS.get(program, "")
+    if unsafe and any(
+        _is_unsafe_option(a, u, takes_value)
+        for a in _option_words(program, args)
+        for u in unsafe
+    ):
         return False
     if program == "git":
         if not args:

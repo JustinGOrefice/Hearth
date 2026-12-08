@@ -311,6 +311,44 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("rg --pre sh x", False),
         ("tree -o out.txt", False),
         ("date -s tomorrow", False),
+        # The same options among other one-letter options, or cut short (#76).
+        ("tree -ao out.txt", False),
+        ("tree -a -L 2 -o out.txt", False),
+        ("tree -H . -L 2 -R", False),
+        ("date -us 2020-01-01", False),
+        ("date --se 2020-01-01", False),
+        ("date --s=2020-01-01", False),
+        ("file -bC -m magic", False),
+        ("file --comp -m magic", False),
+        ("rg --hostname-bin ./x.sh --hyperlink-format 'file://{host}{path}' x", False),
+        ("rg --hostname-bin=./x.sh x", False),
+        ("git log --outp=x", False),
+        # Options that only look like them stay read-only.
+        ("date -Iseconds", True),
+        ("date -u +%s", True),
+        ("date -d yesterday", True),
+        ("date --date=tomorrow --utc", True),
+        # Nor does the value of an option, in the word after it (#76).
+        ('date -d "-2 weeks" +%F', True),
+        ("date -d -1sec", True),
+        ('date -ud "-10 minutes"', True),
+        ('date --date "-2 weeks"', True),
+        ("date --da -1sec", True),
+        ("date -r -notes.txt", True),
+        ("date -d -s", True),  # -s is the date to show here, and nothing is set
+        # What follows a value that was attached, or an option with none, is
+        # an option again.
+        ('date -d "-2 weeks" -s 2020-01-01', False),
+        ("date -dtomorrow -s 2020-01-01", False),
+        ("date --date=tomorrow -s 2020-01-01", False),
+        ("date -I -s 2020-01-01", False),
+        ("date --debug -s 2020-01-01", False),
+        ("date -u -s 2020-01-01", False),
+        ("tree -a -L 2", True),
+        ("tree --dirsfirst --noreport", True),
+        ("file -b --mime-type a.txt", True),
+        ("rg -n --hidden --sort path TODO", True),
+        ("ls --", True),
         # Listing forms stay read-only.
         ("git branch", True),
         ("git branch -a -v", True),
@@ -1277,6 +1315,82 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
     assert policy.check(BashTool(), {"command": "pytest -x"}).allowed
     assert policy.check(BashTool(), {"command": "pytest tests"}).allowed
     assert asked == ["bash", "bash", "bash"]
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        # An option where the subcommand belongs is not a subcommand (#77).
+        ("git -C repo status", "git -C repo push --force"),
+        ("git --no-pager log", "git --no-pager push"),
+        ("docker --context prod ps", "docker --context prod rm -f db"),
+        # A subcommand that runs a program covers that program, not every one.
+        ("uv run pytest -q", "uv run python -c 'import shutil'"),
+        ("npm run test", "npm run deploy"),
+        ("npx eslint .", "npx rimraf ."),
+        ("uv run --with x pytest", "uv run --with x rm -rf src"),
+        ("uv tool run ruff check", "uv tool run rimraf src"),
+        ("docker compose run web ls", "docker compose run db dropdb app"),
+        # A program that only runs another covers nothing.
+        ("sudo apt update", "sudo rm -rf /var/lib/x"),
+        ("bash -c 'ls'", "bash -c 'rm -rf src'"),
+        ("env FOO=1 make", "env FOO=1 rm -rf src"),
+        # Under any spelling, and behind a subcommand that runs programs.
+        ("/usr/bin/sudo apt update", "/usr/bin/sudo rm -rf /var/lib/x"),
+        ("/bin/bash -c ls", "/bin/bash -c 'rm -rf src'"),
+        ("bash.exe -c ls", "bash.exe -c 'rm -rf src'"),
+        (r"'C:\Windows\System32\BASH.EXE' -c ls", r"'C:\Windows\System32\BASH.EXE' -c x"),
+        ("pkexec apt update", "pkexec rm -rf /var/lib/x"),
+        ("stdbuf -oL make", "stdbuf -oL rm -rf src"),
+        ("uv run bash -c ls", "uv run bash -c 'rm -rf src'"),
+        ("uv tool run sh -c ls", "uv tool run sh -c 'rm -rf src'"),
+        ("poetry run sh -c ls", "poetry run sh -c 'rm -rf src'"),
+        ("npx bash -c ls", "npx bash -c 'rm -rf src'"),
+        ("pnpm dlx bash -c ls", "pnpm dlx bash -c 'rm -rf src'"),
+        ("npm x bash -c ls", "npm x bash -c 'rm -rf src'"),
+        # npm's other names for run are not one subcommand that covers every script.
+        ("npm run-script test", "npm run-script deploy"),
+        ("npm rum test", "npm rum deploy"),
+        # exec runs any command in a container that keeps what it changes.
+        ("docker exec db ls", "docker exec db rm -rf /var/lib/postgresql"),
+        ("docker compose exec db ls", "docker compose exec db dropdb app"),
+        # So does run: in a service that has the project's folder, in an
+        # image, and with options that kubectl reads after the name.
+        ("docker compose run app pytest", "docker compose run app rm -rf /src"),
+        ("docker run alpine ls", "docker run alpine rm -rf /mnt"),
+        ("podman run alpine ls", "podman run alpine rm -rf /mnt"),
+        ("kubectl run dbg --image=busybox", "kubectl run dbg --image=x --overrides=y"),
+        ("kubectl exec pod -- ls", "kubectl exec pod -- rm -rf /data"),
+    ],
+)  # fmt: skip
+def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
+    confirm, asked = answers("a", "n")
+    policy = PermissionPolicy("ask", confirm)
+    assert policy.check(BashTool(), {"command": first}).allowed
+    assert not policy.check(BashTool(), {"command": later}).allowed
+    assert asked == ["bash", "bash"]
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        ("uv run pytest -q", "uv run pytest tests/test_bench.py"),
+        ("npm run test", "npm run test -- --watch"),
+        ("cargo run", "cargo run"),
+        ("make test", "make test"),
+        ("npm run-script test", "npm run-script test -- --watch"),
+        # A script named like a program that runs others is still a script.
+        ("npm run watch", "npm run watch"),
+        ("/usr/bin/git commit -m x", "/usr/bin/git commit -m y"),
+        ("npm exec eslint .", "npm exec eslint src"),
+    ],
+)
+def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> None:
+    confirm, asked = answers("a")
+    policy = PermissionPolicy("ask", confirm)
+    assert policy.check(BashTool(), {"command": first}).allowed
+    assert policy.check(BashTool(), {"command": later}).allowed
+    assert asked == ["bash"]
 
 
 @pytest.mark.parametrize(

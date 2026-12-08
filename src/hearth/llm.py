@@ -10,7 +10,11 @@ smooths over:
 * Every call gets the id ``"-"``, so ids are reassigned to be unique.
 * Some models only ever write the text form; it is parsed as a fallback.
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
-  ``<function=name><parameter=key>value</parameter></function>``.
+  ``<function=name><parameter=key>value</parameter></function>``, where a
+  value is text unless the tool declares another type for it.
+* A reply that runs out of tokens in the middle of a call still reads as a
+  call, with whatever arguments it got to. Such a call is marked ``cut_off``
+  and not run.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -33,7 +37,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +80,9 @@ class ToolCall:
     arguments: dict[str, Any]
     raw_arguments: str = ""
     parse_error: str | None = None
+    # The reply ran out of tokens before this call was complete: its
+    # arguments are only the part that was written. parse_error says so.
+    cut_off: bool = False
 
     def to_message(self) -> dict[str, Any]:
         return {
@@ -137,23 +144,50 @@ def parse_arguments(
     return value, None
 
 
-def parse_text_tool_calls(content: str) -> list[ToolCall]:
+# The parse_error of a call that the reply's token limit cut short.
+CUT_OFF = (
+    "the reply reached its length limit before this call was complete, so it "
+    "was not run"
+)
+
+
+def parse_text_tool_calls(
+    content: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    cut_short: bool = False,
+) -> list[ToolCall]:
     """Find tool calls the model wrote as text inside ``<tool_call>`` tags.
 
     The body is JSON (``{"name": ..., "arguments": {...}}``) for most models,
     or XML-style ``<function=name><parameter=key>value</parameter></function>``.
+    tools are the schemas the model was given, which say what type each
+    XML-style value has.
+
+    cut_short says that the reply ran out of tokens. A call it stopped in
+    the middle of is then marked ``cut_off``. JSON that stops in the middle
+    does not parse, which shows, but an XML-style call without its closing
+    tags reads as a whole call (a stream may simply end before them): a
+    write_file cut off at the limit wrote the first part of the file over
+    all of it and reported success (#84).
     """
     calls: list[ToolCall] = []
     for match in _TOOL_CALL_BLOCK.finditer(content):
         body = match.group(1).strip()
         if not body:
             continue
+        # Only a block without its closing tag can be where the reply stopped.
+        open_ended = cut_short and not match.group(0).endswith(TOOL_CALL_CLOSE)
         if body.startswith("<function="):
-            calls.extend(_parse_xml_calls(body))
-            continue
-        if call := _parse_json_call(body):
+            calls.extend(_parse_xml_calls(body, tools, open_ended))
+        elif call := _parse_json_call(body):
+            if open_ended and call.parse_error:
+                _mark_cut_off(call)
             calls.append(call)
     return calls
+
+
+def _mark_cut_off(call: ToolCall) -> None:
+    call.cut_off, call.parse_error = True, CUT_OFF
 
 
 # Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
@@ -194,32 +228,125 @@ def _parse_json_call(body: str) -> ToolCall | None:
     )
 
 
-def _parse_xml_calls(body: str) -> list[ToolCall]:
-    calls = []
+def _parse_xml_calls(
+    body: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    open_ended: bool = False,
+) -> list[ToolCall]:
+    """The calls in a block. open_ended: the reply ran out of tokens in it."""
+    calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
+        name = function.group(1)
         arguments = {
-            key: _xml_value(value)
+            key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
             for key, value in _XML_PARAMETER.findall(function.group(2))
         }
         calls.append(
             ToolCall(
                 id=new_call_id(),
-                name=function.group(1),
+                name=name,
                 arguments=arguments,
                 raw_arguments=json.dumps(arguments),
             )
         )
+        # From the first call that stops short, nothing in the block can be
+        # trusted: what looks like a later call may be text in its content.
+        if open_ended and (
+            _stops_short(function) or (len(calls) > 1 and calls[-2].cut_off)
+        ):
+            _mark_cut_off(calls[-1])
     return calls
 
 
-def _xml_value(text: str) -> Any:
-    """A parameter's value: JSON when it parses as a number, list and so on."""
+def _stops_short(function: re.Match[str]) -> bool:
+    """Whether an XML-style call lacks its closing tag or its last parameter's.
+
+    A </function> alone does not show that the call is whole: the content of
+    a file can hold one, as this project's own files do.
+    """
+    if not function.group(0).endswith("</function>"):
+        return True
+    parameters = list(_XML_PARAMETER.finditer(function.group(2)))
+    return bool(parameters) and not parameters[-1].group(0).endswith("</parameter>")
+
+
+def _xml_value(text: str, is_text: bool = False) -> Any:
+    """A parameter's value: JSON when it parses as a number, list and so on.
+
+    Not when the tool takes text there. The content of a file can be JSON
+    too: read as JSON, `{"debug": true}` reached write_file as a dict and was
+    written as `{'debug': True}`, and a new_text of `null` as `None` (#83).
+    """
     value = text.removeprefix("\n").removesuffix("\n")
+    if is_text:
+        return value
     try:
         decoded = json.loads(value)
     except json.JSONDecodeError:
         return value
     return value if isinstance(decoded, str) else decoded
+
+
+def _is_text_parameter(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> bool:
+    """Whether the schemas in tools declare the parameter key of tool a string.
+
+    For a tool that is not among them (Qwen3.5 makes up names such as
+    create_file, and the agent may run the tool that was meant), whether
+    every tool with a parameter of that name declares it a string.
+    """
+    declared = [
+        (name, properties[key])
+        for name, properties in map(_properties, tools or ())
+        if key in properties
+    ]
+    own = [spec for name, spec in declared if name == tool]
+    specs = own or [spec for _, spec in declared]
+    return bool(specs) and all(_takes_text(spec) for spec in specs)
+
+
+def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
+    """A tool schema's name and parameters; an editor can send anything."""
+    function = tool.get("function") if isinstance(tool, dict) else None
+    if not isinstance(function, dict):
+        return "", {}
+    parameters = function.get("parameters")
+    properties = parameters.get("properties") if isinstance(parameters, dict) else {}
+    name = function.get("name")
+    return (
+        name if isinstance(name, str) else "",
+        properties if isinstance(properties, dict) else {},
+    )
+
+
+def _takes_text(spec: Any) -> bool:
+    """Whether a parameter's schema lets it be a string.
+
+    Editors send `"anyOf": [{"type": "string"}, {"type": "null"}]` for a
+    string that may be left out, and an enum of names with no type at all.
+    """
+    if not isinstance(spec, dict):
+        return False
+    kind = spec.get("type")
+    if kind == "string" or (isinstance(kind, list) and "string" in kind):
+        return True
+    for key in ("anyOf", "oneOf"):
+        options = spec.get(key)
+        if isinstance(options, list) and any(_takes_text(o) for o in options):
+            return True
+    names = spec.get("enum")
+    return (
+        kind is None
+        and isinstance(names, list)
+        and bool(names)
+        and all(isinstance(name, str) for name in names)
+    )
+
+
+def _text_call_cut_off(text: str) -> bool:
+    """Whether a reply that ran out of tokens stopped inside a call it wrote."""
+    return any(c.cut_off for c in parse_text_tool_calls(text, cut_short=True))
 
 
 def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
@@ -625,6 +752,7 @@ class LemonadeClient:
                     harmony=harmony,
                     thinks_first=thinks_first(model)
                     and (thinking is not False or bool(tools)),
+                    tools=tools,
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
@@ -696,6 +824,7 @@ def _collect_stream(
     repair_final_chunk: bool = False,
     harmony: bool = False,
     thinks_first: bool = False,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -795,8 +924,14 @@ def _collect_stream(
     if thinking:
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
+    cut_short = finish_reason == "length"
     if not calls:
-        calls = parse_text_tool_calls(text)
+        calls = parse_text_tool_calls(text, tools, cut_short)
+    elif cut_short and (calls[-1].parse_error or _text_call_cut_off(text)):
+        # A structured call follows the same call as text on the NPU backend,
+        # so when the text stopped short, the call made from it is no more
+        # complete, whether or not its arguments parse.
+        _mark_cut_off(calls[-1])
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)

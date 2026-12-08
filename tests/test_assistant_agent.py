@@ -1,5 +1,6 @@
 """Tests for the agent loop, system prompt and settings."""
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -7,7 +8,10 @@ from typing import Any, ClassVar
 import pytest
 
 from hearth.agent import (
+    ARGUMENT_REMOVED,
     COMPACT_OVER,
+    COPIED_NOTE,
+    CUT_OFF_ADVICE,
     DROPPED_OUTPUT,
     EMPTY_NOTE,
     EMPTY_NUDGE,
@@ -41,7 +45,14 @@ from hearth.config import (
     normalize_base_url,
     windows_host_ip,
 )
-from hearth.llm import REPETITION, Completion, LemonadeError, Timing, ToolCall
+from hearth.llm import (
+    CUT_OFF,
+    REPETITION,
+    Completion,
+    LemonadeError,
+    Timing,
+    ToolCall,
+)
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
 from hearth.tools import Tool, ToolContext
@@ -189,6 +200,29 @@ def test_tool_problems_are_reported_to_the_model(
     assert expected in agent.messages[2]["content"]
     ends = [e for e in agent.ui.events if e[0] in ("end", "failed")]
     assert ends == [("end", bad_call.name, False), ("failed", bad_call.name, kind)]
+
+
+def test_a_call_cut_off_by_the_token_limit_is_not_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "big.py").write_text("def a():\n    return 1\n")
+    cut = ToolCall(
+        "c1",
+        "write_file",
+        {"path": "big.py", "content": "def a():\n    retu"},
+        parse_error=CUT_OFF,
+        cut_off=True,
+    )
+    model = FakeModel(
+        Completion("", tool_calls=[cut], finish_reason="length"), Completion("ok")
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("add a docstring to big.py")
+
+    assert (tmp_path / "big.py").read_text() == "def a():\n    return 1\n"
+    assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    assert ("failed", "write_file", "cut-off") in agent.ui.events
 
 
 def test_repeating_a_failed_call_is_pointed_out(
@@ -921,6 +955,232 @@ def test_trimming_blanks_old_output_inside_one_long_turn(
     assert results[0] == DROPPED_OUTPUT
     assert trimmed[1]["content"] == "a long task"
     assert estimate_tokens(trimmed) <= 600
+
+
+def writes(count: int, text: str) -> list[dict[str, Any]]:
+    """One request answered by `count` write_file calls of `text`."""
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "write the modules"},
+    ]
+    for n in range(count):
+        written = call("write_file", f"c{n}", path=f"m{n}.py", content=text)
+        messages.append(
+            {"role": "assistant", "content": "", "tool_calls": [written.to_message()]}
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": f"c{n}", "content": f"Wrote m{n}.py."}
+        )
+    return messages
+
+
+def sent_arguments(message: dict[str, Any]) -> dict[str, Any]:
+    (sent,) = message["tool_calls"]
+    return json.loads(sent["function"]["arguments"])
+
+
+def test_trimming_shortens_the_calls_of_one_long_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Tool results were the only thing trimmed, and the text a turn sends is
+    # in its calls: twelve files written in one request went past the budget
+    # and past the window asked for (#86).
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    text = "x = 1\n" * 980  # 5,880 characters
+    messages = writes(12, text)
+    assert estimate_tokens(messages) > settings.context_window
+
+    trimmed = agent._fit_context(messages)
+
+    assert estimate_tokens(trimmed) <= agent.budget == 16000
+    calls = [sent_arguments(m) for m in trimmed if m["role"] == "assistant"]
+    # The oldest go first, and each keeps the arguments that are short.
+    assert calls[0] == {"path": "m0.py", "content": ARGUMENT_REMOVED}
+    # No more is taken out than it takes to fit.
+    assert calls[6]["content"] == text
+    # The calls that the newest results answer are never touched.
+    assert [c["content"] for c in calls[-KEEP_RECENT_TOOL_RESULTS:]] == [text, text]
+    assert [m["content"] for m in trimmed if m["role"] == "tool"] == [
+        f"Wrote m{n}.py." for n in range(12)
+    ]
+    # The stored history is not changed.
+    assert sent_arguments(messages[2])["content"] == text
+
+
+def test_trimming_takes_tool_output_before_it_shortens_a_call(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_tokens = 100
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    text = "y" * 1400
+    messages = writes(4, text)
+    for message in messages:
+        if message["role"] == "tool":
+            message["content"] = "z" * 1400
+    agent.context_tokens = 2048 + 100 + 2700  # the older output is enough
+    trimmed = agent._fit_context(messages)
+    assert [m["content"] for m in trimmed if m["role"] == "tool"][:2] == [
+        DROPPED_OUTPUT,
+        DROPPED_OUTPUT,
+    ]
+    assert all(
+        sent_arguments(m)["content"] == text
+        for m in trimmed
+        if m["role"] == "assistant"
+    )
+
+
+def test_trimming_a_call_leaves_what_is_not_long_text(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_tokens = 100
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens = 2048 + 100 + 700
+    long = "a" * 900
+    todos = [
+        {"content": f"step {n} of the plan", "status": "pending"} for n in range(20)
+    ]
+    cut_off = '{"path": "big.py", "content": "' + long  # stopped by the token limit
+    sent = [
+        call("edit_file", "c0", path="a.py", old_text=long, new_text="b", replace_all=True),
+        call("todo_write", "c1", todos=todos),
+        ToolCall("c2", "write_file", {}, raw_arguments=cut_off, parse_error="cut"),
+        call("read_file", "c3", path="a.py"),
+        call("write_file", "c4", path="kept.py", content=long),
+    ]  # fmt: skip
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "a long task"},
+        # Two calls in one reply, and one that is not in the usual form.
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [sent[0].to_message(), sent[1].to_message(), {"id": "odd"}],
+        },
+        {"role": "tool", "tool_call_id": "c0", "content": "Edited a.py."},
+        {"role": "tool", "tool_call_id": "c1", "content": "Saved."},
+        {"role": "tool", "tool_call_id": "odd", "content": "Error."},
+    ]
+    for made in sent[2:]:
+        messages.append(
+            {"role": "assistant", "content": "", "tool_calls": [made.to_message()]}
+        )
+        messages.append({"role": "tool", "tool_call_id": made.id, "content": "Done."})
+
+    trimmed = agent._fit_context(messages)
+
+    edit, todo, odd = trimmed[2]["tool_calls"]
+    assert json.loads(edit["function"]["arguments"]) == {
+        "path": "a.py",
+        "old_text": ARGUMENT_REMOVED,
+        "new_text": "b",
+        "replace_all": True,
+    }
+    # Long only as a whole: there is no one text to take out of it.
+    assert todo == sent[1].to_message() and odd == {"id": "odd"}
+    # What does not parse cannot be shortened, so the note stands for all of it.
+    assert sent_arguments(trimmed[6]) == {"removed": ARGUMENT_REMOVED}
+    assert sent_arguments(trimmed[8]) == {"path": "a.py"}
+    assert sent_arguments(trimmed[10])["content"] == long
+    assert messages[2]["tool_calls"][0] == sent[0].to_message()
+    # Trimmed again on the next step, it comes out the same.
+    assert agent._fit_context(trimmed) == trimmed
+
+
+def trimmed_once(agent: Agent) -> Agent:
+    """The agent after a request so long that text was taken out of its calls."""
+    agent._fit_context(writes(12, "x = 1\n" * 980))
+    assert agent._sent_note
+    return agent
+
+
+@pytest.mark.parametrize(
+    "content", [ARGUMENT_REMOVED, f"\n{ARGUMENT_REMOVED}\nx = 2\n"]
+)
+def test_the_note_for_removed_text_is_not_accepted_as_text(
+    settings: Settings, tmp_path: Path, content: str
+) -> None:
+    # A small model copies from its own earlier calls. This one would
+    # replace a file with the note.
+    (tmp_path / "m0.py").write_text("x = 1\n")
+    copied = call("write_file", path="m0.py", content=content)
+    model = FakeModel(Completion("", tool_calls=[copied]), Completion("ok"))
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
+
+    agent.run("write m0.py again")
+
+    assert (tmp_path / "m0.py").read_text() == "x = 1\n"
+    assert tool_results(agent) == [f"Error: {COPIED_NOTE}"]
+    assert ("failed", "write_file", "bad-args") in agent.ui.events
+
+
+def test_the_note_is_text_like_any_other_until_one_has_been_sent(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It can only be copied from a call once it stands in one. Before that it
+    # comes from a file: Hearth's own agent.py holds it.
+    quoted = f'NOTE = "{ARGUMENT_REMOVED}"\n'
+    model = FakeModel(
+        Completion("", tool_calls=[call("write_file", path="notes.py", content=quoted)]),
+        Completion("ok"),
+    )  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert not agent._sent_note
+
+    agent.run("write notes.py")
+
+    assert (tmp_path / "notes.py").read_text() == quoted
+    # A request that fits sends no note, and a new conversation has sent none.
+    agent._fit_context([{"role": "system", "content": "sys"}, *agent.messages])
+    assert not agent._sent_note
+    trimmed_once(agent).reset()
+    assert not agent._sent_note
+
+
+def test_a_file_that_holds_the_note_can_still_be_changed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Working on its own source, Hearth could not edit the line that holds the
+    # note, or write the file again, once a note had been sent.
+    line = f'REMOVED = "{ARGUMENT_REMOVED}"\n'
+    source = tmp_path / "agent.py"
+    source.write_text("LIMIT = 500\n" + line)
+    edit = call(
+        "edit_file", "c1", path="agent.py", old_text=line, new_text="# The note.\n" + line
+    )  # fmt: skip
+    whole = "LIMIT = 600\n# The note.\n" + line
+    model = FakeModel(
+        Completion("", tool_calls=[edit]),
+        Completion("", tool_calls=[call("write_file", "c2", path="agent.py", content=whole)]),
+        # The note alone is still a copy, and so is the note for another file.
+        Completion("", tool_calls=[call("write_file", "c3", path="agent.py", content=ARGUMENT_REMOVED)]),
+        Completion("", tool_calls=[call("write_file", "c4", path="other.py", content=whole)]),
+        Completion("ok"),
+    )  # fmt: skip
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
+
+    agent.run("add a comment and raise the limit")
+
+    assert source.read_text() == whole
+    assert not (tmp_path / "other.py").exists()
+    results = tool_results(agent)
+    assert not results[0].startswith("Error") and not results[1].startswith("Error")
+    assert results[2:] == [f"Error: {COPIED_NOTE}"] * 2
+
+
+def test_text_to_find_may_hold_the_note(settings: Settings, tmp_path: Path) -> None:
+    # old_text writes nothing. If the file does not hold it, the edit fails
+    # as any edit does whose text is not found.
+    (tmp_path / "log.txt").write_text(f"sent: {ARGUMENT_REMOVED}\n")
+    edit = call(
+        "edit_file", path="log.txt", old_text=f"sent: {ARGUMENT_REMOVED}", new_text="sent"
+    )  # fmt: skip
+    model = FakeModel(Completion("", tool_calls=[edit]), Completion("ok"))
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
+
+    agent.run("shorten the log")
+
+    assert (tmp_path / "log.txt").read_text() == "sent\n"
 
 
 def test_unexpected_tool_failure_becomes_a_result(
