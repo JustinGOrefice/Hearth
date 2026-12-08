@@ -27,6 +27,10 @@ Hearth runs a model's tool calls on your computer, so these are in scope:
 - An "always" answer that covers more than the command it was given for.
 - Text the model reads (a file, a web page, a command's output) that gets a tool call run
   without the permission it needs, or saved to memory without asking.
+- A web page, another computer, or anything other than an editor on this computer that
+  can reach `hearth serve` and get the model or the `hearth-agent` agent to run. The
+  server listens on 127.0.0.1 only, checks the Host header and refuses requests from
+  browsers. Its agent runs in `readonly` mode unless the server was started in `auto`.
 - Leaked secrets anywhere in the repository or its history.
 
 Out of scope:
