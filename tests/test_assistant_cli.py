@@ -12,7 +12,7 @@ import pytest
 from hearth import cli
 from hearth.agent import Agent
 from hearth.config import Settings
-from hearth.llm import LemonadeClient, LemonadeError
+from hearth.llm import LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
 from hearth.tools import BashTool, WriteFileTool
 
@@ -101,10 +101,17 @@ def output(ui: cli.TerminalUI) -> str:
 
 @pytest.fixture
 def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    for name in ["HEARTH_BASE_URL", "LEMONADE_BASE_URL", "HEARTH_MODEL"]:
+    for name in [
+        "HEARTH_BASE_URL",
+        "LEMONADE_BASE_URL",
+        "HEARTH_MODEL",
+        "HEARTH_BACKEND",
+    ]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HEARTH_HOME", str(tmp_path / "home"))
-    return Settings(base_url="http://lemonade.test/v1", home=tmp_path / "home")
+    return Settings(
+        base_url="http://lemonade.test/v1", backend="lemonade", home=tmp_path / "home"
+    )
 
 
 def test_parse_and_build_settings(settings: Settings) -> None:
@@ -130,7 +137,9 @@ def test_connect_skips_a_url_that_is_not_lemonade(
 ) -> None:
     settings.base_url = None
     monkeypatch.setattr(
-        cli, "candidate_base_urls", lambda: ["http://other/v1", "http://lemonade/v1"]
+        cli,
+        "candidate_base_urls",
+        lambda port: ["http://other/v1", "http://lemonade/v1"],
     )
     real = fake_lemonade()
 
@@ -147,9 +156,9 @@ def test_connect_failure_explains_wsl_fix(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings.base_url = None
-    monkeypatch.setattr(cli, "candidate_base_urls", lambda: ["http://a/v1"])
+    monkeypatch.setattr(cli, "candidate_base_urls", lambda port: ["http://a/v1"])
     monkeypatch.setattr(cli, "is_wsl", lambda: True)
-    with pytest.raises(LemonadeError, match="networkingMode=mirrored"):
+    with pytest.raises(ServerError, match="networkingMode=mirrored"):
         cli.connect(settings, down())
 
 
@@ -302,7 +311,7 @@ def test_main_reports_connection_failure(
     monkeypatch: pytest.MonkeyPatch, capsys, settings: Settings
 ) -> None:
     def fail(_: Any) -> LemonadeClient:
-        raise LemonadeError("Could not reach Lemonade Server.")
+        raise ServerError("Could not reach Lemonade Server.")
 
     monkeypatch.setattr(cli, "connect", fail)
     assert cli.main(["-p", "hi"]) == 1
@@ -372,7 +381,7 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
             raise self.exc
 
     assert cli.run_turn(Raises(KeyboardInterrupt()), "x", ui) is None
-    assert cli.run_turn(Raises(LemonadeError("boom")), "x", ui) is None
+    assert cli.run_turn(Raises(ServerError("boom")), "x", ui) is None
     assert "(stopped)" in output(ui) and "boom" in output(ui)
 
 

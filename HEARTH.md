@@ -1,10 +1,10 @@
 # Working on Hearth
 
 This folder is Hearth's own source code: a terminal assistant that runs a local
-model on a Ryzen AI NPU through Lemonade Server.
+model on a Ryzen AI NPU through Lemonade Server, or on a GPU through Ollama.
 
 - Code is in `src/hearth`: `cli.py` (terminal), `agent.py` (agent loop),
-  `llm.py` (Lemonade client), `serve.py` (`hearth serve`), `tools.py`,
+  `llm.py` (Lemonade and Ollama clients), `serve.py` (`hearth serve`), `tools.py`,
   `permissions.py`, `prompt.py` and `config.py`. The benchmark is in
   `src/hearth/bench`. Tests are in `tests`.
 - Use `uv` for everything: `uv run pytest -q`, `uv run ruff check .`,

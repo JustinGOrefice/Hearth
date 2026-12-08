@@ -1,14 +1,15 @@
-"""`hearth serve`: an OpenAI-compatible server in front of Lemonade.
+"""`hearth serve`: an OpenAI-compatible server in front of Lemonade or Ollama.
 
 An editor such as VS Code can chat with any server that speaks OpenAI's Chat
 Completions API, but pointed straight at Lemonade's NPU backend it gets the raw
 stream: tool calls written as text, thinking mixed into the reply, a repeated
-last token. This server hands each request to ``LemonadeClient`` and answers
+last token. This server hands each request to Hearth's client and answers
 with a standard stream: thinking in ``reasoning_content``, the reply in
 ``content``, and each tool call as a structured ``tool_calls`` entry with its
-own id.
+own id. In front of Ollama it gives the model Hearth's context window, which
+Ollama's own OpenAI-compatible endpoint cannot set.
 
-For a model Lemonade serves, only the model is shared: the editor runs its own
+For a model the server runs, only the model is shared: the editor runs its own
 agent loop and tools, and Hearth's tools, permissions, memory and nudges play
 no part.
 
@@ -40,7 +41,7 @@ from urllib.parse import urlsplit
 
 from .agent import Agent, AgentUI
 from .config import Settings
-from .llm import REPETITION, Completion, LemonadeClient, LemonadeError, ToolCall
+from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
 
 SERVE_HOST = "127.0.0.1"
@@ -90,7 +91,7 @@ class ClientGone(Exception):
 
 
 def chat_arguments(body: Any, settings: Settings) -> dict[str, Any]:
-    """The ``LemonadeClient.chat`` arguments for a Chat Completions request."""
+    """The ``ChatClient.chat`` arguments for a Chat Completions request."""
     if not isinstance(body, dict):
         raise BadRequest("the request body must be a JSON object")
     messages = body.get("messages")
@@ -144,6 +145,17 @@ def _is_text_part(part: Any) -> bool:
         and part.get("type") == "text"
         and isinstance(part.get("text"), str)
     )
+
+
+def without_cut_off_calls(completion: Completion) -> Completion:
+    """Leave out a call that the token limit cut short.
+
+    An editor would run it with what there is of its arguments, and write
+    the first part of a file over the whole of it. Without the call the
+    reply ends as "length", which says what happened.
+    """
+    completion.tool_calls = [c for c in completion.tool_calls if not c.cut_off]
+    return completion
 
 
 def finish_reason(completion: Completion) -> str:
@@ -484,9 +496,9 @@ class Sessions:
 
 
 class _WatchedModel:
-    """Lemonade for one request, giving up once the editor has stopped reading."""
+    """The model server for one request, giving up once the editor has stopped reading."""
 
-    def __init__(self, client: LemonadeClient, check: Callable[[], None]) -> None:
+    def __init__(self, client: ChatClient, check: Callable[[], None]) -> None:
         self._client = client
         self._check = check
 
@@ -520,7 +532,7 @@ def from_browser(origin: str | None) -> bool:
 
 
 class ProxyServer(ThreadingHTTPServer):
-    """Serves Lemonade's models, and Hearth's agent, to OpenAI-compatible clients.
+    """Serves the server's models, and Hearth's agent, to OpenAI-compatible clients.
 
     Each request runs on a thread of its own.
     """
@@ -533,7 +545,7 @@ class ProxyServer(ThreadingHTTPServer):
     def __init__(
         self,
         address: tuple[str, int],
-        client: LemonadeClient,
+        client: ChatClient,
         settings: Settings,
         log: Callable[[str], None] | None = None,
         cwd: Path | None = None,
@@ -591,7 +603,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._fail(403, str(exc), "forbidden")
             except BadRequest as exc:
                 self._fail(400, str(exc), "invalid_request_error")
-            except LemonadeError as exc:
+            except ServerError as exc:
                 self._fail(502, str(exc), "upstream_error")
             except Exception as exc:  # noqa: BLE001 - a bug must not hang the editor
                 self._fail(500, f"{type(exc).__name__}: {exc}", "server_error")
@@ -642,18 +654,22 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if body.get("stream"):
             stream = ChunkStream(self._event, model)
-            completion = client.chat(
-                **arguments,
-                on_text=stream.text,
-                on_reasoning=stream.reasoning,
-                on_event=self._check_client,
+            completion = without_cut_off_calls(
+                client.chat(
+                    **arguments,
+                    on_text=stream.text,
+                    on_reasoning=stream.reasoning,
+                    on_event=self._check_client,
+                )
             )
             self._log_usage(model, completion)
             stream.finish(completion, _wants_usage(body))
             self._event("[DONE]")
             self._end_events()
         else:
-            completion = client.chat(**arguments, on_event=self._check_client)
+            completion = without_cut_off_calls(
+                client.chat(**arguments, on_event=self._check_client)
+            )
             self._log_usage(model, completion)
             self._json(200, completion_body(completion, model))
 

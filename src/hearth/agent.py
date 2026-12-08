@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
-from .llm import REPETITION, Completion, LemonadeClient, ToolCall, new_call_id
+from .llm import (
+    REPETITION,
+    ChatClient,
+    Completion,
+    ServerError,
+    ToolCall,
+    new_call_id,
+    unparsed_call,
+)
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -30,6 +38,13 @@ DROPPED_OUTPUT = (
 # An earlier result of a call that has since been made again.
 SUPERSEDED = "[removed: this same call was made again later; see its result there]"
 STUBS = (DROPPED_OUTPUT, SUPERSEDED)
+# What long text in the arguments of an earlier call is replaced by when one
+# task fills the context. It says that the call sent text, so that the model
+# does not take the note for what it sent, and not that the call ran: one
+# that was cut off did not, as its result says.
+ARGUMENT_REMOVED = (
+    "[the long text that this earlier call sent here was removed to save context]"
+)
 # Only tool results longer than this are ever removed or left out. The NPU
 # reads the whole conversation again on every step, so a long result that is
 # no longer needed costs seconds each time. A short one costs next to nothing,
@@ -222,10 +237,24 @@ SAME_RESULT = (
 SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has changed."
 
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
-# missing arguments, refused by the permission policy, the tool reported an
-# error, or the tool crashed.
-FAILURE_KINDS = ("unknown-tool", "bad-json", "bad-args", "denied", "tool-error",
-                 "crash")  # fmt: skip
+# a call the reply's token limit cut short, missing arguments, refused by the
+# permission policy, the tool reported an error, or the tool crashed.
+FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
+                 "tool-error", "crash")  # fmt: skip
+# A file larger than this is not searched for the note (see _holds_note).
+NOTE_SEARCH_BYTES = 5 * 1024 * 1024
+# The answer to a call that sends ARGUMENT_REMOVED as an argument.
+COPIED_NOTE = (
+    "that is a note left in place of text that was removed from an earlier "
+    "call, not the text. Send the text itself."
+)
+# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
+# same place.
+CUT_OFF_ADVICE = (
+    "The same call again would be cut off again. Send less at once: change "
+    "only the lines that need it with edit_file, or write a long new file a "
+    "part at a time."
+)
 
 
 @dataclass
@@ -269,6 +298,9 @@ class Agent:
     )
     # Per call made this turn: how many times it has repeated its result.
     _repeats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    # Whether a request has gone out with ARGUMENT_REMOVED in an earlier
+    # call. Before that the model cannot have copied the note from one.
+    _sent_note: bool = field(default=False, init=False, repr=False)
     # The last call that succeeded this turn with nothing failing since, and
     # how many times in a row it has now repeated its result.
     _last_call: str | None = field(default=None, init=False, repr=False)
@@ -297,7 +329,7 @@ class Agent:
         """How many tokens of conversation are sent to the model at most.
 
         The margin covers the tool schemas (~1k tokens) and estimation error.
-        Hearth asks Lemonade for a window that fits the budget, but a model
+        Hearth asks the server for a window that fits the budget, but a model
         loaded without that request gets whatever window fits in free memory:
         9,007 tokens one day, 31,535 another.
         """
@@ -308,6 +340,7 @@ class Agent:
         self.messages.clear()
         self.ctx.todos.clear()
         self._latest.clear()
+        self._sent_note = False
 
     def run(self, user_text: str) -> str:
         """Handle one user message; returns the assistant's final reply."""
@@ -447,6 +480,12 @@ class Agent:
                 repair_final_chunk=self.settings.model.endswith("-NPU"),
                 options=None if self.settings.thinking else {"enable_thinking": False},
             )
+        except ServerError as exc:
+            # Ollama ends the request when a call is not valid JSON. Taken back
+            # as a call that did not parse, it is asked for again below.
+            if call := unparsed_call(str(exc), schemas):
+                return Completion(content="", tool_calls=[call], finish_reason="stop")
+            raise
         finally:
             self.ui.end_message()
 
@@ -470,6 +509,9 @@ class Agent:
             )
         args = call.arguments
         if not call.parse_error:
+            args, note = tool.adapt(args)
+            if note:
+                notes.append(note)
             # Before repair, the permission check and the repeat check, so
             # each sees the boolean the tool will act on.
             args, note = tool.coerce(args)
@@ -482,6 +524,12 @@ class Agent:
             if note:
                 notes.append(note)
         self.ui.tool_start(tool.name, tool.summary(args))
+        if call.cut_off:
+            # Its arguments are only what the reply got to: run, a write_file
+            # would replace the file with the first part of it.
+            return self._fail(
+                call, "cut-off", f"Error: {call.parse_error}. {CUT_OFF_ADVICE}"
+            )
         if call.parse_error:
             return self._fail(
                 call,
@@ -492,6 +540,8 @@ class Agent:
             tool.check_args(args)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}")
+        if self._copies_note(args):
+            return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
@@ -515,6 +565,45 @@ class Agent:
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
         self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _copies_note(self, args: dict[str, Any]) -> bool:
+        """Whether a call sends back the note that stands for removed text.
+
+        A small model copies from its own earlier calls, and write_file would
+        save the note over the file. That can only happen once a note has been
+        sent. It is not what happens when the text is for a file that holds
+        the note already, as this one does in ARGUMENT_REMOVED, unless the
+        text is the note and no more. old_text writes nothing: it only has to
+        be found.
+        """
+        if not self._sent_note:
+            return False
+        texts = [
+            value
+            for key, value in args.items()
+            if key != "old_text"
+            and isinstance(value, str)
+            and ARGUMENT_REMOVED in value
+        ]
+        if not texts:
+            return False
+        if any(text.strip() == ARGUMENT_REMOVED for text in texts):
+            return True
+        return not self._holds_note(args.get("path"))
+
+    def _holds_note(self, path: Any) -> bool:
+        """Whether the file a call names has ARGUMENT_REMOVED in it."""
+        if not isinstance(path, str) or not path:
+            return False
+        try:
+            file = self.ctx.resolve(path)
+            if not file.is_file() or file.stat().st_size > NOTE_SEARCH_BYTES:
+                return False
+            return ARGUMENT_REMOVED in file.read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except (OSError, ValueError):
+            return False
 
     def _tests_not_run(self) -> list[str]:
         """The tests to name in run_tests_nudge, or none when it is not due: it is
@@ -552,7 +641,10 @@ class Agent:
             return None
         guess = tool_for_verb(call.name, self.tools)
         tool = self.tools.get(guess) if guess else None
-        return tool if tool is not None and tool.fits(call.arguments) else None
+        if tool is None:
+            return None
+        # gpt-oss's open_file gives lines as line_start and line_end (#114).
+        return tool if tool.fits(tool.adapt(call.arguments)[0]) else None
 
     def _settle(
         self, tool: Tool, args: dict[str, Any], result: str, message: dict[str, Any]
@@ -658,7 +750,9 @@ class Agent:
         """Trim history to the context budget, and to the model's context window.
 
         First old tool output is blanked, then the oldest whole turns are dropped.
-        The system prompt and the latest turn are always kept.
+        The system prompt and the latest turn are always kept. Of a latest turn
+        that is too big alone, the older tool output goes, and then the long
+        text in the calls that it answered.
         """
         budget = self.budget
         if estimate_tokens(messages) <= budget:
@@ -681,10 +775,34 @@ class Agent:
         # Still too big: one long task filled the window. Blank the current
         # turn's older tool output, keeping the newest results.
         current = [m for m in rest if m["role"] == "tool"]
-        self._blank_tool_output(
-            messages, current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)], budget
-        )
+        older = current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)]
+        if not self._blank_tool_output(messages, older, budget):
+            # The calls hold text too: write_file a whole file, edit_file both
+            # texts. A task that wrote twelve files sent 23,000 tokens with a
+            # budget of 16,000 and a window of 20,096 (#86).
+            answered = {m.get("tool_call_id") for m in older}
+            self._shorten_call_arguments(messages, answered, budget)
         return messages
+
+    def _shorten_call_arguments(
+        self, messages: list[dict[str, Any]], ids: set[Any], budget: int
+    ) -> None:
+        """Take the long text out of the calls with these ids, oldest first,
+        until messages fit."""
+        for message in messages:
+            calls = message.get("tool_calls")
+            if message["role"] != "assistant" or not calls:
+                continue
+            # A new list of new calls: the stored history shares the old ones.
+            shortened = [
+                _without_long_text(call) if call.get("id") in ids else call
+                for call in calls
+            ]
+            if any(new is not old for new, old in zip(shortened, calls, strict=True)):
+                message["tool_calls"] = shortened
+                self._sent_note = True
+            if estimate_tokens(messages) <= budget:
+                return
 
     @staticmethod
     def _blank_tool_output(
@@ -703,6 +821,39 @@ class Agent:
                     if estimate_tokens(messages) <= budget:
                         return True
         return estimate_tokens(messages) <= budget
+
+
+def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
+    """An assistant message's tool call, with a note for each long argument.
+
+    Short arguments stay, so the call still says which file it wrote. A call
+    is returned as it is when there is nothing to take out.
+    """
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return call
+    raw = function.get("arguments")
+    if not isinstance(raw, str) or len(raw) <= COMPACT_OVER:
+        return call
+    try:
+        arguments = json.loads(raw)
+    except json.JSONDecodeError:
+        arguments = None
+    if not isinstance(arguments, dict):
+        # Cut off or malformed, and answered with an error. No part of it
+        # can be kept, and a call left with no arguments at all would look
+        # like something the model could send.
+        shortened = {"removed": ARGUMENT_REMOVED}
+    else:
+        shortened = {
+            key: ARGUMENT_REMOVED
+            if isinstance(value, str) and len(value) > COMPACT_OVER
+            else value
+            for key, value in arguments.items()
+        }
+        if shortened == arguments:
+            return call  # long only in total, or in a list: nothing to take out
+    return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 
 def _assistant_message(completion: Completion) -> dict[str, Any]:
@@ -797,8 +948,8 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return int(chars / CHARS_PER_TOKEN)
 
 
-def context_length(client: LemonadeClient, model: str, default: int = 32768) -> int:
-    """The model's context window as Lemonade reports it, or a default."""
+def context_length(client: ChatClient, model: str, default: int = 32768) -> int:
+    """The model's context window as the server reports it, or a default."""
     try:
         info = client.model_info(model)
     except Exception:  # noqa: BLE001 - any failure just means "unknown"

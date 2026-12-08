@@ -2,11 +2,15 @@
 
 A personal assistant that runs entirely on your own computer. It chats in the
 terminal, reads and edits files, runs commands, fetches web pages, keeps a
-checklist and remembers your preferences, using a local model on an AMD Ryzen AI
-NPU served by [Lemonade Server](https://lemonade-server.ai). Nothing leaves the
-machine unless you ask it to fetch a URL.
+checklist and remembers your preferences, using a local model: on an AMD Ryzen
+AI NPU served by [Lemonade Server](https://lemonade-server.ai), or on a GPU
+served by [Ollama](https://ollama.com). Nothing leaves the machine unless you
+ask it to fetch a URL.
 
 ## Quick start
+
+These steps are for a Ryzen AI NPU. With an NVIDIA or AMD graphics card
+instead, see [On a GPU with Ollama](#on-a-gpu-with-ollama).
 
 1. Install Lemonade Server on Windows and download an NPU model. The default is
    `Qwen3.5-4B-NPU` (see [Choosing a model](#choosing-a-model)):
@@ -58,10 +62,15 @@ one-line result underneath.
 `> file` is not. File writes, commands that can change things, web requests
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. For `bash`, `a` covers one program (or one subcommand,
-such as `git commit`), and never a command that chains, pipes, redirects or
-nests others. `auto` runs everything; `readonly` refuses all changes. Commands
-such as `rm -rf /` or `mkfs` are always blocked, but that list is a last-resort
-safety net, not a sandbox: use `auto` only in folders you can afford to lose.
+such as `git commit`; for a subcommand that runs a program, such as
+`uv run pytest`, that program too). It never covers a command that chains,
+pipes, redirects or nests others, one with an option before its subcommand
+(`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
+`env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
+`docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
+everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
+`mkfs` are always blocked, but that list is a last-resort safety net, not a
+sandbox: use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
 whichever `bash` comes first on the PATH. When that is Git Bash, commands run
@@ -85,8 +94,9 @@ freely.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HEARTH_BASE_URL` | probe `localhost:13305`, then the Windows host | Lemonade URL |
-| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` | model to use |
+| `HEARTH_BACKEND` | whichever answers first | `lemonade` or `ollama` |
+| `HEARTH_BASE_URL` | probe `localhost` (Lemonade on 13305, then Ollama on 11434), then the same on the Windows host | server URL |
+| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` on Lemonade, `gpt-oss:20b` on Ollama | model to use |
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
@@ -95,7 +105,8 @@ freely.
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
-Flags `--model`, `--base-url`, `--mode` and `--cwd` override these.
+Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
+these.
 
 ### Notes on the NPU
 
@@ -117,7 +128,10 @@ handles:
 - Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
   XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
   client reads all three, and moves streamed `</think>` thinking out of the
-  reply.
+  reply. An XML-style value has no quotes to tell text from a number, so it
+  is read as the type the tool declares: `20` for a line number is a number,
+  and the content of a file stays text even when it is JSON (it used to be
+  written as Python's `{'debug': True}`).
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
@@ -126,6 +140,68 @@ handles:
 
 Temperature defaults to 0. In testing, the model made real tool calls 9 of 9
 times at 0, and 6 of 9 at 0.3.
+
+### On a GPU with Ollama
+
+Without an NPU, Hearth runs on a graphics card through Ollama. Ollama runs
+natively in WSL or Linux, so there is no Windows setup and no networking step:
+
+Install Ollama from [ollama.com/download](https://ollama.com/download), then:
+
+```bash
+ollama pull gpt-oss:20b
+uv sync
+uv run hearth --doctor
+```
+
+With no `HEARTH_BACKEND` set, Hearth tries Lemonade first and then Ollama, on
+`localhost` and then on the Windows host. Set `HEARTH_BACKEND=ollama` to go
+straight to Ollama: probing a Windows host where nothing listens can take a
+few seconds. On Ollama the default model is `gpt-oss:20b`, which needs about
+12 GB of video memory with Hearth's window. `/models` lists what Ollama has
+downloaded, and `ollama pull` adds more; a model needs Ollama's `tools`
+capability to be of use.
+
+Hearth uses Ollama's own `/api/chat`, not its OpenAI-compatible `/v1`
+endpoint. `/v1` cannot set the context window: each request there loaded the
+model again with Ollama's default of 4,096 tokens, whatever window it had been
+loaded with, and a prompt longer than that was cut without a word. `/api/chat`
+takes the window with every request, so Hearth sends
+`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + 2,048 each time (20,096 at the
+defaults), the model is loaded once, and `hearth --doctor` reports it. A model
+whose own window is smaller gets its own, and `--doctor` says what
+`HEARTH_CONTEXT_BUDGET` fits it.
+
+Ollama sends thinking apart from the answer and each tool call whole, so none
+of the NPU stream's repairs above apply. With `HEARTH_THINKING` off, Hearth
+asks a model not to think; gpt-oss cannot stop, so it is asked to think
+little (`low`).
+
+Ollama also reads the tool calls itself, and when a model writes one that is
+not valid JSON it ends the request with `error parsing tool call` instead of
+returning the call. In the first benchmark run below, that ended 4 of 66 tasks.
+Hearth now gives such a call back to the model as one that did not parse, with
+the reason, as it does on Lemonade. The error does not name the tool, so the
+call goes to the one tool whose parameters include every key in its text
+(`command` is `bash`); when no tool fits, the error stands. `hearth serve`
+passes the error on to the editor for its own model, as a guessed call could
+be run there; `hearth-agent` asks again like the terminal.
+
+`hearth-bench` with `gpt-oss:20b` on an RTX 4080 SUPER (16 GB), Ollama
+0.40.19, each task three times with a 15-step limit, on 2026-12-08:
+
+| Run | First ten | Harder six | `project-*` six | Median s per task (ten / six / project) | Requests that failed |
+|---|---|---|---|---|---|
+| Before parse errors were handled | 27/30 | 11/18 | 10/18 | 0.9 / 2.5 / 1.5 | 4 |
+| After | 27/30 | 12/18 | 11/18 | 1.0 / 4.0 / 1.9 | 0 |
+
+The same model on the NPU passed 27/30 and 6/18, with medians of 50 and 452
+seconds (see [Choosing a model](#choosing-a-model)). On the GPU it read
+prompts at about 9,000 tokens/s and wrote at about 150, against about 450 and
+10 on the NPU. A single task moved between the two runs (`fix-root-cause`
+passed 3 of 3, then 0 of 3; `two-failing-tests` 1 of 3, then 3 of 3), so treat
+any one task's result as rough. `count-tests` failed every time: the model
+counts the four files `glob` lists as three.
 
 ### Keeping steps few and short
 
@@ -142,6 +218,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   given as an answer is never run.
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
+  gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
+  `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
+  the model is told how to ask next time.
 - **Wrong paths.** A path that does not exist (a relative path with a leading
   slash, a pieced-together absolute path, a bare file name, a name cut short
   as in `calc.` for `calc.py`) is corrected when exactly one file in the
@@ -153,6 +232,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **Calls cut off by the token limit.** A reply that reaches
+  `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
+  with the arguments it got to: a long `write_file` wrote the first part of
+  the file over the whole of it and reported success. Such a call is not run.
+  The model is told that its reply was cut off and to send less at once, and
+  `hearth serve` leaves the call out, so an editor sees a reply that ended at
+  its length limit.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message
@@ -180,6 +266,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
 - **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
   choice, as a shell does, where it used to match nothing. A `grep` that finds
   nothing says how many files it searched and that it was case-sensitive.
+  What `glob` finds ends with how many files there are, such as `(4 files)`:
+  gpt-oss counted a list of four files as three, every time. `grep` gives no
+  such count: with one, gpt-oss got calls and feeds counted right in 6 of 12
+  runs, against 12 of 12 without, as it took the count as its answer and
+  subtracted from it.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
 - **Edits with the wrong indentation.** When the first line of an edit
@@ -238,6 +329,14 @@ Less text in the conversation means less to read on every step:
   at the default), not only when the model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
+- One long request can fill the budget alone, and most of what it sends is
+  in its calls, not their results: `write_file` holds a whole file. Twelve
+  files written in one request came to 23,000 tokens with a window of 20,096.
+  When a request is still too big after its older results are dropped, the
+  long text in its older calls is replaced by a note, oldest first, and the
+  path stays. The calls that the two newest results answer are kept whole. A
+  call that sends that note as its text is refused, so no file is overwritten
+  with it.
 - Left to choose, Lemonade sizes the context window to the memory free when
   it loads the model: on the test machine that was 31,535 tokens one day and
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
@@ -348,7 +447,9 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
     ```
 4. Pick the model in the chat's model picker.
 
-`id` is the Lemonade model name. The two token limits must add up to no more
+`id` is the Lemonade model name. On Ollama it is the Ollama name, such as
+`gpt-oss:20b`, and the window is always Hearth's (20,096 at the defaults), so
+set `maxInputTokens` to 18048. The two token limits must add up to no more
 than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
 Lemonade does not report one. If the terminal assistant or `hearth --doctor`
 has loaded the model, its window is 20,096 at the defaults (see [Keeping steps
@@ -428,12 +529,12 @@ How it differs from the editor's own agent:
 src/hearth/
 ├── cli.py           # terminal interface, slash commands, --doctor
 ├── agent.py         # agent loop, context trimming, nudges
-├── llm.py           # Lemonade streaming client and NPU stream fixes
+├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
 ├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
-├── config.py        # settings and Lemonade discovery
+├── config.py        # settings and server discovery
 └── bench/           # hearth-bench: tasks, the newsdesk project, the runner
 ```
 

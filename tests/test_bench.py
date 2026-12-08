@@ -18,7 +18,7 @@ from hearth.bench.run import (
     summarize,
 )
 from hearth.bench.tasks import TASKS, Task, numbers_in
-from hearth.llm import Completion, LemonadeError, Timing, ToolCall
+from hearth.llm import Completion, ServerError, Timing, ToolCall
 
 BY_NAME = {task.name: task for task in TASKS}
 
@@ -503,7 +503,7 @@ def test_run_task_records_each_steps_timing() -> None:
 
 
 def test_run_task_records_request_errors_and_step_limits() -> None:
-    failed = run_task(ScriptedModel(LemonadeError("down")), "m", BY_NAME["fix-bug"])
+    failed = run_task(ScriptedModel(ServerError("down")), "m", BY_NAME["fix-bug"])
     assert not failed.passed and failed.reason == "request failed"
     assert failed.error == "down"
 
