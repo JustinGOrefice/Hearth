@@ -123,14 +123,29 @@ TEST_NUDGE_START = "You changed code, and this folder has tests you have not run
 # A bash command that runs tests: a test runner run as a command or a module,
 # not merely named (pip install pytest), or a test file run by an interpreter,
 # not read (cat test_parse.py): reading the failing test is a usual step.
+# A runner may follow variables (PYTHONPATH=. pytest), a wrapper (timeout 60
+# pytest) or a folder (.venv/bin/pytest).
 _RUNNERS = r"(pytest|py\.test|tox|nox|jest|vitest|mocha)\b"
+_PYTHON = r"\b(python(\d(\.\d+)?)?|py)"
 _RUNS_TESTS = re.compile(
-    rf"(^|[;&|(\"'])\s*{_RUNNERS}"
+    r"(^|[;&|(\"'])\s*(\w+=\S*\s+)*"
+    r"((timeout|time|nice|env|exec|sudo|xvfb-run)\s+(-\S+\s+|\d\S*\s+)*)?"
+    rf"(\S*/)?{_RUNNERS}"
     rf"|\b(npx|uv\s+run|poetry\s+run)\s+{_RUNNERS}"
-    r"|\b(python3?|py)\s+-m\s+(pytest|unittest|tox|nox)\b"
+    rf"|{_PYTHON}\s+-m\s+(pytest|unittest|tox|nox)\b"
     r"|\b(go|cargo)\s+test\b|\b(npm|yarn|pnpm)\s+(run\s+)?test\b"
-    r"|\b(python3?|py|node|deno|bun)\s+(-\S+\s+)*\S*"
+    rf"|({_PYTHON}|\b(node|deno|bun))\s+(-\S+\s+)*\S*"
     r"(test_\w*\.py|\w_test\.py|\.(test|spec)\.\w+)\b"
+)
+# A bash command that writes files: Qwen3.5 makes some of its fixes with
+# sed -i, and a fix made that way is as untested as one made with edit_file.
+# Running a script is not a change, so not every command that is not
+# read-only counts.
+_WRITES_FILES = re.compile(
+    r"\bsed\s+(-\S+\s+)*-[^\s-]*i|\bperl\s+-\S*i"
+    r"|(?<![\d&>])>>?\s*(?!&|/dev/null)[^\s|;&>]"
+    r"|\b(tee|cp|mv|patch|truncate)\s|\bgit\s+(apply|checkout|restore)\b"
+    r"|\bopen\([^)]*,\s*(mode\s*=\s*)?['\"][wax]|\.write_(text|bytes)\("
 )
 NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
@@ -556,8 +571,13 @@ class Agent:
             # replace_in_files can name a folder: any file in it may have changed.
             one_file = path and tool.path_kind in (None, "file")
             self._untested.add(Path(path).suffix if one_file else "*")
-        elif tool.name == "bash" and runs_tests(str(args.get("command", ""))):
-            self._untested.clear()
+        elif tool.name == "bash":
+            command = str(args.get("command", ""))
+            # Which files a command wrote is not known: any may have changed.
+            if writes_files(command):
+                self._untested.add("*")
+            if runs_tests(command):
+                self._untested.clear()
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -627,7 +647,13 @@ class Agent:
         before = self.messages[-2]
         if before["role"] == "tool":
             return before.get("tool_call_id") in self._written
-        return before["role"] == "user" and before.get("content") in ASKED_FOR_A_CALL
+        content = before.get("content")
+        # The test nudge asks for a command too, and the model may answer it
+        # with the command as text (python -m pytest).
+        return before["role"] == "user" and (
+            content in ASKED_FOR_A_CALL
+            or (isinstance(content, str) and content.startswith(TEST_NUDGE_START))
+        )
 
     def _stand_in(self, call: ToolCall) -> Tool | None:
         """The real tool to run for a made-up name, when there is no doubt.
@@ -886,6 +912,11 @@ def runs_tests(command: str) -> bool:
     return bool(_RUNS_TESTS.search(command))
 
 
+def writes_files(command: str) -> bool:
+    """True when a bash command looks like it writes files."""
+    return bool(_WRITES_FILES.search(command))
+
+
 def is_turn_start(message: dict[str, Any]) -> bool:
     """A message from the user, not a nudge the agent added itself."""
     content = message.get("content")
@@ -934,7 +965,11 @@ def written_command(text: str) -> str | None:
     if len(lines) != 1:
         return None
     command = lines[0].removeprefix("$ ").strip()
-    if label not in _SHELL_FENCES and command.split()[0] not in _COMMANDS:
+    if (
+        label not in _SHELL_FENCES
+        and command.split()[0] not in _COMMANDS
+        and not runs_tests(command)
+    ):
         return None
     return command
 

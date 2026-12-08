@@ -27,6 +27,7 @@ from hearth.agent import (
     SAME_RESULT,
     SEARCHES_BEFORE_NUDGE,
     SUPERSEDED,
+    TEST_NUDGE_START,
     UNFOUND_NOTE,
     WRITTEN_COMMAND_NOTE,
     Agent,
@@ -39,6 +40,7 @@ from hearth.agent import (
     run_tests_nudge,
     runs_tests,
     unfound_nudge,
+    writes_files,
     written_command,
 )
 from hearth.config import (
@@ -488,6 +490,51 @@ def test_the_test_nudge_comes_once_a_turn_and_only_when_due(
     assert agent.run("what does add do?") == "It adds."
 
 
+def test_a_change_made_with_bash_is_untested_too(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "test_calc.py").write_text("")
+    # Running a script changes nothing: no nudge.
+    run = call("bash", "b", command="python calc.py")
+    model = FakeModel(Completion("", tool_calls=[run]), Completion("It prints 3."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools["bash"] = EchoBash()
+    assert agent.run("run calc.py") == "It prints 3."
+    assert agent.last_stats.nudges == 0
+
+    # A fix made with sed -i is a change like one made with edit_file.
+    fix = call("bash", "b", command="sed -i 's/a - b/a + b/' calc.py")
+    model = FakeModel(
+        Completion("", tool_calls=[fix]), Completion("Fixed."), Completion("Done.")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools["bash"] = EchoBash()
+    assert agent.run("fix add") == "Done."
+    assert agent.messages[-2]["content"].startswith(TEST_NUDGE_START)
+
+
+def test_tests_given_as_text_after_the_test_nudge_are_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Told to run something, Qwen often answers with the command as text. That
+    # is not the turn's answer: it is run, and the model answers after.
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_calc.py").write_text("")
+    model = edit_then(
+        Completion("Fixed."),
+        Completion("```bash\npython -m unittest\n```"),
+        Completion("Fixed, and the tests pass."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools["bash"] = EchoBash()
+
+    assert agent.run("fix add") == "Fixed, and the tests pass."
+    result = agent.messages[-2]
+    assert result["role"] == "tool"
+    assert result["content"].startswith(WRITTEN_COMMAND_NOTE)
+    assert "ran python -m unittest" in result["content"]
+
+
 def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -518,6 +565,12 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
         ("cd /work; pytest -q 2>&1 | tail -5", True),
         ("python3 -u tests/test_parse.py", True),
         ("cargo test", True),
+        ("PYTHONPATH=. pytest -q", True),
+        ("timeout 60 pytest", True),
+        ("timeout -s KILL 60 python -m pytest", True),
+        (".venv/bin/pytest -x", True),
+        ("python3.12 -m pytest", True),
+        ("cd /work && CI=1 npx jest", True),
         ("python report.py", False),
         # Reading a test, or installing a runner, runs nothing.
         ("cat test_parse.py", False),
@@ -527,6 +580,9 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
         ("head src/app.test.ts", False),
         ("pip install pytest", False),
         ("python -m pip install pytest", False),
+        ("pip install -U pytest", False),
+        ("npm install --save-dev jest", False),
+        ("uv add --dev pytest", False),
         ("cat sales.csv", False),
         ("grep -rn latest src", False),
         ("ls testdata", False),
@@ -534,6 +590,33 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
 )
 def test_runs_tests_recognises_test_commands(command: str, runs: bool) -> None:
     assert runs_tests(command) is runs
+
+
+@pytest.mark.parametrize(
+    ("command", "writes"),
+    [
+        ("sed -i 's/a/b/' calc.py", True),
+        ("sed -E -i.bak 's/a/b/' calc.py", True),
+        ("perl -pi -e 's/a/b/' calc.py", True),
+        ("cat > calc.py <<'EOF'\nx = 1\nEOF", True),
+        ("echo x >> calc.py", True),
+        ("printf x | tee calc.py", True),
+        ("cp calc.py.bak calc.py", True),
+        ("git apply fix.patch", True),
+        ("python - <<'EOF'\nopen('calc.py', 'w').write('x')\nEOF", True),
+        ("python -c \"Path('calc.py').write_text('x')\"", True),
+        ("python calc.py", False),
+        ("python calc.py 2>&1 | tail -5", False),
+        ("pytest -q > /dev/null 2>&1", False),
+        ("sed -n 1,20p calc.py", False),
+        ("python -c \"print(open('calc.py').read())\"", False),
+        ("grep -rn total src", False),
+    ],
+)
+def test_writes_files_recognises_commands_that_write(
+    command: str, writes: bool
+) -> None:
+    assert writes_files(command) is writes
 
 
 def test_a_boolean_given_as_the_string_false_is_false(
@@ -1693,6 +1776,7 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/' inventory.py"
         ),
         (f"```\n{SED}\n```", SED),
         ("$ ls -la", "ls -la"),
+        ("pytest -q", "pytest -q"),
         # Not one shell command.
         ('```python\nedit_file(path="inventory.py", old_text="a", new_text="b")\n```',
          None),
