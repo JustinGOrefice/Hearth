@@ -68,6 +68,13 @@ READ_ONLY_GIT_LISTING = {
 # Anything that can redirect output, run a nested command or start a background
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
+# Redirects that cannot write a file: to /dev/null (`2>/dev/null`, `>/dev/null`,
+# `&>/dev/null`, `>>/dev/null`) or to standard output or error (`2>&1`, `>&2`).
+# A file descriptor counts only at the start of a word, as in bash.
+_HARMLESS_REDIRECT = re.compile(
+    r"(?:(?<![^\s;|&()])[0-9])?(?:&>>?|>>?|>\|)[ \t]*/dev/null(?=$|[\s;|&)])"
+    r"|(?:(?<![^\s;|&()])[0-9])?>&[12](?=$|[\s;|&)])"
+)
 _CWD_MARKER = "__HEARTH_CWD__"
 # A whole argument of a command that ends in a dot, such as `inventory.` or
 # "inventory.", but not a word inside a quoted message or pattern.
@@ -565,6 +572,8 @@ class BashTool(Tool):
 
 def is_read_only_command(command: str) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
+    # A space in place of each, so that removing one never joins two words.
+    command = _HARMLESS_REDIRECT.sub(" ", command)
     if not command.strip() or _UNSAFE_SHELL.search(command):
         return False
     for segment in re.split(r"&&|\|\||;|\|", command):
