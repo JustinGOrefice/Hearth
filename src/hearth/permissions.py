@@ -27,6 +27,16 @@ SUBCOMMAND_PROGRAMS = {
     "go", "docker", "podman", "kubectl", "systemctl", "apt", "apt-get", "brew",
     "conda", "poetry", "make", "dotnet",
 }  # fmt: skip
+# Subcommands that run what is named after them (`uv run pytest`,
+# `npm run build`, `docker run image`), so "always" covers that much only.
+RUNNER_SUBCOMMANDS = {"run", "exec", "dlx"}
+# Programs that only run the command given to them. "Always" for one of them
+# would cover every command there is, so it covers nothing.
+WRAPPER_PROGRAMS = {
+    "sudo", "doas", "su", "env", "bash", "sh", "zsh", "dash", "ksh", "fish",
+    "xargs", "nohup", "time", "timeout", "nice", "ionice", "watch", "exec", "eval",
+    "command", "builtin", "ssh", "wsl", "cmd", "powershell", "pwsh",
+}  # fmt: skip
 # A command with any of these does more than run one program, so "always" for
 # its program must not cover it.
 _COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
@@ -43,7 +53,8 @@ class PermissionPolicy:
     mode: str = "ask"
     confirm: Confirm | None = None
     # Keys the user answered "always" to: a tool name, or "bash:<program>"
-    # ("bash:git push" for programs with subcommands).
+    # ("bash:git push" for programs with subcommands, "bash:uv run pytest" for
+    # a subcommand that runs a program).
     always_allow: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -92,6 +103,21 @@ class PermissionPolicy:
             return None
         if not words or "=" in words[0]:
             return None  # empty, or starts with VAR=value
-        if words[0] in SUBCOMMAND_PROGRAMS and len(words) > 1:
-            return f"bash:{words[0]} {words[1]}"
-        return f"bash:{words[0]}"
+        program = words[0]
+        if program in WRAPPER_PROGRAMS:
+            return None
+        if program not in SUBCOMMAND_PROGRAMS:
+            return f"bash:{program}"
+        # The subcommand, and after one that runs a program (also one level
+        # down, as in `uv tool run ruff`), that program. An option in their
+        # place (`git -C dir push`, `uv run --with x y`) is neither, and what
+        # follows it could be anything.
+        named = 2
+        for index in (1, 2):
+            if words[index : index + 1] and words[index] in RUNNER_SUBCOMMANDS:
+                named = index + 2
+                break
+        key = words[:named]
+        if any(word.startswith("-") for word in key[1:]):
+            return None
+        return "bash:" + " ".join(key)
