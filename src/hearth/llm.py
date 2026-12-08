@@ -144,8 +144,17 @@ def parse_arguments(
     return value, None
 
 
+# The parse_error of a call that the reply's token limit cut short.
+CUT_OFF = (
+    "the reply reached its length limit before this call was complete, so it "
+    "was not run"
+)
+
+
 def parse_text_tool_calls(
-    content: str, tools: Sequence[dict[str, Any]] | None = None
+    content: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    cut_short: bool = False,
 ) -> list[ToolCall]:
     """Find tool calls the model wrote as text inside ``<tool_call>`` tags.
 
@@ -153,18 +162,32 @@ def parse_text_tool_calls(
     or XML-style ``<function=name><parameter=key>value</parameter></function>``.
     tools are the schemas the model was given, which say what type each
     XML-style value has.
+
+    cut_short says that the reply ran out of tokens. A call it stopped in
+    the middle of is then marked ``cut_off``. JSON that stops in the middle
+    does not parse, which shows, but an XML-style call without its closing
+    tags reads as a whole call (a stream may simply end before them): a
+    write_file cut off at the limit wrote the first part of the file over
+    all of it and reported success (#84).
     """
     calls: list[ToolCall] = []
     for match in _TOOL_CALL_BLOCK.finditer(content):
         body = match.group(1).strip()
         if not body:
             continue
+        # Only a block without its closing tag can be where the reply stopped.
+        open_ended = cut_short and not match.group(0).endswith(TOOL_CALL_CLOSE)
         if body.startswith("<function="):
-            calls.extend(_parse_xml_calls(body, tools))
-            continue
-        if call := _parse_json_call(body):
+            calls.extend(_parse_xml_calls(body, tools, open_ended))
+        elif call := _parse_json_call(body):
+            if open_ended and call.parse_error:
+                _mark_cut_off(call)
             calls.append(call)
     return calls
+
+
+def _mark_cut_off(call: ToolCall) -> None:
+    call.cut_off, call.parse_error = True, CUT_OFF
 
 
 # Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
@@ -206,9 +229,12 @@ def _parse_json_call(body: str) -> ToolCall | None:
 
 
 def _parse_xml_calls(
-    body: str, tools: Sequence[dict[str, Any]] | None = None
+    body: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    open_ended: bool = False,
 ) -> list[ToolCall]:
-    calls = []
+    """The calls in a block. open_ended: the reply ran out of tokens in it."""
+    calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
         arguments = {
@@ -223,7 +249,25 @@ def _parse_xml_calls(
                 raw_arguments=json.dumps(arguments),
             )
         )
+        # From the first call that stops short, nothing in the block can be
+        # trusted: what looks like a later call may be text in its content.
+        if open_ended and (
+            _stops_short(function) or (len(calls) > 1 and calls[-2].cut_off)
+        ):
+            _mark_cut_off(calls[-1])
     return calls
+
+
+def _stops_short(function: re.Match[str]) -> bool:
+    """Whether an XML-style call lacks its closing tag or its last parameter's.
+
+    A </function> alone does not show that the call is whole: the content of
+    a file can hold one, as this project's own files do.
+    """
+    if not function.group(0).endswith("</function>"):
+        return True
+    parameters = list(_XML_PARAMETER.finditer(function.group(2)))
+    return bool(parameters) and not parameters[-1].group(0).endswith("</parameter>")
 
 
 def _xml_value(text: str, is_text: bool = False) -> Any:
@@ -277,32 +321,32 @@ def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
 
 
 def _takes_text(spec: Any) -> bool:
-    kind = spec.get("type") if isinstance(spec, dict) else None
-    return kind == "string" or (isinstance(kind, list) and "string" in kind)
+    """Whether a parameter's schema lets it be a string.
 
-
-# The parse_error of a call that the reply's token limit cut short.
-CUT_OFF = (
-    "the reply reached its length limit before this call was complete, so it "
-    "was not run"
-)
-
-
-def _was_cut_off(call: ToolCall, text: str) -> bool:
-    """Whether the last call of a reply that ran out of tokens is incomplete.
-
-    JSON that stops in the middle does not parse, which shows. An XML-style
-    call does not: one that lacks its closing tags reads as a whole call (the
-    stream may simply end before them), so a write_file cut off at the token
-    limit wrote the first part of the file and reported success (#84).
+    Editors send `"anyOf": [{"type": "string"}, {"type": "null"}]` for a
+    string that may be left out, and an enum of names with no type at all.
     """
-    if call.parse_error:
-        return True
-    start = text.rfind(TOOL_CALL_OPEN)
-    if start == -1 or TOOL_CALL_CLOSE in text[start:]:
+    if not isinstance(spec, dict):
         return False
-    function = text.rfind("<function=")
-    return function > start and "</function>" not in text[function:]
+    kind = spec.get("type")
+    if kind == "string" or (isinstance(kind, list) and "string" in kind):
+        return True
+    for key in ("anyOf", "oneOf"):
+        options = spec.get(key)
+        if isinstance(options, list) and any(_takes_text(o) for o in options):
+            return True
+    names = spec.get("enum")
+    return (
+        kind is None
+        and isinstance(names, list)
+        and bool(names)
+        and all(isinstance(name, str) for name in names)
+    )
+
+
+def _text_call_cut_off(text: str) -> bool:
+    """Whether a reply that ran out of tokens stopped inside a call it wrote."""
+    return any(c.cut_off for c in parse_text_tool_calls(text, cut_short=True))
 
 
 def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
@@ -880,10 +924,14 @@ def _collect_stream(
     if thinking:
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
+    cut_short = finish_reason == "length"
     if not calls:
-        calls = parse_text_tool_calls(text, tools)
-    if finish_reason == "length" and calls and _was_cut_off(calls[-1], text):
-        calls[-1].cut_off, calls[-1].parse_error = True, CUT_OFF
+        calls = parse_text_tool_calls(text, tools, cut_short)
+    elif cut_short and (calls[-1].parse_error or _text_call_cut_off(text)):
+        # A structured call follows the same call as text on the NPU backend,
+        # so when the text stopped short, the call made from it is no more
+        # complete, whether or not its arguments parse.
+        _mark_cut_off(calls[-1])
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)

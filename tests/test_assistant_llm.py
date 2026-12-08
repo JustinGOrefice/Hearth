@@ -576,6 +576,37 @@ def test_tool_schemas_from_an_editor_can_be_anything() -> None:
     assert call.arguments == {"content": "null", "depth": 2}
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        {"oneOf": [{"type": "null"}, {"type": "string", "maxLength": 9000}]},
+        {"enum": ["null", "true"]},
+    ],
+)
+def test_a_string_can_be_declared_in_more_ways_than_one(spec: dict) -> None:
+    # What editors and pydantic send for a string that may be left out.
+    save = {"function": {"name": "save", "parameters": {"properties": {"text": spec}}}}
+    (call,) = parse_text_tool_calls(xml_call("save", text="null"), [save])
+    assert call.arguments == {"text": "null"}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        {"anyOf": "string"},
+        {"enum": [1, 2]},
+        {"enum": []},
+        {"type": "integer", "enum": ["1"]},
+    ],
+)
+def test_what_is_not_declared_a_string_is_read_as_json(spec: dict) -> None:
+    save = {"function": {"name": "save", "parameters": {"properties": {"n": spec}}}}
+    (call,) = parse_text_tool_calls(xml_call("save", n="1"), [save])
+    assert call.arguments == {"n": 1}
+
+
 def test_a_streamed_xml_call_is_read_with_the_tools_of_the_request() -> None:
     body = sse(
         delta(content="Write the config.\n</think>\n\n"),
@@ -620,6 +651,52 @@ def test_only_the_last_call_of_a_reply_can_be_cut_off() -> None:
     first, second = result.tool_calls
     assert not first.cut_off and first.parse_error is None
     assert second.cut_off
+
+
+def test_a_closing_tag_in_the_content_does_not_make_a_cut_off_call_whole() -> None:
+    # This project's own files hold "</function>", and tests hold whole calls.
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nt.py\n</parameter>\n"
+        "<parameter=content>\nCLOSE = '</function>'\n"
+        "CALL = '<function=read_file><parameter=path>a</parameter></function>'\nx ="
+    )
+    result = chat_reply(delta(content=text), delta(finish_reason="length"))
+    assert result.tool_calls[0].name == "write_file"
+    assert result.tool_calls and all(call.cut_off for call in result.tool_calls)
+
+
+@pytest.mark.parametrize(
+    "start_of_next",
+    ["\n<function=wri", "\n</tool_call>\n<tool_call>\n<function=write_fi",
+     "\n</tool_call>\n<tool_call>\n{\"na"],
+)  # fmt: skip
+def test_a_whole_call_before_the_one_cut_off_still_runs(start_of_next: str) -> None:
+    # The limit came in the name of the next call, which reads as no call:
+    # the one before it is the last there is, and nothing of it is missing.
+    whole = xml_call("read_file", path="a.py").removesuffix("\n</tool_call>")
+    result = chat_reply(
+        delta(content=whole + start_of_next), delta(finish_reason="length")
+    )
+    (call,) = result.tool_calls
+    assert call.name == "read_file" and not call.cut_off and call.parse_error is None
+
+
+def test_a_structured_call_made_from_cut_off_text_is_marked() -> None:
+    # The NPU backend sends a call as text and then as a structured call.
+    # One made from text that stopped short has arguments that parse.
+    part = {"index": 0, "id": "-", "function": {"name": "write_file"}}
+    part["function"]["arguments"] = '{"path": "big.py", "content": "def a():"}'  # type: ignore[index]
+    result = chat_reply(
+        delta(content=CUT_OFF_XML), delta(tool_calls=[part], finish_reason="length")
+    )
+    (call,) = result.tool_calls
+    assert call.cut_off and call.parse_error == CUT_OFF
+    # Text that was whole leaves the call as it is.
+    result = chat_reply(
+        delta(content=xml_call("write_file", path="big.py", content="def a():")),
+        delta(tool_calls=[part], finish_reason="length"),
+    )
+    assert not result.tool_calls[0].cut_off
 
 
 def test_a_json_call_cut_off_by_the_token_limit_is_marked() -> None:
