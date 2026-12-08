@@ -947,7 +947,7 @@ class OllamaClient(ChatClient):
     backend = "ollama"
     # Best of the models tried on an RTX 4080 SUPER (16 GB); see the wiki's
     # Running-on-a-GPU page.
-    default_model = "gpt-oss:20b"
+    default_model = "bonsai-2:27b"
 
     def __init__(
         self,

@@ -448,7 +448,7 @@ def test_connect_finds_ollama_when_lemonade_is_not_running(
     assert client.base_url == "http://localhost:11434"
     assert client.num_ctx == settings.context_window
     # The NPU default means nothing to Ollama, so its own default is used.
-    assert (settings.backend, settings.model) == ("ollama", "gpt-oss:20b")
+    assert (settings.backend, settings.model) == ("ollama", "bonsai-2:27b")
 
 
 def test_connect_keeps_a_chosen_model(
@@ -506,6 +506,7 @@ def test_doctor_with_ollama(
     monkeypatch.setattr(
         cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
     )
+    settings.model = "gpt-oss:20b"  # the model the fake Ollama serves
     requests: list[httpx.Request] = []
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     assert cli.doctor(settings, ui, ollama_only(requests)) == 0
@@ -545,6 +546,7 @@ def test_doctor_when_the_model_window_is_too_small(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    settings.model = "gpt-oss:20b"  # the model the fake Ollama serves
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     assert cli.doctor(settings, ui, fake_ollama(limit=8192)) == 1
     out = ui.out.getvalue()  # type: ignore[attr-defined]
@@ -784,6 +786,7 @@ def test_doctor_warns_when_part_of_the_model_is_on_the_cpu(
     settings: Settings,
 ) -> None:
     settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    settings.model = "gpt-oss:20b"  # the model the fake Ollama serves
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     split = (int(11.9 * GIB), int(10.6 * GIB))  # measured at a 131,072 window
     assert cli.doctor(settings, ui, fake_ollama(memory=split)) == 0  # still works
@@ -799,6 +802,7 @@ def test_doctor_is_quiet_when_the_model_fits(
     settings: Settings, memory: tuple[int, int] | None
 ) -> None:
     settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    settings.model = "gpt-oss:20b"  # the model the fake Ollama serves
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     assert cli.doctor(settings, ui, fake_ollama(memory=memory)) == 0
     assert "CPU" not in ui.out.getvalue()  # type: ignore[attr-defined]
