@@ -56,7 +56,11 @@ def build_system_prompt(
         "Environment:\n"
         f"- Working directory: {cwd}\n"
         f"- OS: {system}\n"
-        f"- Date: {now:%A, %B %d, %Y %H:%M}\n"
+        # The date alone: the prompt is rebuilt on every step, and a time that
+        # changes each minute would stop a backend that reuses a repeated
+        # prompt prefix from reusing anything after it (#29). The model can
+        # run date when it needs the time.
+        f"- Date: {now:%A, %B %d, %Y}\n"
         f"- Model: {model}"
     )
     # Said only when it matters: with both names working there is no mistake

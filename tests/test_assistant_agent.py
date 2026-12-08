@@ -950,10 +950,20 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
 
     assert "You are Hearth" in prompt
     assert f"Working directory: {tmp_path}" in prompt
-    assert "Friday, January 02, 2026 03:04" in prompt
+    assert "- Date: Friday, January 02, 2026\n" in prompt
     assert "Model: M-NPU" in prompt
     assert "Project instructions from AGENTS.md:\nAlways use uv." in prompt
     assert "- Name is Sam" in prompt
+
+
+def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
+    # A backend that reuses a repeated prompt prefix loses it all when the
+    # system prompt changes, so it must not change from minute to minute.
+    def at(hour: int, minute: int) -> str:
+        when = datetime(2026, 1, 2, hour, minute)
+        return build_system_prompt(tmp_path, tmp_path / "none", "m", when)
+
+    assert at(0, 0) == at(9, 41) == at(23, 59)
 
 
 def test_hearth_md_takes_priority(tmp_path: Path) -> None:

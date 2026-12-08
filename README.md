@@ -73,7 +73,9 @@ Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
-Keep it short: it is read again on every step.
+Keep it short: it is read again on every step. For the same reason, the
+system prompt gives the date without the time, so it stays the same all day;
+the model can run `date` when it needs the time.
 
 **Memory.** Facts saved with the `remember` tool live in
 `~/.hearth/memory.md` and load in every session. Edit or delete the file
