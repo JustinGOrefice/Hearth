@@ -287,8 +287,10 @@ def _gone(pid: int) -> bool:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        status = Path(f"/proc/{pid}/status")
-        if status.exists() and "\nState:\tZ" in status.read_text():
+        try:
+            if "\nState:\tZ" in Path(f"/proc/{pid}/status").read_text():
+                return True
+        except FileNotFoundError:  # reaped between the two checks
             return True
         time.sleep(0.05)
     return False
@@ -300,6 +302,18 @@ def test_bash_timeout_stops_what_the_command_started(ctx: ToolContext) -> None:
     with pytest.raises(ToolError, match="stopped along with everything it started"):
         BashTool().run({"command": "sleep 30 & echo $! > pid; wait", "timeout": 1}, ctx)
     assert _gone(int((ctx.cwd / "pid").read_text()))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_bash_runs_in_its_own_group_but_keeps_the_terminal(ctx: ToolContext) -> None:
+    # A new session (setsid) would leave no terminal for sudo's or ssh's
+    # password prompt; a process group of its own keeps it.
+    output = BashTool().run(
+        {"command": "ps -o pid=,pgid=,sid= -p $$", "timeout": 10}, ctx
+    )
+    pid, pgid, sid = output.split()
+    assert pgid == pid  # its own group: a timeout can stop all of it
+    assert sid != pid  # not a session leader: the terminal is still Hearth's
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")

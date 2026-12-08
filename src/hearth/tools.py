@@ -622,8 +622,9 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     The output goes to files, not pipes: a background job it starts, such as
     `python -m http.server &`, keeps a pipe open, and waiting for the pipe to
     close would wait for the job (#78). The shell runs in a process group of
-    its own, so that on a timeout, or Ctrl+C, everything it started is stopped
-    with it, not only bash.
+    its own, so that on a timeout everything it started is stopped with it,
+    not only bash. Not being the terminal's foreground group, it doesn't get
+    Ctrl+C either, so that stops the group too.
     """
     with (
         tempfile.TemporaryFile("w+", errors="replace") as out,
@@ -658,13 +659,15 @@ def _start_group(
             stderr=err,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
         )
+    # process_group, not start_new_session: a new session would also lose the
+    # terminal, and sudo, ssh and git ask for passwords on /dev/tty.
     return subprocess.Popen(
         argv,
         cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=out,
         stderr=err,
-        start_new_session=True,
+        process_group=0,
     )
 
 
