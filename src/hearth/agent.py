@@ -29,6 +29,13 @@ DROPPED_OUTPUT = (
 # An earlier result of a call that has since been made again.
 SUPERSEDED = "[removed: this same call was made again later; see its result there]"
 STUBS = (DROPPED_OUTPUT, SUPERSEDED)
+# What long text in the arguments of an earlier call is replaced by when one
+# task fills the context. It says that the call ran, so that the model does
+# not take the note for what it sent.
+ARGUMENT_REMOVED = (
+    "[long text removed from this earlier call to save context; the call was "
+    "run with the full text]"
+)
 # Only tool results longer than this are ever removed or left out. The NPU
 # reads the whole conversation again on every step, so a long result that is
 # no longer needed costs seconds each time. A short one costs next to nothing,
@@ -206,6 +213,11 @@ FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
                  "tool-error", "crash")  # fmt: skip
 # Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
 # same place.
+# The answer to a call that sends ARGUMENT_REMOVED as an argument.
+COPIED_NOTE = (
+    "that is a note left in place of text that was removed from an earlier "
+    "call, not the text. Send the text itself."
+)
 CUT_OFF_ADVICE = (
     "The same call again would be cut off again. Send less at once: change "
     "only the lines that need it with edit_file, or write a long new file a "
@@ -467,6 +479,9 @@ class Agent:
             tool.check_args(args)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}")
+        if ARGUMENT_REMOVED in args.values():
+            # Copied from a call above: write_file would save the note.
+            return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
@@ -612,7 +627,9 @@ class Agent:
         """Trim history to the context budget, and to the model's context window.
 
         First old tool output is blanked, then the oldest whole turns are dropped.
-        The system prompt and the latest turn are always kept.
+        The system prompt and the latest turn are always kept. Of a latest turn
+        that is too big alone, the older tool output goes, and then the long
+        text in the calls that it answered.
         """
         budget = self.budget
         if estimate_tokens(messages) <= budget:
@@ -635,10 +652,32 @@ class Agent:
         # Still too big: one long task filled the window. Blank the current
         # turn's older tool output, keeping the newest results.
         current = [m for m in rest if m["role"] == "tool"]
-        self._blank_tool_output(
-            messages, current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)], budget
-        )
+        older = current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)]
+        if not self._blank_tool_output(messages, older, budget):
+            # The calls hold text too: write_file a whole file, edit_file both
+            # texts. A task that wrote twelve files sent 23,000 tokens with a
+            # budget of 16,000 and a window of 20,096 (#86).
+            answered = {m.get("tool_call_id") for m in older}
+            self._shorten_call_arguments(messages, answered, budget)
         return messages
+
+    @staticmethod
+    def _shorten_call_arguments(
+        messages: list[dict[str, Any]], ids: set[Any], budget: int
+    ) -> None:
+        """Take the long text out of the calls with these ids, oldest first,
+        until messages fit."""
+        for message in messages:
+            calls = message.get("tool_calls")
+            if message["role"] != "assistant" or not calls:
+                continue
+            # A new list of new calls: the stored history shares the old ones.
+            message["tool_calls"] = [
+                _without_long_text(call) if call.get("id") in ids else call
+                for call in calls
+            ]
+            if estimate_tokens(messages) <= budget:
+                return
 
     @staticmethod
     def _blank_tool_output(
@@ -657,6 +696,35 @@ class Agent:
                     if estimate_tokens(messages) <= budget:
                         return True
         return estimate_tokens(messages) <= budget
+
+
+def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
+    """An assistant message's tool call, with a note for each long argument.
+
+    Short arguments stay, so the call still says which file it wrote. A call
+    is returned as it is when there is nothing to take out.
+    """
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return call
+    raw = function.get("arguments")
+    if not isinstance(raw, str) or len(raw) <= COMPACT_OVER:
+        return call
+    try:
+        arguments = json.loads(raw)
+    except json.JSONDecodeError:
+        arguments = None  # cut off or malformed, and answered with an error
+    if not isinstance(arguments, dict):
+        arguments = {}
+    shortened = {
+        key: ARGUMENT_REMOVED
+        if isinstance(value, str) and len(value) > COMPACT_OVER
+        else value
+        for key, value in arguments.items()
+    }
+    if shortened == arguments and arguments:
+        return call  # long only in total, or in a list: nothing to take out
+    return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 
 def _assistant_message(completion: Completion) -> dict[str, Any]:

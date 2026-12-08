@@ -236,6 +236,14 @@ Less text in the conversation means less to read on every step:
   at the default), not only when the model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
+- One long request can fill the budget alone, and most of what it sends is
+  in its calls, not their results: `write_file` holds a whole file. Twelve
+  files written in one request came to 23,000 tokens with a window of 20,096.
+  When a request is still too big after its older results are dropped, the
+  long text in its older calls is replaced by a note, oldest first, and the
+  path stays. The calls that the two newest results answer are kept whole. A
+  call that sends that note as its text is refused, so no file is overwritten
+  with it.
 - Left to choose, Lemonade sizes the context window to the memory free when
   it loads the model: on the test machine that was 31,535 tokens one day and
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
