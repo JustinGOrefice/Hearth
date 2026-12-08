@@ -2,7 +2,7 @@
 |---|---|---|
 | `HEARTH_BACKEND` | whichever answers first | `lemonade` or `ollama` |
 | `HEARTH_BASE_URL` | probe `localhost` (Lemonade on 13305, then Ollama on 11434), then the same on the Windows host | server URL |
-| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` on Lemonade, `gpt-oss:20b` on Ollama | model to use |
+| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` on Lemonade, `bonsai-2:27b` on Ollama | model to use |
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
