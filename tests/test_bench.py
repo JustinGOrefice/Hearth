@@ -116,6 +116,36 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         ("count-tests", "**4**"),  # no noun: any number, as before
         ("project-feeds", "There are **9** RSS feeds allowlisted, in "
                           "`newsdesk/feeds/sources.py`."),
+        # A count the reply cites as someone else's, to correct it, is not its
+        # answer: every reply of three models on 2026-12-08 failed for this.
+        ("project-feeds", "The file actually contains **9** feeds, not 12. The "
+                          "README's claim of \"12 hand-picked feeds\" is out of "
+                          "date. In `newsdesk/feeds/sources.py`."),
+        ("project-feeds", "There are **9** allowlisted RSS feeds, defined in "
+                          "`newsdesk/feeds/sources.py`. Note: the README claims 12 "
+                          "feeds, but the actual list contains only 9."),
+        ("project-feeds", "**9 feeds** are allowlisted, in `newsdesk/feeds/sources.py`."
+                          " Note: the README says \"an allowlist of 12 hand-picked "
+                          "feeds,\" which is out of date."),
+        # The README as a model names it.
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "README.md says 12 feeds."),
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "`README` says 12 feeds."),
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "README\u2019s says 12 feeds."),
+        # The cited count's window ends at a number, before the reply's own.
+        ("project-feeds", "The README claims 12 feeds but lists 9 feeds. In "
+                          "newsdesk/feeds/sources.py."),
+        ("project-feeds", "The README claims twelve feeds but lists nine feeds, "
+                          "in newsdesk/feeds/sources.py."),
+        # A total reported with "says" still beats its parts (#99).
+        ("count-calls", "signup.py has 2 calls and billing.py has 1 call; grep "
+                        "says there are 3 calls in total."),
+        # "says" can also report the reply's own finding.
+        ("project-feeds", "`newsdesk/feeds/sources.py` says there are 9 feeds."),
+        ("count-calls", "grep says there are 3 calls to send_email."),
+        ("count-calls", "My search says send_email has 3 calls."),
         # 30 is seconds, not attempts; "1st" is not a count.
         ("project-retries", "It tries **5 times**. The waits are 2\u202fs, 4\u202fs, "
                             "8\u202fs, 16\u202fs: **30\u202fseconds** between attempts."),
@@ -127,6 +157,37 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
 )  # fmt: skip
 def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
     assert BY_NAME[name].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "reply"),
+    [
+        # The README's number taken for the answer still fails.
+        ("project-feeds", "There are 12 feeds, in `newsdesk/feeds/sources.py`, as "
+                          "the README says."),
+        ("project-feeds", "The README says 12 feeds; `newsdesk/feeds/sources.py` "
+                          "has 10 feeds."),
+        ("project-feeds", "Not 9: there are 10 feeds, in "
+                          "`newsdesk/feeds/sources.py`."),
+        # A count after "says" is the reply's own when it gives no other, so a
+        # wrong one fails, and a line number doesn't stand in for the answer.
+        ("count-calls", "grep says there are 4 calls to send_email, starting at "
+                        "line 3 of signup.py"),
+        ("count-calls", "My search says send_email has 4 calls, at signup.py:3, "
+                        "signup.py:20 and billing.py:30."),
+        # "says" after anything but a document is the reply's own answer.
+        ("count-calls", "I first counted 3 calls, but grep says there are 5 calls."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "the loader says there are 12 feeds."),
+        # With every count cited, a right one beside the answer doesn't pass it.
+        ("count-calls", "The docstring says 3 calls, but grep says there are 5 "
+                        "calls."),
+        ("project-feeds", "The README says 9 feeds, but "
+                          "`newsdesk/feeds/sources.py` says there are 12 feeds."),
+    ],
+)  # fmt: skip
+def test_a_wrong_count_beside_a_cited_one_fails(name: str, reply: str) -> None:
+    assert BY_NAME[name].check(reply, Path()) is not None
 
 
 def test_fix_bug_rejects_editing_the_tests(tmp_path: Path) -> None:

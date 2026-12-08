@@ -97,21 +97,49 @@ _LINKS = (
 )
 
 
+# Just before a number: the number is someone else's, cited to correct it ("the
+# README claims 12 feeds", "says \"an allowlist of 12", "9 feeds, not 12").
+_QUOTE = r"[\s*_`\"'\u201c\u201d]"
+_DOCUMENT = r"\b(?:readme|docs?|documentation|docstring|comment)"
+_CITED = re.compile(
+    # Words only, not numbers: the window stops at the cited count, and never
+    # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
+    # "says" and "states" only after a document: "grep says there are 3 calls"
+    # is the reply's own count.
+    # The document as a model names it: "README.md says", "the `README` says",
+    # "the README\u2019s says".
+    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:\.\w+)?{_QUOTE}*(?:['\u2019]s)?\s+"
+    rf"(?:says|said|states|stated))\b"
+    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
+    rf"{_QUOTE}*$|\bnot{_QUOTE}*$",
+    re.IGNORECASE,
+)
+
+
 def counted(text: str, noun: str) -> list[float]:
     """The numbers text gives as a count of noun: those the noun follows, with at
     most three words between that do not link to something else ("**9** RSS
-    feeds", "5 times", "30 s", "30s")."""
+    feeds", "5 times", "30 s", "30s"). A count cited as someone else's is left
+    out: in "9 feeds; the README claims 12 feeds" the answer is 9."""
+    return _counts(text, noun)[0]
+
+
+def _counts(text: str, noun: str) -> tuple[list[float], list[float]]:
+    """counted(), and the counts it left out as cited."""
     word = rf"(?!{_LINKS})[a-z][\w'-]*"
     pattern = re.compile(
         rf"({_DIGITS}|{_WORD_NUMBER})"
         rf"(?:{_GAP}(?:{word}{_GAP}){{0,3}}?)?(?:{noun})\b",
         re.IGNORECASE,
     )
-    values = []
-    for number in pattern.findall(text):
+    values: list[float] = []
+    cited: list[float] = []
+    for match in pattern.finditer(text):
+        number = match.group(1)
         value = _NUMBER_WORDS.get(number.lower())
-        values.append(float(value if value is not None else number.replace(",", "")))
-    return values
+        count = float(value if value is not None else number.replace(",", ""))
+        (cited if _CITED.search(text, 0, match.start()) else values).append(count)
+    return values, cited
 
 
 def says_count(expected: float, noun: str) -> Check:
@@ -121,13 +149,23 @@ def says_count(expected: float, noun: str) -> Check:
     else, as in "called 5 times: 3 in signup.py and 2 in billing.py" (#99).
     Here the answer is the largest number given with the noun, as a total is
     never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
-    billing.py"). A reply that gives no number with the noun ("FETCH_ATTEMPTS
-    is 5") is checked as says_number checks it.
+    billing.py"). A count the reply cites to correct it ("the README claims 12
+    feeds", "the docstring says 3", "9 feeds, not 12") is left out, unless
+    the reply gives no count of its own: then the largest cited count is
+    checked. "says" after anything else ("grep says there are 3 calls")
+    gives the reply's own count. A reply that gives no number
+    with the noun ("FETCH_ATTEMPTS is 5") is checked as says_number checks it.
     """
     anywhere = says_number(expected)
 
     def check(reply: str, root: Path) -> str | None:
-        given = counted(reply, noun)
+        given, cited = _counts(reply, noun)
+        if not given and cited:
+            # Every count is cited ("the docstring says 3 calls"): with none of
+            # its own beside them, the largest cited count is its answer.
+            if abs(max(cited) - expected) < 0.005:
+                return None
+            return f"reply gives {max(cited):g}, not {expected:g}"
         if not given:
             return anywhere(reply, root)
         if abs(max(given) - expected) < 0.005:
