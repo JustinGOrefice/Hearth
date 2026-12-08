@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -549,7 +550,10 @@ def _setup_readline(history: Path) -> None:
     atexit.register(readline.write_history_file, history)
 
 
-def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
+def run_turn(
+    agent: Agent, text: str, ui: TerminalUI, *, goes_on: bool = True
+) -> str | None:
+    """One turn; None when it failed. goes_on: the session continues after it."""
     try:
         return agent.run(text)
     except KeyboardInterrupt:
@@ -558,6 +562,25 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
     except ServerError as exc:
         ui.end_message()
         ui.error(str(exc))
+    except Exception as exc:  # noqa: BLE001 - a bug must not end the session (#89)
+        # Agent.run has already given every unanswered tool call a result,
+        # so the conversation can go on.
+        ui.end_message()
+        message = f"{type(exc).__name__}: {exc}"
+        if goes_on:
+            message += " (the conversation is kept)"
+        if log := agent.settings.debug_log:
+            # The log itself can be what failed, such as a folder that's gone.
+            try:
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"!!! ERROR\n{traceback.format_exc()}")
+            except OSError as error:
+                message += f"\nCould not write to {log}: {error}"
+            else:
+                message += f"\nWhere it happened is in {log}."
+        else:
+            message += "\nSet HEARTH_DEBUG_LOG to a file to record where it happened."
+        ui.error(message)
     return None
 
 
@@ -636,7 +659,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             context_tokens=load_or_warn(client, settings, ui),
         )
         if args.prompt:
-            reply = run_turn(agent, args.prompt, ui)
+            reply = run_turn(agent, args.prompt, ui, goes_on=False)
             return 0 if reply is not None else 1
         return repl(agent, client, ui)
 

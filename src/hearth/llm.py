@@ -131,14 +131,17 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
-def parse_arguments(
-    raw: str | dict[str, Any] | None,
-) -> tuple[dict[str, Any], str | None]:
-    """Decode a tool call's arguments; returns (arguments, error message)."""
+def parse_arguments(raw: object) -> tuple[dict[str, Any], str | None]:
+    """Decode a tool call's arguments; returns (arguments, error message).
+
+    A tool call written as text can hold any JSON value, such as a list.
+    """
     if raw is None or raw == "":
         return {}, None
     if isinstance(raw, dict):
         return raw, None
+    if not isinstance(raw, str):
+        return {}, "arguments must be a JSON object"
     text = raw.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)

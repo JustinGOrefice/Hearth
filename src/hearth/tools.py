@@ -9,12 +9,18 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import functools
+import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import threading
+import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -89,6 +95,8 @@ _HARMLESS_REDIRECT = re.compile(
     r"|(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
 _CWD_MARKER = "__HEARTH_CWD__"
+_CWD_END = "__HEARTH_CWD_END__"
+_CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
 # A whole argument of a command that ends in a dot, such as `inventory.` or
 # "inventory.", but not a word inside a quoted message or pattern.
 _CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
@@ -521,7 +529,8 @@ class BashTool(Tool):
     name = "bash"
     description = (
         "Run a bash command and return its output. The working directory "
-        "persists between calls, so `cd` works."
+        "persists between calls, so `cd` works. Send a background job's "
+        "output to a file: `cmd > log 2>&1 &`."
     )
     parameters = _obj(
         ["command"],
@@ -599,41 +608,219 @@ class BashTool(Tool):
         launcher = bash_launcher()
         script = (
             f"{command}\n__gf_status=$?\n"
-            f"printf '\\n{_CWD_MARKER}%s' {launcher.pwd}\nexit $__gf_status"
+            f"printf '\\n{_CWD_MARKER}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
-        try:
-            proc = subprocess.run(
-                [*launcher.argv, "-c", script],
-                cwd=ctx.cwd,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout,
-                stdin=subprocess.DEVNULL,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ToolError(f"command timed out after {timeout}s") from exc
-
-        stdout, _, new_cwd = proc.stdout.rpartition(_CWD_MARKER)
-        if not _:
-            stdout, new_cwd = proc.stdout, ""
+        returncode, out, stderr = run_shell(
+            [*launcher.argv, "-c", script], ctx.cwd, timeout
+        )
+        # A background job can still write after bash has exited, so the
+        # folder is found by its markers, not as whatever comes last.
+        found = list(_CWD_LINE.finditer(out))
+        stdout, new_cwd = out, ""
+        if found:
+            last = found[-1]
+            stdout, new_cwd = out[: last.start()] + out[last.end() :], last.group(1)
         if new_cwd and Path(new_cwd).is_dir():
             ctx.cwd = Path(new_cwd)
 
         parts = [stdout.rstrip("\n")]
-        if proc.stderr.strip():
-            parts.append(f"[stderr]\n{proc.stderr.rstrip()}")
-        if proc.returncode != 0:
-            parts.append(f"[exit code {proc.returncode}]")
+        if stderr.strip():
+            parts.append(f"[stderr]\n{stderr.rstrip()}")
+        if returncode != 0:
+            parts.append(f"[exit code {returncode}]")
         # Also without a failing exit code: some shells, such as an old
         # Windows bash.exe, lose it.
-        if _PYTHON_MISSING.search(proc.stderr) and (
-            hint := python_hint(proc.stderr, bash_pythons())
+        if _PYTHON_MISSING.search(stderr) and (
+            hint := python_hint(stderr, bash_pythons())
         ):
             parts.append(hint)
-        parts.append(cd_hint(proc.stderr, start))
+        parts.append(cd_hint(stderr, start))
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
+
+
+def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+    """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
+
+    A background job it starts, such as `python -m http.server &`, keeps the
+    output pipes open. Waiting for them to close would wait for the job
+    (#78), so each pipe is read on a thread of its own: what comes until bash
+    has exited is returned, and what the job prints after that is read and
+    thrown away while Hearth runs, so it piles up nowhere. On a timeout, or
+    Ctrl+C, the shell is stopped with every process it started.
+
+    The shell stays in Hearth's process group, the terminal's foreground one:
+    in a group of its own, a password prompt from sudo, ssh or git would stop
+    it (SIGTTIN) until the timeout, and in a session of its own there would
+    be no terminal to ask on. So what it started is found by parent process,
+    and on Linux also by a tag in its environment, which every process it
+    starts inherits: on Ctrl+C bash exits at once, and its jobs pass to init
+    before they can be found by parent.
+    """
+    tag = uuid.uuid4().hex
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env={**os.environ, _RUN_TAG: tag},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out, err = _Drain(proc.stdout), _Drain(proc.stderr)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_tree(proc, tag)
+        raise ToolError(
+            f"command timed out after {timeout}s, and was stopped along "
+            "with everything it started"
+        ) from None
+    except BaseException:  # Ctrl+C
+        _stop_tree(proc, tag)
+        raise
+    finally:
+        # Whatever happened, keep what has come; nothing after it is kept.
+        stdout, stderr = out.take(), err.take()
+    return returncode, stdout, stderr
+
+
+class _Drain:
+    """Reads a pipe to its end on a thread of its own, keeping what comes
+    until take() and throwing away the rest."""
+
+    SETTLE = 0.05  # seconds without output that end take()'s wait
+    MOST = 0.5  # the longest take() waits for output still coming
+
+    def __init__(self, pipe: io.BufferedReader | Any) -> None:
+        self.pipe = pipe
+        self.chunks: list[bytes] = []
+        self.keep = True
+        self.last = time.monotonic()
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            while chunk := self.pipe.read1(65536):
+                with self.lock:
+                    self.last = time.monotonic()
+                    if self.keep:
+                        self.chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.pipe.close()
+            self.done.set()
+
+    def take(self) -> str:
+        """What has come so far, once the pipe has ended or gone quiet.
+
+        Without a background job the pipe ends with bash. With one, what bash
+        wrote before it exited is read within SETTLE.
+        """
+        start = time.monotonic()
+        while not self.done.is_set():
+            now = time.monotonic()
+            with self.lock:
+                quiet = now - self.last
+            waited = now - start
+            if waited >= self.MOST or (waited >= self.SETTLE and quiet >= self.SETTLE):
+                break
+            self.done.wait(0.01)
+        with self.lock:
+            self.keep = False
+            data = b"".join(self.chunks)
+            self.chunks.clear()
+        # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
+        return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
+
+
+# The environment variable that marks every process one bash call started.
+_RUN_TAG = "HEARTH_RUN"
+
+
+def _stop_tree(proc: subprocess.Popen[bytes], tag: str) -> None:
+    """Stop the shell and every process it started."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    else:
+        # Freeze the tree first, so that nothing in it starts more processes
+        # or is handed to init by a parent that exits; then look again.
+        stopped: set[int] = set()
+        for _ in range(3):
+            found = (_tree(proc.pid) | _tagged(tag)) - stopped
+            if not found:
+                break
+            _signal(found, signal.SIGSTOP)
+            stopped |= found
+        _signal(stopped | {proc.pid}, signal.SIGKILL)
+    proc.kill()
+    proc.wait()
+
+
+def _tree(root: int) -> set[int]:
+    """root and the processes descended from it, from `ps`."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {root}
+    children: dict[int, list[int]] = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(f.isdigit() for f in fields):
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    tree, todo = {root}, [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in tree:
+                tree.add(child)
+                todo.append(child)
+    return tree
+
+
+def _tagged(tag: str) -> set[int]:
+    """The processes whose environment carries this run's tag (Linux only).
+
+    A process can change its environment, but hardly any do: this catches
+    jobs that have left bash's tree, such as one whose parent has exited.
+    """
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return set()
+    mark = f"{_RUN_TAG}={tag}".encode()
+    found: set[int] = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:  # gone, or another user's
+            continue
+        if mark in environ.split(b"\0"):
+            found.add(int(entry.name))
+    return found
+
+
+def _signal(pids: Iterable[int], signum: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def is_read_only_command(command: str) -> bool:
