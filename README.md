@@ -183,7 +183,9 @@ returning the call. In the first benchmark run below, that ended 4 of 66 tasks.
 Hearth now gives such a call back to the model as one that did not parse, with
 the reason, as it does on Lemonade. The error does not name the tool, so the
 call goes to the one tool whose parameters include every key in its text
-(`command` is `bash`); when no tool fits, the error stands.
+(`command` is `bash`); when no tool fits, the error stands. `hearth serve`
+passes the error on to the editor for its own model, as a guessed call could
+be run there; `hearth-agent` asks again like the terminal.
 
 `hearth-bench` with `gpt-oss:20b` on an RTX 4080 SUPER (16 GB), Ollama
 0.40.19, each task three times with a 15-step limit, on 2026-12-08:

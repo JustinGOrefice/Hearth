@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
-from .llm import REPETITION, ChatClient, Completion, ToolCall, new_call_id
+from .llm import (
+    REPETITION,
+    ChatClient,
+    Completion,
+    ServerError,
+    ToolCall,
+    new_call_id,
+    unparsed_call,
+)
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -434,6 +442,12 @@ class Agent:
                 repair_final_chunk=self.settings.model.endswith("-NPU"),
                 options=None if self.settings.thinking else {"enable_thinking": False},
             )
+        except ServerError as exc:
+            # Ollama ends the request when a call is not valid JSON. Taken back
+            # as a call that did not parse, it is asked for again below.
+            if call := unparsed_call(str(exc), schemas):
+                return Completion(content="", tool_calls=[call], finish_reason="stop")
+            raise
         finally:
             self.ui.end_message()
 

@@ -2,6 +2,7 @@
 
 import io
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ import httpx
 import pytest
 
 from hearth import cli
+from hearth.agent import Agent, AgentUI
 from hearth.bench.run import pick_models, warm_up
 from hearth.config import Settings
 from hearth.llm import (
@@ -19,6 +21,8 @@ from hearth.llm import (
     ollama_messages,
     unparsed_call,
 )
+from hearth.permissions import PermissionPolicy
+from hearth.serve import ProxyServer
 
 TOOLS = [
     {
@@ -584,14 +588,18 @@ PROSE_FIRST = (
 )
 
 
-def test_unparsed_call_in_the_stream_comes_back_as_a_call() -> None:
+def test_unparsed_call_in_the_stream() -> None:
+    # The client raises the error, as for any other; the agent takes the call
+    # back from it (see the agent test below).
     stream = lines(message(thinking="Read more."), {"error": BAD_READ})
-    completion = client_for(fake_ollama(stream)).chat(
-        [{"role": "user", "content": "which function reads the date?"}],
-        model="gpt-oss:20b",
-        tools=[BASH, READ],
-    )
-    [call] = completion.tool_calls
+    with pytest.raises(ServerError) as raised:
+        client_for(fake_ollama(stream)).chat(
+            [{"role": "user", "content": "which function reads the date?"}],
+            model="gpt-oss:20b",
+            tools=[BASH, READ],
+        )
+    call = unparsed_call(str(raised.value), [BASH, READ])
+    assert call is not None
     assert call.name == "read_file"
     assert call.raw_arguments.startswith('{"path":"newsdesk/feeds/parse.py"')
     assert call.parse_error == (
@@ -601,16 +609,87 @@ def test_unparsed_call_in_the_stream_comes_back_as_a_call() -> None:
     assert not call.cut_off
 
 
-def test_unparsed_call_in_an_http_error_comes_back_as_a_call() -> None:
+def test_unparsed_call_in_an_http_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": PROSE_FIRST})
 
-    completion = client_for(httpx.MockTransport(handler)).chat(
-        [{"role": "user", "content": "add the call"}],
-        model="gpt-oss:20b",
-        tools=[BASH, READ],
+    with pytest.raises(ServerError) as raised:
+        client_for(httpx.MockTransport(handler)).chat(
+            [{"role": "user", "content": "add the call"}],
+            model="gpt-oss:20b",
+            tools=[BASH, READ],
+        )
+    call = unparsed_call(str(raised.value), [BASH, READ])
+    assert call is not None and call.name == "read_file"
+
+
+def replies(*chats: bytes) -> httpx.MockTransport:
+    """An Ollama that answers each chat with the next of chats."""
+    queue = list(chats)
+    rest = fake_ollama()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, content=queue.pop(0))
+        return rest.handle_request(request)
+
+    return httpx.MockTransport(handler)
+
+
+def test_agent_asks_again_for_a_call_ollama_could_not_parse(tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_text("the answer is 42\n")
+    bad = (
+        "error parsing tool call: "
+        """raw='{"path":"notes.txt",}', err=invalid character '}' looking for """
+        "beginning of object key string"
     )
-    assert [c.name for c in completion.tool_calls] == ["read_file"]
+    good = {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
+    client = client_for(
+        replies(
+            lines({"error": bad}),
+            lines(end(tool_calls=[good])),
+            lines(message(content="It says 42."), end()),
+        )
+    )
+    agent = Agent(
+        client=client,
+        settings=Settings(home=tmp_path / "home", model="gpt-oss:20b"),
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    assert agent.run("What does notes.txt say?") == "It says 42."
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results[0].startswith(
+        "Error: the arguments could not be read (invalid character '}' looking for "
+        "beginning of object key string). Call read_file again with valid JSON."
+    )
+    assert "the answer is 42" in results[1]
+
+
+def test_serve_passes_the_error_on_to_an_editor() -> None:
+    # An editor would run a guessed call, with arguments that are not JSON.
+    upstream = client_for(replies(lines({"error": BAD_READ})))
+    server = ProxyServer(("127.0.0.1", 0), upstream, Settings(model="gpt-oss:20b"))
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        with httpx.Client(base_url=server.url, trust_env=False, timeout=10) as http:
+            response = http.post(
+                "/chat/completions",
+                json={
+                    "model": "gpt-oss:20b",
+                    "messages": [{"role": "user", "content": "read it"}],
+                    "tools": [BASH, READ],
+                },
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert response.status_code == 502
+    assert "error parsing tool call" in response.json()["error"]["message"]
 
 
 def test_unparsed_call_picks_the_tool_its_keys_fit() -> None:

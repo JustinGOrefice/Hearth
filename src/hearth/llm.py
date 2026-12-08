@@ -1029,28 +1029,6 @@ class OllamaClient(ChatClient):
     def pull_command(self, model: str) -> str:
         return f"ollama pull {model}"
 
-    def chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        model: str,
-        tools: list[dict[str, Any]] | None = None,
-        **arguments: Any,
-    ) -> Completion:
-        """As ``ChatClient.chat``, with a call Ollama could not parse given back.
-
-        Ollama reads tool calls itself, and when a model writes one that is not
-        valid JSON it ends the request with an error instead of the call. Given
-        back as a call that did not parse, the call gets the answer such a call
-        gets on Lemonade, which asks for it again.
-        """
-        try:
-            return super().chat(messages, model=model, tools=tools, **arguments)
-        except ServerError as exc:
-            if call := unparsed_call(str(exc), tools):
-                return Completion(content="", tool_calls=[call], finish_reason="stop")
-            raise
-
     def _chat_request(
         self,
         messages: list[dict[str, Any]],
@@ -1097,6 +1075,12 @@ def unparsed_call(
     error: str, tools: Sequence[dict[str, Any]] | None
 ) -> ToolCall | None:
     """The call in Ollama's "error parsing tool call" error, or None.
+
+    Ollama reads tool calls itself, and when a model writes one that is not
+    valid JSON it ends the request with this error instead of the call.
+    Hearth's agent takes the call back from it, as one that did not parse,
+    and asks for it again; ``hearth serve`` passes the error on, since an
+    editor would run whatever call it was given.
 
     The error gives the call's text but not its tool. The tool is the one
     whose parameters include every key in the text, needing the fewest it
