@@ -59,9 +59,9 @@ one-line result underneath.
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`), and never a command that chains, pipes, redirects or
-nests others. `auto` runs everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
-`mkfs` are always blocked, but that list is a last-resort safety net, not a
-sandbox: use `auto` only in folders you can afford to lose.
+nests others. `auto` runs everything; `readonly` refuses all changes. Commands
+such as `rm -rf /` or `mkfs` are always blocked, but that list is a last-resort
+safety net, not a sandbox: use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
 whichever `bash` comes first on the PATH. When that is Git Bash, commands run
