@@ -471,6 +471,9 @@ class Agent:
             )
         args = call.arguments
         if not call.parse_error:
+            args, note = tool.adapt(args)
+            if note:
+                notes.append(note)
             # Before repair, the permission check and the repeat check, so
             # each sees the boolean the tool will act on.
             args, note = tool.coerce(args)
@@ -579,7 +582,10 @@ class Agent:
             return None
         guess = tool_for_verb(call.name, self.tools)
         tool = self.tools.get(guess) if guess else None
-        return tool if tool is not None and tool.fits(call.arguments) else None
+        if tool is None:
+            return None
+        # gpt-oss's open_file gives lines as line_start and line_end (#114).
+        return tool if tool.fits(tool.adapt(call.arguments)[0]) else None
 
     def _settle(
         self, tool: Tool, args: dict[str, Any], result: str, message: dict[str, Any]

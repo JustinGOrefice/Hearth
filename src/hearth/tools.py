@@ -245,6 +245,15 @@ class Tool(ABC):
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
 
+    def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Rename arguments a model gives under other names this tool can read.
+
+        Returns the arguments to use and a note for the model, empty when
+        nothing was changed. Runs before ``fits``, so that a made-up tool name
+        with such arguments can still stand in for this tool.
+        """
+        return args, ""
+
     def fits(self, args: dict[str, Any]) -> bool:
         """True when args are a complete call of this tool and nothing else."""
         known = self.parameters.get("properties", {})
@@ -716,6 +725,42 @@ class ReadFileTool(Tool):
     max_bytes = 5 * 1024 * 1024
     path_kind = "file"
     shows_state = True
+    # A range of lines by its first and last line, as gpt-oss asks for it in
+    # its own open_file: {"path": ..., "line_start": 380, "line_end": 410}.
+    LINE_RANGES = (("line_start", "line_end"), ("start_line", "end_line"))
+
+    def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Read a first and last line as offset and limit.
+
+        Left as they are when offset or limit is also given, or when a line
+        number is not a whole number: the call then fails as before.
+        """
+        for first_key, last_key in self.LINE_RANGES:
+            if first_key not in args and last_key not in args:
+                continue
+            if "offset" in args or "limit" in args:
+                return args, ""
+            try:
+                first = int(args.get(first_key) or 1)
+                last = int(args[last_key]) if last_key in args else None
+            except (TypeError, ValueError):
+                return args, ""
+            adapted = {k: v for k, v in args.items() if k not in (first_key, last_key)}
+            adapted["offset"] = max(first, 1)
+            if last is not None:
+                adapted["limit"] = max(last - adapted["offset"] + 1, 1)
+            given = ", ".join(
+                f"{k}={args[k]}" for k in (first_key, last_key) if k in args
+            )
+            wanted = ", ".join(
+                f"{k}={adapted[k]}" for k in ("offset", "limit") if k in adapted
+            )
+            note = (
+                f"(read_file takes offset and limit, not {first_key} and "
+                f"{last_key}: read {given} as {wanted}.)"
+            )
+            return adapted, note
+        return args, ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
@@ -1187,8 +1232,13 @@ class GlobTool(Tool):
                 break
             lines.append(line)
             size += len(line) + 1
+        # The count, so that a question of how many is answered by the tool:
+        # gpt-oss read the four files listed here as three, every time (#116).
+        total = f"{len(matches)} file{'' if len(matches) == 1 else 's'}"
         if len(matches) > len(lines):
-            lines.append(f"... and {len(matches) - len(lines)} more")
+            lines.append(f"... and {len(matches) - len(lines)} more ({total} in all)")
+        else:
+            lines.append(f"({total})")
         return "\n".join(lines)
 
 

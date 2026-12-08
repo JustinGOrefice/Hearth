@@ -218,6 +218,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   given as an answer is never run.
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
+  gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
+  `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
+  the model is told how to ask next time.
 - **Wrong paths.** A path that does not exist (a relative path with a leading
   slash, a pieced-together absolute path, a bare file name, a name cut short
   as in `calc.` for `calc.py`) is corrected when exactly one file in the
@@ -263,6 +266,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
 - **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
   choice, as a shell does, where it used to match nothing. A `grep` that finds
   nothing says how many files it searched and that it was case-sensitive.
+  What `glob` finds ends with how many files there are, such as `(4 files)`:
+  gpt-oss counted a list of four files as three, every time. `grep` gives no
+  such count: with one, gpt-oss got calls and feeds counted right in 6 of 12
+  runs, against 12 of 12 without, as it took the count as its answer and
+  subtracted from it.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
 - **Edits with the wrong indentation.** `read_file` puts two spaces between
