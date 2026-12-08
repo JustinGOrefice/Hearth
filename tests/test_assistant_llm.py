@@ -304,12 +304,25 @@ def test_server_info_endpoints() -> None:
         ('```json\n{"a": 1}\n```', {"a": 1}, False),
         ("[1, 2]", {}, True),
         ("{not json", {}, True),
+        ([{"content": "x"}], {}, True),
+        (3, {}, True),
     ],
 )
 def test_parse_arguments(raw, expected, has_error) -> None:
     arguments, error = parse_arguments(raw)
     assert arguments == expected
     assert (error is not None) == has_error
+
+
+def test_a_text_call_with_list_arguments_is_told_to_the_model() -> None:
+    # Raised AttributeError out of the client before #85.
+    text = (
+        '<tool_call>{"name": "todo_write", '
+        '"arguments": [{"content": "x", "status": "pending"}]}</tool_call>'
+    )
+    (call,) = parse_text_tool_calls(text)
+    assert call.name == "todo_write" and call.arguments == {}
+    assert call.parse_error == "arguments must be a JSON object"
 
 
 def test_parse_text_tool_calls_skips_garbage() -> None:

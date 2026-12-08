@@ -115,7 +115,7 @@ freely.
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](#on-a-gpu-with-ollama) for what it costs |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
-| `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
+| `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams, and where an unexpected error happened |
 
 Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
 these.
@@ -453,7 +453,11 @@ time tools took, and showed 6.5 when decoding ran at about 10.
 The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
 (`-dirty` when files differ from it), the server and its version, each model's
 window as loaded, and the settings the tasks ran with, which are Hearth's
-defaults whatever `HEARTH_` variables are set. It is written after every run,
+defaults whatever `HEARTH_` variables are set. Each model is loaded with
+Hearth's window (20,096 tokens), as `hearth` does: left to choose, Lemonade
+fits the window to the memory free at the time, once 4,501 tokens, and the
+tasks then fail for want of room. If the server keeps a smaller window, the
+run says so. It is written after every run,
 so a run stopped with Ctrl-C or ended by a crash keeps what it finished, and
 it marks such a run `"stopped": true`. A task that crashes is recorded as a
 failed run, `crashed`, and the benchmark goes on.
@@ -462,7 +466,9 @@ A count is checked as the number the reply gives with the thing counted ("3
 calls", "**9** RSS feeds"), the largest when it gives several, so the right
 number given for something else no longer passes ("called 5 times: 3 in
 signup.py"). `--report` checks saved replies again, so older results use the
-new check too.
+new check too. Replies are saved whole for that. Results from before this
+change kept only the first 600 characters, so a reply that long keeps the
+verdict it was given, as the answer may come after the cut.
 
 ### In VS Code
 
