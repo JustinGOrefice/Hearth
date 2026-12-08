@@ -211,13 +211,13 @@ SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has cha
 # permission policy, the tool reported an error, or the tool crashed.
 FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
                  "tool-error", "crash")  # fmt: skip
-# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
-# same place.
 # The answer to a call that sends ARGUMENT_REMOVED as an argument.
 COPIED_NOTE = (
     "that is a note left in place of text that was removed from an earlier "
     "call, not the text. Send the text itself."
 )
+# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
+# same place.
 CUT_OFF_ADVICE = (
     "The same call again would be cut off again. Send less at once: change "
     "only the lines that need it with edit_file, or write a long new file a "
