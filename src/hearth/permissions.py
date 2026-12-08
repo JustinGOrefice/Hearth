@@ -28,7 +28,7 @@ SUBCOMMAND_PROGRAMS = {
     "conda", "poetry", "make", "dotnet",
 }  # fmt: skip
 # Subcommands that run what is named after them (`uv run pytest`,
-# `npm run build`, `docker run image`), so "always" covers that much only.
+# `npm run build`), so "always" covers that much only.
 # run-script, rum and urn are npm's other names for run, and x for exec.
 RUNNER_SUBCOMMANDS = {"run", "exec", "dlx", "x", "run-script", "rum", "urn"}
 # These run what is named after them with no subcommand between.
@@ -37,8 +37,10 @@ RUNNER_PROGRAMS = {"npx", "uvx"}
 # the program watch.
 SCRIPT_RUNNERS = {"npm", "pnpm", "yarn"}
 SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
-# Their exec is followed by a container that is already running, and then by
-# any command at all to run in it.
+# Their run and exec are followed by an image, a service or a container, and
+# then by any command at all to run in it. A service of `docker compose run`
+# usually has the project's folder in it, a container of `exec` keeps what is
+# changed, and `kubectl run` reads its options after the name.
 CONTAINER_PROGRAMS = {"docker", "podman", "kubectl"}
 # Programs that only run the command given to them. "Always" for one of them
 # would cover every command there is, so it covers nothing. The list cannot
@@ -136,7 +138,7 @@ class PermissionPolicy:
         for index in (1, 2):
             runner = words[index] if index < len(words) else ""
             if runner in RUNNER_SUBCOMMANDS:
-                if runner == "exec" and program in CONTAINER_PROGRAMS:
+                if program in CONTAINER_PROGRAMS:
                     return None
                 named = index + 2
                 runs_program = not (

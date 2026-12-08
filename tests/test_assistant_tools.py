@@ -1354,6 +1354,12 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         # exec runs any command in a container that keeps what it changes.
         ("docker exec db ls", "docker exec db rm -rf /var/lib/postgresql"),
         ("docker compose exec db ls", "docker compose exec db dropdb app"),
+        # So does run: in a service that has the project's folder, in an
+        # image, and with options that kubectl reads after the name.
+        ("docker compose run app pytest", "docker compose run app rm -rf /src"),
+        ("docker run alpine ls", "docker run alpine rm -rf /mnt"),
+        ("podman run alpine ls", "podman run alpine rm -rf /mnt"),
+        ("kubectl run dbg --image=busybox", "kubectl run dbg --image=x --overrides=y"),
         ("kubectl exec pod -- ls", "kubectl exec pod -- rm -rf /data"),
     ],
 )  # fmt: skip
@@ -1370,7 +1376,6 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
     [
         ("uv run pytest -q", "uv run pytest tests/test_bench.py"),
         ("npm run test", "npm run test -- --watch"),
-        ("docker run alpine ls", "docker run alpine ls /etc"),
         ("cargo run", "cargo run"),
         ("make test", "make test"),
         ("npm run-script test", "npm run-script test -- --watch"),
