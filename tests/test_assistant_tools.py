@@ -2,6 +2,8 @@
 
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -183,9 +185,9 @@ def test_bash_asks_wsl_for_a_windows_path(
 ) -> None:
     seen: list[list[str]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
         seen.append(argv)
-        return subprocess.CompletedProcess(argv, 0, stdout="hi\n", stderr="")
+        return 0, "hi\n", ""
 
     monkeypatch.setattr(
         "hearth.tools.bash_launcher",
@@ -193,7 +195,7 @@ def test_bash_asks_wsl_for_a_windows_path(
             ("wsl.exe", "--exec", "bash"), wsl=True, pwd='"$(wslpath -w "$PWD")"'
         ),
     )
-    monkeypatch.setattr("hearth.tools.subprocess.run", run)
+    monkeypatch.setattr("hearth.tools.run_shell", run)
     assert BashTool().run({"command": "echo hi"}, ctx) == "hi"
     argv = seen[0]
     assert argv[:4] == ["wsl.exe", "--exec", "bash", "-c"]
@@ -264,6 +266,80 @@ def test_bash_no_output_and_timeout(ctx: ToolContext) -> None:
     assert BashTool().run({"command": "true"}, ctx) == "(no output)"
     with pytest.raises(ToolError, match="timed out"):
         BashTool().run({"command": "sleep 5", "timeout": 1}, ctx)
+
+
+def test_bash_finds_the_folder_when_a_job_writes_after_it(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A background job can print between the folder line and bash's exit.
+    (ctx.cwd / "sub").mkdir()
+    out = f"hi\n\n__HEARTH_CWD__{ctx.cwd / 'sub'}__HEARTH_CWD_END__late\n"
+    monkeypatch.setattr("hearth.tools.run_shell", lambda *args: (0, out, ""))
+    assert BashTool().run({"command": "x"}, ctx) == "hi\nlate"
+    assert ctx.cwd.name == "sub"
+
+
+def _gone(pid: int) -> bool:
+    """Whether the process has ended (a zombie waiting to be reaped counts)."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        status = Path(f"/proc/{pid}/status")
+        if status.exists() and "\nState:\tZ" in status.read_text():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_bash_timeout_stops_what_the_command_started(ctx: ToolContext) -> None:
+    # Before #78 only bash was killed, and the sleep ran on.
+    with pytest.raises(ToolError, match="stopped along with everything it started"):
+        BashTool().run({"command": "sleep 30 & echo $! > pid; wait", "timeout": 1}, ctx)
+    assert _gone(int((ctx.cwd / "pid").read_text()))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
+    # Before #78 this waited out the timeout and was reported as timed out.
+    start = time.monotonic()
+    output = BashTool().run(
+        {"command": "sleep 20 & echo started $!", "timeout": 10}, ctx
+    )
+    assert time.monotonic() - start < 5
+    word, pid = output.split()
+    assert word == "started"
+    os.kill(int(pid), 9)  # the job runs on, as `server &` should
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_bash_ctrl_c_stops_what_the_command_started(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The shell has its own process group, so the terminal's Ctrl+C no longer
+    # reaches it: Hearth must stop it.
+    wait = subprocess.Popen.wait
+    pressed = False
+
+    def ctrl_c(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal pressed
+        if not pressed and timeout is not None:
+            pressed = True
+            deadline = time.monotonic() + 5
+            while not (ctx.cwd / "pid").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        return wait(self, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", ctrl_c)
+    with pytest.raises(KeyboardInterrupt):
+        BashTool().run(
+            {"command": "sleep 30 & echo $! > pid; wait", "timeout": 60}, ctx
+        )
+    assert _gone(int((ctx.cwd / "pid").read_text()))
 
 
 @pytest.mark.parametrize(

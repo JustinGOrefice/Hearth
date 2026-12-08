@@ -14,7 +14,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -89,6 +92,8 @@ _HARMLESS_REDIRECT = re.compile(
     r"|(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
 _CWD_MARKER = "__HEARTH_CWD__"
+_CWD_END = "__HEARTH_CWD_END__"
+_CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
 # A whole argument of a command that ends in a dot, such as `inventory.` or
 # "inventory.", but not a word inside a quoted message or pattern.
 _CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
@@ -581,40 +586,104 @@ class BashTool(Tool):
         launcher = bash_launcher()
         script = (
             f"{command}\n__gf_status=$?\n"
-            f"printf '\\n{_CWD_MARKER}%s' {launcher.pwd}\nexit $__gf_status"
+            f"printf '\\n{_CWD_MARKER}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
-        try:
-            proc = subprocess.run(
-                [*launcher.argv, "-c", script],
-                cwd=ctx.cwd,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout,
-                stdin=subprocess.DEVNULL,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ToolError(f"command timed out after {timeout}s") from exc
-
-        stdout, _, new_cwd = proc.stdout.rpartition(_CWD_MARKER)
-        if not _:
-            stdout, new_cwd = proc.stdout, ""
+        returncode, out, stderr = run_shell(
+            [*launcher.argv, "-c", script], ctx.cwd, timeout
+        )
+        # A background job can still write after bash has exited, so the
+        # folder is found by its markers, not as whatever comes last.
+        found = list(_CWD_LINE.finditer(out))
+        stdout, new_cwd = out, ""
+        if found:
+            last = found[-1]
+            stdout, new_cwd = out[: last.start()] + out[last.end() :], last.group(1)
         if new_cwd and Path(new_cwd).is_dir():
             ctx.cwd = Path(new_cwd)
 
         parts = [stdout.rstrip("\n")]
-        if proc.stderr.strip():
-            parts.append(f"[stderr]\n{proc.stderr.rstrip()}")
-        if proc.returncode != 0:
-            parts.append(f"[exit code {proc.returncode}]")
+        if stderr.strip():
+            parts.append(f"[stderr]\n{stderr.rstrip()}")
+        if returncode != 0:
+            parts.append(f"[exit code {returncode}]")
         # Also without a failing exit code: some shells, such as an old
         # Windows bash.exe, lose it.
-        if _PYTHON_MISSING.search(proc.stderr) and (
-            hint := python_hint(proc.stderr, bash_pythons())
+        if _PYTHON_MISSING.search(stderr) and (
+            hint := python_hint(stderr, bash_pythons())
         ):
             parts.append(hint)
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
+
+
+def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+    """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
+
+    The output goes to files, not pipes: a background job it starts, such as
+    `python -m http.server &`, keeps a pipe open, and waiting for the pipe to
+    close would wait for the job (#78). The shell runs in a process group of
+    its own, so that on a timeout, or Ctrl+C, everything it started is stopped
+    with it, not only bash.
+    """
+    with (
+        tempfile.TemporaryFile("w+", errors="replace") as out,
+        tempfile.TemporaryFile("w+", errors="replace") as err,
+    ):
+        proc = _start_group(argv, cwd, out, err)
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_group(proc)
+            raise ToolError(
+                f"command timed out after {timeout}s, and was stopped along "
+                "with everything it started"
+            ) from None
+        except BaseException:  # Ctrl+C: the group no longer gets it itself
+            _stop_group(proc)
+            raise
+        out.seek(0)
+        err.seek(0)
+        return returncode, out.read(), err.read()
+
+
+def _start_group(
+    argv: list[str], cwd: Path, out: Any, err: Any
+) -> subprocess.Popen[bytes]:
+    if sys.platform == "win32":
+        return subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    return subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=err,
+        start_new_session=True,
+    )
+
+
+def _stop_group(proc: subprocess.Popen[bytes]) -> None:
+    """Stop the shell and every process it started."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    proc.kill()
+    proc.wait()
 
 
 def is_read_only_command(command: str) -> bool:
