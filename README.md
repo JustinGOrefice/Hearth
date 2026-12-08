@@ -200,12 +200,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   answers after changing code, and the folder has tests in that language that
   it has not run since, it is now asked once to run them, and to fix the code
   a failing test tests, not the test. Told only to fix what fails, it changed
-  the test instead. In ten runs of `fix-root-cause` a side, alternating with
-  the code before it, the default model passed 6 instead of 1. The extra
-  steps have a cost: 9 of the 10 runs hit the 15-step limit, 5 of the passes
-  among them, so the fix is made but the answer is "Stopped after 15 steps".
-  `fix-bug` still passed 5 of 5, about 30 s slower; `two-failing-tests` still
-  failed 5 of 5.
+  the test instead. In two sets of ten runs of `fix-root-cause` a side,
+  alternating with the code before it, the default model passed 9 of 20
+  instead of 1 of 20. The extra steps have a cost: in the second set, 7 of
+  the 10 runs hit the 15-step limit, 2 of the passes among them, so the fix
+  is made but the answer is "Stopped after 15 steps". `fix-bug` still passed
+  5 of 5 in each set, and `two-failing-tests` passed 0 of 5 against 1 of 5
+  without the nudge.
 - **Renames.** Asked to rename a function everywhere, the model made one edit
   after another and did not get through them: it changed the import and not
   the call below it, skipped a file, or cut the old name short and broke the
