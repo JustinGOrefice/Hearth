@@ -1,0 +1,152 @@
+Small models waste steps in a few regular ways, and the agent handles each:
+
+- **Stopping early.** A reply that only announces a step ("Let me read the
+  file"), or an empty one, gets a nudge to continue, at most twice per request.
+- **Commands written as text.** Told to make the call, the model often writes
+  the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
+  reply that is only one such command, or some words and then a
+  ```` ```bash ```` block of one command, is run as a `bash` call when it comes
+  straight after that nudge or after the result of the last command run this
+  way. The usual permission check applies, and the model is told. A command
+  given as an answer is never run.
+- **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
+  the arguments are a complete call of it. Permissions apply to the real tool.
+  gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
+  `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
+  the model is told how to ask next time.
+- **Wrong paths.** A path that does not exist (a relative path with a leading
+  slash, a pieced-together absolute path, a bare file name, a name cut short
+  as in `calc.` for `calc.py`) is corrected when exactly one file in the
+  project can be meant. The correction is made before you are asked for
+  permission, and the model is told. A name cut short in a `bash` command
+  (`sed ... inventory.`) gets the rest of the one file it can be.
+- **True or false as a string.** The model sends `"ignore_case": "False"`,
+  which as text used to count as true: `grep` ignored case, and `edit_file`
+  with `"replace_all": "false"` replaced every match. A boolean argument given
+  as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
+  and false for anything else, and the model is told to send true or false.
+- **Calls cut off by the token limit.** A reply that reaches
+  `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
+  with the arguments it got to: a long `write_file` wrote the first part of
+  the file over the whole of it and reported success. Such a call is not run.
+  The NPU backend ends such a reply with `stop`, not `length`, so a reply
+  whose token count reaches the limit counts as cut off whatever it ends
+  with (#107). The model is told that its reply was cut off and to send less
+  at once, and
+  `hearth serve` leaves the call out, so an editor sees a reply that ended at
+  its length limit.
+- **Repeated calls.** The model often makes a call twice in a row and then
+  moves on, so the second call is answered like the first. After a third time
+  in a row with the same result it is told to do something else, in a message
+  like one from you: a remark in the tool result did not stop it. If the same
+  call comes yet again, the request ends with a note instead of using up its
+  steps. A path spelled another way (`api.py`, `./api.py`, the full path),
+  or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
+  it gets no remark.
+- **Searches that find nothing.** Asked about something that is not in the
+  project, the model searches for it under one spelling after another
+  (`stripe|Stripe`, then `stripe` with `ignore_case`), which
+  the check above does not catch. After three searches in a row that find
+  nothing (`grep`, `glob`, or a `grep` or `find` in `bash`), whatever their
+  arguments, it gets a message like one from you that lists them and says to
+  look for something different or say it did not find it. After two such
+  messages, a third run of empty searches ends the request with a note.
+- **The wrong Python.** Models type `python` and `python3` as if both
+  always existed. Run from PowerShell, `bash` is often WSL's, where only
+  `python3` exists; in Git Bash, `python3` can be the Microsoft Store stub.
+  In the first benchmark run from PowerShell, the model ran `python report.py`
+  until it was stopped for repeating itself. At start-up Hearth asks the shell
+  which of the two runs Python 3, and when only one does, the system prompt
+  names it. A command that fails with `python: command not found` also gets a
+  note saying which one to use.
+- **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
+  choice, as a shell does, where it used to match nothing. A `grep` that finds
+  nothing says how many files it searched and that it was case-sensitive.
+  What `glob` finds ends with how many files there are, such as `(4 files)`:
+  gpt-oss counted a list of four files as three, every time. `grep` gives no
+  such count: with one, gpt-oss got calls and feeds counted right in 6 of 12
+  runs, against 12 of 12 without, as it took the count as its answer and
+  subtracted from it.
+  `edit_file` refuses an edit whose old and new text are the same, where it
+  used to report an edit.
+- **Edits with the wrong indentation.** When the first line of an edit
+  belongs 4 spaces deep, the model often sends it, and every line after it,
+  4 spaces deeper. How `read_file` shows the line makes no difference: with a
+  tab after the line number, or `6:`, or `6 |`, it did the same (#59, #73).
+  In `fix-root-cause` it sent a line with 8 spaces where the file has 4, in
+  every run, and repeated the failing edit until it ran out of steps. When
+  `old_text` is not found as written, `edit_file` now also accepts
+  whole lines that are all indented by the same amount more or less than the
+  file's. It shifts `new_text` by the same amount and says so in its result.
+  As with an exact match, a match in more than one place is refused unless
+  `replace_all` is set; then each place gets `new_text` at its own depth.
+  The model also sent a `def` line at the right depth with its body 4 spaces
+  too deep, which is not one shift for every line. So when the lines line up
+  depth for depth, they match too: each depth in `old_text` has to stand for
+  one depth in the file, and deeper lines have to stay deeper. `new_text` is
+  re-indented the same way, and a line of it between two of `old_text`'s
+  depths is refused, since which one it belongs to is not clear.
+- **Finishing without running the tests.** Asked to fix the cause of a crash,
+  the model fixed it where the crash showed, saw the script run, and said it
+  was done, while the test of the real cause still failed. A line in the
+  system prompt about causes or tests made no difference. When the model
+  answers after changing code, and the folder has tests in that language that
+  it has not run since, it is now asked once to run them, and to fix the code
+  a failing test tests, not the test. Told only to fix what fails, it changed
+  the test instead. In two sets of ten runs of `fix-root-cause` a side,
+  alternating with the code before it, the default model passed 9 of 20
+  instead of 1 of 20. The extra steps have a cost: in the second set, 7 of
+  the 10 runs hit the 15-step limit, 2 of the passes among them, so the fix
+  is made but the answer is "Stopped after 15 steps". `fix-bug` still passed
+  5 of 5 in each set, and `two-failing-tests` passed 0 of 5 against 1 of 5
+  without the nudge.
+- **Renames.** Asked to rename a function everywhere, the model made one edit
+  after another and did not get through them: it changed the import and not
+  the call below it, skipped a file, or cut the old name short and broke the
+  line. `replace_in_files` does the whole rename in one call. It replaces
+  whole words only, says what it changed and what it left alone (longer words
+  that contain the name, hidden folders), does not touch binary files or
+  links, and asks first like any other write.
+
+Less text in the conversation means less to read on every step:
+
+- `grep`, `glob`, `bash`, `web_fetch` and `read_file` return about 6,000
+  characters at most. `read_file` cuts between lines and says which line to
+  continue from. It used to return 12,000, and after reading that much of a
+  long file Qwen3.5 forgot what it had been asked: it described the last
+  part it read instead of making the change. In replays it stayed on task
+  with up to about 6,800 characters.
+- When `grep` searches a folder, no file gets more than a quarter of the
+  output, so a data file full of matches cannot hide the source file after it.
+- Hidden folders such as `.claude/` and `.github/` are searched after
+  everything else, so data kept there does not come before the source files.
+- When a call is made again after other work, the earlier copy of a long
+  result is removed. A long result is not shown twice in a row either: the
+  second time the model is pointed to the first. Results under 500 characters
+  are left alone, because a note in place of a result can confuse a small
+  model and removing a short one saves nothing.
+- When you send a new request, long tool results from before the previous
+  request are dropped; the answers they led to stay.
+- History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading
+  at the default), not only when the model's window is full. Long tool results
+  are dropped first, and a result shorter than the note that would replace it
+  is never dropped.
+- One long request can fill the budget alone, and most of what it sends is
+  in its calls, not their results: `write_file` holds a whole file. Twelve
+  files written in one request came to 23,000 tokens with a window of 20,096.
+  When a request is still too big after its older results are dropped, the
+  long text in its older calls is replaced by a note, oldest first, and the
+  path stays. The calls that the two newest results answer are kept whole. A
+  call that sends that note as its text is refused, so no file is overwritten
+  with it.
+- Left to choose, Lemonade sizes the context window to the memory free when
+  it loads the model: on the test machine that was 31,535 tokens one day and
+  9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
+  the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
+  2,048 tokens for the tool list (20,096 at the defaults). A model already
+  loaded with at least that much is left as it is. A model that something
+  else loads, such as an editor through `hearth serve`, still gets
+  Lemonade's own choice. `hearth --doctor` loads the model the same way,
+  reports its window and fails when the window is too small, with the
+  Lemonade setting to change: `lemonade config set ctx_size=20096` (or your
+  own total), then `lemonade unload`.

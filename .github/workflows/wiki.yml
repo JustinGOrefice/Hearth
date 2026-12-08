@@ -1,0 +1,87 @@
+name: Publish the wiki
+
+# The wiki's pages live in wiki/ in this repository, so they change in the same pull
+# request as the code they describe. This copies them to the GitHub wiki whenever a merge
+# to main changes them.
+#
+# Edit the pages here, not on the wiki site. A change made there isn't in this repository,
+# and the next publish stops instead of overwriting it. To recover: copy the change into
+# wiki/ with a pull request, then run this workflow by hand (Actions, "Publish the wiki",
+# Run workflow) with "overwrite" ticked.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wiki/**"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+    inputs:
+      overwrite:
+        description: Replace the wiki even if it was changed outside this repository
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish wiki/ to the wiki
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # a push to the wiki needs the repository's write permission
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every earlier version of wiki/, to recognise what was published
+
+      - name: Check out the wiki
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}.wiki
+          path: published
+
+      - name: Publish
+        env:
+          OVERWRITE: ${{ inputs.overwrite }}
+          # What the wiki held before the first publish: the placeholder Home page that
+          # GitHub needs before a wiki can be pushed to.
+          COPIED_FROM: >-
+            b82ec8e28442ce89fb6e75e869231af78681e7af
+        run: |
+          want=$(git rev-parse HEAD:wiki)
+          have=$(git -C published rev-parse 'HEAD^{tree}')
+          if [ "$want" = "$have" ]; then
+            echo "The wiki already matches wiki/."
+            exit 0
+          fi
+
+          # The wiki should hold a version of wiki/ that this repository had. Anything else
+          # was changed on the wiki itself, and publishing would lose it.
+          if [ "$OVERWRITE" != "true" ]; then
+            known=$(git log --format=%H -- wiki | while read -r commit; do
+              git rev-parse --verify --quiet "$commit:wiki" || true
+            done)
+            if ! printf '%s\n' $COPIED_FROM "$known" | grep -qx "$have"; then
+              echo "::error::The wiki was changed outside this repository (wiki commit $(git -C published rev-parse --short HEAD)). Copy that change into wiki/ with a pull request, then run this workflow by hand with overwrite ticked."
+              exit 1
+            fi
+          fi
+
+          subject=$(git log -1 --format=%s -- wiki)
+          git -C published rm -rq .
+          cp -R wiki/. published/
+          cd published
+          git add -A
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "$subject" -m "Published from $GITHUB_REPOSITORY@$GITHUB_SHA"
+          git push origin "HEAD:refs/heads/$(git branch --show-current)"
+          echo "Published wiki commit $(git rev-parse --short HEAD)."

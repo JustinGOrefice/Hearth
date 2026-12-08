@@ -1,0 +1,81 @@
+`hearth-bench` runs the assistant on twenty-two tasks, each in a scratch folder.
+The first ten are finding files, searching code, reading config, arithmetic
+over JSON, explaining a script, fixing a bug, a multi-file rename and creating
+a file. The default model passes nearly all ten, so six harder ones aim at
+mistakes small models make:
+
+- `fix-root-cause`: a crash shows up in one file but is caused in another,
+  and a test fails until the cause is fixed.
+- `two-failing-tests`: two bugs in different functions; the tests have to be
+  run to find both.
+- `long-file-edit`: one line to change, past the end of the first
+  `read_file`, next to a line with the same value. Any other change, a file
+  cut short included, fails.
+- `no-such-function`: asked where a function is defined that does not exist,
+  the right answer is that it does not.
+- `join-data`: a total per customer across a JSON file and a CSV file.
+- `many-files`: the same call added to eight of twelve files, each with its
+  own name, so `replace_in_files` cannot do it in one go.
+
+Those sixteen each have a few small files, mostly in one folder, where nothing
+can crowd out the question. The last six, `project-*`, run in a made-up news
+reader of about forty files in nested folders, with a source file longer than
+one `read_file` and a data file of long lines that floods a broad search. Each
+has a decoy a real project has:
+
+- `project-definition`: where a function is defined three folders down, with
+  a second `urls.py` that only mentions it.
+- `project-feeds`: how many feeds are allowlisted, and where. The README gives
+  an old count, and the file is found only by searching for the question's
+  word.
+- `project-retries`: how many tries and how many seconds of waiting before a
+  download gives up, which needs the config and the retry helper.
+- `project-explain`: what a file given by its relative path does.
+- `project-page-size`: change one page size of 50 and not the other.
+- `project-long-file`: which function reads an entry's date, past the end of
+  the first `read_file` of the longest file.
+
+On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
+
+| Model | First ten | Harder six | Median s per task (ten / six) | Notes |
+|---|---|---|---|---|
+| `Qwen3.5-4B-NPU` (default) | 28/30 | 4/18 | 33 / 180 | fixes the symptom, not the cause; stops reading a long file after the first part |
+| `gpt-oss-20b-NPU` | 27/30 | 6/18 | 50 / 452 | calls tools that don't exist (`repo_browser.*`, `apply_patch`) when editing; needs ~15 GB free |
+| `Qwen3-4B-Instruct-2507-NPU` | 13/30 | 3/18 | 28 / 62 | often says what it will do and stops, or writes a tool call as text |
+
+No model passed `two-failing-tests`, `long-file-edit` or `many-files`.
+`many-files` needs at least one step per file, so most runs hit the step
+limit. Times vary with whatever else the machine is doing, so treat them as
+rough. Run on 2026-12-07 with the code at cd09ecb, before the `project-*`
+tasks were added.
+
+`Phi-4-NPU` can't be used: its chat template has no tool support. Run the
+benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
+picks models, `--report` compares saved runs), and switch models with
+`/model`. The results file lists, for each run, the tool calls that failed
+and the edits `edit_file` made only by ignoring blank lines or indentation,
+and for each step its prompt and reply tokens, the seconds to the first token
+(reading the prompt) and the seconds after it (decoding). The summary shows
+the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
+column, generated tokens over all the task's seconds, mixed them up with the
+time tools took, and showed 6.5 when decoding ran at about 10.
+
+The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
+(`-dirty` when files differ from it), the server and its version, each model's
+window as loaded, and the settings the tasks ran with, which are Hearth's
+defaults whatever `HEARTH_` variables are set. Each model is loaded with
+Hearth's window (20,096 tokens), as `hearth` does: left to choose, Lemonade
+fits the window to the memory free at the time, once 4,501 tokens, and the
+tasks then fail for want of room. If the server keeps a smaller window, the
+run says so. It is written after every run,
+so a run stopped with Ctrl-C or ended by a crash keeps what it finished, and
+it marks such a run `"stopped": true`. A task that crashes is recorded as a
+failed run, `crashed`, and the benchmark goes on.
+
+A count is checked as the number the reply gives with the thing counted ("3
+calls", "**9** RSS feeds"), the largest when it gives several, so the right
+number given for something else no longer passes ("called 5 times: 3 in
+signup.py"). `--report` checks saved replies again, so older results use the
+new check too. Replies are saved whole for that. Results from before this
+change kept only the first 600 characters, so a reply that long keeps the
+verdict it was given, as the answer may come after the cut.
