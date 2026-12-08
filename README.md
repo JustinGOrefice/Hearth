@@ -648,9 +648,16 @@ uv run pytest -m "not slow"
 GitHub Actions runs CodeQL analysis and audits the locked Python dependencies on
 pushes, pull requests, and weekly. Pull requests also receive a dependency
 review, and Dependabot checks Python and GitHub Actions dependencies weekly.
-Its minor and patch updates turn on auto-merge
+Its minor and patch updates of Python packages turn on auto-merge
 (`.github/workflows/dependabot-auto-merge.yml`), so they merge once the
 required checks pass; major updates wait for a person.
+
+Every action in the workflows is pinned to a commit, with its version in a
+comment (`actions/checkout@3d3c42e… # v7.0.1`), so a tag moved by an action's
+owner changes nothing here. Dependabot updates the commit and the comment
+together. Its updates to actions wait for a person even when minor: they're
+new code that runs with the repository's secrets, such as the Claude review's
+token, and Claude's review skips Dependabot's pull requests.
 
 For private repositories, enable GitHub Code Security for CodeQL and the
 dependency graph for Dependabot and dependency review in the repository's
