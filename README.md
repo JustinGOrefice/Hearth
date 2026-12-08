@@ -262,7 +262,8 @@ rough. Run on 2026-12-07 with the code at cd09ecb.
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
 picks models, `--report` compares saved runs), and switch models with
-`/model`.
+`/model`. The results file lists, for each run, the tool calls that failed
+and the edits `edit_file` made only by ignoring blank lines or indentation.
 
 ### In VS Code
 

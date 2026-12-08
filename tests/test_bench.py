@@ -355,6 +355,30 @@ def test_failures_keep_the_raw_arguments_of_unparsable_calls() -> None:
     assert failure["arguments"] == '{"path": "a.py", "old'
 
 
+def test_run_task_records_edits_that_matched_only_loosely() -> None:
+    def edit(call_id: str, old: str, new: str) -> ToolCall:
+        args = {"path": "calc.py", "old_text": old, "new_text": new}
+        return ToolCall(id=call_id, name="edit_file", arguments=args)
+
+    model = ScriptedModel(
+        Completion(
+            "",
+            tool_calls=[
+                # 8 spaces where calc.py has 4, then an exact match.
+                edit("1", "        return a - b", "        return a + b"),
+                edit("2", "    return a * b", "    return b * a"),
+            ],
+        ),
+        Completion("Fixed."),
+    )
+    result = run_task(model, "m", BY_NAME["fix-bug"])
+    assert result.passed and result.failures == []
+    assert result.loose_edits == [
+        "indentation: the file has 4 spaces where old_text has 8 spaces, and "
+        "new_text was re-indented to match"
+    ]
+
+
 def test_run_task_records_request_errors_and_step_limits() -> None:
     failed = run_task(ScriptedModel(LemonadeError("down")), "m", BY_NAME["fix-bug"])
     assert not failed.passed and failed.reason == "request failed"

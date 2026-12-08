@@ -60,10 +60,14 @@ class TaskResult:
     # One entry per failed tool call: tool, kind (see agent.FAILURE_KINDS),
     # arguments as JSON and the error the model was shown.
     failures: list[dict[str, str]] = field(default_factory=list)
+    # One entry per edit that went through only because edit_file's fallback
+    # matched old_text ignoring blank lines or indentation: what it ignored.
+    loose_edits: list[str] = field(default_factory=list)
 
 
 class BenchUI(AgentUI):
-    """Records failed tool calls; with verbose, prints each call as it happens.
+    """Records failed tool calls and loose edits; with verbose, prints each
+    call as it happens.
 
     The task folder's path is replaced by "." in what is recorded, and the
     scratch folder around it (a random name) by "<scratch>", so the same
@@ -75,6 +79,7 @@ class BenchUI(AgentUI):
         self.folder = str(folder) if folder else None
         self.scratch = str(folder.parent) if folder else None
         self.failures: list[dict[str, str]] = []
+        self.loose_edits: list[str] = []
         self.tools: list[str] = []
 
     def tool_start(self, tool: str, summary: str) -> None:
@@ -83,6 +88,11 @@ class BenchUI(AgentUI):
             print(f"      ● {tool} {summary[:100]}", flush=True)
 
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
+        if ok and tool == "edit_file":
+            for line in result.splitlines():
+                if line.startswith("Edited ") and ", matched ignoring " in line:
+                    loose = line.split(", matched ignoring ", 1)[1].removesuffix(")")
+                    self.loose_edits.append(self._clean(loose))
         if not ok and self.verbose:
             print(f"        ✗ {(result.splitlines() or [''])[0][:100]}", flush=True)
 
@@ -154,6 +164,7 @@ def run_task(
     result.completion_tokens = stats.completion_tokens
     result.tool_errors = len(ui.failures)
     result.failures = ui.failures
+    result.loose_edits = ui.loose_edits
     result.tools_used = ui.tools
     result.hit_step_limit = reply.startswith("(Stopped after")
     result.reply = reply[:REPLY_KEEP]
