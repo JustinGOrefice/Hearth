@@ -103,6 +103,13 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         # A total with its parts: the parts are not the answer.
         ("count-calls", "3 calls: 2 calls in signup.py and 1 call in billing.py."),
         ("count-calls", "It is called three times."),
+        # Line numbers are not counts, and "calls" can be the verb.
+        ("count-calls", "send_email is called 3 times. signup.py line 12 calls it "
+                        "twice and billing.py line 30 calls it once."),
+        ("count-calls", "3 times: signup.py:12 calls send_email, and so do "
+                        "signup.py:20 and billing.py:30."),
+        ("count-calls", "Lines 12 and 20 of signup.py and line 30 of billing.py: "
+                        "3 calls."),
         ("count-tests", "There are 5 files in tests, 4 of which are test files."),
         ("count-tests", "**4**"),  # no noun: any number, as before
         ("project-feeds", "There are **9** RSS feeds allowlisted, in "
@@ -756,3 +763,20 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     assert set(record["machine"]) == {"cpu", "gpus", "os"}
     assert isinstance(record["commit"], str)
     assert not out.with_name(out.name + ".part").exists()
+
+
+def test_main_runs_a_model_whose_window_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class NoWindow(Server):
+        def loaded_window(self, model: str) -> int:
+            raise ServerError("no /api/ps")
+
+    server = NoWindow(Completion("OK"), Completion("There are 4 test files."))
+    monkeypatch.setattr("hearth.bench.run.connect", lambda settings: server)
+    out = tmp_path / "results.json"
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    record = json.loads(out.read_text())
+    assert record["models"]["m"]["window"] is None
+    assert isinstance(record["models"]["m"]["load_seconds"], float)
+    assert [r["passed"] for r in record["results"]] == [True]

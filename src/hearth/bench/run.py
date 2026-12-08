@@ -573,11 +573,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 record["models"][model] = about
                 try:
                     about["load_seconds"] = warm_up(client, model)
-                    about["window"] = client.loaded_window(model)
                 except ServerError as exc:
                     about["load_seconds"] = f"failed: {exc}"
                     print(f"  could not load: {exc}")
                     continue
+                try:
+                    about["window"] = client.loaded_window(model)
+                except ServerError:
+                    about["window"] = None  # only recorded: the tasks still run
                 print(f"  loaded in {about['load_seconds']}s")
                 context = context_length(client, model)
                 about["context_tokens"] = context

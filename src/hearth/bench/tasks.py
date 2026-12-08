@@ -86,7 +86,8 @@ def says_number(expected: float) -> Check:
 
 
 _WORD_NUMBER = r"\b(?:" + "|".join(_NUMBER_WORDS) + r")\b"
-_DIGITS = r"(?<![\w.,])\d+(?:,\d{3})*(?:\.\d+)?"
+# Not a line number: "line 12 calls it", "signup.py:12", "#3", "L12".
+_DIGITS = r"(?<!line )(?<!lines )(?<![\w.,:#])\d+(?:,\d{3})*(?:\.\d+)?"
 _GAP = r"[\s*_`]+"  # spaces, and the markdown around "**9** feeds"
 # Words that end what a number counts: in "30 seconds between attempts" the 30
 # is seconds, not attempts.
@@ -815,7 +816,8 @@ TASKS: tuple[Task, ...] = (
             "the place where it is defined."
         ),
         files=_CALLS_FILES,
-        check=says_count(3, r"times|calls?"),
+        # Not the verb, as in "billing.py calls it once".
+        check=says_count(3, r"times|calls?(?![ \t]+(?:it|them|`?send_email))"),
         solve=lambda root: "3 calls: two in signup.py and one in billing.py.",
     ),
     Task(
