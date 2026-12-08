@@ -276,24 +276,30 @@ def test_bash_says_a_cd_folder_does_not_exist_and_where_the_shell_is(
     )
     # A cd that works, and other errors, get no such note.
     (ctx.cwd / "sub").mkdir()
-    assert "There is no folder" not in BashTool().run({"command": "cd sub"}, ctx)
     assert "There is no folder" not in BashTool().run({"command": "ls nope"}, ctx)
+    # The note names where the shell ended: there the next command starts.
+    out = BashTool().run({"command": "cd sub && cd /no-such-folder"}, ctx)
+    assert ctx.cwd.name == "sub"
+    assert f"This shell is already in {ctx.cwd}," in out
 
 
 @pytest.mark.parametrize(
-    "stderr",
+    ("stderr", "folder"),
     [
-        "/usr/bin/bash: line 1: cd: /w: No such file or directory",  # Git Bash
-        "bash: line 1: cd: /d/work: No such file or directory",
-        "/bin/sh: 1: cd: can't cd to /w",  # dash says it otherwise: no note
+        ("/usr/bin/bash: line 1: cd: /w: No such file or directory", "/w"),  # Git Bash
+        ("bash: line 1: cd: /d/work: No such file or directory", "/d/work"),
+        ("bash: line 1: cd: C:/work: No such file or directory", "C:/work"),
+        ("bash: cd: C:\\Users\\me\\work: No such file or directory",
+         "C:\\Users\\me\\work"),
+        ("/bin/sh: 1: cd: can't cd to /w", None),  # dash says it otherwise
+        ("ls: cannot access 'x': No such file or directory", None),
     ],
-)
-def test_cd_hint(stderr: str, tmp_path: Path) -> None:
+)  # fmt: skip
+def test_cd_hint(stderr: str, folder: str | None, tmp_path: Path) -> None:
     hint = cd_hint(stderr, tmp_path)
-    if "can't cd" in stderr:
+    if folder is None:
         assert hint == ""
     else:
-        folder = stderr.split("cd: ")[1].split(":")[0]
         assert hint.startswith(f"[There is no folder {folder}. This shell is")
 
 

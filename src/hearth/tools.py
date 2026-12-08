@@ -511,7 +511,9 @@ def python_hint(output: str, pythons: tuple[str, ...] | None) -> str:
 # Qwen3.5 starts commands with cd to folders that do not exist (/w, /d/work,
 # /testbed) and repeats them after the error, a whole run's steps at times
 # (#73). The shell already starts in the working directory.
-_NO_SUCH_FOLDER = re.compile(r"\bcd: ([^:\n]+): No such file or directory")
+# Up to the message's own ending, so that a drive (C:/work) is part of the
+# folder.
+_NO_SUCH_FOLDER = re.compile(r"\bcd: ([^\n]+?): No such file or directory")
 
 
 def cd_hint(output: str, cwd: Path) -> str:
@@ -604,7 +606,6 @@ class BashTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         command = str(args["command"])
         timeout = int(args.get("timeout") or 120)
-        start = ctx.cwd
         launcher = bash_launcher()
         script = (
             f"{command}\n__gf_status=$?\n"
@@ -634,7 +635,9 @@ class BashTool(Tool):
             hint := python_hint(stderr, bash_pythons())
         ):
             parts.append(hint)
-        parts.append(cd_hint(stderr, start))
+        # Where the shell ended, which the next command starts in: an earlier
+        # cd in the same command may have worked.
+        parts.append(cd_hint(stderr, ctx.cwd))
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
 
