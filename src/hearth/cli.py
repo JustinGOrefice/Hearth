@@ -570,9 +570,14 @@ def run_turn(
         if goes_on:
             message += " (the conversation is kept)"
         if log := agent.settings.debug_log:
-            with log.open("a", encoding="utf-8") as handle:
-                handle.write(f"!!! ERROR\n{traceback.format_exc()}")
-            message += f"\nWhere it happened is in {log}."
+            # The log itself can be what failed, such as a folder that's gone.
+            try:
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"!!! ERROR\n{traceback.format_exc()}")
+            except OSError as error:
+                message += f"\nCould not write to {log}: {error}"
+            else:
+                message += f"\nWhere it happened is in {log}."
         else:
             message += "\nSet HEARTH_DEBUG_LOG to a file to record where it happened."
         ui.error(message)

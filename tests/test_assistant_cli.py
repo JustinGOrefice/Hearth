@@ -413,6 +413,33 @@ def test_one_shot_reports_an_unexpected_error_and_logs_where(
     assert "Traceback" in log.read_text() and "in breaks" in log.read_text()
 
 
+def test_an_unwritable_debug_log_does_not_end_the_session(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client writes every request to the log, so a log in a missing
+    # folder fails the turn; reporting that must not fail again.
+    log = tmp_path / "missing" / "debug.log"
+    monkeypatch.setenv("HEARTH_DEBUG_LOG", str(log))
+    settings = Settings.from_env()
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    client = LemonadeClient(
+        settings.base_url or "", transport=fake_lemonade(), debug_log=log
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("ask"),
+        cwd=tmp_path,
+        ui=ui,
+    )
+    lines = iter(["first", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    text = " ".join(output(ui).split())
+    assert "FileNotFoundError" in text and "(the conversation is kept)" in text
+    assert f"Could not write to {log}" in text
+
+
 def test_the_session_goes_on_after_an_unexpected_error(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
