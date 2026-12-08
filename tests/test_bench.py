@@ -3,6 +3,7 @@
 import ast
 import json
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 
 from hearth.bench.project import FEEDS, PROJECT_FILES
 from hearth.bench.run import (
+    REPLY_KEEP,
     TaskResult,
     format_failures,
     format_grid,
@@ -633,7 +635,6 @@ def test_summary_reports_prompt_reading_and_decoding_apart() -> None:
 
 def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> None:
     import json
-    from dataclasses import asdict
 
     old = TaskResult(
         model="m",
@@ -654,6 +655,24 @@ def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> No
 
     assert results["count-tests"].passed  # re-checked with today's checker
     assert not results["fix-bug"].passed  # the later file wins; files not re-checked
+
+
+def test_report_keeps_the_verdict_of_a_reply_that_was_cut(tmp_path: Path) -> None:
+    # Before #98, replies were saved cut to 600 characters, and --report
+    # checked the cut text again: a pass whose answer came last became a fail.
+    answer = "So there are 4 test files."
+    long = "x" * 900 + answer
+    cut = TaskResult(model="m", task="count-tests", skill="s", run=1,
+                     passed=True, reply=long[:REPLY_KEEP])  # fmt: skip
+    whole = TaskResult(model="m", task="count-tests", skill="s", run=2,
+                       passed=False, reply=long, reply_whole=True)  # fmt: skip
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": [asdict(cut), asdict(whole)]}))
+
+    results = {r.run: r for r in load_results([path])}
+
+    assert results[1].passed  # may have been cut: its verdict stands
+    assert results[2].passed  # whole: checked again, and today's checker passes it
 
 
 def test_format_failures_groups_by_tool_kind_and_error() -> None:
@@ -752,6 +771,7 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     assert record["base_url"] == "http://localhost:11434"
     assert record["server_version"] == "0.13.2"
     assert record["settings"] == {
+        "context_window": 20096,
         "temperature": 0.0,
         "max_tokens": 2048,
         "context_budget": 16000,
@@ -764,6 +784,54 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     assert set(record["machine"]) == {"cpu", "gpus", "os"}
     assert isinstance(record["commit"], str)
     assert not out.with_name(out.name + ".part").exists()
+
+
+def test_main_loads_the_model_with_hearths_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Left to Lemonade, the window fit the free memory: 4,501 tokens one day,
+    # and the tasks failed for want of room (#97).
+    loads: list[tuple[str, int]] = []
+
+    class SmallWindow(Server):
+        window = 4501
+
+        def loaded_window(self, model: str) -> int:
+            return self.window
+
+        def load(self, model: str, ctx_size: int) -> None:
+            loads.append((model, ctx_size))
+            self.window = ctx_size
+
+    server = SmallWindow(Completion("OK"), Completion("There are 4 test files."))
+    monkeypatch.setattr("hearth.bench.run.connect", lambda settings: server)
+    out = tmp_path / "results.json"
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    assert loads == [("m", 20096)]
+    record = json.loads(out.read_text())
+    assert record["settings"]["context_window"] == 20096
+    assert record["models"]["m"]["window"] == 20096
+    assert record["results"][0]["reply_whole"] is True
+    assert "with a window of 20,096 tokens" in capsys.readouterr().out
+
+
+def test_main_says_when_the_window_is_smaller_than_hearths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Refuses(Server):
+        def loaded_window(self, model: str) -> int:
+            return 8192
+
+        def load(self, model: str, ctx_size: int) -> None:
+            pass  # a server that keeps its own window
+
+    server = Refuses(Completion("OK"), Completion("There are 4 test files."))
+    monkeypatch.setattr("hearth.bench.run.connect", lambda settings: server)
+    out = tmp_path / "results.json"
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "with a window of 8,192 tokens" in text
+    assert "note: Hearth works to 20,096 tokens" in text
 
 
 def test_main_names_a_bad_setting(

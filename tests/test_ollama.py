@@ -564,8 +564,8 @@ def test_bench_picks_models_that_call_tools() -> None:
 def test_bench_warm_up_unloads_another_model() -> None:
     running = {"llama3.2:latest": 4096}
     client = client_for(fake_ollama(running=running))
-    warm_up(client, "gpt-oss:20b")
-    assert "llama3.2:latest" not in running
+    warm_up(client, "gpt-oss:20b", 20096)
+    assert running == {"gpt-oss:20b": 20096}  # loaded with Hearth's window (#97)
 
 
 # -- calls Ollama could not parse ------------------------------------------------

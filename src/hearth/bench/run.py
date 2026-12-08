@@ -37,7 +37,9 @@ from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
 
 DEFAULT_MAX_STEPS = 15
-REPLY_KEEP = 600  # characters of each final reply kept in the results file
+# Replies saved before #98 were cut to this many characters, too few to
+# check again: one that ends "So there are 4 test files." can be longer.
+REPLY_KEEP = 600
 FAILURE_KEEP = 300  # characters of each failed call's arguments and error kept
 
 
@@ -71,6 +73,8 @@ class TaskResult:
     # a step spent waiting on the model can be told from the time its tools
     # took. Empty in results saved before steps were timed.
     step_timings: list[dict[str, float]] = field(default_factory=list)
+    # False in results saved before #98, whose replies were cut to REPLY_KEEP.
+    reply_whole: bool = False
 
 
 class BenchUI(AgentUI):
@@ -207,7 +211,8 @@ def _run_and_check(
     result.loose_edits = ui.loose_edits
     result.tools_used = ui.tools
     result.hit_step_limit = reply.startswith("(Stopped after")
-    result.reply = reply[:REPLY_KEEP]
+    result.reply = reply  # whole, so that --report can check it again (#98)
+    result.reply_whole = True
     if result.error:
         result.reason = "crashed" if crashed else "request failed"
     else:
@@ -219,17 +224,26 @@ def _run_and_check(
         result.reason = reason or ""
 
 
-def warm_up(client: ChatClient, model: str) -> float:
-    """Load the model with a tiny request; returns the seconds it took.
+def warm_up(client: ChatClient, model: str, window: int) -> float:
+    """Load the model with a context window of `window` tokens, as Hearth
+    does, then send a tiny request; returns the seconds it took.
 
     Any other loaded model is unloaded first: Lemonade checks free memory
     before it evicts the current model, so a big model can be refused while a
-    small one is still loaded. A model that is already loaded stays loaded.
+    small one is still loaded. A model already loaded with room enough stays
+    loaded. Left to choose, Lemonade fits the window to the memory free at the
+    time, 4,501 tokens one day, and the tasks fail for want of room (#97).
     """
     loaded = client.loaded_models()
     if loaded and loaded != [model]:
         client.unload()
     start = time.monotonic()
+    try:
+        current: int | None = client.loaded_window(model)
+    except ServerError:
+        current = None  # the server can't say: the request below loads it
+    if current is not None and current < window:
+        client.load(model, window)
     client.chat(
         [{"role": "user", "content": "Reply with OK."}], model=model, max_tokens=5
     )
@@ -487,6 +501,7 @@ def load_results(paths: Sequence[Path]) -> list[TaskResult]:
 
     Tasks checked only by their reply are checked again with today's checker,
     so a fixed checker corrects old results without running the model again.
+    A reply that may have been cut short keeps the verdict it was given (#98).
     """
     by_name = {t.name: t for t in TASKS}
     merged: dict[tuple[str, str, int], TaskResult] = {}
@@ -494,7 +509,8 @@ def load_results(paths: Sequence[Path]) -> list[TaskResult]:
         for raw in json.loads(path.read_text())["results"]:
             result = TaskResult(**raw)
             task = by_name.get(result.task)
-            if task and not task.checks_files and not result.error:
+            whole = result.reply_whole or len(result.reply) < REPLY_KEEP
+            if task and not task.checks_files and not result.error and whole:
                 reason = task.check(result.reply, Path())
                 result.passed, result.reason = reason is None, reason or ""
             merged[(result.model, result.task, result.run)] = result
@@ -549,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "base_url": client.base_url,
             "server_version": server_version(client),
             "settings": {
+                "context_window": used.context_window,
                 "temperature": used.temperature,
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
@@ -579,7 +596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 about: dict[str, Any] = {}
                 record["models"][model] = about
                 try:
-                    about["load_seconds"] = warm_up(client, model)
+                    about["load_seconds"] = warm_up(client, model, used.context_window)
                 except ServerError as exc:
                     about["load_seconds"] = f"failed: {exc}"
                     print(f"  could not load: {exc}")
@@ -588,7 +605,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     about["window"] = client.loaded_window(model)
                 except ServerError:
                     about["window"] = None  # only recorded: the tasks still run
-                print(f"  loaded in {about['load_seconds']}s")
+                window = about["window"]
+                print(
+                    f"  loaded in {about['load_seconds']}s"
+                    + (f" with a window of {window:,} tokens" if window else "")
+                )
+                if window and window < used.context_window:
+                    print(
+                        f"  note: Hearth works to {used.context_window:,} tokens, "
+                        "so earlier tool results will be dropped sooner"
+                    )
                 context = context_length(client, model)
                 about["context_tokens"] = context
                 for task in tasks:
