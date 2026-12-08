@@ -81,6 +81,16 @@ saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
 
+**Long-running and background commands.** A `bash` call returns as soon as
+bash itself exits. A background job it starts, such as `npm run dev &`, keeps
+running, but what it prints after that is thrown away, and once Hearth has
+quit, its next line of output fails, which stops most programs. The tool's
+description asks the model to send such a job's output to a file of its own
+(`npm run dev > dev.log 2>&1 &`), where it can be read later and the job
+outlives Hearth. A command that reaches its timeout (120 seconds unless the
+model sets one) is stopped along with everything it started. Password prompts
+from `sudo`, `ssh` or `git` work as in a terminal.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the
