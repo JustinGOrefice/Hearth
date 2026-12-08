@@ -125,7 +125,7 @@ TEST_NUDGE_START = "You changed code, and this folder has tests you have not run
 # float(), in 3 of 8 runs, though the nudge says "not the test" (#73). Resumed
 # at that edit with it refused in these words, it went on to fix parse.py in
 # 12 of 12, and never tried the edit again. Words that let it say in its
-# answer that the test was wrong made it do that, or try the edit again, in 2
+# answer that the test was wrong made it do that, or try the edit again, in 3
 # of 6. So the first edit to each test the nudge named is refused, and a
 # second goes through, for a change that does need the test to follow (a
 # renamed function). A request that speaks of tests is not refused at all.
