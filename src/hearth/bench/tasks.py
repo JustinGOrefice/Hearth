@@ -140,8 +140,11 @@ def says_count(expected: float, noun: str) -> Check:
     else, as in "called 5 times: 3 in signup.py and 2 in billing.py" (#99).
     Here the answer is the largest number given with the noun, as a total is
     never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
-    billing.py"). A reply that gives no number with the noun ("FETCH_ATTEMPTS
-    is 5") is checked as says_number checks it.
+    billing.py"). A count the reply cites as someone else's to correct it
+    ("the README claims 12 feeds", "9 feeds, not 12") is left out, unless the
+    reply gives no count of its own: then one of the cited counts must be
+    right, as in "grep says there are 3 calls". A reply that gives no number
+    with the noun ("FETCH_ATTEMPTS is 5") is checked as says_number checks it.
     """
     anywhere = says_number(expected)
 
