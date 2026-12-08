@@ -621,58 +621,39 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
 
     The output goes to files, not pipes: a background job it starts, such as
     `python -m http.server &`, keeps a pipe open, and waiting for the pipe to
-    close would wait for the job (#78). The shell runs in a process group of
-    its own, so that on a timeout everything it started is stopped with it,
-    not only bash. Not being the terminal's foreground group, it doesn't get
-    Ctrl+C either, so that stops the group too.
+    close would wait for the job (#78). On a timeout, or Ctrl+C, the shell is
+    stopped with every process it started, not only bash.
+
+    The shell stays in Hearth's process group, the terminal's foreground one:
+    in a group of its own, a password prompt from sudo, ssh or git would stop
+    it (SIGTTIN) until the timeout, and in a session of its own there would
+    be no terminal to ask on. So what it started is found by parent process.
     """
     with (
         tempfile.TemporaryFile("w+", errors="replace") as out,
         tempfile.TemporaryFile("w+", errors="replace") as err,
     ):
-        proc = _start_group(argv, cwd, out, err)
+        proc = subprocess.Popen(
+            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err
+        )
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _stop_group(proc)
+            _stop_tree(proc)
             raise ToolError(
                 f"command timed out after {timeout}s, and was stopped along "
                 "with everything it started"
             ) from None
-        except BaseException:  # Ctrl+C: the group no longer gets it itself
-            _stop_group(proc)
+        except BaseException:  # Ctrl+C
+            _stop_tree(proc)
             raise
         out.seek(0)
         err.seek(0)
         return returncode, out.read(), err.read()
 
 
-def _start_group(
-    argv: list[str], cwd: Path, out: Any, err: Any
-) -> subprocess.Popen[bytes]:
-    if sys.platform == "win32":
-        return subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
-    # process_group, not start_new_session: a new session would also lose the
-    # terminal, and sudo, ssh and git ask for passwords on /dev/tty.
-    return subprocess.Popen(
-        argv,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=out,
-        stderr=err,
-        process_group=0,
-    )
-
-
-def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """Stop the shell and every process it started."""
+def _stop_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Stop the shell and every process it started that is still its own."""
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -681,12 +662,53 @@ def _stop_group(proc: subprocess.Popen[bytes]) -> None:
             check=False,
         )
     else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        # Freeze the tree first, so that nothing in it starts more processes
+        # or is handed to init by a parent that exits; then look again.
+        stopped: set[int] = set()
+        for _ in range(3):
+            found = _tree(proc.pid) - stopped
+            if not found:
+                break
+            _signal(found, signal.SIGSTOP)
+            stopped |= found
+        _signal(stopped | {proc.pid}, signal.SIGKILL)
     proc.kill()
     proc.wait()
+
+
+def _tree(root: int) -> set[int]:
+    """root and the processes descended from it, from `ps`."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {root}
+    children: dict[int, list[int]] = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(f.isdigit() for f in fields):
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    tree, todo = {root}, [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in tree:
+                tree.add(child)
+                todo.append(child)
+    return tree
+
+
+def _signal(pids: Iterable[int], signum: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def is_read_only_command(command: str) -> bool:

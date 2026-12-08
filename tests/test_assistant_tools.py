@@ -290,13 +290,13 @@ def _gone(pid: int) -> bool:
         try:
             if "\nState:\tZ" in Path(f"/proc/{pid}/status").read_text():
                 return True
-        except FileNotFoundError:  # reaped between the two checks
+        except OSError:  # it ended while being read
             return True
         time.sleep(0.05)
     return False
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
 def test_bash_timeout_stops_what_the_command_started(ctx: ToolContext) -> None:
     # Before #78 only bash was killed, and the sleep ran on.
     with pytest.raises(ToolError, match="stopped along with everything it started"):
@@ -304,19 +304,51 @@ def test_bash_timeout_stops_what_the_command_started(ctx: ToolContext) -> None:
     assert _gone(int((ctx.cwd / "pid").read_text()))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-def test_bash_runs_in_its_own_group_but_keeps_the_terminal(ctx: ToolContext) -> None:
-    # A new session (setsid) would leave no terminal for sudo's or ssh's
-    # password prompt; a process group of its own keeps it.
-    output = BashTool().run(
-        {"command": "ps -o pid=,pgid=,sid= -p $$", "timeout": 10}, ctx
-    )
-    pid, pgid, sid = output.split()
-    assert pgid == pid  # its own group: a timeout can stop all of it
-    assert sid != pid  # not a session leader: the terminal is still Hearth's
+_ASKS_ON_THE_TERMINAL = """
+import sys, time
+from pathlib import Path
+from hearth.tools import BashTool, ToolContext
+work = Path(sys.argv[1])
+start = time.monotonic()
+out = BashTool().run(
+    {"command": "stty -echo </dev/tty; read x </dev/tty; stty echo </dev/tty; "
+                "echo got=$x", "timeout": 15},
+    ToolContext(cwd=work, memory_path=work / "memory.md"),
+)
+print(out, round(time.monotonic() - start), flush=True)
+"""
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminals")
+def test_bash_can_still_ask_for_a_password_on_the_terminal(tmp_path: Path) -> None:
+    # sudo, ssh and git turn off echo and read a password from /dev/tty. In a
+    # process group of its own, bash was stopped there (SIGTTOU, SIGTTIN)
+    # until the timeout, as it isn't the terminal's foreground group.
+    import pty
+
+    pid, fd = pty.fork()
+    if pid == 0:  # the child: a session leader with the pty as its terminal
+        os.execv(sys.executable, [sys.executable, "-c", _ASKS_ON_THE_TERMINAL,
+                                  str(tmp_path)])  # fmt: skip
+    os.write(fd, b"hunter2\n")  # what the user types at the prompt
+    output = b""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            chunk = os.read(fd, 1024)
+        except OSError:  # the child has ended
+            break
+        if not chunk:
+            break
+        output += chunk
+    os.waitpid(pid, 0)
+    os.close(fd)
+    text = output.decode(errors="replace")
+    assert "got=hunter2" in text, text
+    assert int(text.split()[-1]) < 10, text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
 def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
     # Before #78 this waited out the timeout and was reported as timed out.
     start = time.monotonic()
@@ -329,7 +361,7 @@ def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
     os.kill(int(pid), 9)  # the job runs on, as `server &` should
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
 def test_bash_ctrl_c_stops_what_the_command_started(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
