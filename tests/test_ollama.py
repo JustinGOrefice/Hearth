@@ -12,7 +12,7 @@ import pytest
 from hearth import cli
 from hearth.agent import Agent, AgentUI
 from hearth.bench.run import pick_models, warm_up
-from hearth.config import Settings
+from hearth.config import Settings, parse_keep_alive
 from hearth.llm import (
     LemonadeClient,
     OllamaClient,
@@ -108,8 +108,13 @@ def fake_ollama(
     requests: list[httpx.Request] | None = None,
     running: dict[str, int] | None = None,
     limit: int = 131072,
+    memory: tuple[int, int] | None = None,
 ) -> httpx.MockTransport:
-    """An Ollama that answers each chat with chat and keeps one model loaded."""
+    """An Ollama that answers each chat with chat and keeps one model loaded.
+
+    memory is the loaded model's size and the part of it in video memory, as
+    /api/ps gives them.
+    """
     running = {} if running is None else running
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -136,7 +141,16 @@ def fake_ollama(
                 200,
                 json={
                     "models": [
-                        {"name": name, "model": name, "context_length": size}
+                        {
+                            "name": name,
+                            "model": name,
+                            "context_length": size,
+                            **(
+                                {"size": memory[0], "size_vram": memory[1]}
+                                if memory
+                                else {}
+                            ),
+                        }
                         for name, size in running.items()
                     ]
                 },
@@ -197,6 +211,7 @@ def test_chat_sends_the_window_with_every_request() -> None:
     }
     assert body["stream"] is True
     assert "think" not in body and "tools" not in body
+    assert "keep_alive" not in body  # Ollama's own default
     assert completion.content == "Hello from the GPU"
     assert completion.usage == {"prompt_tokens": 168, "completion_tokens": 79}
     assert completion.timing is not None
@@ -725,3 +740,76 @@ def test_other_errors_are_still_errors(error: str) -> None:
         client_for(fake_ollama(stream)).chat(
             [{"role": "user", "content": "hi"}], model="gpt-oss:20b", tools=[BASH]
         )
+
+
+# -- keeping the model loaded (#110) -------------------------------------------
+
+
+def test_chat_and_load_send_keep_alive() -> None:
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(requests=requests), keep_alive="30m")
+    client.load("gpt-oss:20b", 20096)
+    client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b")
+    assert sent(requests, "/api/generate")["keep_alive"] == "30m"
+    assert sent(requests, "/api/chat")["keep_alive"] == "30m"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("30m", "30m"), ("1h30m", "1h30m"), (" 2H ", "2h"), ("-1", -1),
+     ("3600", 3600), ("0", 0), ("default", None)],
+)  # fmt: skip
+def test_keep_alive_setting(value: str, expected: str | int | None) -> None:
+    assert parse_keep_alive(value) == expected
+    assert Settings.from_env({"HEARTH_KEEP_ALIVE": value}).keep_alive == expected
+
+
+@pytest.mark.parametrize("value", ["forever", "30 minutes", "m", "1d"])
+def test_a_bad_keep_alive_names_the_setting(value: str) -> None:
+    with pytest.raises(ValueError, match="HEARTH_KEEP_ALIVE"):
+        parse_keep_alive(value)
+
+
+def test_hearth_keeps_the_model_loaded_for_30_minutes(settings: Settings) -> None:
+    client = cli.make_client("ollama", "http://localhost:11434", settings)
+    assert isinstance(client, OllamaClient) and client.keep_alive == "30m"
+
+
+# -- a model partly on the CPU (#109) ------------------------------------------
+
+GIB = 2**30
+
+
+def test_doctor_warns_when_part_of_the_model_is_on_the_cpu(
+    settings: Settings,
+) -> None:
+    settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    split = (int(11.9 * GIB), int(10.6 * GIB))  # measured at a 131,072 window
+    assert cli.doctor(settings, ui, fake_ollama(memory=split)) == 0  # still works
+    out = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "1.3 GiB of gpt-oss:20b's 11.9 GiB runs on the CPU" in out
+    assert "HEARTH_CONTEXT_BUDGET (now 16,000)" in out
+
+
+@pytest.mark.parametrize(
+    "memory", [None, (int(11.9 * GIB), int(11.9 * GIB))], ids=["unknown", "all-gpu"]
+)
+def test_doctor_is_quiet_when_the_model_fits(
+    settings: Settings, memory: tuple[int, int] | None
+) -> None:
+    settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, fake_ollama(memory=memory)) == 0
+    assert "CPU" not in ui.out.getvalue()  # type: ignore[attr-defined]
+
+
+def test_start_up_says_when_the_model_runs_wholly_on_the_cpu(
+    settings: Settings,
+) -> None:
+    settings.model = "gpt-oss:20b"
+    client = client_for(fake_ollama(memory=(int(11.9 * GIB), 0)))
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    cli.load_or_warn(client, settings, ui)
+    out = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "gpt-oss:20b runs wholly on the CPU" in out
