@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import functools
+import io
 import json
 import os
 import re
@@ -17,7 +18,8 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -509,7 +511,8 @@ class BashTool(Tool):
     name = "bash"
     description = (
         "Run a bash command and return its output. The working directory "
-        "persists between calls, so `cd` works."
+        "persists between calls, so `cd` works. Send a background job's "
+        "output to a file: `cmd > log 2>&1 &`."
     )
     parameters = _obj(
         ["command"],
@@ -619,37 +622,94 @@ class BashTool(Tool):
 def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
 
-    The output goes to files, not pipes: a background job it starts, such as
-    `python -m http.server &`, keeps a pipe open, and waiting for the pipe to
-    close would wait for the job (#78). On a timeout, or Ctrl+C, the shell is
-    stopped with every process it started, not only bash.
+    A background job it starts, such as `python -m http.server &`, keeps the
+    output pipes open. Waiting for them to close would wait for the job
+    (#78), so each pipe is read on a thread of its own: what comes until bash
+    has exited is returned, and what the job prints after that is read and
+    thrown away while Hearth runs, so it piles up nowhere. On a timeout, or
+    Ctrl+C, the shell is stopped with every process it started.
 
     The shell stays in Hearth's process group, the terminal's foreground one:
     in a group of its own, a password prompt from sudo, ssh or git would stop
     it (SIGTTIN) until the timeout, and in a session of its own there would
     be no terminal to ask on. So what it started is found by parent process.
     """
-    with (
-        tempfile.TemporaryFile("w+", errors="replace") as out,
-        tempfile.TemporaryFile("w+", errors="replace") as err,
-    ):
-        proc = subprocess.Popen(
-            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err
-        )
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out, err = _Drain(proc.stdout), _Drain(proc.stderr)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_tree(proc)
+        raise ToolError(
+            f"command timed out after {timeout}s, and was stopped along "
+            "with everything it started"
+        ) from None
+    except BaseException:  # Ctrl+C
+        _stop_tree(proc)
+        raise
+    finally:
+        # Whatever happened, keep what has come; nothing after it is kept.
+        stdout, stderr = out.take(), err.take()
+    return returncode, stdout, stderr
+
+
+class _Drain:
+    """Reads a pipe to its end on a thread of its own, keeping what comes
+    until take() and throwing away the rest."""
+
+    SETTLE = 0.05  # seconds without output that end take()'s wait
+    MOST = 0.5  # the longest take() waits for output still coming
+
+    def __init__(self, pipe: io.BufferedReader | Any) -> None:
+        self.pipe = pipe
+        self.chunks: list[bytes] = []
+        self.keep = True
+        self.last = time.monotonic()
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
         try:
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _stop_tree(proc)
-            raise ToolError(
-                f"command timed out after {timeout}s, and was stopped along "
-                "with everything it started"
-            ) from None
-        except BaseException:  # Ctrl+C
-            _stop_tree(proc)
-            raise
-        out.seek(0)
-        err.seek(0)
-        return returncode, out.read(), err.read()
+            while chunk := self.pipe.read1(65536):
+                with self.lock:
+                    self.last = time.monotonic()
+                    if self.keep:
+                        self.chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.pipe.close()
+            self.done.set()
+
+    def take(self) -> str:
+        """What has come so far, once the pipe has ended or gone quiet.
+
+        Without a background job the pipe ends with bash. With one, what bash
+        wrote before it exited is read within SETTLE.
+        """
+        start = time.monotonic()
+        while not self.done.is_set():
+            now = time.monotonic()
+            with self.lock:
+                quiet = now - self.last
+            waited = now - start
+            if waited >= self.MOST or (waited >= self.SETTLE and quiet >= self.SETTLE):
+                break
+            self.done.wait(0.01)
+        with self.lock:
+            self.keep = False
+            data = b"".join(self.chunks)
+            self.chunks.clear()
+        # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
+        return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
 
 
 def _stop_tree(proc: subprocess.Popen[bytes]) -> None:

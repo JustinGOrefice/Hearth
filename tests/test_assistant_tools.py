@@ -279,6 +279,26 @@ def test_bash_finds_the_folder_when_a_job_writes_after_it(
     assert ctx.cwd.name == "sub"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+def test_bash_throws_away_what_a_background_job_prints_later(ctx: ToolContext) -> None:
+    # Later output went to a deleted temporary file that grew for as long as
+    # the job ran. Now it is read and dropped; the job runs on.
+    job = "(for i in $(seq 40); do echo line $i; sleep 0.05; done; echo end > ended) &"
+    output = BashTool().run({"command": f"echo first; {job}", "timeout": 10}, ctx)
+    assert output.startswith("first")
+    assert "line 40" not in output
+    deadline = time.monotonic() + 10
+    while not (ctx.cwd / "ended").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (ctx.cwd / "ended").read_text() == "end\n"  # it wrote on to the end
+
+
+def test_bash_keeps_output_written_just_before_it_exits(ctx: ToolContext) -> None:
+    for _ in range(20):
+        output = BashTool().run({"command": "printf 'a%.0s' $(seq 5000)"}, ctx)
+        assert output == "a" * 5000
+
+
 def _gone(pid: int) -> bool:
     """Whether the process has ended (a zombie waiting to be reaped counts)."""
     deadline = time.monotonic() + 5
@@ -365,8 +385,8 @@ def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
 def test_bash_ctrl_c_stops_what_the_command_started(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The shell has its own process group, so the terminal's Ctrl+C no longer
-    # reaches it: Hearth must stop it.
+    # The terminal's Ctrl+C reaches only its foreground process group, which a
+    # job the command started may have left: Hearth stops the whole tree.
     wait = subprocess.Popen.wait
     pressed = False
 
