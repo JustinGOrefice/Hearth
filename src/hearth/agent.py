@@ -30,11 +30,11 @@ DROPPED_OUTPUT = (
 SUPERSEDED = "[removed: this same call was made again later; see its result there]"
 STUBS = (DROPPED_OUTPUT, SUPERSEDED)
 # What long text in the arguments of an earlier call is replaced by when one
-# task fills the context. It says that the call ran, so that the model does
-# not take the note for what it sent.
+# task fills the context. It says that the call sent text, so that the model
+# does not take the note for what it sent, and not that the call ran: one
+# that was cut off did not, as its result says.
 ARGUMENT_REMOVED = (
-    "[long text removed from this earlier call to save context; the call was "
-    "run with the full text]"
+    "[the long text that this earlier call sent here was removed to save context]"
 )
 # Only tool results longer than this are ever removed or left out. The NPU
 # reads the whole conversation again on every step, so a long result that is
@@ -479,7 +479,7 @@ class Agent:
             tool.check_args(args)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}")
-        if ARGUMENT_REMOVED in args.values():
+        if any(isinstance(v, str) and ARGUMENT_REMOVED in v for v in args.values()):
             # Copied from a call above: write_file would save the note.
             return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         try:
@@ -713,17 +713,21 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
     try:
         arguments = json.loads(raw)
     except json.JSONDecodeError:
-        arguments = None  # cut off or malformed, and answered with an error
+        arguments = None
     if not isinstance(arguments, dict):
-        arguments = {}
-    shortened = {
-        key: ARGUMENT_REMOVED
-        if isinstance(value, str) and len(value) > COMPACT_OVER
-        else value
-        for key, value in arguments.items()
-    }
-    if shortened == arguments and arguments:
-        return call  # long only in total, or in a list: nothing to take out
+        # Cut off or malformed, and answered with an error. No part of it
+        # can be kept, and a call left with no arguments at all would look
+        # like something the model could send.
+        shortened = {"removed": ARGUMENT_REMOVED}
+    else:
+        shortened = {
+            key: ARGUMENT_REMOVED
+            if isinstance(value, str) and len(value) > COMPACT_OVER
+            else value
+            for key, value in arguments.items()
+        }
+        if shortened == arguments:
+            return call  # long only in total, or in a list: nothing to take out
     return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 

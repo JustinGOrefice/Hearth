@@ -1078,8 +1078,8 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     }
     # Long only as a whole: there is no one text to take out of it.
     assert todo == sent[1].to_message() and odd == {"id": "odd"}
-    # What does not parse cannot be shortened, so none of it is sent.
-    assert sent_arguments(trimmed[6]) == {}
+    # What does not parse cannot be shortened, so the note stands for all of it.
+    assert sent_arguments(trimmed[6]) == {"removed": ARGUMENT_REMOVED}
     assert sent_arguments(trimmed[8]) == {"path": "a.py"}
     assert sent_arguments(trimmed[10])["content"] == long
     assert messages[2]["tool_calls"][0] == sent[0].to_message()
@@ -1087,13 +1087,16 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     assert agent._fit_context(trimmed) == trimmed
 
 
+@pytest.mark.parametrize(
+    "content", [ARGUMENT_REMOVED, f"\n{ARGUMENT_REMOVED}\nx = 2\n"]
+)
 def test_the_note_for_removed_text_is_not_accepted_as_text(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, content: str
 ) -> None:
     # A small model copies from its own earlier calls. This one would
     # replace a file with the note.
     (tmp_path / "m0.py").write_text("x = 1\n")
-    copied = call("write_file", path="m0.py", content=ARGUMENT_REMOVED)
+    copied = call("write_file", path="m0.py", content=content)
     model = FakeModel(Completion("", tool_calls=[copied]), Completion("ok"))
     agent = make_agent(model, settings, tmp_path)
 
