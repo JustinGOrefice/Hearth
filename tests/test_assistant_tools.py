@@ -328,6 +328,22 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("date -u +%s", True),
         ("date -d yesterday", True),
         ("date --date=tomorrow --utc", True),
+        # Nor does the value of an option, in the word after it (#76).
+        ('date -d "-2 weeks" +%F', True),
+        ("date -d -1sec", True),
+        ('date -ud "-10 minutes"', True),
+        ('date --date "-2 weeks"', True),
+        ("date --da -1sec", True),
+        ("date -r -notes.txt", True),
+        ("date -d -s", True),  # -s is the date to show here, and nothing is set
+        # What follows a value that was attached, or an option with none, is
+        # an option again.
+        ('date -d "-2 weeks" -s 2020-01-01', False),
+        ("date -dtomorrow -s 2020-01-01", False),
+        ("date --date=tomorrow -s 2020-01-01", False),
+        ("date -I -s 2020-01-01", False),
+        ("date --debug -s 2020-01-01", False),
+        ("date -u -s 2020-01-01", False),
         ("tree -a -L 2", True),
         ("tree --dirsfirst --noreport", True),
         ("file -b --mime-type a.txt", True),
