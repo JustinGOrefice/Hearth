@@ -15,14 +15,18 @@ import httpx
 from . import __version__
 from .agent import Agent, AgentUI, context_length
 from .config import (
+    BACKENDS,
     CONTEXT_MARGIN,
+    DEFAULT_MODEL,
+    DEFAULT_PORT,
+    OLLAMA_PORT,
     PERMISSION_MODES,
     Settings,
     candidate_base_urls,
     is_wsl,
     normalize_base_url,
 )
-from .llm import LemonadeClient, LemonadeError
+from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
 from .tools import Tool, format_todos
@@ -30,8 +34,8 @@ from .tools import Tool, format_todos
 HELP = """\
 Commands:
   /help            show this help
-  /models          list the models Lemonade has downloaded
-  /model NAME      switch model (NPU models end in -NPU)
+  /models          list the models the server has downloaded
+  /model NAME      switch model (Lemonade's NPU models end in -NPU)
   /mode MODE       permissions: ask, auto or readonly
   /todos           show the current checklist
   /memory          show what the assistant remembers about you
@@ -40,7 +44,7 @@ Commands:
 Ctrl-C stops the current reply."""
 
 WSL_HINT = """\
-Lemonade runs on Windows, and WSL2 cannot reach Windows' localhost by default.
+If Lemonade runs on Windows: WSL2 cannot reach Windows' localhost by default.
 Fix it one of these ways:
   1. Mirrored networking (recommended). Add to C:\\Users\\<you>\\.wslconfig:
          [wsl2]
@@ -150,7 +154,8 @@ def _describe_args(args: dict[str, Any]) -> str:
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="hearth",
-        description="A personal assistant that runs locally on your NPU through Lemonade.",
+        description="A personal assistant that runs locally: on an NPU through "
+        "Lemonade, or on a GPU through Ollama.",
     )
     parser.add_argument(
         "command",
@@ -160,9 +165,16 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "OpenAI-compatible server",
     )
     parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
-    parser.add_argument("-m", "--model", help="Lemonade model name")
+    parser.add_argument("-m", "--model", help="model name, as the server lists it")
     parser.add_argument(
-        "--base-url", help="Lemonade URL, such as http://localhost:13305"
+        "--backend",
+        choices=BACKENDS,
+        help="model server; by default, whichever answers first",
+    )
+    parser.add_argument(
+        "--base-url",
+        help="server URL, such as http://localhost:13305 (Lemonade) or "
+        "http://localhost:11434 (Ollama)",
     )
     parser.add_argument("--mode", choices=PERMISSION_MODES, help="permission mode")
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
@@ -183,6 +195,8 @@ def build_settings(args: argparse.Namespace) -> Settings:
     settings = Settings.from_env()
     if args.base_url:
         settings.base_url = normalize_base_url(args.base_url)
+    if args.backend:
+        settings.backend = args.backend
     if args.model:
         settings.model = args.model
     if args.mode:
@@ -205,30 +219,78 @@ def write_utf8() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def connect(
-    settings: Settings, transport: httpx.BaseTransport | None = None
-) -> LemonadeClient:
-    """Return a client for the first Lemonade URL that answers."""
-    urls = [settings.base_url] if settings.base_url else candidate_base_urls()
-    errors: list[str] = []
-    for url in urls:
-        client = LemonadeClient(
+PORTS = {"lemonade": DEFAULT_PORT, "ollama": OLLAMA_PORT}
+
+
+def candidates(settings: Settings) -> list[tuple[str, str]]:
+    """The (backend, URL) pairs to try, in order.
+
+    Without a backend set, both are tried: on localhost first, then on the
+    Windows host, Lemonade before Ollama at each.
+    """
+    backends = [settings.backend] if settings.backend else list(BACKENDS)
+    if settings.base_url:
+        return [(backend, settings.base_url) for backend in backends]
+    urls = {backend: candidate_base_urls(PORTS[backend]) for backend in backends}
+    longest = max(len(found) for found in urls.values())
+    return [
+        (backend, urls[backend][i])
+        for i in range(longest)
+        for backend in backends
+        if i < len(urls[backend])
+    ]
+
+
+def make_client(
+    backend: str,
+    url: str,
+    settings: Settings,
+    transport: httpx.BaseTransport | None = None,
+) -> ChatClient:
+    if backend == "ollama":
+        return OllamaClient(
             url,
             timeout=settings.request_timeout,
             transport=transport,
             debug_log=settings.debug_log,
+            num_ctx=settings.context_window,
         )
+    return LemonadeClient(
+        url,
+        timeout=settings.request_timeout,
+        transport=transport,
+        debug_log=settings.debug_log,
+    )
+
+
+def connect(
+    settings: Settings, transport: httpx.BaseTransport | None = None
+) -> ChatClient:
+    """Return a client for the first server that answers.
+
+    settings.backend becomes the server found. When no model was chosen and
+    that server is not Lemonade, the model becomes the server's default.
+    """
+    errors: list[str] = []
+    tried: list[str] = []
+    for backend, url in candidates(settings):
+        client = make_client(backend, url, settings, transport)
+        tried.append(client.name)
         try:
             client.health()
-        except LemonadeError as exc:
+        except ServerError as exc:
             client.close()
             errors.append(str(exc))
             continue
+        settings.backend = client.backend
+        if settings.model == DEFAULT_MODEL:
+            settings.model = client.default_model
         return client
-    message = "Could not reach Lemonade Server.\n  " + "\n  ".join(errors)
-    if is_wsl() and not settings.base_url:
+    names = " or ".join(dict.fromkeys(tried))
+    message = f"Could not reach {names}.\n  " + "\n  ".join(errors)
+    if is_wsl() and not settings.base_url and "Lemonade" in tried:
         message += "\n\n" + WSL_HINT
-    raise LemonadeError(message)
+    raise ServerError(message)
 
 
 def doctor(
@@ -236,34 +298,38 @@ def doctor(
 ) -> int:
     try:
         client = connect(settings, transport)
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.error(str(exc))
         return 1
     with client:
         health = client.health()
-        ui.info(f"Lemonade {health.get('version', '?')} at {client.base_url}")
+        ui.info(f"{client.name} {health.get('version', '?')} at {client.base_url}")
         models = client.list_models()
-        npu = [m["id"] for m in models if str(m.get("id", "")).endswith("-NPU")]
-        ui.info(f"Downloaded models: {len(models)} ({len(npu)} for the NPU)")
+        if isinstance(client, LemonadeClient):
+            npu = [m["id"] for m in models if str(m.get("id", "")).endswith("-NPU")]
+            ui.info(f"Downloaded models: {len(models)} ({len(npu)} for the NPU)")
+        else:
+            ui.info(f"Downloaded models: {len(models)}")
         names = {m.get("id") for m in models}
-        if settings.model not in names:
+        # Ollama names a model without a tag as its :latest.
+        if not {settings.model, f"{settings.model}:latest"} & names:
             ui.error(
                 f"Model {settings.model} is not downloaded. Pull it with "
-                f"`lemonade pull {settings.model}`, or pick one with --model."
+                f"`{client.pull_command(settings.model)}`, or pick one with --model."
             )
             return 1
         ui.info(f"Model {settings.model}: ready")
         return check_window(client, settings, ui)
 
 
-def check_window(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> int:
+def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     """Load the model as Hearth does and fail if its window is too small."""
     needed = settings.context_window
     try:
         load_model(client, settings, ui)
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.error(
-            f"Lemonade could not load {settings.model} with a context window of "
+            f"{client.name} could not load {settings.model} with a context window of "
             f"{needed:,} tokens: {exc}\nLower HEARTH_CONTEXT_BUDGET to ask for a "
             "smaller window."
         )
@@ -271,7 +337,7 @@ def check_window(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> 
     window = context_length(client, settings.model, default=0)
     if not window:
         ui.info(
-            f"Context window: Lemonade does not report it for {settings.model}, "
+            f"Context window: {client.name} does not report it for {settings.model}, "
             "so Hearth assumes 32,768 tokens"
         )
         return 0
@@ -279,21 +345,32 @@ def check_window(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> 
         ui.info(f"Context window: {window:,} tokens (Hearth needs {needed:,})")
         return 0
     fix = (
-        f"Lemonade loaded {settings.model} with a context window of {window:,} "
+        f"{client.name} loaded {settings.model} with a context window of {window:,} "
         f"tokens, but Hearth needs {needed:,}: HEARTH_CONTEXT_BUDGET "
         f"({settings.context_budget:,}) + HEARTH_MAX_TOKENS "
         f"({settings.max_tokens:,}) + {CONTEXT_MARGIN:,} for the tool list.\n"
-        f"Run `lemonade config set ctx_size={needed}` and `lemonade unload`, "
-        "then `hearth --doctor` again."
     )
-    if (fits := window - settings.max_tokens - CONTEXT_MARGIN) > 0:
-        fix += f" Or set HEARTH_CONTEXT_BUDGET={fits} to fit this window."
+    fits = window - settings.max_tokens - CONTEXT_MARGIN
+    if isinstance(client, LemonadeClient):
+        fix += (
+            f"Run `lemonade config set ctx_size={needed}` and `lemonade unload`, "
+            "then `hearth --doctor` again."
+        )
+        if fits > 0:
+            fix += f" Or set HEARTH_CONTEXT_BUDGET={fits} to fit this window."
+    else:
+        # Ollama gets the window Hearth asks for, up to the model's own limit.
+        fix += f"That is as large as {settings.model} goes."
+        if fits > 0:
+            fix += (
+                f" Set HEARTH_CONTEXT_BUDGET={fits} to fit it, or pick another model."
+            )
     ui.error(fix)
     return 1
 
 
-def load_model(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> None:
-    """Have Lemonade load the model with room for Hearth's budget.
+def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
+    """Have the server load the model with room for Hearth's budget.
 
     Left to choose, Lemonade fits the window to the memory free at load time:
     31,535 tokens one day and 9,007 the next on the same machine. A model
@@ -306,14 +383,14 @@ def load_model(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> No
         client.load(settings.model, needed)
 
 
-def load_or_warn(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> int:
+def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     """load_model, then return the window; if the load fails, carry on without."""
     try:
         load_model(client, settings, ui)
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.error(
             f"Could not load {settings.model} with a context window of "
-            f"{settings.context_window:,} tokens: {exc}\nLemonade will choose the "
+            f"{settings.context_window:,} tokens: {exc}\n{client.name} will choose the "
             "window when the model loads. `hearth --doctor` checks it."
         )
     return context_length(client, settings.model)
@@ -333,7 +410,7 @@ def serve(
         return 1
     try:
         client = connect(settings, transport)
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.error(str(exc))
         return 1
     with client:
@@ -354,7 +431,7 @@ def serve(
             if permissions == "readonly":
                 permissions += " (--mode auto lets it change files and run commands)"
             ui.info(
-                f"Hearth {__version__} · serving Lemonade at {client.base_url}\n"
+                f"Hearth {__version__} · serving {client.name} at {client.base_url}\n"
                 f"Chat Completions URL: {server.url}/chat/completions\n"
                 f"Models: {settings.model} by default, and {AGENT_MODEL} for "
                 "Hearth's own agent\n"
@@ -368,9 +445,7 @@ def serve(
     return 0
 
 
-def handle_command(
-    line: str, agent: Agent, client: LemonadeClient, ui: TerminalUI
-) -> bool:
+def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) -> bool:
     """Run a /command. Returns False when the user wants to quit."""
     command, _, arg = line[1:].partition(" ")
     arg = arg.strip()
@@ -384,7 +459,7 @@ def handle_command(
     elif command == "models":
         try:
             models = client.list_models()
-        except LemonadeError as exc:
+        except ServerError as exc:
             ui.error(str(exc))
             return True
         for model in models:
@@ -441,7 +516,7 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI) -> str | None:
     except KeyboardInterrupt:
         ui.end_message()
         ui.info("(stopped)")
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.end_message()
         ui.error(str(exc))
     return None
@@ -452,14 +527,14 @@ def small_window_note(agent: Agent) -> str | None:
     if agent.budget >= agent.settings.context_budget:
         return None
     return (
-        f"Note: Lemonade loaded {agent.settings.model} with a context window of "
+        f"Note: {agent.settings.model} was loaded with a context window of "
         f"{agent.context_tokens:,} tokens. That leaves about {max(agent.budget, 0):,} "
         "for the conversation, so earlier tool results will be dropped sooner "
         "than usual. `hearth --doctor` says how to fix it."
     )
 
 
-def repl(agent: Agent, client: LemonadeClient, ui: TerminalUI) -> int:
+def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
     _setup_readline(agent.settings.history_path)
     ui.info(
         f"Hearth {__version__} · {agent.settings.model} · {client.base_url}\n"
@@ -508,7 +583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve(settings, ui, args.host, args.port, cwd=args.cwd)
     try:
         client = connect(settings)
-    except LemonadeError as exc:
+    except ServerError as exc:
         ui.error(str(exc))
         return 1
     with client:

@@ -28,8 +28,8 @@ from typing import Any
 
 from ..agent import Agent, AgentUI, ChatModel, context_length
 from ..cli import connect, write_utf8
-from ..config import Settings
-from ..llm import LemonadeClient, LemonadeError, ToolCall
+from ..config import BACKENDS, Settings, normalize_base_url
+from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
 
@@ -156,7 +156,7 @@ def run_task(
     start = time.monotonic()
     try:
         reply = agent.run(task.prompt)
-    except LemonadeError as exc:
+    except ServerError as exc:
         reply = ""
         result.error = str(exc)[:300]
     result.seconds = round(time.monotonic() - start, 1)
@@ -196,18 +196,14 @@ def run_task(
     return result
 
 
-def warm_up(client: LemonadeClient, model: str) -> float:
+def warm_up(client: ChatClient, model: str) -> float:
     """Load the model with a tiny request; returns the seconds it took.
 
     Any other loaded model is unloaded first: Lemonade checks free memory
     before it evicts the current model, so a big model can be refused while a
     small one is still loaded. A model that is already loaded stays loaded.
     """
-    loaded = [
-        m.get("model_name")
-        for m in client.health().get("all_models_loaded") or []
-        if isinstance(m, dict)
-    ]
+    loaded = client.loaded_models()
     if loaded and loaded != [model]:
         client.unload()
     start = time.monotonic()
@@ -353,7 +349,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("-t", "--tasks", help="comma-separated task names")
     parser.add_argument("--repeat", type=int, default=1, help="runs per task")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
-    parser.add_argument("--base-url", help="Lemonade URL")
+    parser.add_argument("--base-url", help="server URL (Lemonade or Ollama)")
+    parser.add_argument("--backend", choices=BACKENDS, help="model server")
     parser.add_argument("--out", type=Path, help="results file (JSON)")
     parser.add_argument("--keep", action="store_true", help="keep task folders")
     parser.add_argument("--list", action="store_true", help="list tasks and exit")
@@ -378,14 +375,22 @@ def pick_tasks(names: str | None) -> list[Task]:
     return [by_name[n] for n in wanted]
 
 
-def pick_models(client: LemonadeClient, names: str | None) -> list[str]:
-    available = [str(m.get("id", "")) for m in client.list_models()]
+def pick_models(client: ChatClient, names: str | None) -> list[str]:
+    """The models named, or by default every model that can run the tasks.
+
+    That is every NPU model on Lemonade, and every model that can call tools
+    on Ollama.
+    """
+    listed = client.list_models()
+    available = [str(m.get("id", "")) for m in listed]
     if names:
         wanted = [n.strip() for n in names.split(",") if n.strip()]
         if missing := [n for n in wanted if n not in available]:
-            raise SystemExit(f"Not downloaded in Lemonade: {', '.join(missing)}")
+            raise SystemExit(f"Not downloaded in {client.name}: {', '.join(missing)}")
         return wanted
-    return [m for m in available if m.endswith("-NPU")]
+    if isinstance(client, LemonadeClient):
+        return [m for m in available if m.endswith("-NPU")]
+    return [str(m["id"]) for m in listed if "tools" in (m.get("labels") or [])]
 
 
 def load_results(paths: Sequence[Path]) -> list[TaskResult]:
@@ -426,10 +431,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     settings = Settings.from_env()
     if args.base_url:
-        settings.base_url = args.base_url
+        settings.base_url = normalize_base_url(args.base_url)
+    if args.backend:
+        settings.backend = args.backend
     try:
         client = connect(settings)
-    except LemonadeError as exc:
+    except ServerError as exc:
         print(exc, file=sys.stderr)
         return 1
 
@@ -442,7 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"\n{model}")
             try:
                 loads[model] = warm_up(client, model)
-            except LemonadeError as exc:
+            except ServerError as exc:
                 loads[model] = f"failed: {exc}"
                 print(f"  could not load: {exc}")
                 continue

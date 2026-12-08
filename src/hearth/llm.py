@@ -1,4 +1,8 @@
-"""Client for Lemonade Server's OpenAI-compatible Chat Completions API.
+"""Clients for the model servers Hearth runs on: Lemonade and Ollama.
+
+``LemonadeClient`` speaks Lemonade Server's OpenAI-compatible Chat Completions
+API, and ``OllamaClient`` Ollama's own chat API (see its docstring). Both turn
+a reply into the same OpenAI-style chunks, read by ``_collect_stream``.
 
 Lemonade's NPU backend (`ryzenai-llm`) has a few streaming habits this module
 smooths over:
@@ -40,7 +44,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
@@ -69,8 +73,8 @@ _HARMONY_CHANNEL = re.compile(r"<\|channel\|>\s*(\w+)")
 _HARMONY_RECIPIENT = re.compile(r"\bto=(?:functions\.)?([\w.-]+)")
 
 
-class LemonadeError(RuntimeError):
-    """Lemonade could not be reached or answered with an error."""
+class ServerError(RuntimeError):
+    """The model server could not be reached or answered with an error."""
 
 
 @dataclass
@@ -600,7 +604,17 @@ def _partial_suffix(text: str, tag: str) -> int:
     return 0
 
 
-class LemonadeClient:
+class ChatClient:
+    """What Hearth needs from a model server, and the streaming they share.
+
+    Subclasses say how to ask a server about its models and how to send it a
+    chat; each turns the reply into OpenAI-style chunks for ``_collect_stream``.
+    """
+
+    name = "the model server"  # for messages: "Cannot reach Lemonade at ..."
+    backend = ""  # the HEARTH_BACKEND value that picks this client
+    default_model = ""
+
     def __init__(
         self,
         base_url: str,
@@ -621,7 +635,7 @@ class LemonadeClient:
     def close(self) -> None:
         self._http.close()
 
-    def __enter__(self) -> LemonadeClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -630,67 +644,71 @@ class LemonadeClient:
     # -- server info ---------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
-        return self._get_json("/health")
+        """The server's status, with its ``version``; fails if it is not this server."""
+        raise NotImplementedError
 
     def list_models(self) -> list[dict[str, Any]]:
-        data = self._get_json("/models").get("data")
-        return (
-            [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
-        )
+        """Downloaded models, each with an ``id`` and optionally ``recipe`` and ``labels``."""
+        raise NotImplementedError
 
     def model_info(self, model: str) -> dict[str, Any]:
-        return self._get_json(f"/models/{model}")
+        """Details of one model; ``context_length`` is the window Hearth gets."""
+        raise NotImplementedError
+
+    def loaded_models(self) -> list[str]:
+        """The models in memory now."""
+        raise NotImplementedError
 
     def loaded_window(self, model: str) -> int:
         """The context window model is loaded with, or 0 when it is not loaded."""
-        for loaded in self.health().get("all_models_loaded") or []:
-            if isinstance(loaded, dict) and loaded.get("model_name") == model:
-                # An automatic window shows here as the number Lemonade chose.
-                size = (loaded.get("recipe_options") or {}).get("ctx_size")
-                return size if isinstance(size, int) and size > 0 else 0
-        return 0
+        raise NotImplementedError
 
     def load(self, model: str, ctx_size: int) -> None:
-        """Load model with a context window of ctx_size tokens.
-
-        Lemonade does nothing if the model is already loaded with that window,
-        and loads it again if the window differs. Recipes that take no window
-        ignore ctx_size; the NPU models' recipe, ryzenai-llm, takes it.
-        """
-        self._post("/load", {"model_name": model, "ctx_size": ctx_size})
+        """Load model with a context window of ctx_size tokens."""
+        raise NotImplementedError
 
     def unload(self) -> None:
         """Unload every model, so the next load has the most memory to work with."""
-        self._post("/unload", {})
+        raise NotImplementedError
+
+    def pull_command(self, model: str) -> str:
+        """The command that downloads model."""
+        raise NotImplementedError
+
+    def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        try:
+            response = self._http.request(method, path, json=body)
+        except httpx.HTTPError as exc:
+            raise ServerError(
+                f"Cannot reach {self.name} at {self.base_url}: {exc}"
+            ) from exc
+        if response.status_code >= 400:
+            raise ServerError(
+                _error_message(response.status_code, response.text, self.name)
+            )
+        return response
 
     def _post(self, path: str, body: dict[str, Any]) -> None:
-        try:
-            response = self._http.post(path, json=body)
-        except httpx.HTTPError as exc:
-            raise LemonadeError(
-                f"Cannot reach Lemonade at {self.base_url}: {exc}"
-            ) from exc
-        if response.status_code >= 400:
-            raise LemonadeError(_error_message(response.status_code, response.text))
+        self._request("POST", path, body)
 
     def _get_json(self, path: str) -> dict[str, Any]:
-        try:
-            response = self._http.get(path)
-        except httpx.HTTPError as exc:
-            raise LemonadeError(
-                f"Cannot reach Lemonade at {self.base_url}: {exc}"
-            ) from exc
-        if response.status_code >= 400:
-            raise LemonadeError(_error_message(response.status_code, response.text))
+        return self._json(path, self._request("GET", path))
+
+    def _post_json(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return self._json(path, self._request("POST", path, body))
+
+    def _json(self, path: str, response: httpx.Response) -> dict[str, Any]:
         try:
             result = response.json()
         except ValueError as exc:
-            raise LemonadeError(
+            raise ServerError(
                 f"{self.base_url}{path} did not answer with JSON; is something other "
-                "than Lemonade using that port?"
+                f"than {self.name} using that port?"
             ) from exc
         if not isinstance(result, dict):
-            raise LemonadeError(f"{self.base_url}{path} gave an unexpected answer")
+            raise ServerError(f"{self.base_url}{path} gave an unexpected answer")
         return result
 
     # -- chat ----------------------------------------------------------------
@@ -711,57 +729,72 @@ class LemonadeClient:
     ) -> Completion:
         """Stream one completion, calling on_text with visible text as it arrives.
 
-        options holds more request fields, such as ``top_p`` or ``stop``.
-        on_event is called as each chunk arrives; an exception it raises stops
-        the reply, and closing the stream stops Lemonade generating.
+        options holds more request fields, such as ``top_p`` or ``stop``, and
+        ``enable_thinking``. on_event is called as each chunk arrives; an
+        exception it raises stops the reply, and closing the stream stops the
+        server generating.
         """
-        harmony = is_harmony_model(model)
         options = options or {}
-        # Lemonade turns thinking off with enable_thinking, or thinking, false.
-        # Given tools, Qwen3.5 on the NPU thinks all the same, only for less
-        # long, and still ends its thinking with </think>.
-        thinking = options.get("enable_thinking", options.get("thinking"))
-        body: dict[str, Any] = {
-            **options,
-            "model": model,
-            "messages": flatten_tool_history(messages) if harmony else messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if tools:
-            body["tools"] = tools
+        path, body = self._chat_request(
+            messages, model, tools, max_tokens, temperature, options
+        )
         self._debug(">>> REQUEST", json.dumps(body, indent=1))
         first_token: list[float] = []
         try:
             start = self.clock()
-            with self._http.stream("POST", "/chat/completions", json=body) as response:
+            with self._http.stream("POST", path, json=body) as response:
                 if response.status_code >= 400:
                     response.read()
-                    raise LemonadeError(
-                        _error_message(response.status_code, response.text)
+                    raise ServerError(
+                        _error_message(response.status_code, response.text, self.name)
                     )
                 lines = self._debug_lines(response.iter_lines())
                 completion = _collect_stream(
                     _note_first_token(
-                        _sse_events(lines, on_event), self.clock, first_token
+                        self._chat_events(lines, on_event), self.clock, first_token
                     ),
                     on_text,
                     on_reasoning,
                     repair_final_chunk,
-                    harmony=harmony,
-                    thinks_first=thinks_first(model)
-                    and (thinking is not False or bool(tools)),
                     tools=tools,
+                    server=self.name,
+                    **self._stream_traits(model, tools, options),
                 )
         except httpx.HTTPError as exc:
-            raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
+            raise ServerError(f"Lost connection to {self.name}: {exc}") from exc
         if first_token:
             completion.timing = Timing(
                 first_token=first_token[0] - start,
                 decoding=self.clock() - first_token[0],
             )
         return completion
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        temperature: float,
+        options: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """The path to post a chat to, and the body to post."""
+        raise NotImplementedError
+
+    def _chat_events(
+        self, lines: Iterator[str], on_event: EventCallback | None
+    ) -> Iterator[dict[str, Any]]:
+        """The streamed reply as OpenAI-style chunks."""
+        raise NotImplementedError
+
+    def _stream_traits(
+        self,
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        options: dict[str, Any],
+    ) -> dict[str, bool]:
+        """How to read this model's stream: ``harmony`` and ``thinks_first``."""
+        return {"harmony": False, "thinks_first": False}
 
     def _debug(self, *parts: str) -> None:
         if self.debug_log:
@@ -776,6 +809,455 @@ class LemonadeClient:
             if line and self.debug_log:
                 self._debug(line)
             yield line
+
+
+class LemonadeClient(ChatClient):
+    """Lemonade Server's OpenAI-compatible API, as its NPU backend serves it."""
+
+    name = "Lemonade"
+    backend = "lemonade"
+    default_model = "Qwen3.5-4B-NPU"
+
+    def health(self) -> dict[str, Any]:
+        return self._get_json("/health")
+
+    def list_models(self) -> list[dict[str, Any]]:
+        data = self._get_json("/models").get("data")
+        return (
+            [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+        )
+
+    def model_info(self, model: str) -> dict[str, Any]:
+        return self._get_json(f"/models/{model}")
+
+    def loaded_models(self) -> list[str]:
+        return [
+            str(m.get("model_name"))
+            for m in self.health().get("all_models_loaded") or []
+            if isinstance(m, dict)
+        ]
+
+    def loaded_window(self, model: str) -> int:
+        for loaded in self.health().get("all_models_loaded") or []:
+            if isinstance(loaded, dict) and loaded.get("model_name") == model:
+                # An automatic window shows here as the number Lemonade chose.
+                size = (loaded.get("recipe_options") or {}).get("ctx_size")
+                return size if isinstance(size, int) and size > 0 else 0
+        return 0
+
+    def load(self, model: str, ctx_size: int) -> None:
+        """Load model with a context window of ctx_size tokens.
+
+        Lemonade does nothing if the model is already loaded with that window,
+        and loads it again if the window differs. Recipes that take no window
+        ignore ctx_size; the NPU models' recipe, ryzenai-llm, takes it.
+        """
+        self._post("/load", {"model_name": model, "ctx_size": ctx_size})
+
+    def unload(self) -> None:
+        self._post("/unload", {})
+
+    def pull_command(self, model: str) -> str:
+        return f"lemonade pull {model}"
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        temperature: float,
+        options: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        body: dict[str, Any] = {
+            **options,
+            "model": model,
+            # The NPU server drops tool calls from earlier assistant messages,
+            # which gpt-oss's chat template rejects.
+            "messages": (
+                flatten_tool_history(messages) if is_harmony_model(model) else messages
+            ),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if tools:
+            body["tools"] = tools
+        return "/chat/completions", body
+
+    def _chat_events(
+        self, lines: Iterator[str], on_event: EventCallback | None
+    ) -> Iterator[dict[str, Any]]:
+        return _sse_events(lines, on_event)
+
+    def _stream_traits(
+        self,
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        options: dict[str, Any],
+    ) -> dict[str, bool]:
+        # Lemonade turns thinking off with enable_thinking, or thinking, false.
+        # Given tools, Qwen3.5 on the NPU thinks all the same, only for less
+        # long, and still ends its thinking with </think>.
+        thinking = options.get("enable_thinking", options.get("thinking"))
+        return {
+            "harmony": is_harmony_model(model),
+            "thinks_first": thinks_first(model)
+            and (thinking is not False or bool(tools)),
+        }
+
+
+# Request fields that go in an Ollama chat's "options", under the same name.
+OLLAMA_OPTIONS = (
+    "stop",
+    "top_p",
+    "top_k",
+    "seed",
+    "repeat_penalty",
+    "frequency_penalty",
+    "presence_penalty",
+)
+
+
+class OllamaClient(ChatClient):
+    """Ollama's own API, which runs models on a GPU (or the CPU).
+
+    Ollama's OpenAI-compatible endpoint cannot set the context window: a
+    request there loads the model again with the server's default (4,096
+    tokens on a 16 GB card), whatever window it was loaded with. Its own
+    ``/api/chat`` takes ``num_ctx`` with every request, so this client sends
+    Hearth's window each time and the model is loaded once, with that window.
+    Thinking comes apart from the answer and tool calls come whole, so none of
+    the NPU stream's repairs are needed.
+    """
+
+    name = "Ollama"
+    backend = "ollama"
+    # Best of the models tried on an RTX 4080 SUPER (16 GB); see README.
+    default_model = "gpt-oss:20b"
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 600.0,
+        transport: httpx.BaseTransport | None = None,
+        debug_log: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        num_ctx: int | None = None,
+    ) -> None:
+        # The native API is at the root: http://host:11434/api/chat.
+        base_url = base_url.rstrip("/")
+        for suffix in ("/v1", "/api"):
+            base_url = base_url.removesuffix(suffix)
+        super().__init__(base_url, timeout, transport, debug_log, clock)
+        # The window every request asks for; None leaves it to Ollama.
+        self.num_ctx = num_ctx
+
+    def health(self) -> dict[str, Any]:
+        info = self._get_json("/api/version")
+        if not isinstance(info.get("version"), str):
+            raise ServerError(f"{self.base_url}/api/version gave an unexpected answer")
+        return info
+
+    def list_models(self) -> list[dict[str, Any]]:
+        data = self._get_json("/api/tags").get("models")
+        models = []
+        for model in data if isinstance(data, list) else []:
+            if not isinstance(model, dict) or not model.get("name"):
+                continue
+            details = model.get("details") or {}
+            size = " ".join(
+                str(details[key])
+                for key in ("parameter_size", "quantization_level")
+                if details.get(key)
+            )
+            models.append(
+                {
+                    "id": model["name"],
+                    "object": "model",
+                    "owned_by": "ollama",
+                    "recipe": size,
+                    "labels": list(model.get("capabilities") or []),
+                }
+            )
+        return models
+
+    def model_info(self, model: str) -> dict[str, Any]:
+        """The model's details, with the window Hearth's requests get.
+
+        That is the window asked for, or the model's own limit when it is
+        smaller.
+        """
+        info = self._post_json("/api/show", {"model": model})
+        limit = next(
+            (
+                value
+                for key, value in (info.get("model_info") or {}).items()
+                if key.endswith(".context_length") and isinstance(value, int)
+            ),
+            0,
+        )
+        window = min(self.num_ctx, limit) if self.num_ctx and limit else limit
+        return {**info, "context_length": window or self.num_ctx or 0}
+
+    def _running(self) -> list[dict[str, Any]]:
+        models = self._get_json("/api/ps").get("models")
+        return [m for m in models if isinstance(m, dict)] if models else []
+
+    def loaded_models(self) -> list[str]:
+        return [str(m.get("name")) for m in self._running()]
+
+    def loaded_window(self, model: str) -> int:
+        for loaded in self._running():
+            if loaded.get("name") == model or loaded.get("model") == model:
+                size = loaded.get("context_length")
+                return size if isinstance(size, int) and size > 0 else 0
+        return 0
+
+    def load(self, model: str, ctx_size: int) -> None:
+        """Load model with a context window of ctx_size tokens.
+
+        Later requests ask for the same window, so the model stays loaded.
+        """
+        self.num_ctx = ctx_size
+        self._post("/api/generate", {"model": model, "options": {"num_ctx": ctx_size}})
+
+    def unload(self) -> None:
+        for model in self.loaded_models():
+            self._post("/api/generate", {"model": model, "keep_alive": 0})
+
+    def pull_command(self, model: str) -> str:
+        return f"ollama pull {model}"
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+        **arguments: Any,
+    ) -> Completion:
+        """As ``ChatClient.chat``, with a call Ollama could not parse given back.
+
+        Ollama reads tool calls itself, and when a model writes one that is not
+        valid JSON it ends the request with an error instead of the call. Given
+        back as a call that did not parse, the call gets the answer such a call
+        gets on Lemonade, which asks for it again.
+        """
+        try:
+            return super().chat(messages, model=model, tools=tools, **arguments)
+        except ServerError as exc:
+            if call := unparsed_call(str(exc), tools):
+                return Completion(content="", tool_calls=[call], finish_reason="stop")
+            raise
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        temperature: float,
+        options: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        settings: dict[str, Any] = {
+            key: options[key] for key in OLLAMA_OPTIONS if options.get(key) is not None
+        }
+        settings.update(temperature=temperature, num_predict=max_tokens)
+        if self.num_ctx:
+            settings["num_ctx"] = self.num_ctx
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": ollama_messages(messages),
+            "stream": True,
+            "options": settings,
+        }
+        if tools:
+            body["tools"] = tools
+        if options.get("enable_thinking", options.get("thinking")) is False:
+            # gpt-oss always thinks and takes a level instead of true or false.
+            body["think"] = "low" if is_harmony_model(model) else False
+        if fmt := ollama_format(options.get("response_format")):
+            body["format"] = fmt
+        return "/api/chat", body
+
+    def _chat_events(
+        self, lines: Iterator[str], on_event: EventCallback | None
+    ) -> Iterator[dict[str, Any]]:
+        return _ollama_events(lines, on_event)
+
+
+_UNPARSED_CALL = re.compile(
+    r"error parsing tool call: raw='(?P<raw>.*?)(?:', err=(?P<err>.*))?$", re.DOTALL
+)
+_JSON_KEY = re.compile(r'"([A-Za-z_]\w*)"\s*:')
+
+
+def unparsed_call(
+    error: str, tools: Sequence[dict[str, Any]] | None
+) -> ToolCall | None:
+    """The call in Ollama's "error parsing tool call" error, or None.
+
+    The error gives the call's text but not its tool. The tool is the one
+    whose parameters include every key in the text, needing the fewest it
+    does not have; with no such tool, there is no call.
+    """
+    match = _UNPARSED_CALL.search(error)
+    if not match or not tools:
+        return None
+    raw = match["raw"]
+    keys = set(_JSON_KEY.findall(raw))
+    best: tuple[int, str] | None = None
+    for tool in tools:
+        function = tool.get("function") or {}
+        schema = function.get("parameters") or {}
+        properties = set(schema.get("properties") or {})
+        required = set(schema.get("required") or [])
+        if not keys or not keys <= properties:
+            continue
+        missing = len(required - keys)
+        if best is None or missing < best[0]:
+            best = (missing, str(function.get("name", "")))
+    if best is None or not best[1]:
+        return None
+    reason = (match["err"] or "").strip() or "it is not valid JSON"
+    return ToolCall(
+        id=new_call_id(),
+        name=best[1],
+        arguments={},
+        raw_arguments=raw,
+        parse_error=f"the arguments could not be read ({reason})",
+    )
+
+
+def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chat Completions messages in the form Ollama's own API takes.
+
+    A tool call's arguments are an object, not JSON text; a tool result names
+    its tool; and text given in parts is one string, with any images beside it.
+    """
+    names: dict[str, str] = {}
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        message = dict(message)
+        if calls := message.get("tool_calls"):
+            converted = []
+            for call in calls:
+                function = dict(call.get("function") or {})
+                if isinstance(function.get("arguments"), str):
+                    function["arguments"] = parse_arguments(function["arguments"])[0]
+                names[str(call.get("id"))] = str(function.get("name", ""))
+                converted.append({**call, "function": function})
+            message["tool_calls"] = converted
+        if message.get("role") == "tool" and "tool_name" not in message:
+            if name := names.get(str(message.get("tool_call_id"))):
+                message["tool_name"] = name
+        content = message.get("content")
+        if isinstance(content, list):
+            texts, images = [], []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    texts.append(str(part.get("text", "")))
+                elif part.get("type") == "image_url":
+                    url = (part.get("image_url") or {}).get("url", "")
+                    if isinstance(url, str) and "base64," in url:
+                        images.append(url.split("base64,", 1)[1])
+            message["content"] = "\n".join(texts)
+            if images:
+                message["images"] = images
+        elif content is None:
+            message["content"] = ""
+        out.append(message)
+    return out
+
+
+def ollama_format(response_format: Any) -> str | dict[str, Any] | None:
+    """Chat Completions' response_format as Ollama's format: "json" or a schema."""
+    if not isinstance(response_format, dict):
+        return None
+    if response_format.get("type") == "json_object":
+        return "json"
+    if response_format.get("type") == "json_schema":
+        schema = (response_format.get("json_schema") or {}).get("schema")
+        return schema if isinstance(schema, dict) else "json"
+    return None
+
+
+def _ollama_events(
+    lines: Iterator[str], on_event: EventCallback | None = None
+) -> Iterator[dict[str, Any]]:
+    """Ollama's stream of JSON lines as OpenAI-style chunks.
+
+    Each tool call comes whole in one line, so each gets the next index; the
+    line that ends the reply has the token counts.
+    """
+    calls = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        if on_event:
+            on_event()
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if "error" in event:
+            yield {"error": event["error"]}
+            return
+        message = event.get("message") or {}
+        delta: dict[str, Any] = {}
+        if message.get("content"):
+            delta["content"] = message["content"]
+        if message.get("thinking"):
+            delta["reasoning_content"] = message["thinking"]
+        tool_calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            arguments = function.get("arguments", {})
+            tool_calls.append(
+                {
+                    "index": calls,
+                    "id": call.get("id") or "",
+                    "type": "function",
+                    "function": {
+                        "name": function.get("name", ""),
+                        "arguments": (
+                            arguments
+                            if isinstance(arguments, str)
+                            else json.dumps(arguments)
+                        ),
+                    },
+                }
+            )
+            calls += 1
+        if tool_calls:
+            delta["tool_calls"] = tool_calls
+        done = bool(event.get("done"))
+        chunk: dict[str, Any] = {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": (
+                        ("length" if event.get("done_reason") == "length" else "stop")
+                        if done
+                        else None
+                    ),
+                }
+            ]
+        }
+        if done:
+            chunk["usage"] = {
+                "prompt_tokens": int(event.get("prompt_eval_count") or 0),
+                "completion_tokens": int(event.get("eval_count") or 0),
+            }
+        yield chunk
+        if done:
+            return
 
 
 def _sse_events(
@@ -825,6 +1307,7 @@ def _collect_stream(
     harmony: bool = False,
     thinks_first: bool = False,
     tools: Sequence[dict[str, Any]] | None = None,
+    server: str = "Lemonade",
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -861,7 +1344,7 @@ def _collect_stream(
         if "error" in event:
             error = event["error"]
             message = error.get("message", error) if isinstance(error, dict) else error
-            raise LemonadeError(f"Lemonade error: {message}")
+            raise ServerError(f"{server} error: {message}")
         if isinstance(event.get("usage"), dict):
             usage = event["usage"]
         for choice in event.get("choices") or []:
@@ -909,7 +1392,7 @@ def _collect_stream(
                         args if isinstance(args, str) else json.dumps(args)
                     )
         if finish_reason == REPETITION:
-            break  # closing the stream stops Lemonade generating
+            break  # closing the stream stops the server generating
 
     if text_filter:
         feed(text_filter.flush())
@@ -1012,11 +1495,11 @@ def _finish_calls(partial_calls: dict[int, dict[str, str]]) -> list[ToolCall]:
     return calls
 
 
-def _error_message(status: int, body: str) -> str:
+def _error_message(status: int, body: str, server: str = "Lemonade") -> str:
     try:
         error = json.loads(body).get("error", body)
     except (json.JSONDecodeError, AttributeError):
         error = body
     if isinstance(error, dict):
         error = error.get("message", error)
-    return f"Lemonade returned HTTP {status}: {str(error)[:500]}"
+    return f"{server} returned HTTP {status}: {str(error)[:500]}"

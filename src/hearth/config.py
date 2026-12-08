@@ -13,6 +13,9 @@ from pathlib import Path
 # against 25 for gpt-oss-20b-NPU and 18 for Qwen3-4B-Instruct-2507-NPU.
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
 DEFAULT_PORT = 13305
+OLLAMA_PORT = 11434
+# Servers Hearth can run on; with none set, it uses the first that answers.
+BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
 # Tokens of the window kept back for the tool schemas (~1k) and estimation error.
 CONTEXT_MARGIN = 2048
@@ -24,6 +27,7 @@ class Settings:
     """Everything the assistant can be configured with."""
 
     base_url: str | None = None  # None: probe localhost, then the Windows host
+    backend: str | None = None  # lemonade, ollama, or None for whichever answers
     model: str = DEFAULT_MODEL
     max_tokens: int = 2048
     # 0 is the most reliable for tool calls: measured on Qwen3-4B-Instruct-2507-NPU,
@@ -49,7 +53,7 @@ class Settings:
 
     @property
     def context_window(self) -> int:
-        """The window Hearth asks Lemonade for: the budget, a reply and the margin."""
+        """The window Hearth asks the server for: the budget, a reply and the margin."""
         return self.context_budget + self.max_tokens + CONTEXT_MARGIN
 
     @property
@@ -67,6 +71,8 @@ class Settings:
         base_url = env.get("HEARTH_BASE_URL") or env.get("LEMONADE_BASE_URL")
         if base_url:
             settings.base_url = normalize_base_url(base_url)
+        if backend := env.get("HEARTH_BACKEND"):
+            settings.backend = validate_backend(backend)
         if model := env.get("HEARTH_MODEL"):
             settings.model = model
         if mode := env.get("HEARTH_PERMISSION_MODE"):
@@ -92,6 +98,15 @@ def validate_mode(mode: str) -> str:
             f"Unknown permission mode {mode!r}; use one of {', '.join(PERMISSION_MODES)}"
         )
     return mode
+
+
+def validate_backend(backend: str) -> str:
+    backend = backend.strip().lower()
+    if backend not in BACKENDS:
+        raise ValueError(
+            f"Unknown backend {backend!r}; use one of {', '.join(BACKENDS)}"
+        )
+    return backend
 
 
 def normalize_base_url(url: str) -> str:

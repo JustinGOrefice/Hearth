@@ -1418,7 +1418,7 @@ def test_serve_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         raise httpx.ConnectError("refused")
 
     assert cli.serve(settings, ui, transport=httpx.MockTransport(down)) == 1
-    assert "Could not reach Lemonade Server" in ui.out.getvalue()
+    assert "Could not reach Lemonade" in ui.out.getvalue()
 
     # A folder for the agent that is not there.
     assert cli.serve(settings, ui, transport=transport, cwd=tmp_path / "gone") == 1

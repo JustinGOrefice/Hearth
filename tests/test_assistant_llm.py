@@ -10,7 +10,7 @@ from hearth.llm import (
     CUT_OFF,
     REPETITION,
     LemonadeClient,
-    LemonadeError,
+    ServerError,
     ThinkingFilter,
     Timing,
     ToolCallTextFilter,
@@ -242,13 +242,13 @@ def test_http_error_message_is_surfaced() -> None:
             404, json={"error": {"message": "Model 'nope' was not found."}}
         )
 
-    with pytest.raises(LemonadeError, match="HTTP 404: Model 'nope' was not found"):
+    with pytest.raises(ServerError, match="HTTP 404: Model 'nope' was not found"):
         make_client(handler).chat([], model="nope")
 
 
 def test_error_event_mid_stream_raises() -> None:
     body = sse(delta(content="par"), {"error": {"message": "backend crashed"}})
-    with pytest.raises(LemonadeError, match="backend crashed"):
+    with pytest.raises(ServerError, match="backend crashed"):
         make_client(stream_response(body)).chat([], model="m")
 
 
@@ -257,9 +257,9 @@ def test_connection_failure_raises_lemonade_error() -> None:
         raise httpx.ConnectError("refused")
 
     client = make_client(handler)
-    with pytest.raises(LemonadeError, match="Cannot reach Lemonade"):
+    with pytest.raises(ServerError, match="Cannot reach Lemonade"):
         client.health()
-    with pytest.raises(LemonadeError, match="Lost connection"):
+    with pytest.raises(ServerError, match="Lost connection"):
         client.chat([], model="m")
 
 
@@ -272,7 +272,7 @@ def test_connection_failure_raises_lemonade_error() -> None:
 )
 def test_non_lemonade_answer_raises_lemonade_error(response: httpx.Response) -> None:
     client = make_client(lambda request: response)
-    with pytest.raises(LemonadeError):
+    with pytest.raises(ServerError):
         client.health()
 
 
@@ -290,7 +290,7 @@ def test_server_info_endpoints() -> None:
         assert client.health()["version"] == "1"
         assert client.list_models() == [{"id": "a"}]
         assert client.model_info("a")["context_length"] == 4096
-        with pytest.raises(LemonadeError, match="HTTP 500: boom"):
+        with pytest.raises(ServerError, match="HTTP 500: boom"):
             client.model_info("b")
 
 
@@ -1011,7 +1011,7 @@ def test_unload_posts_to_unload_and_reports_errors() -> None:
 
     make_client(handler).unload()
     assert seen == ["POST /v1/unload"]
-    with pytest.raises(LemonadeError, match="HTTP 500"):
+    with pytest.raises(ServerError, match="HTTP 500"):
         make_client(lambda r: httpx.Response(500, text="no")).unload()
 
 
@@ -1024,7 +1024,7 @@ def test_load_asks_for_a_context_window() -> None:
 
     make_client(handler).load("Qwen3.5-4B-NPU", 20480)
     assert seen == [("/v1/load", {"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20480})]
-    with pytest.raises(LemonadeError, match="HTTP 500: no room"):
+    with pytest.raises(ServerError, match="HTTP 500: no room"):
         make_client(lambda r: httpx.Response(500, text="no room")).load("m", 1)
 
 
