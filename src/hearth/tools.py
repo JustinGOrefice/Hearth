@@ -51,14 +51,19 @@ READ_ONLY_COMMANDS = {
     "ps", "free", "uptime", "nproc", "id", "basename", "dirname", "realpath",
 }  # fmt: skip
 # Options that make an otherwise read-only program write files or run commands.
+# `rg --hostname-bin` runs the program it names, and `tree -R` writes a
+# 00Tree.html into each folder.
 UNSAFE_OPTIONS = {
     "date": ("-s", "--set"),
     "file": ("-C", "--compile"),
-    "rg": ("--pre",),
-    "tree": ("-o",),
+    "rg": ("--pre", "--hostname-bin"),
+    "tree": ("-o", "-R"),
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
     "git": ("--output",),
 }
+# One-letter options that take what follows them in the same word as their
+# value: `date -Iseconds` asks for a format, and has no `-s` in it.
+_VALUE_OPTIONS = {"date": "dfIr"}
 READ_ONLY_GIT = {"status", "log", "diff", "show", "blame", "rev-parse"}
 # These git subcommands only read when given no arguments other than these.
 READ_ONLY_GIT_LISTING = {
@@ -614,10 +619,33 @@ def is_read_only_command(command: str) -> bool:
     return True
 
 
+def _is_unsafe_option(arg: str, option: str, takes_value: str = "") -> bool:
+    """Whether arg gives option, however it is spelled.
+
+    `-o` is also the o of `tree -ao out.txt`: programs read several one-letter
+    options from one word. `--set` is also `date --se`: GNU programs take a
+    long option cut short.
+    """
+    if arg.startswith(option):
+        return True
+    if option.startswith("--"):
+        name = arg.partition("=")[0]
+        return len(name) > 2 and option.startswith(name)
+    if len(option) != 2 or not arg.startswith("-") or arg.startswith("--"):
+        return False
+    for letter in arg[1:]:
+        if letter == option[1]:
+            return True
+        if letter in takes_value:
+            return False  # the rest of the word is this option's value
+    return False
+
+
 def _is_read_only_program(words: list[str]) -> bool:
     program, args = words[0], words[1:]
     unsafe = UNSAFE_OPTIONS.get(program, ())
-    if any(a == u or a.startswith(u) for a in args for u in unsafe):
+    takes_value = _VALUE_OPTIONS.get(program, "")
+    if any(_is_unsafe_option(a, u, takes_value) for a in args for u in unsafe):
         return False
     if program == "git":
         if not args:
