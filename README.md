@@ -103,6 +103,7 @@ freely.
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
 | `HEARTH_CONTEXT_BUDGET` | `16000` | most tokens of conversation sent per step |
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
+| `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](#on-a-gpu-with-ollama) for what it costs |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
@@ -172,6 +173,22 @@ takes the window with every request, so Hearth sends
 defaults), the model is loaded once, and `hearth --doctor` reports it. A model
 whose own window is smaller gets its own, and `--doctor` says what
 `HEARTH_CONTEXT_BUDGET` fits it.
+
+When the model and its window don't fit in video memory, Ollama runs the rest
+on the CPU without a word, and replies come much more slowly. `gpt-oss:20b`
+at a 131,072-token window put 1.3 of its 11.9 GiB on the CPU of an RTX 4080
+SUPER, and wrote 42.5 tokens a second instead of 114.9. `hearth --doctor` and
+the start-up both say how much is on the CPU, and that a smaller
+`HEARTH_CONTEXT_BUDGET` or model would fit. It's a warning, not a failure.
+
+Ollama unloads a model 5 minutes after its last request, and the next message
+then waits for it to load again: 7.7 s in all, 6.6 s of it loading
+`gpt-oss:20b`, where it would otherwise have taken about 1 s. Hearth asks
+Ollama to keep it 30 minutes instead (`HEARTH_KEEP_ALIVE`). The cost is video
+memory: a loaded `gpt-oss:20b` holds 11.9 GiB that games and other programs
+can't use until it unloads. `ollama stop gpt-oss:20b` frees it at once.
+`hearth-bench` leaves Ollama's 5 minutes, since it loads and unloads models
+itself.
 
 Ollama sends thinking apart from the answer and each tool call whole, so none
 of the NPU stream's repairs above apply. With `HEARTH_THINKING` off, Hearth

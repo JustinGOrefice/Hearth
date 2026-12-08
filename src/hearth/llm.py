@@ -663,6 +663,11 @@ class ChatClient:
         """The context window model is loaded with, or 0 when it is not loaded."""
         raise NotImplementedError
 
+    def memory_split(self, model: str) -> tuple[int, int] | None:
+        """Bytes the loaded model takes in all and in video memory, or None
+        when it is not loaded or the server does not say."""
+        return None
+
     def load(self, model: str, ctx_size: int) -> None:
         """Load model with a context window of ctx_size tokens."""
         raise NotImplementedError
@@ -944,6 +949,7 @@ class OllamaClient(ChatClient):
         debug_log: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         num_ctx: int | None = None,
+        keep_alive: str | int | None = None,
     ) -> None:
         # The native API is at the root: http://host:11434/api/chat.
         base_url = base_url.rstrip("/")
@@ -952,6 +958,9 @@ class OllamaClient(ChatClient):
         super().__init__(base_url, timeout, transport, debug_log, clock)
         # The window every request asks for; None leaves it to Ollama.
         self.num_ctx = num_ctx
+        # How long the model stays loaded after each request; None leaves it
+        # to Ollama (5 minutes).
+        self.keep_alive = keep_alive
 
     def health(self) -> dict[str, Any]:
         info = self._get_json("/api/version")
@@ -1014,13 +1023,29 @@ class OllamaClient(ChatClient):
                 return size if isinstance(size, int) and size > 0 else 0
         return 0
 
+    def memory_split(self, model: str) -> tuple[int, int] | None:
+        """From /api/ps: ``size``, and ``size_vram``, the part on the GPU.
+
+        When the model and its window do not fit in video memory, Ollama runs
+        the rest on the CPU without saying so (#109).
+        """
+        for loaded in self._running():
+            if loaded.get("name") == model or loaded.get("model") == model:
+                size, vram = loaded.get("size"), loaded.get("size_vram")
+                if isinstance(size, int) and isinstance(vram, int) and size > 0:
+                    return size, vram
+        return None
+
     def load(self, model: str, ctx_size: int) -> None:
         """Load model with a context window of ctx_size tokens.
 
         Later requests ask for the same window, so the model stays loaded.
         """
         self.num_ctx = ctx_size
-        self._post("/api/generate", {"model": model, "options": {"num_ctx": ctx_size}})
+        body: dict[str, Any] = {"model": model, "options": {"num_ctx": ctx_size}}
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
+        self._post("/api/generate", body)
 
     def unload(self) -> None:
         for model in self.loaded_models():
@@ -1055,6 +1080,8 @@ class OllamaClient(ChatClient):
         }
         if tools:
             body["tools"] = tools
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
         if options.get("enable_thinking", options.get("thinking")) is False:
             # gpt-oss always thinks and takes a level instead of true or false.
             body["think"] = "low" if is_harmony_model(model) else False

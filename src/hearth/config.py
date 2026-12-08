@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import struct
 from collections.abc import Mapping
@@ -47,6 +48,13 @@ class Settings:
     # On hearth-bench (2026-12-06, Qwen3.5-4B-NPU, 20 runs each way) turning
     # it off passed 20 runs against 18 and took 27.9 s a task against 34.5 s.
     thinking: bool = False
+    # How long Ollama keeps the model loaded after a request (#110): a
+    # duration such as "30m", seconds as a number, -1 for as long as Ollama
+    # runs, or None for Ollama's own 5 minutes. After those 5 minutes the next
+    # message waited 7.7 s, 6.6 s of it loading gpt-oss:20b again (RTX 4080
+    # SUPER), but a loaded model holds 11.9 GiB of video memory that games
+    # and other programs cannot use. 30 minutes is a guess between the two.
+    keep_alive: str | int | None = "30m"
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
@@ -89,7 +97,33 @@ class Settings:
             settings.context_budget = int(context_budget)
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
+        if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
+            settings.keep_alive = parse_keep_alive(keep_alive)
         return settings
+
+
+# A duration as Ollama (Go) reads it: "30m", "1h30m", "90s".
+_DURATION = re.compile(r"-?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|ms|s|m|h))+")
+
+
+def parse_keep_alive(value: str) -> str | int | None:
+    """HEARTH_KEEP_ALIVE as Ollama takes it.
+
+    A bare number goes as a number of seconds: Ollama reads "-1" as a string
+    as a duration with no unit and refuses it. "default" leaves it to Ollama.
+    """
+    value = value.strip().lower()
+    if value == "default":
+        return None
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    if _DURATION.fullmatch(value):
+        return value
+    raise ValueError(
+        f"HEARTH_KEEP_ALIVE={value!r}: give a duration such as 30m or 2h, a number "
+        "of seconds, -1 to keep the model loaded while Ollama runs, or default "
+        "for Ollama's own 5 minutes"
+    )
 
 
 def validate_mode(mode: str) -> str:

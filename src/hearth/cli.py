@@ -140,6 +140,9 @@ class TerminalUI(AgentUI):
     def info(self, text: str) -> None:
         self._write(self.style.dim(text) + "\n")
 
+    def warn(self, text: str) -> None:
+        self._write(self.style.yellow(text) + "\n")
+
     def error(self, text: str) -> None:
         self._write(self.style.red(text) + "\n")
 
@@ -254,6 +257,7 @@ def make_client(
             transport=transport,
             debug_log=settings.debug_log,
             num_ctx=settings.context_window,
+            keep_alive=settings.keep_alive,
         )
     return LemonadeClient(
         url,
@@ -334,6 +338,9 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
             "smaller window."
         )
         return 1
+    # A warning, not a failure: a model partly on the CPU still works.
+    if warning := on_cpu_warning(client, settings):
+        ui.warn(warning)
     window = context_length(client, settings.model, default=0)
     if not window:
         ui.info(
@@ -383,6 +390,35 @@ def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
         client.load(settings.model, needed)
 
 
+def on_cpu_warning(client: ChatClient, settings: Settings) -> str | None:
+    """What to say when part of the loaded model runs on the CPU (#109).
+
+    Ollama does that without a word when the model and its window do not fit
+    in video memory. With 1.3 of gpt-oss:20b's 11.9 GiB on the CPU, an RTX
+    4080 SUPER wrote 42.5 tokens a second instead of 114.9.
+    """
+    try:
+        split = client.memory_split(settings.model)
+    except ServerError:
+        return None
+    if split is None or split[1] >= split[0]:
+        return None
+    size, vram = split
+    gib = 2**30
+    if vram == 0:
+        return (
+            f"{settings.model} runs wholly on the CPU: {client.name} found no GPU "
+            "with room for it. Replies will be slow."
+        )
+    return (
+        f"{(size - vram) / gib:.1f} GiB of {settings.model}'s {size / gib:.1f} GiB "
+        f"runs on the CPU, as it does not all fit in video memory, so replies "
+        f"come more slowly (2.7 times on an RTX 4080 SUPER with 1.3 GiB there). "
+        f"A smaller HEARTH_CONTEXT_BUDGET (now {settings.context_budget:,}) or a "
+        "smaller model would fit."
+    )
+
+
 def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     """load_model, then return the window; if the load fails, carry on without."""
     try:
@@ -393,6 +429,9 @@ def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
             f"{settings.context_window:,} tokens: {exc}\n{client.name} will choose the "
             "window when the model loads. `hearth --doctor` checks it."
         )
+    else:
+        if warning := on_cpu_warning(client, settings):
+            ui.warn(warning)
     return context_length(client, settings.model)
 
 

@@ -523,6 +523,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.base_url = normalize_base_url(args.base_url)
     if args.backend:
         settings.backend = args.backend
+    # Ollama's own 5 minutes: the benchmark loads and unloads models itself,
+    # and shouldn't hold one in video memory for long after it ends (#110).
+    settings.keep_alive = None
     try:
         client = connect(settings)
     except ServerError as exc:
