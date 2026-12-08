@@ -254,7 +254,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
   with the arguments it got to: a long `write_file` wrote the first part of
   the file over the whole of it and reported success. Such a call is not run.
-  The model is told that its reply was cut off and to send less at once, and
+  The NPU backend ends such a reply with `stop`, not `length`, so a reply
+  whose token count reaches the limit counts as cut off whatever it ends
+  with (#107). The model is told that its reply was cut off and to send less
+  at once, and
   `hearth serve` leaves the call out, so an editor sees a reply that ended at
   its length limit.
 - **Repeated calls.** The model often makes a call twice in a row and then

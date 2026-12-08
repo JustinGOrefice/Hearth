@@ -18,7 +18,10 @@ smooths over:
   value is text unless the tool declares another type for it.
 * A reply that runs out of tokens in the middle of a call still reads as a
   call, with whatever arguments it got to. Such a call is marked ``cut_off``
-  and not run.
+  and not run. The backend ends such a reply with ``"stop"``, not
+  ``"length"``, and sends no structured call after the cut-off text; a
+  ``usage.completion_tokens`` equal to ``max_tokens`` is what shows the cut,
+  and the reply's ``finish_reason`` is then made ``"length"``.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -763,6 +766,7 @@ class ChatClient:
                     repair_final_chunk,
                     tools=tools,
                     server=self.name,
+                    max_tokens=max_tokens,
                     **self._stream_traits(model, tools, options),
                 )
         except httpx.HTTPError as exc:
@@ -1322,6 +1326,7 @@ def _collect_stream(
     thinks_first: bool = False,
     tools: Sequence[dict[str, Any]] | None = None,
     server: str = "Lemonade",
+    max_tokens: int | None = None,
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -1421,6 +1426,8 @@ def _collect_stream(
     if thinking:
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
+    if finish_reason in (None, "stop") and _used_up(usage, max_tokens):
+        finish_reason = "length"
     cut_short = finish_reason == "length"
     if not calls:
         calls = parse_text_tool_calls(text, tools, cut_short)
@@ -1439,6 +1446,18 @@ def _collect_stream(
         finish_reason=finish_reason,
         usage=usage,
     )
+
+
+def _used_up(usage: dict[str, Any], max_tokens: int | None) -> bool:
+    """Whether a reply wrote as many tokens as it was allowed.
+
+    The NPU backend ends such a reply with "stop", not "length" (#107): its
+    token count is what says it was cut off.
+    """
+    written = usage.get("completion_tokens")
+    if not max_tokens or not isinstance(written, int):
+        return False
+    return written >= max_tokens
 
 
 REPETITION = "repetition"  # finish_reason when a looping reply was cut off

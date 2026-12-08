@@ -699,6 +699,35 @@ def test_a_structured_call_made_from_cut_off_text_is_marked() -> None:
     assert not result.tool_calls[0].cut_off
 
 
+def npu_reply(text: str, written: int | None, max_tokens: int = 200) -> Any:
+    """A reply as the NPU backend ends one: "stop", then the usage alone."""
+    usage = {"choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+    if written is not None:
+        usage["usage"] = {"prompt_tokens": 1806, "completion_tokens": written}
+    body = sse(delta(content=text, finish_reason="stop"), usage, "[DONE]")
+    return make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", tools=TOOLS, max_tokens=max_tokens
+    )
+
+
+def test_a_reply_that_used_every_token_is_cut_off_whatever_it_says() -> None:
+    # Recorded on the NPU (#107): with max_tokens 200, a write_file cut off in
+    # its content ended with finish_reason "stop" and completion_tokens 200,
+    # and no structured call followed. The file was written with its first
+    # few functions only.
+    result = npu_reply(CUT_OFF_XML, written=200)
+    (call,) = result.tool_calls
+    assert call.name == "write_file"
+    assert call.cut_off and call.parse_error == CUT_OFF
+    assert result.finish_reason == "length"
+    # Fewer tokens than allowed: the reply ended where the model ended it.
+    whole = xml_call("read_file", path="a.py")
+    result = npu_reply(whole, written=40)
+    assert not result.tool_calls[0].cut_off and result.finish_reason == "stop"
+    # With no count to go by, "stop" is taken at its word, as before.
+    assert not npu_reply(CUT_OFF_XML, written=None).tool_calls[0].cut_off
+
+
 def test_a_json_call_cut_off_by_the_token_limit_is_marked() -> None:
     text = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.py", "con'
     result = chat_reply(delta(content=text), delta(finish_reason="length"), model="m")
