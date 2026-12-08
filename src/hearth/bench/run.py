@@ -534,7 +534,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{task.name:18} {task.skill:18} {task.prompt}")
         return 0
 
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:  # a bad HEARTH_ setting (#93)
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.base_url:
         settings.base_url = normalize_base_url(args.base_url)
     if args.backend:

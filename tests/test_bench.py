@@ -834,6 +834,17 @@ def test_main_says_when_the_window_is_smaller_than_hearths(
     assert "note: Hearth works to 20,096 tokens" in text
 
 
+def test_main_names_a_bad_setting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Ended in a traceback before #93.
+    monkeypatch.setenv("HEARTH_MAX_TOKENS", "2k")
+    assert main(["-m", "m", "-t", "count-tests"]) == 2
+    assert (
+        "error: HEARTH_MAX_TOKENS='2k': give a whole number" in capsys.readouterr().err
+    )
+
+
 def test_main_leaves_keep_alive_to_ollama(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
