@@ -376,6 +376,7 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     class Raises:
         def __init__(self, exc: BaseException) -> None:
             self.exc = exc
+            self.settings = Settings()
 
         def run(self, text: str) -> str:
             raise self.exc
@@ -386,6 +387,30 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     # Any other error is shown and the session goes on (#89).
     assert cli.run_turn(Raises(AttributeError("no strip")), "x", ui) is None
     assert "AttributeError: no strip (the conversation is kept)" in output(ui)
+    assert "Set HEARTH_DEBUG_LOG to a file to record where it happened" in output(ui)
+
+
+def test_one_shot_reports_an_unexpected_error_and_logs_where(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    log = tmp_path / "debug.log"
+    monkeypatch.setenv("HEARTH_DEBUG_LOG", str(log))
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=fake_lemonade()),
+    )
+
+    def breaks(self: Agent, schemas: Any) -> Any:
+        raise AttributeError("'list' object has no attribute 'strip'")
+
+    monkeypatch.setattr(Agent, "_complete", breaks)
+    assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 1
+    text = capsys.readouterr().out
+    assert "AttributeError: 'list' object has no attribute 'strip'" in text
+    assert "the conversation is kept" not in text  # -p ends here
+    assert f"Where it happened is in {log}." in text
+    assert "Traceback" in log.read_text() and "in breaks" in log.read_text()
 
 
 def test_the_session_goes_on_after_an_unexpected_error(
