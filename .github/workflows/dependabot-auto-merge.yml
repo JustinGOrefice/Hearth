@@ -3,6 +3,11 @@ name: Dependabot auto-merge
 # Turns on auto-merge for Dependabot's minor and patch updates, so they merge
 # once the ruleset's required checks pass. Major updates are left for review.
 # A grouped pull request counts as major if any update in it is.
+#
+# Updates to GitHub Actions are left for review too (#94). The actions are
+# pinned to commits, and an update is new code that runs with this
+# repository's secrets, such as the Claude review's token. Claude's review
+# skips Dependabot's pull requests, so the owner looks and merges.
 
 on: pull_request
 
@@ -19,10 +24,15 @@ jobs:
     steps:
       - name: Read the update's metadata
         id: metadata
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
-      - name: Turn on auto-merge for minor and patch updates
-        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+      # The ecosystem comes from the branch name (dependabot/github_actions/...);
+      # both spellings are refused, so a change of name can't let one through.
+      - name: Turn on auto-merge for minor and patch updates, except actions
+        if: >-
+          steps.metadata.outputs.update-type != 'version-update:semver-major' &&
+          !contains(fromJSON('["github_actions", "github-actions"]'),
+                    steps.metadata.outputs.package-ecosystem)
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
