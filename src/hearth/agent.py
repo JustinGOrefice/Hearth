@@ -139,6 +139,13 @@ _MENTIONS_TESTS = re.compile(r"\btest", re.IGNORECASE)
 # A failing exit code, or a runner's word for a failure: some shells, such as
 # an old Windows bash.exe, lose the exit code.
 _TESTS_FAILED = re.compile(r"\[exit code [1-9]\d*\]|\bFAIL(ED)?\b")
+# The lines of a failing run that name a test that failed: pytest's FAILED
+# and ERROR lines and its test_x.py:3: AssertionError, unittest's FAIL:, and a
+# traceback's File "...". Not pytest's progress lines (test_other.py ..),
+# which name every file it ran.
+_FAILURE_LINE = re.compile(
+    r'.*(\bFAIL(ED)?\b|\bERROR\b).*|^\s*File ".*|^\S+:\d+: \w.*', re.MULTILINE
+)
 # A bash command that runs tests: a test runner run as a command or a module,
 # not merely named (pip install pytest), or a test file run by an interpreter,
 # not read (cat test_parse.py): reading the failing test is a usual step.
@@ -679,19 +686,20 @@ class Agent:
         return [t for t in tests if Path(t).suffix in self._untested]
 
     def _guard_failing(self, output: str) -> None:
-        """Guard the test files a test run's output names when it failed, so
-        that the next edit to each is refused, once a turn: TEST_EDIT_REFUSED.
+        """Guard the test files a failing test run names as failing, so that
+        the next edit to each is refused, once a turn: TEST_EDIT_REFUSED.
         Each run replaces what the one before guarded: once tests pass,
         nothing is."""
         self._guarded_tests.clear()
         if not _TESTS_FAILED.search(output):
             return
+        failures = "\n".join(m[0] for m in _FAILURE_LINE.finditer(output))
         try:
             tests = [self.ctx.resolve(t) for t in find_test_files(self.ctx.cwd)]
         except (OSError, ValueError):
             return
         for test in tests:
-            named = re.search(rf"(?<![\w.-]){re.escape(test.name)}\b", output)
+            named = re.search(rf"(?<![\w.-]){re.escape(test.name)}\b", failures)
             if named and test not in self._refused_tests:
                 self._guarded_tests.add(test)
 
@@ -700,7 +708,9 @@ class Agent:
         path = args.get("path")
         if not self._guarded_tests or tool.kind(args) != "write":
             return None
-        if tool.path_kind != "file" or not isinstance(path, str) or not path:
+        # write_file names a file that need not exist yet: no path_kind.
+        one_file = tool.path_kind in (None, "file")
+        if not one_file or not isinstance(path, str) or not path:
             return None
         try:
             target = self.ctx.resolve(path)

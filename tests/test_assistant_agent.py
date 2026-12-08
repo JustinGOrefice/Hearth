@@ -565,6 +565,11 @@ FAILED = (
     'FAIL: test_add\n  File "/work/test_calc.py", line 3\n'
     "AssertionError: -1 != 3\nFAILED (failures=1)\n[exit code 1]"
 )
+# pytest names every file it ran, passing or not, on its progress lines.
+PYTEST_FAILED = (
+    "test_calc.py F\ntest_other.py ..\n\n"
+    "test_calc.py:3: AssertionError\nFAILED test_calc.py::test_add\n[exit code 1]"
+)
 RUN_TESTS = call("bash", "b", command="python -m unittest")
 
 
@@ -584,8 +589,9 @@ def guarded_agent(
     return agent
 
 
+@pytest.mark.parametrize("output", [FAILED, PYTEST_FAILED])
 def test_the_first_edit_to_a_test_that_failed_is_refused(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, output: str
 ) -> None:
     # Sent to run the tests, Qwen3.5 changed the failing test to pass instead
     # of the code it tests (#73).
@@ -594,7 +600,7 @@ def test_the_first_edit_to_a_test_that_failed_is_refused(
     agent = guarded_agent(
         settings,
         tmp_path,
-        FAILED,
+        output,
         Completion("", tool_calls=[to_test]),
         Completion("", tool_calls=[RUN_TESTS]),  # still failing: not refused again
         Completion("", tool_calls=[to_test]),
@@ -649,11 +655,11 @@ def test_a_test_edit_is_refused_only_after_a_run_that_failed_on_it(
     assert agent.run("fix add") == "Fixed."
     assert "assert 1" in (tmp_path / "test_calc.py").read_text()
 
-    # A test the failing run did not name.
+    # A test the failing run did not name as failing.
     agent = guarded_agent(
         settings,
         tmp_path,
-        FAILED,
+        PYTEST_FAILED,
         Completion("", tool_calls=[to_other]),
         Completion("Done."),
     )
