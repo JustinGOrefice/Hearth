@@ -498,6 +498,97 @@ def test_parses_an_xml_call_cut_off_at_the_end_of_the_stream() -> None:
     assert (call.name, call.arguments) == ("glob", {"pattern": "**/*.py"})
 
 
+def tool_schema(name: str, **types: Any) -> dict[str, Any]:
+    properties = {key: {"type": kind} for key, kind in types.items()}
+    parameters = {"type": "object", "properties": properties}
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+WRITE_FILE = tool_schema("write_file", path="string", content="string")
+EDIT_FILE = tool_schema(
+    "edit_file", path="string", old_text="string", new_text="string",
+    replace_all="boolean",
+)  # fmt: skip
+READ_FILE = tool_schema("read_file", path="string", offset="integer")
+TODO_WRITE = tool_schema("todo_write", todos="array")
+TOOLS = [WRITE_FILE, EDIT_FILE, READ_FILE, TODO_WRITE]
+
+
+def xml_call(name: str, **parameters: str) -> str:
+    body = "".join(
+        f"<parameter={key}>\n{value}\n</parameter>\n"
+        for key, value in parameters.items()
+    )
+    return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"debug": true, "name": null, "ports": [80, 443]}', "null", "1.10", "true",
+     "[1, 2]", '"quoted"', "007"],
+)  # fmt: skip
+def test_xml_text_parameters_stay_as_written(content: str) -> None:
+    # Read as JSON, a file's content reached write_file as a dict and was
+    # written as Python's repr of it (#83).
+    text = xml_call("write_file", path="config.json", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "config.json", "content": content}
+    assert json.loads(call.raw_arguments) == call.arguments
+    text = xml_call("edit_file", path="a.py", old_text="X = 1", new_text=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments["new_text"] == content
+
+
+def test_xml_parameters_of_other_types_are_still_read_as_json() -> None:
+    (call,) = parse_text_tool_calls(xml_call("read_file", path="7", offset="20"), TOOLS)
+    assert call.arguments == {"path": "7", "offset": 20}
+    text = xml_call("edit_file", path="a.py", replace_all="true")
+    assert parse_text_tool_calls(text, TOOLS)[0].arguments["replace_all"] is True
+    todos = '[{"content": "read it", "status": "pending"}]'
+    (call,) = parse_text_tool_calls(xml_call("todo_write", todos=todos), TOOLS)
+    assert call.arguments == {"todos": [{"content": "read it", "status": "pending"}]}
+    # What is not valid JSON stays text for the tool to refuse or put right.
+    text = xml_call("edit_file", path="a.py", replace_all="False")
+    assert parse_text_tool_calls(text, TOOLS)[0].arguments["replace_all"] == "False"
+
+
+def test_xml_values_of_a_made_up_tool_go_by_the_parameter_name() -> None:
+    # create_file is no tool, but the agent may run write_file in its place.
+    text = xml_call("create_file", path="a.json", content="[1, 2]", offset="3")
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "a.json", "content": "[1, 2]", "offset": 3}
+    # A parameter that no tool has is read as it always was.
+    (call,) = parse_text_tool_calls(xml_call("create_file", lines="[1, 2]"), TOOLS)
+    assert call.arguments == {"lines": [1, 2]}
+
+
+def test_tool_schemas_from_an_editor_can_be_anything() -> None:
+    nullable = {"content": {"type": ["string", "null"]}, "depth": {"type": "integer"}}
+    tools: list[Any] = [
+        None,
+        {"function": 3},
+        {"function": {"name": "odd", "parameters": []}},
+        {"function": {"name": "other", "parameters": {"properties": "none"}}},
+        {"function": {"name": "save", "parameters": {"properties": nullable}}},
+    ]
+    (call,) = parse_text_tool_calls(xml_call("save", content="null", depth="2"), tools)
+    assert call.arguments == {"content": "null", "depth": 2}
+
+
+def test_a_streamed_xml_call_is_read_with_the_tools_of_the_request() -> None:
+    body = sse(
+        delta(content="Write the config.\n</think>\n\n"),
+        delta(content=xml_call("write_file", path="c.json", content='{"a": null}')),
+        delta(finish_reason="stop"),
+    )
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", tools=[WRITE_FILE]
+    )
+    (call,) = result.tool_calls
+    assert call.arguments == {"path": "c.json", "content": '{"a": null}'}
+    assert call.parse_error is None
+
+
 def test_split_thinking() -> None:
     assert split_thinking("plan it\n</think>\n\nanswer") == ("plan it", "\n\nanswer")
     assert split_thinking("<think>a</think>b") == ("a", "b")

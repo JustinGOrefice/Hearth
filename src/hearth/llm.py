@@ -10,7 +10,8 @@ smooths over:
 * Every call gets the id ``"-"``, so ids are reassigned to be unique.
 * Some models only ever write the text form; it is parsed as a fallback.
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
-  ``<function=name><parameter=key>value</parameter></function>``.
+  ``<function=name><parameter=key>value</parameter></function>``, where a
+  value is text unless the tool declares another type for it.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -33,7 +34,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -137,11 +138,15 @@ def parse_arguments(
     return value, None
 
 
-def parse_text_tool_calls(content: str) -> list[ToolCall]:
+def parse_text_tool_calls(
+    content: str, tools: Sequence[dict[str, Any]] | None = None
+) -> list[ToolCall]:
     """Find tool calls the model wrote as text inside ``<tool_call>`` tags.
 
     The body is JSON (``{"name": ..., "arguments": {...}}``) for most models,
     or XML-style ``<function=name><parameter=key>value</parameter></function>``.
+    tools are the schemas the model was given, which say what type each
+    XML-style value has.
     """
     calls: list[ToolCall] = []
     for match in _TOOL_CALL_BLOCK.finditer(content):
@@ -149,7 +154,7 @@ def parse_text_tool_calls(content: str) -> list[ToolCall]:
         if not body:
             continue
         if body.startswith("<function="):
-            calls.extend(_parse_xml_calls(body))
+            calls.extend(_parse_xml_calls(body, tools))
             continue
         if call := _parse_json_call(body):
             calls.append(call)
@@ -194,17 +199,20 @@ def _parse_json_call(body: str) -> ToolCall | None:
     )
 
 
-def _parse_xml_calls(body: str) -> list[ToolCall]:
+def _parse_xml_calls(
+    body: str, tools: Sequence[dict[str, Any]] | None = None
+) -> list[ToolCall]:
     calls = []
     for function in _XML_FUNCTION.finditer(body):
+        name = function.group(1)
         arguments = {
-            key: _xml_value(value)
+            key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
             for key, value in _XML_PARAMETER.findall(function.group(2))
         }
         calls.append(
             ToolCall(
                 id=new_call_id(),
-                name=function.group(1),
+                name=name,
                 arguments=arguments,
                 raw_arguments=json.dumps(arguments),
             )
@@ -212,14 +220,59 @@ def _parse_xml_calls(body: str) -> list[ToolCall]:
     return calls
 
 
-def _xml_value(text: str) -> Any:
-    """A parameter's value: JSON when it parses as a number, list and so on."""
+def _xml_value(text: str, is_text: bool = False) -> Any:
+    """A parameter's value: JSON when it parses as a number, list and so on.
+
+    Not when the tool takes text there. The content of a file can be JSON
+    too: read as JSON, `{"debug": true}` reached write_file as a dict and was
+    written as `{'debug': True}`, and a new_text of `null` as `None` (#83).
+    """
     value = text.removeprefix("\n").removesuffix("\n")
+    if is_text:
+        return value
     try:
         decoded = json.loads(value)
     except json.JSONDecodeError:
         return value
     return value if isinstance(decoded, str) else decoded
+
+
+def _is_text_parameter(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> bool:
+    """Whether the schemas in tools declare the parameter key of tool a string.
+
+    For a tool that is not among them (Qwen3.5 makes up names such as
+    create_file, and the agent may run the tool that was meant), whether
+    every tool with a parameter of that name declares it a string.
+    """
+    declared = [
+        (name, properties[key])
+        for name, properties in map(_properties, tools or ())
+        if key in properties
+    ]
+    own = [spec for name, spec in declared if name == tool]
+    specs = own or [spec for _, spec in declared]
+    return bool(specs) and all(_takes_text(spec) for spec in specs)
+
+
+def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
+    """A tool schema's name and parameters; an editor can send anything."""
+    function = tool.get("function") if isinstance(tool, dict) else None
+    if not isinstance(function, dict):
+        return "", {}
+    parameters = function.get("parameters")
+    properties = parameters.get("properties") if isinstance(parameters, dict) else {}
+    name = function.get("name")
+    return (
+        name if isinstance(name, str) else "",
+        properties if isinstance(properties, dict) else {},
+    )
+
+
+def _takes_text(spec: Any) -> bool:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    return kind == "string" or (isinstance(kind, list) and "string" in kind)
 
 
 def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
@@ -625,6 +678,7 @@ class LemonadeClient:
                     harmony=harmony,
                     thinks_first=thinks_first(model)
                     and (thinking is not False or bool(tools)),
+                    tools=tools,
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
@@ -696,6 +750,7 @@ def _collect_stream(
     repair_final_chunk: bool = False,
     harmony: bool = False,
     thinks_first: bool = False,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -796,7 +851,7 @@ def _collect_stream(
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
     if not calls:
-        calls = parse_text_tool_calls(text)
+        calls = parse_text_tool_calls(text, tools)
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)

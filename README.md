@@ -121,7 +121,10 @@ handles:
 - Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
   XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
   client reads all three, and moves streamed `</think>` thinking out of the
-  reply.
+  reply. An XML-style value has no quotes to tell text from a number, so it
+  is read as the type the tool declares: `20` for a line number is a number,
+  and the content of a file stays text even when it is JSON (it used to be
+  written as Python's `{'debug': True}`).
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
