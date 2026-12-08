@@ -27,6 +27,37 @@ SUBCOMMAND_PROGRAMS = {
     "go", "docker", "podman", "kubectl", "systemctl", "apt", "apt-get", "brew",
     "conda", "poetry", "make", "dotnet",
 }  # fmt: skip
+# Subcommands that are groups, where the word after them is what decides what
+# the command does: `gh pr view` reads and `gh pr merge` merges. "Always" for
+# one of them covers the group and that word, and a group followed by nothing
+# or by an option is covered by nothing (#106).
+SUBCOMMAND_GROUPS = {
+    "git": {"stash", "remote", "submodule", "worktree", "notes", "bisect", "lfs",
+            "reflog", "sparse-checkout", "maintenance"},
+    "gh": {"pr", "issue", "repo", "release", "workflow", "gist", "secret",
+           "variable", "label", "auth", "extension", "codespace", "project",
+           "ssh-key", "gpg-key", "cache", "ruleset", "org", "alias", "config",
+           "attestation"},
+    "uv": {"pip", "tool", "python", "cache", "self"},
+    "pip": {"cache", "config"},
+    "pip3": {"cache", "config"},
+    "npm": {"cache", "config", "access", "dist-tag", "owner", "profile", "team",
+            "token", "org"},
+    "pnpm": {"store", "config"},
+    "yarn": {"cache", "config"},
+    "go": {"mod", "work"},
+    "docker": {"compose", "container", "image", "volume", "network", "system",
+               "builder", "buildx", "context", "plugin", "swarm", "node",
+               "service", "stack", "secret", "config", "manifest", "trust"},
+    "podman": {"compose", "container", "image", "volume", "network", "system",
+               "machine", "pod", "secret", "manifest"},
+    "kubectl": {"config", "rollout", "auth", "certificate", "plugin", "create",
+                "set", "top"},
+    "brew": {"services"},
+    "conda": {"env", "config"},
+    "poetry": {"env", "cache", "self", "source"},
+    "dotnet": {"tool", "workload", "nuget", "sln", "dev-certs"},
+}  # fmt: skip
 # Subcommands that run what is named after them (`uv run pytest`,
 # `npm run build`), so "always" covers that much only.
 # run-script, rum and urn are npm's other names for run, and x for exec.
@@ -75,8 +106,9 @@ class PermissionPolicy:
     mode: str = "ask"
     confirm: Confirm | None = None
     # Keys the user answered "always" to: a tool name, or "bash:<program>"
-    # ("bash:git push" for programs with subcommands, "bash:uv run pytest" for
-    # a subcommand that runs a program).
+    # ("bash:git push" for programs with subcommands, "bash:gh pr view" for a
+    # subcommand that is a group, "bash:uv run pytest" for a subcommand that
+    # runs a program).
     always_allow: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -145,6 +177,11 @@ class PermissionPolicy:
                     program in SCRIPT_RUNNERS and runner in SCRIPT_SUBCOMMANDS
                 )
                 break
+        else:
+            if len(words) > 1 and words[1] in SUBCOMMAND_GROUPS.get(program, ()):
+                if len(words) < 3:
+                    return None  # `git stash` alone stashes
+                named = 3
         key = words[:named]
         if any(word.startswith("-") for word in key[1:]):
             return None

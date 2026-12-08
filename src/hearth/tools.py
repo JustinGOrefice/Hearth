@@ -696,6 +696,11 @@ def _is_read_only_program(words: list[str]) -> bool:
         for u in unsafe
     ):
         return False
+    # Given a time with no option, `date 010100002030` sets the clock (#104).
+    if program == "date" and any(
+        not word.startswith(("-", "+")) for word in _option_words(program, args)
+    ):
+        return False
     if program == "git":
         if not args:
             return False
