@@ -27,6 +27,7 @@ from hearth.agent import (
     WRITTEN_COMMAND_NOTE,
     Agent,
     AgentUI,
+    StepTiming,
     announces_step,
     context_length,
     estimate_tokens,
@@ -40,7 +41,7 @@ from hearth.config import (
     normalize_base_url,
     windows_host_ip,
 )
-from hearth.llm import REPETITION, Completion, LemonadeError, ToolCall
+from hearth.llm import REPETITION, Completion, LemonadeError, Timing, ToolCall
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
 from hearth.tools import Tool, ToolContext
@@ -115,6 +116,28 @@ def test_plain_reply(settings: Settings, tmp_path: Path) -> None:
     ]
     assert model.requests[0][0]["role"] == "system"
     assert agent.last_stats.completion_tokens == 3
+
+
+def test_each_timed_step_is_recorded_with_its_tokens(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "notes.txt").write_text("buy milk\n")
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[call("read_file", path="notes.txt")],
+            usage={"prompt_tokens": 900, "completion_tokens": 20},
+            timing=Timing(first_token=2.0, decoding=1.5),
+        ),
+        # A model that is not timed, like a fake one, adds nothing.
+        Completion("Buy milk.", usage={"prompt_tokens": 950, "completion_tokens": 4}),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("what's in notes.txt?")
+
+    assert agent.last_stats.timings == [StepTiming(900, 20, 2.0, 1.5)]
+    assert agent.last_stats.prompt_tokens == 1850
 
 
 def test_tool_loop_runs_tools_and_feeds_results_back(
@@ -950,10 +973,20 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
 
     assert "You are Hearth" in prompt
     assert f"Working directory: {tmp_path}" in prompt
-    assert "Friday, January 02, 2026 03:04" in prompt
+    assert "- Date: Friday, January 02, 2026\n" in prompt
     assert "Model: M-NPU" in prompt
     assert "Project instructions from AGENTS.md:\nAlways use uv." in prompt
     assert "- Name is Sam" in prompt
+
+
+def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
+    # A backend that reuses a repeated prompt prefix loses it all when the
+    # system prompt changes, so it must not change from minute to minute.
+    def at(hour: int, minute: int) -> str:
+        when = datetime(2026, 1, 2, hour, minute)
+        return build_system_prompt(tmp_path, tmp_path / "none", "m", when)
+
+    assert at(0, 0) == at(9, 41) == at(23, 59)
 
 
 def test_hearth_md_takes_priority(tmp_path: Path) -> None:

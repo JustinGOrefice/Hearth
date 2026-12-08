@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .config import Settings
+from .config import CONTEXT_MARGIN, Settings
 from .llm import REPETITION, Completion, LemonadeClient, ToolCall, new_call_id
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
@@ -207,12 +207,24 @@ FAILURE_KINDS = ("unknown-tool", "bad-json", "bad-args", "denied", "tool-error",
 
 
 @dataclass
+class StepTiming:
+    """One request's tokens and how long it took (see llm.Timing)."""
+
+    prompt_tokens: int
+    completion_tokens: int
+    first_token_seconds: float  # reading the prompt
+    decode_seconds: float  # writing the rest of the reply
+
+
+@dataclass
 class TurnStats:
     steps: int = 0
     tool_calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     nudges: int = 0
+    # One per step whose reply the client timed.
+    timings: list[StepTiming] = field(default_factory=list)
 
 
 @dataclass
@@ -259,10 +271,11 @@ class Agent:
         """How many tokens of conversation are sent to the model at most.
 
         The margin covers the tool schemas (~1k tokens) and estimation error.
-        Lemonade decides the window when it loads the model, and it can be far
-        smaller than the model allows: 9,007 tokens one day, 31,535 another.
+        Hearth asks Lemonade for a window that fits the budget, but a model
+        loaded without that request gets whatever window fits in free memory:
+        9,007 tokens one day, 31,535 another.
         """
-        room = self.context_tokens - self.settings.max_tokens - 2048
+        room = self.context_tokens - self.settings.max_tokens - CONTEXT_MARGIN
         return min(room, self.settings.context_budget)
 
     def reset(self) -> None:
@@ -286,10 +299,19 @@ class Agent:
             for _ in range(self.settings.max_steps):
                 stats.steps += 1
                 completion = self._complete(schemas)
-                stats.prompt_tokens += int(completion.usage.get("prompt_tokens", 0))
-                stats.completion_tokens += int(
-                    completion.usage.get("completion_tokens", 0)
-                )
+                prompt_tokens = int(completion.usage.get("prompt_tokens", 0))
+                completion_tokens = int(completion.usage.get("completion_tokens", 0))
+                stats.prompt_tokens += prompt_tokens
+                stats.completion_tokens += completion_tokens
+                if timing := completion.timing:
+                    stats.timings.append(
+                        StepTiming(
+                            prompt_tokens,
+                            completion_tokens,
+                            timing.first_token,
+                            timing.decoding,
+                        )
+                    )
                 self.messages.append(_assistant_message(completion))
                 looped = completion.finish_reason == REPETITION
                 written = None

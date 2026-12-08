@@ -63,6 +63,11 @@ class TaskResult:
     # One entry per edit that went through only because edit_file's fallback
     # matched old_text ignoring blank lines or indentation: what it ignored.
     loose_edits: list[str] = field(default_factory=list)
+    # One entry per step: prompt_tokens, completion_tokens, first_token_seconds
+    # (reading the prompt) and decode_seconds (writing the reply), so the time
+    # a step spent waiting on the model can be told from the time its tools
+    # took. Empty in results saved before steps were timed.
+    step_timings: list[dict[str, float]] = field(default_factory=list)
 
 
 class BenchUI(AgentUI):
@@ -162,6 +167,15 @@ def run_task(
     result.nudges = stats.nudges
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
+    result.step_timings = [
+        {
+            "prompt_tokens": t.prompt_tokens,
+            "completion_tokens": t.completion_tokens,
+            "first_token_seconds": round(t.first_token_seconds, 2),
+            "decode_seconds": round(t.decode_seconds, 2),
+        }
+        for t in stats.timings
+    ]
     result.tool_errors = len(ui.failures)
     result.failures = ui.failures
     result.loose_edits = ui.loose_edits
@@ -203,13 +217,41 @@ def warm_up(client: LemonadeClient, model: str) -> float:
     return round(time.monotonic() - start, 1)
 
 
+def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
+    """How fast the model read prompts and wrote replies, over every timed step.
+
+    Generated tokens over a task's seconds would mix the two, and count the
+    time tools took too: that showed 6.5 tokens/s where decoding ran at about
+    10. Reading is prompt tokens over the wait for the first token; decoding
+    is the tokens after the first over the seconds after it. A step whose
+    reply came without token counts (one cut off as a loop, say) is left out
+    of the rates, which are None for results saved before steps were timed.
+    """
+    steps = [t for r in results for t in r.step_timings]
+    read = [t for t in steps if t["prompt_tokens"]]
+    wrote = [t for t in steps if t["completion_tokens"]]
+    reading = sum(t["first_token_seconds"] for t in read)
+    decoding = sum(t["decode_seconds"] for t in wrote)
+    prompt_tokens = sum(t["prompt_tokens"] for t in read)
+    decoded = sum(t["completion_tokens"] - 1 for t in wrote)
+    prompt_rate = round(prompt_tokens / reading, 1) if reading else None
+    decode_rate = round(decoded / decoding, 1) if decoding else None
+    return {
+        "prompt_tokens_per_second": prompt_rate,
+        "decode_tokens_per_second": decode_rate,
+        # Next to total_seconds, these show how much of the time the model
+        # took and how much was left for tools and the rest.
+        "reading_seconds": round(sum(t["first_token_seconds"] for t in steps), 1),
+        "decoding_seconds": round(sum(t["decode_seconds"] for t in steps), 1),
+    }
+
+
 def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
     """One row per model, best first."""
     rows: list[dict[str, Any]] = []
     for model in dict.fromkeys(r.model for r in results):
         mine = [r for r in results if r.model == model]
         seconds = [r.seconds for r in mine]
-        generated = sum(r.completion_tokens for r in mine)
         rows.append(
             {
                 "model": model,
@@ -221,18 +263,20 @@ def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
                 "nudges": sum(r.nudges for r in mine),
                 "step_limits": sum(r.hit_step_limit for r in mine),
                 "request_errors": sum(bool(r.error) for r in mine),
-                "tokens_per_second": round(generated / sum(seconds), 1)
-                if sum(seconds)
-                else 0.0,
+                **speeds(mine),
             }
         )
     rows.sort(key=lambda row: (-row["passed"], row["total_seconds"]))
     return rows
 
 
+def _rate(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f}"
+
+
 def format_table(rows: Sequence[dict[str, Any]]) -> str:
     header = ("model", "passed", "median s", "total s", "tool errs", "nudges",
-              "step limit", "gen tok/s")  # fmt: skip
+              "step limit", "prompt tok/s", "decode tok/s")  # fmt: skip
     lines = [header] + [
         (
             r["model"],
@@ -242,7 +286,8 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
             str(r["tool_errors"]),
             str(r["nudges"]),
             str(r["step_limits"]),
-            f"{r['tokens_per_second']:.1f}",
+            _rate(r["prompt_tokens_per_second"]),
+            _rate(r["decode_tokens_per_second"]),
         )
         for r in rows
     ]

@@ -15,6 +15,7 @@ import httpx
 from . import __version__
 from .agent import Agent, AgentUI, context_length
 from .config import (
+    CONTEXT_MARGIN,
     PERMISSION_MODES,
     Settings,
     candidate_base_urls,
@@ -245,14 +246,77 @@ def doctor(
         npu = [m["id"] for m in models if str(m.get("id", "")).endswith("-NPU")]
         ui.info(f"Downloaded models: {len(models)} ({len(npu)} for the NPU)")
         names = {m.get("id") for m in models}
-        if settings.model in names:
-            ui.info(f"Model {settings.model}: ready")
-            return 0
+        if settings.model not in names:
+            ui.error(
+                f"Model {settings.model} is not downloaded. Pull it with "
+                f"`lemonade pull {settings.model}`, or pick one with --model."
+            )
+            return 1
+        ui.info(f"Model {settings.model}: ready")
+        return check_window(client, settings, ui)
+
+
+def check_window(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> int:
+    """Load the model as Hearth does and fail if its window is too small."""
+    needed = settings.context_window
+    try:
+        load_model(client, settings, ui)
+    except LemonadeError as exc:
         ui.error(
-            f"Model {settings.model} is not downloaded. Pull it with "
-            f"`lemonade pull {settings.model}`, or pick one with --model."
+            f"Lemonade could not load {settings.model} with a context window of "
+            f"{needed:,} tokens: {exc}\nLower HEARTH_CONTEXT_BUDGET to ask for a "
+            "smaller window."
         )
         return 1
+    window = context_length(client, settings.model, default=0)
+    if not window:
+        ui.info(
+            f"Context window: Lemonade does not report it for {settings.model}, "
+            "so Hearth assumes 32,768 tokens"
+        )
+        return 0
+    if window >= needed:
+        ui.info(f"Context window: {window:,} tokens (Hearth needs {needed:,})")
+        return 0
+    fix = (
+        f"Lemonade loaded {settings.model} with a context window of {window:,} "
+        f"tokens, but Hearth needs {needed:,}: HEARTH_CONTEXT_BUDGET "
+        f"({settings.context_budget:,}) + HEARTH_MAX_TOKENS "
+        f"({settings.max_tokens:,}) + {CONTEXT_MARGIN:,} for the tool list.\n"
+        f"Run `lemonade config set ctx_size={needed}` and `lemonade unload`, "
+        "then `hearth --doctor` again."
+    )
+    if (fits := window - settings.max_tokens - CONTEXT_MARGIN) > 0:
+        fix += f" Or set HEARTH_CONTEXT_BUDGET={fits} to fit this window."
+    ui.error(fix)
+    return 1
+
+
+def load_model(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> None:
+    """Have Lemonade load the model with room for Hearth's budget.
+
+    Left to choose, Lemonade fits the window to the memory free at load time:
+    31,535 tokens one day and 9,007 the next on the same machine. A model
+    already loaded with enough room is left alone, as loading it again takes a
+    while.
+    """
+    needed = settings.context_window
+    if client.loaded_window(settings.model) < needed:
+        ui.info(f"Loading {settings.model} with a context window of {needed:,} tokens…")
+        client.load(settings.model, needed)
+
+
+def load_or_warn(client: LemonadeClient, settings: Settings, ui: TerminalUI) -> int:
+    """load_model, then return the window; if the load fails, carry on without."""
+    try:
+        load_model(client, settings, ui)
+    except LemonadeError as exc:
+        ui.error(
+            f"Could not load {settings.model} with a context window of "
+            f"{settings.context_window:,} tokens: {exc}\nLemonade will choose the "
+            "window when the model loads. `hearth --doctor` checks it."
+        )
+    return context_length(client, settings.model)
 
 
 def serve(
@@ -332,8 +396,10 @@ def handle_command(
             ui.info(f"Current model: {agent.settings.model}")
         else:
             agent.settings.model = arg
-            agent.context_tokens = context_length(client, arg)
-            ui.info(f"Switched to {arg}. It loads on the next message.")
+            agent.context_tokens = load_or_warn(client, agent.settings, ui)
+            ui.info(f"Switched to {arg}.")
+            if note := small_window_note(agent):
+                ui.info(note)
     elif command == "mode":
         try:
             agent.policy.set_mode(arg)
@@ -389,7 +455,7 @@ def small_window_note(agent: Agent) -> str | None:
         f"Note: Lemonade loaded {agent.settings.model} with a context window of "
         f"{agent.context_tokens:,} tokens. That leaves about {max(agent.budget, 0):,} "
         "for the conversation, so earlier tool results will be dropped sooner "
-        "than usual. Lemonade's ctx_size setting controls the window."
+        "than usual. `hearth --doctor` says how to fix it."
     )
 
 
@@ -453,7 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy=policy,
             cwd=(args.cwd or Path.cwd()),
             ui=ui,
-            context_tokens=context_length(client, settings.model),
+            context_tokens=load_or_warn(client, settings, ui),
         )
         if args.prompt:
             reply = run_turn(agent, args.prompt, ui)

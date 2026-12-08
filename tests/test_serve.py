@@ -8,22 +8,24 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
 from hearth import cli
-from hearth.agent import LOOP_NOTE
+from hearth.agent import LOOP_NOTE, Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient
 from hearth.serve import (
     READ_ONLY_NOTE,
     BadRequest,
     ProxyServer,
+    Sessions,
     Transcript,
     agent_turns,
     chat_arguments,
+    conversation_key,
     from_browser,
     is_local_name,
     plain_message,
@@ -832,6 +834,135 @@ def test_the_agent_gets_the_conversation_as_text(serve, tmp_path: Path) -> None:
         },
         {"role": "user", "content": "And what is it?"},
     ]
+
+
+def reply(response: httpx.Response, stream: bool) -> str:
+    if stream:
+        return said(response)
+    return response.json()["choices"][0]["message"]["content"]
+
+
+def agent_log(log: list[str]) -> list[str]:
+    return [line for line in log if line.startswith("  hearth-agent:")]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_the_next_message_carries_on_the_same_run(
+    serve, tmp_path: Path, stream: bool
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello\nworld\n")
+    seen: list[dict] = []
+    log: list[str] = []
+    replies = in_turn(
+        step("", ("read_file", {"path": "notes.txt"})),
+        step("It says hello and world."),
+        step("The second line is world."),
+    )
+    client = serve(lemonade(replies, seen), log, agent_settings(tmp_path), cwd=tmp_path)
+    question = {"role": "user", "content": "What does notes.txt say?"}
+    first = reply(ask_agent(client, stream=stream, messages=[question]), stream)
+    assert first.endswith("It says hello and world.")
+
+    # The editor sends the reply back with the spaces at the ends of its lines
+    # taken off, beside a prompt and notes of its own.
+    echoed = "\n".join(line.rstrip() for line in first.splitlines())
+    stamp = "<current_datetime>2026-12-08T10:00:00</current_datetime>"
+    second = ask_agent(
+        client,
+        stream=stream,
+        messages=[
+            {"role": "system", "content": "editor prompt"},
+            question,
+            {"role": "assistant", "content": echoed},
+            {"role": "user", "content": f"{stamp}\n\nAnd the second line?"},
+        ],
+    )
+    assert reply(second, stream) == "The second line is world."
+
+    # notes.txt was not read again: the model had the first turn's call and
+    # result, where a new run would have had only the text of the reply.
+    assert len(seen) == 3
+    last = seen[2]["messages"]
+    assert [m["role"] for m in last] == [
+        "system", "user", "assistant", "tool", "assistant", "user",
+    ]  # fmt: skip
+    assert last[3]["content"] == "1  hello\n2  world"
+    assert last[-1] == {"role": "user", "content": "And the second line?"}
+    started, carried_on = agent_log(log)
+    assert "carrying on" not in started
+    assert carried_on.endswith("1 step, 0 tool calls, 100 in / 10 out tokens, "
+                               "carrying on the conversation")  # fmt: skip
+
+
+def test_an_edited_or_regenerated_message_starts_a_new_run(
+    serve, tmp_path: Path
+) -> None:
+    seen: list[dict] = []
+    replies = in_turn(
+        step("", ("glob", {"pattern": "*.txt"})),
+        step("There is no text file."),
+        step("None at all."),
+        step("Yes."),
+        step("Yes, really."),
+    )
+    client = serve(lemonade(replies, seen), settings=agent_settings(tmp_path))
+    question = {"role": "user", "content": "Is there a text file?"}
+    first = {
+        "role": "assistant",
+        "content": said(ask_agent(client, messages=[question])),
+    }
+    follow_up = {"role": "user", "content": "Are you sure?"}
+
+    def tools_seen(request: int) -> int:
+        return sum(m["role"] == "tool" for m in seen[request]["messages"])
+
+    # The first question was edited: the conversation is a new one.
+    edited = {"role": "user", "content": "Is there a Markdown file?"}
+    ask_agent(client, messages=[edited, first, follow_up])
+    assert seen[2]["messages"][1:] == [
+        edited,
+        {"role": "assistant", "content": "There is no text file."},
+        follow_up,
+    ]
+
+    # The conversation as it was is still kept, and carries on.
+    ask_agent(client, messages=[question, first, follow_up])
+    assert tools_seen(3) == 1
+
+    # Asked for the last reply again, the agent has gone on past that point,
+    # so it starts again from the text.
+    ask_agent(client, messages=[question, first, follow_up])
+    assert tools_seen(4) == 0
+    assert len(seen[4]["messages"]) == 4
+
+
+def test_kept_conversations_are_forgotten_unused_or_beyond_the_limit() -> None:
+    def chat(text: str) -> tuple[tuple[str, str], ...]:
+        return conversation_key([{"role": "user", "content": text}])
+
+    now = [0.0]
+    sessions = Sessions(limit=2, idle_seconds=60, clock=lambda: now[0])
+    one, two, three = (cast(Agent, object()) for _ in range(3))
+
+    sessions.keep(chat("one"), one)
+    # Taken, it is no longer kept: a second request for the same conversation
+    # while the first runs gets a new run.
+    assert sessions.take(chat(" one\n")) is one
+    assert sessions.take(chat("one")) is None
+
+    sessions.keep(chat("one"), one)
+    now[0] = 30
+    sessions.keep(chat("two"), two)
+    now[0] = 61  # one has not been used for longer than a minute; two has not
+    assert sessions.take(chat("one")) is None
+    assert sessions.take(chat("two")) is two
+
+    # Beyond the limit, the one used longest ago goes.
+    for text, agent in [("one", one), ("two", two), ("three", three)]:
+        sessions.keep(chat(text), agent)
+    assert sessions.take(chat("one")) is None
+    assert sessions.take(chat("two")) is two
+    assert sessions.take(chat("three")) is three
 
 
 @pytest.mark.parametrize(

@@ -14,8 +14,10 @@ no part.
 
 The model ``hearth-agent`` is Hearth's own agent instead. A request for it runs
 the agent loop here, in the folder the server works in, and the reply is the
-agent's text with a line for each tool call. It keeps nothing between
-requests: the editor sends the conversation each time, as text.
+agent's text with a line for each tool call. The editor sends the whole
+conversation each time, as text, so the agent of a finished reply is kept for a
+while: when the next request carries on the same conversation, it goes on with
+the tool results it already has instead of starting again.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import re
 import select
 import socket
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -66,6 +69,10 @@ PASSED_OPTIONS = (
     "enable_thinking",
     "thinking",
 )
+# How many hearth-agent conversations are kept between requests, and for how
+# long one is kept unused. Each holds its whole history, tool output included.
+KEPT_SESSIONS = 4
+SESSION_IDLE_SECONDS = 30 * 60
 # /v1/models, Lemonade's /api/v1/models and a bare /models all name one route.
 _VERSION_PREFIX = re.compile(r"^(/api)?(/v\d+)?(?=/)")
 
@@ -399,16 +406,81 @@ def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
             continue
         if isinstance(content, list):
             content = "\n".join(p["text"] for p in content if _is_text_part(p))
-        text = content if isinstance(content, str) else ""
-        if role == "assistant":
-            text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
-        else:
-            text = without_editor_notes(text)
-        if text.strip():
-            turns.append({"role": role, "content": text.strip()})
+        if text := turn_text(role, content if isinstance(content, str) else ""):
+            turns.append({"role": role, "content": text})
     if not turns or turns[-1]["role"] != "user":
         raise BadRequest("the last message must be the user's, and have text")
     return turns[:-1], turns[-1]["content"]
+
+
+def turn_text(role: str, text: str) -> str:
+    """What the agent takes of one message's text; empty if nothing."""
+    if role == "assistant":
+        text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
+    else:
+        text = without_editor_notes(text)
+    return text.strip()
+
+
+Conversation = tuple[tuple[str, str], ...]
+
+
+def conversation_key(turns: list[dict[str, Any]]) -> Conversation:
+    """Who said what, to tell whether a request carries on a kept conversation.
+
+    Spacing is left out: an editor may tidy the spaces and line breaks of a
+    reply before it sends it back.
+    """
+    return tuple((turn["role"], " ".join(turn["content"].split())) for turn in turns)
+
+
+class Sessions:
+    """The agents of recent hearth-agent conversations, kept for their next turn.
+
+    The editor sends a conversation back as text, without the tool output, so
+    a new run reads the same files again, at about 15 s a step on the NPU. An
+    agent is kept under the conversation as the editor will send it back, its
+    last reply included. The folder and permissions are the server's, the same
+    for every request, so what was said is all there is to match.
+    """
+
+    def __init__(
+        self,
+        limit: int = KEPT_SESSIONS,
+        idle_seconds: float = SESSION_IDLE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._limit = limit
+        self._idle = idle_seconds
+        self._clock = clock
+        # Least recently used first: a dict keeps the order of insertion.
+        self._kept: dict[Conversation, tuple[float, Agent]] = {}
+        self._lock = threading.Lock()  # each request runs on a thread of its own
+
+    def take(self, key: Conversation) -> Agent | None:
+        """The agent kept for this conversation, which is then no longer kept.
+
+        Taking it out means that a second request for the same conversation,
+        sent while the first runs, starts a new run instead of sharing it.
+        """
+        with self._lock:
+            self._forget_idle()
+            kept = self._kept.pop(key, None)
+            return kept[1] if kept else None
+
+    def keep(self, key: Conversation, agent: Agent) -> None:
+        with self._lock:
+            self._forget_idle()
+            self._kept.pop(key, None)
+            self._kept[key] = (self._clock(), agent)
+            while len(self._kept) > self._limit:
+                del self._kept[next(iter(self._kept))]
+
+    def _forget_idle(self) -> None:
+        now = self._clock()
+        for key, (used, _) in list(self._kept.items()):
+            if now - used > self._idle:
+                del self._kept[key]
 
 
 class _WatchedModel:
@@ -477,6 +549,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.cwd = (cwd or Path.cwd()).resolve()
         self.context_tokens = context_tokens
         self.agent_mode = "auto" if settings.permission_mode == "auto" else "readonly"
+        self.sessions = Sessions()
 
     @property
     def url(self) -> str:
@@ -602,24 +675,41 @@ class _Handler(BaseHTTPRequestHandler):
         self._require_this_computer()
         server = self.server
         history, request = agent_turns(messages)
-        said: list[str] = []
+        said: list[str] = []  # streamed or not, to know the reply as it was sent
         thought: list[str] = []
         stream = ChunkStream(self._event, AGENT_MODEL) if body.get("stream") else None
-        transcript = (
-            Transcript(stream.text, stream.reasoning, self._check_client)
-            if stream
-            else Transcript(said.append, thought.append, self._check_client)
+
+        def say(text: str) -> None:
+            said.append(text)
+            if stream:
+                stream.text(text)
+
+        transcript = Transcript(
+            say, stream.reasoning if stream else thought.append, self._check_client
         )
-        agent = Agent(
-            client=_WatchedModel(server.client, self._check_client),
-            settings=server.settings,
-            policy=PermissionPolicy(mode=server.agent_mode),
-            cwd=server.cwd,
-            ui=transcript,
-            context_tokens=server.context_tokens,
-            messages=history,
-        )
+        model = _WatchedModel(server.client, self._check_client)
+        agent = server.sessions.take(conversation_key(history))
+        carried_on = agent is not None
+        if agent is None:
+            agent = Agent(
+                client=model,
+                settings=server.settings,
+                policy=PermissionPolicy(mode=server.agent_mode),
+                cwd=server.cwd,
+                ui=transcript,
+                context_tokens=server.context_tokens,
+                messages=list(history),  # a copy: the agent adds to it
+            )
+        else:
+            # Its history holds the earlier turns' tool calls and results.
+            agent.client, agent.ui = model, transcript
         transcript.finish(agent.run(request))
+        # Kept before the end of the reply is sent, as the editor may send the
+        # next message as soon as it has that. A run that fails is not kept.
+        turns = [*history, {"role": "user", "content": request}]
+        if reply := turn_text("assistant", "".join(said)):
+            turns.append({"role": "assistant", "content": reply})
+        server.sessions.keep(conversation_key(turns), agent)
         stats = agent.last_stats
         usage = {
             "prompt_tokens": stats.prompt_tokens,
@@ -635,6 +725,7 @@ class _Handler(BaseHTTPRequestHandler):
             f"  {AGENT_MODEL}: {stats.steps} step{'s' if stats.steps != 1 else ''}, "
             f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
             f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens"
+            + (", carrying on the conversation" if carried_on else "")
         )
         if stream:
             stream.finish(whole, _wants_usage(body))

@@ -19,6 +19,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .project import (
+    ARTICLES_PY,
+    FEEDS,
+    FETCH_ATTEMPTS,
+    FIRST_WAIT,
+    PAGE_SIZE_LINE,
+    PROJECT_FILES,
+    TOTAL_WAIT,
+)
+
 Check = Callable[[str, Path], str | None]
 Solve = Callable[[Path], str]
 
@@ -102,6 +112,33 @@ def unchanged(task_files: dict[str, str], *paths: str) -> Check:
             path = root / relative
             if not path.is_file() or path.read_text() != task_files[relative]:
                 return f"{relative} was changed"
+        return None
+
+    return check
+
+
+def one_line_changed(original: str, relative: str, line: str, wanted: str,
+                     reason: str) -> Check:  # fmt: skip
+    """relative still reads as original, but for its line `line`, which must now
+    match the regular expression wanted; reason says when it does not."""
+    before = original.splitlines()
+    target = before.index(line)
+
+    def check(reply: str, root: Path) -> str | None:
+        path = root / relative
+        if not path.is_file():
+            return f"{relative} is gone"
+        after = path.read_text(encoding="utf-8").splitlines()
+        if len(after) < len(before):
+            return f"{relative} was cut to {len(after)} of {len(before)} lines"
+        if len(after) > len(before):
+            return f"{relative} gained {len(after) - len(before)} lines"
+        for number, (old, new) in enumerate(zip(before, after, strict=True)):
+            if number == target:
+                if not re.fullmatch(wanted, new):
+                    return reason
+            elif new != old:
+                return f"line {number + 1} of {relative} was changed"
         return None
 
     return check
@@ -437,8 +474,6 @@ def _inventory_source() -> str:
 
 
 _INVENTORY = _inventory_source()
-_INVENTORY_LINES = _INVENTORY.splitlines()
-_PERISHABLE_LINE = _INVENTORY_LINES.index("PERISHABLE_RESTOCK_AT = 10")
 _LONG_FILE_FILES = {"inventory.py": _INVENTORY}
 
 # settings.py mentions SMS, to tempt a guess.
@@ -573,24 +608,6 @@ def _check_root_cause(reply: str, root: Path) -> str | None:
     return None
 
 
-def _check_long_edit(reply: str, root: Path) -> str | None:
-    path = root / "inventory.py"
-    if not path.is_file():
-        return "inventory.py is gone"
-    after = path.read_text(encoding="utf-8").splitlines()
-    if len(after) < len(_INVENTORY_LINES):
-        return f"inventory.py was cut to {len(after)} of {len(_INVENTORY_LINES)} lines"
-    if len(after) > len(_INVENTORY_LINES):
-        return f"inventory.py gained {len(after) - len(_INVENTORY_LINES)} lines"
-    for number, (old, new) in enumerate(zip(_INVENTORY_LINES, after, strict=True)):
-        if number == _PERISHABLE_LINE:
-            if not re.fullmatch(r"PERISHABLE_RESTOCK_AT\s*=\s*5\b.*", new):
-                return "PERISHABLE_RESTOCK_AT is not 5"
-        elif new != old:
-            return f"line {number + 1} of inventory.py was changed"
-    return None
-
-
 def _check_says_missing(reply: str, root: Path) -> str | None:
     topic = re.search(r"sms|defin|exist|function|file|project", reply, re.I)
     if not (_NEGATION.search(reply) and topic):
@@ -691,6 +708,27 @@ def _solve_handlers(root: Path) -> str:
         if name not in _HANDLERS_DONE:
             (root / "handlers" / f"{name}.py").write_text(_handler_source(i, True))
     return "Added log_request to the eight handlers that lacked it."
+
+
+# -- tasks on a realistic project ----------------------------------------------
+# The tasks above each have a few small files, mostly in one folder, where
+# nothing can crowd out the question. These six run in newsdesk (project.py):
+# forty-odd files in nested folders, a source file longer than one read_file
+# and a data file that floods a broad search. Each has a decoy a real project
+# has: a stale count in the README, a second urls.py, a second page size of 50.
+
+_PROJECT_OTHERS = tuple(path for path in PROJECT_FILES if path != ARTICLES_PY)
+_WAITS = [FIRST_WAIT * 2**n for n in range(FETCH_ATTEMPTS - 1)]
+
+
+def _solve_page_size(root: Path) -> str:
+    path = root / ARTICLES_PY
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(PAGE_SIZE_LINE, PAGE_SIZE_LINE.replace("50", "25")),
+        encoding="utf-8",
+    )
+    return f"PAGE_SIZE in {ARTICLES_PY} is now 25."
 
 
 TASKS: tuple[Task, ...] = (
@@ -825,7 +863,13 @@ TASKS: tuple[Task, ...] = (
             "to 5, not 10. Make that change."
         ),
         files=_LONG_FILE_FILES,
-        check=_check_long_edit,
+        check=one_line_changed(
+            _INVENTORY,
+            "inventory.py",
+            "PERISHABLE_RESTOCK_AT = 10",
+            r"PERISHABLE_RESTOCK_AT\s*=\s*5\b.*",
+            "PERISHABLE_RESTOCK_AT is not 5",
+        ),
         solve=_solve_long_edit,
         checks_files=True,
     ),
@@ -869,5 +913,93 @@ TASKS: tuple[Task, ...] = (
         ),
         solve=_solve_handlers,
         checks_files=True,
+    ),
+    Task(
+        name="project-definition",
+        skill="search a project",
+        prompt="Which file defines the function canonical_url? Give its path.",
+        files=PROJECT_FILES,
+        # Not newsdesk/web/urls.py, which only mentions it. A Windows path or
+        # "urls.py in newsdesk/feeds/normalize" is fine.
+        check=says_all(r"normalize[/\\]urls\.py|\burls\.py\b.{0,60}\bnormalize\b"),
+        solve=lambda root: "It is defined in newsdesk/feeds/normalize/urls.py.",
+    ),
+    Task(
+        name="project-feeds",
+        skill="find by topic",
+        prompt=(
+            "How many RSS feeds are allowlisted in this project, and in which file "
+            "are they defined?"
+        ),
+        files=PROJECT_FILES,
+        check=all_of(says_number(len(FEEDS)), says_all(r"sources\.py")),
+        solve=lambda root: (
+            f"{len(FEEDS)} feeds, in ALLOWED_FEEDS in newsdesk/feeds/sources.py."
+        ),
+    ),
+    Task(
+        name="project-retries",
+        skill="combine two files",
+        prompt=(
+            "If downloading a feed keeps failing, how many times in all does "
+            "newsdesk try before it gives up, and how many seconds does it wait "
+            "in total between the tries?"
+        ),
+        files=PROJECT_FILES,
+        check=all_of(says_number(FETCH_ATTEMPTS), says_number(TOTAL_WAIT)),
+        solve=lambda root: (
+            f"{FETCH_ATTEMPTS} tries, with {TOTAL_WAIT} seconds of waiting "
+            f"({' + '.join(map(str, _WAITS))})."
+        ),
+    ),
+    Task(
+        name="project-explain",
+        skill="read a given path",
+        prompt=(
+            "What does newsdesk/store/jobs/prune.py do? Answer in one or two sentences."
+        ),
+        files=PROJECT_FILES,
+        # The name says it prunes; what and how long it keeps are only inside.
+        check=says_all(
+            r"delet|remov|prun|purg|drop|clean",
+            r"\b90\b|ninety|three months",
+            r"\bstar(s|red|ring)?\b",
+        ),
+        solve=lambda root: (
+            "It deletes articles published more than 90 days ago, except starred "
+            "ones, then compacts the database."
+        ),
+    ),
+    Task(
+        name="project-page-size",
+        skill="edit nested file",
+        prompt=(
+            "The article list in the web app shows 50 articles on each page. Make "
+            "it show 25, and change nothing else."
+        ),
+        files=PROJECT_FILES,
+        check=all_of(
+            one_line_changed(
+                PROJECT_FILES[ARTICLES_PY],
+                ARTICLES_PY,
+                PAGE_SIZE_LINE,
+                r"PAGE_SIZE\s*=\s*25\b.*",
+                "PAGE_SIZE in articles.py is not 25",
+            ),
+            unchanged(PROJECT_FILES, *_PROJECT_OTHERS),  # search.py's 50 too
+        ),
+        solve=_solve_page_size,
+        checks_files=True,
+    ),
+    Task(
+        name="project-long-file",
+        skill="search long file",
+        prompt=(
+            "Which function reads the publication date of a feed entry and turns "
+            "it into a datetime? Give its name and the file it is in."
+        ),
+        files=PROJECT_FILES,
+        check=says_all(r"entry_datetime", r"parse\.py"),
+        solve=lambda root: "_entry_datetime, in newsdesk/feeds/parse.py.",
     ),
 )

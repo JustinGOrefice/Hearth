@@ -73,7 +73,9 @@ Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
-Keep it short: it is read again on every step.
+Keep it short: it is read again on every step. For the same reason, the
+system prompt gives the date without the time, so it stays the same all day;
+the model can run `date` when it needs the time.
 
 **Memory.** Facts saved with the `remember` tool live in
 `~/.hearth/memory.md` and load in every session. Edit or delete the file
@@ -220,14 +222,21 @@ Less text in the conversation means less to read on every step:
   at the default), not only when the model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
-- Lemonade picks the context window when it loads the model, unless its
-  `ctx_size` setting says otherwise. On the test machine that was 31,535
-  tokens one day and 9,007 the next. When the window leaves less room than
-  `HEARTH_CONTEXT_BUDGET`, Hearth says so at start-up.
+- Left to choose, Lemonade sizes the context window to the memory free when
+  it loads the model: on the test machine that was 31,535 tokens one day and
+  9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
+  the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
+  2,048 tokens for the tool list (20,096 at the defaults). A model already
+  loaded with at least that much is left as it is. A model that something
+  else loads, such as an editor through `hearth serve`, still gets
+  Lemonade's own choice. `hearth --doctor` loads the model the same way,
+  reports its window and fails when the window is too small, with the
+  Lemonade setting to change: `lemonade config set ctx_size=20096` (or your
+  own total), then `lemonade unload`.
 
 ### Choosing a model
 
-`hearth-bench` runs the assistant on sixteen tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on twenty-two tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -246,6 +255,24 @@ mistakes small models make:
 - `many-files`: the same call added to eight of twelve files, each with its
   own name, so `replace_in_files` cannot do it in one go.
 
+Those sixteen each have a few small files, mostly in one folder, where nothing
+can crowd out the question. The last six, `project-*`, run in a made-up news
+reader of about forty files in nested folders, with a source file longer than
+one `read_file` and a data file of long lines that floods a broad search. Each
+has a decoy a real project has:
+
+- `project-definition`: where a function is defined three folders down, with
+  a second `urls.py` that only mentions it.
+- `project-feeds`: how many feeds are allowlisted, and where. The README gives
+  an old count, and the file is found only by searching for the question's
+  word.
+- `project-retries`: how many tries and how many seconds of waiting before a
+  download gives up, which needs the config and the retry helper.
+- `project-explain`: what a file given by its relative path does.
+- `project-page-size`: change one page size of 50 and not the other.
+- `project-long-file`: which function reads an entry's date, past the end of
+  the first `read_file` of the longest file.
+
 On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 
 | Model | First ten | Harder six | Median s per task (ten / six) | Notes |
@@ -257,13 +284,19 @@ On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 No model passed `two-failing-tests`, `long-file-edit` or `many-files`.
 `many-files` needs at least one step per file, so most runs hit the step
 limit. Times vary with whatever else the machine is doing, so treat them as
-rough. Run on 2026-12-07 with the code at cd09ecb.
+rough. Run on 2026-12-07 with the code at cd09ecb, before the `project-*`
+tasks were added.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
 picks models, `--report` compares saved runs), and switch models with
 `/model`. The results file lists, for each run, the tool calls that failed
-and the edits `edit_file` made only by ignoring blank lines or indentation.
+and the edits `edit_file` made only by ignoring blank lines or indentation,
+and for each step its prompt and reply tokens, the seconds to the first token
+(reading the prompt) and the seconds after it (decoding). The summary shows
+the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
+column, generated tokens over all the task's seconds, mixed them up with the
+time tools took, and showed 6.5 when decoding ran at about 10.
 
 ### In VS Code
 
@@ -352,8 +385,16 @@ How it differs from the editor's own agent:
   `ask` acts as `readonly`. With `--mode auto` it writes straight to disk:
   there is no diff to accept in the editor, so commit first and review with
   Git.
-- **Each message starts a new run.** The editor sends the conversation as
-  text, without earlier tool output, so Hearth may read a file again.
+- **A chat's next message carries on the same run.** The editor sends the
+  conversation back as text, without the tool output. So after each reply
+  Hearth keeps the run, with its tool results, and when the next request is
+  the same conversation plus one new message, it goes on from there instead
+  of reading the same files again. Spacing is ignored when comparing, and so
+  is the editor's own prompt. If an earlier message was edited, a reply asked
+  for again, or the chat is a new one, the request starts a new run. Hearth
+  keeps the 4 most recently used chats, each for 30 minutes after its last
+  message, and trims their history at `HEARTH_CONTEXT_BUDGET` as the terminal
+  does. The server log says when a request carried on a conversation.
 - **The editor's prompt, tools, temperature and token limit are left out.**
   So are the notes VS Code writes around each message: the time, and reminders
   for its own agent with a listing of the workspace. They cost about 500

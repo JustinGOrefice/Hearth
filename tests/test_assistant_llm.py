@@ -1,6 +1,7 @@
 """Tests for the Lemonade client, using streams shaped like real NPU output."""
 
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ from hearth.llm import (
     LemonadeClient,
     LemonadeError,
     ThinkingFilter,
+    Timing,
     ToolCallTextFilter,
     drop_repeated_token,
     flatten_tool_history,
@@ -118,6 +120,57 @@ def test_text_reply_streams_and_reasoning_is_separate() -> None:
     assert result.content == "Hello! How are you?"
     assert result.reasoning == "thinking..."
     assert result.tool_calls == []
+
+
+class FakeClock:
+    """Gives the next time on each call, and notes how many chunks had come."""
+
+    def __init__(self, *times: float) -> None:
+        self.times = list(times)
+        self.chunks = 0
+        self.chunks_seen: list[int] = []
+
+    def chunk(self) -> None:
+        self.chunks += 1
+
+    def __call__(self) -> float:
+        self.chunks_seen.append(self.chunks)
+        return self.times.pop(0)
+
+
+def test_chat_times_the_wait_for_the_first_token_and_the_decoding() -> None:
+    body = sse(
+        delta(role="assistant"),  # no token yet
+        delta(reasoning_content="Let me think."),  # thinking is a token
+        delta(content="Hello"),
+        delta(content=" there", finish_reason="stop"),
+        {"choices": [], "usage": {"prompt_tokens": 2000, "completion_tokens": 5}},
+        "[DONE]",
+    )
+    clock = FakeClock(100.0, 104.5, 116.5)
+    client = LemonadeClient(
+        "http://lemonade.test/v1",
+        transport=httpx.MockTransport(stream_response(body)),
+        clock=clock,
+    )
+
+    result = client.chat([], model="m", on_event=clock.chunk)
+
+    assert result.timing == Timing(first_token=4.5, decoding=12.0)
+    # Before the request, at the second chunk, and at the end of the stream.
+    assert clock.chunks_seen == [0, 2, 6]
+
+
+def test_a_reply_without_tokens_is_not_timed() -> None:
+    body = sse({"choices": [], "usage": {"prompt_tokens": 10}}, "[DONE]")
+    clock = FakeClock(100.0)
+    client = LemonadeClient(
+        "http://lemonade.test/v1",
+        transport=httpx.MockTransport(stream_response(body)),
+        clock=clock,
+    )
+    assert client.chat([], model="m").timing is None
+    assert clock.chunks_seen == [0]
 
 
 def test_text_only_tool_call_falls_back_to_parsing() -> None:
@@ -729,6 +782,36 @@ def test_unload_posts_to_unload_and_reports_errors() -> None:
     assert seen == ["POST /v1/unload"]
     with pytest.raises(LemonadeError, match="HTTP 500"):
         make_client(lambda r: httpx.Response(500, text="no")).unload()
+
+
+def test_load_asks_for_a_context_window() -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"status": "success"})
+
+    make_client(handler).load("Qwen3.5-4B-NPU", 20480)
+    assert seen == [("/v1/load", {"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20480})]
+    with pytest.raises(LemonadeError, match="HTTP 500: no room"):
+        make_client(lambda r: httpx.Response(500, text="no room")).load("m", 1)
+
+
+def test_loaded_window_reads_health() -> None:
+    loaded = [
+        {"model_name": "a", "recipe_options": {"ctx_size": 9007}},
+        {"model_name": "auto", "recipe_options": {"ctx_size": -1}},
+        {"model_name": "kokoro", "recipe_options": {}},
+    ]
+    client = make_client(
+        lambda r: httpx.Response(200, json={"all_models_loaded": loaded})
+    )
+    assert client.loaded_window("a") == 9007
+    assert client.loaded_window("auto") == 0
+    assert client.loaded_window("kokoro") == 0
+    assert client.loaded_window("not-loaded") == 0
+    older = make_client(lambda r: httpx.Response(200, json={"status": "ok"}))
+    assert older.loaded_window("a") == 0
 
 
 def test_flatten_tool_history_for_harmony_models() -> None:
