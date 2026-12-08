@@ -679,8 +679,11 @@ class Agent:
         return [t for t in tests if Path(t).suffix in self._untested]
 
     def _guard_failing(self, output: str) -> None:
-        """When a test run failed, refuse the next edit to each test file its
-        output names, once a turn: TEST_EDIT_REFUSED."""
+        """Guard the test files a test run's output names when it failed, so
+        that the next edit to each is refused, once a turn: TEST_EDIT_REFUSED.
+        Each run replaces what the one before guarded: once tests pass,
+        nothing is."""
+        self._guarded_tests.clear()
         if not _TESTS_FAILED.search(output):
             return
         try:

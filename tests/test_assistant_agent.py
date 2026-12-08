@@ -551,13 +551,14 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
 
 
 class CannedBash(EchoBash):
-    """Stands in for bash: every command prints the same output."""
+    """Stands in for bash: commands print these outputs in turn, the last
+    one again once they run out."""
 
-    def __init__(self, output: str) -> None:
-        self.output = output
+    def __init__(self, *outputs: str) -> None:
+        self.outputs = list(outputs)
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
-        return self.output
+        return self.outputs.pop(0) if len(self.outputs) > 1 else self.outputs[0]
 
 
 FAILED = (
@@ -630,6 +631,22 @@ def test_a_test_edit_is_refused_only_after_a_run_that_failed_on_it(
         Completion("Added."),
     )
     assert agent.run("add subtract to calc.py") == "Added."
+    assert "assert 1" in (tmp_path / "test_calc.py").read_text()
+
+    # Nor once the tests that failed pass again.
+    fix = call("write_file", "w", path="calc.py", content="def add(a, b): ...\n")
+    settings.max_steps = 10
+    agent = guarded_agent(
+        settings,
+        tmp_path,
+        FAILED,
+        Completion("", tool_calls=[fix]),
+        Completion("", tool_calls=[RUN_TESTS]),
+        Completion("", tool_calls=[add_test]),
+        Completion("Fixed."),
+    )
+    agent.tools["bash"] = CannedBash(FAILED, "OK")
+    assert agent.run("fix add") == "Fixed."
     assert "assert 1" in (tmp_path / "test_calc.py").read_text()
 
     # A test the failing run did not name.
