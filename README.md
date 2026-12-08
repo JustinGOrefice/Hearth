@@ -62,8 +62,9 @@ one-line result underneath.
 `> file` is not. File writes, commands that can change things, web requests
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. For `bash`, `a` covers one program (or one subcommand,
-such as `git commit`; for a subcommand that runs a program, such as
-`uv run pytest`, that program too). It never covers a command that chains,
+such as `git commit`; for a subcommand that is a group, such as `gh pr view`
+or `docker compose ps`, the word after it too; for a subcommand that runs a
+program, such as `uv run pytest`, that program too). It never covers a command that chains,
 pipes, redirects or nests others, one with an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
@@ -412,6 +413,20 @@ and for each step its prompt and reply tokens, the seconds to the first token
 the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
 column, generated tokens over all the task's seconds, mixed them up with the
 time tools took, and showed 6.5 when decoding ran at about 10.
+
+The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
+(`-dirty` when files differ from it), the server and its version, each model's
+window as loaded, and the settings the tasks ran with, which are Hearth's
+defaults whatever `HEARTH_` variables are set. It is written after every run,
+so a run stopped with Ctrl-C or ended by a crash keeps what it finished, and
+it marks such a run `"stopped": true`. A task that crashes is recorded as a
+failed run, `crashed`, and the benchmark goes on.
+
+A count is checked as the number the reply gives with the thing counted ("3
+calls", "**9** RSS feeds"), the largest when it gives several, so the right
+number given for something else no longer passes ("called 5 times: 3 in
+signup.py"). `--report` checks saved replies again, so older results use the
+new check too.
 
 ### In VS Code
 

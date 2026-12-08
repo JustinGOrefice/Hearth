@@ -314,6 +314,11 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("rg --pre sh x", False),
         ("tree -o out.txt", False),
         ("date -s tomorrow", False),
+        # A time with no option sets the clock too (#104).
+        ("date 010100002030", False),
+        ("date -u 0101", False),
+        ("date -- 0101", False),
+        ("date -d tomorrow 0101", False),
         # The same options among other one-letter options, or cut short (#76).
         ("tree -ao out.txt", False),
         ("tree -a -L 2 -o out.txt", False),
@@ -329,6 +334,8 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         # Options that only look like them stay read-only.
         ("date -Iseconds", True),
         ("date -u +%s", True),
+        ('date "+%Y %m"', True),
+        ("date -d tomorrow +%F", True),
         ("date -d yesterday", True),
         ("date --date=tomorrow --utc", True),
         # Nor does the value of an option, in the word after it (#76).
@@ -1388,6 +1395,24 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("podman run alpine ls", "podman run alpine rm -rf /mnt"),
         ("kubectl run dbg --image=busybox", "kubectl run dbg --image=x --overrides=y"),
         ("kubectl exec pod -- ls", "kubectl exec pod -- rm -rf /data"),
+        # In a subcommand that is a group, the word after it decides (#106).
+        ("gh pr view 105", "gh pr merge 105"),
+        ("docker compose ps", "docker compose down -v"),
+        ("git stash list", "git stash drop"),
+        ("uv pip list", "uv pip uninstall x"),
+        ("kubectl config view", "kubectl config delete-context x"),
+        ("uv tool list", "uv tool uninstall ruff"),
+        ("gh issue list", "gh issue delete 3"),
+        # A group with nothing after it, or an option, does something too.
+        ("git stash list", "git stash"),
+        ("git stash list", "git stash -u"),
+        ("docker compose ps", "docker compose -f prod.yml down"),
+        # And in a group inside a group.
+        ("gh repo deploy-key list", "gh repo deploy-key delete 1"),
+        ("gh repo autolink list", "gh repo autolink delete 1"),
+        ("gh codespace ports -c x", "gh codespace ports visibility 80:public -c x"),
+        ("kubectl create secret generic a", "kubectl create secret tls b"),
+        ("gh repo deploy-key list", "gh repo deploy-key"),
     ],
 )  # fmt: skip
 def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
@@ -1410,6 +1435,10 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("npm run watch", "npm run watch"),
         ("/usr/bin/git commit -m x", "/usr/bin/git commit -m y"),
         ("npm exec eslint .", "npm exec eslint src"),
+        ("gh pr view 105", "gh pr view 106 --comments"),
+        ("docker compose logs web", "docker compose logs db"),
+        ("gh repo deploy-key list", "gh repo deploy-key list -R x/y"),
+        ("gh repo view x/y", "gh repo view a/b"),
     ],
 )
 def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> None:
