@@ -426,6 +426,20 @@ def test_the_test_nudge_comes_once_a_turn_and_only_when_due(
     assert agent.run("what does add do?") == "It adds."
 
 
+def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # With no step left to run the tests in, asking would only replace the
+    # model's answer with "Stopped after N steps".
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_calc.py").write_text("")
+    settings.max_steps = 2
+    agent = make_agent(edit_then(Completion("Fixed.")), settings, tmp_path)
+
+    assert agent.run("fix add") == "Fixed."
+    assert agent.last_stats.nudges == 0
+
+
 @pytest.mark.parametrize(
     ("command", "runs"),
     [
@@ -438,7 +452,19 @@ def test_the_test_nudge_comes_once_a_turn_and_only_when_due(
         ("npm run test -- --watch=false", True),
         ("go test ./...", True),
         ("npx jest src/app.test.ts", True),
+        ("uv run pytest -q", True),
+        ("cd /work; pytest -q 2>&1 | tail -5", True),
+        ("python3 -u tests/test_parse.py", True),
+        ("cargo test", True),
         ("python report.py", False),
+        # Reading a test, or installing a runner, runs nothing.
+        ("cat test_parse.py", False),
+        ("cat tests/test_parse.py", False),
+        ("grep -n float test_parse.py", False),
+        ("sed -n 1,20p parse_test.py", False),
+        ("head src/app.test.ts", False),
+        ("pip install pytest", False),
+        ("python -m pip install pytest", False),
         ("cat sales.csv", False),
         ("grep -rn latest src", False),
         ("ls testdata", False),

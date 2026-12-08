@@ -105,11 +105,17 @@ UNFOUND_NOTE = (
 # parse.py in 3 of 6 runs resumed there, and ran out of steps in 2 more (#73).
 # "Not the test": told only to fix what fails, it changed the test in 2 of 6.
 TEST_NUDGE_START = "You changed code, and this folder has tests you have not run"
-# A bash command that runs tests: a test runner, or a test file by name.
+# A bash command that runs tests: a test runner run as a command or a module,
+# not merely named (pip install pytest), or a test file run by an interpreter,
+# not read (cat test_parse.py): reading the failing test is a usual step.
+_RUNNERS = r"(pytest|py\.test|tox|nox|jest|vitest|mocha)\b"
 _RUNS_TESTS = re.compile(
-    r"\b(pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|go\s+test|cargo\s+test"
-    r"|(npm|yarn|pnpm)\s+(run\s+)?test)\b"
-    r"|\btest_\w*\.py\b|\w_test\.(py|go)\b|\.(test|spec)\.\w+"
+    rf"(^|[;&|(\"'])\s*{_RUNNERS}"
+    rf"|\b(npx|uv\s+run|poetry\s+run)\s+{_RUNNERS}"
+    r"|\b(python3?|py)\s+-m\s+(pytest|unittest|tox|nox)\b"
+    r"|\b(go|cargo)\s+test\b|\b(npm|yarn|pnpm)\s+(run\s+)?test\b"
+    r"|\b(python3?|py|node|deno|bun)\s+(-\S+\s+)*\S*"
+    r"(test_\w*\.py|\w_test\.py|\.(test|spec)\.\w+)\b"
 )
 NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
@@ -318,7 +324,7 @@ class Agent:
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
-            for _ in range(self.settings.max_steps):
+            for step in range(self.settings.max_steps):
                 stats.steps += 1
                 completion = self._complete(schemas)
                 prompt_tokens = int(completion.usage.get("prompt_tokens", 0))
@@ -368,7 +374,10 @@ class Agent:
                     if empty:
                         self.ui.notice(EMPTY_NOTE)
                         return EMPTY_NOTE
-                    if tests := self._tests_not_run():
+                    # On the last step there is none left to run them in, and
+                    # asking would throw the answer away.
+                    last = step == self.settings.max_steps - 1
+                    if not last and (tests := self._tests_not_run()):
                         self._test_nudged = True
                         stats.nudges += 1
                         self.messages.append(
