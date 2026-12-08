@@ -1041,6 +1041,9 @@ class OllamaClient(ChatClient):
         settings: dict[str, Any] = {
             key: options[key] for key in OLLAMA_OPTIONS if options.get(key) is not None
         }
+        if isinstance(settings.get("stop"), str):
+            # Chat Completions takes one stop string or a list; Ollama a list.
+            settings["stop"] = [settings["stop"]]
         settings.update(temperature=temperature, num_predict=max_tokens)
         if self.num_ctx:
             settings["num_ctx"] = self.num_ctx

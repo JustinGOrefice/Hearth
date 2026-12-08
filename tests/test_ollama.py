@@ -202,6 +202,14 @@ def test_chat_sends_the_window_with_every_request() -> None:
     assert completion.timing is not None
 
 
+def test_one_stop_string_goes_as_a_list() -> None:
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(requests=requests))
+    client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b",
+                options={"stop": "\n"})  # fmt: skip
+    assert sent(requests, "/api/chat")["options"]["stop"] == ["\n"]
+
+
 def test_thinking_off() -> None:
     requests: list[httpx.Request] = []
     client = client_for(fake_ollama(requests=requests))
