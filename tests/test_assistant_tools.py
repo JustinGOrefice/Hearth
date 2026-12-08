@@ -31,6 +31,7 @@ from hearth.tools import (
     _walk_files,
     bash_launcher,
     bash_pythons,
+    cd_hint,
     default_tools,
     find_bash,
     find_test_files,
@@ -261,6 +262,45 @@ def test_bash_keeps_working_directory_between_calls(ctx: ToolContext) -> None:
     bash.run({"command": "cd sub"}, ctx)
     assert ctx.cwd == start / "sub"
     assert bash.run({"command": "pwd"}, ctx).strip().endswith("/work/sub")
+
+
+def test_bash_says_a_cd_folder_does_not_exist_and_where_the_shell_is(
+    ctx: ToolContext,
+) -> None:
+    # Qwen3.5 ran `cd /w && python report.py` nine times in one run (#73).
+    out = BashTool().run({"command": "cd /no-such-folder && echo ran"}, ctx)
+    assert "ran" not in out.split("[stderr]")[0]
+    assert out.endswith(
+        "[There is no folder /no-such-folder. This shell is already in "
+        f"{ctx.cwd}, the working directory: run the command without the cd.]"
+    )
+    # A cd that works, and other errors, get no such note.
+    (ctx.cwd / "sub").mkdir()
+    assert "There is no folder" not in BashTool().run({"command": "ls nope"}, ctx)
+    # The note names where the shell ended: there the next command starts.
+    out = BashTool().run({"command": "cd sub && cd /no-such-folder"}, ctx)
+    assert ctx.cwd.name == "sub"
+    assert f"This shell is already in {ctx.cwd}," in out
+
+
+@pytest.mark.parametrize(
+    ("stderr", "folder"),
+    [
+        ("/usr/bin/bash: line 1: cd: /w: No such file or directory", "/w"),  # Git Bash
+        ("bash: line 1: cd: /d/work: No such file or directory", "/d/work"),
+        ("bash: line 1: cd: C:/work: No such file or directory", "C:/work"),
+        ("bash: cd: C:\\Users\\me\\work: No such file or directory",
+         "C:\\Users\\me\\work"),
+        ("/bin/sh: 1: cd: can't cd to /w", None),  # dash says it otherwise
+        ("ls: cannot access 'x': No such file or directory", None),
+    ],
+)  # fmt: skip
+def test_cd_hint(stderr: str, folder: str | None, tmp_path: Path) -> None:
+    hint = cd_hint(stderr, tmp_path)
+    if folder is None:
+        assert hint == ""
+    else:
+        assert hint.startswith(f"[There is no folder {folder}. This shell is")
 
 
 def test_bash_no_output_and_timeout(ctx: ToolContext) -> None:

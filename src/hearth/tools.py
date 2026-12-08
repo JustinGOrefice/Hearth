@@ -508,6 +508,25 @@ def python_hint(output: str, pythons: tuple[str, ...] | None) -> str:
     return f"[{missing} is not installed in this shell; run Python as {working}]"
 
 
+# Qwen3.5 starts commands with cd to folders that do not exist (/w, /d/work,
+# /testbed) and repeats them after the error, a whole run's steps at times
+# (#73). The shell already starts in the working directory.
+# Up to the message's own ending, so that a drive (C:/work) is part of the
+# folder.
+_NO_SUCH_FOLDER = re.compile(r"\bcd: ([^\n]+?): No such file or directory")
+
+
+def cd_hint(output: str, cwd: Path) -> str:
+    """A note for a command whose cd named a folder that does not exist."""
+    match = _NO_SUCH_FOLDER.search(output)
+    if not match:
+        return ""
+    return (
+        f"[There is no folder {match[1]}. This shell is already in {cwd}, the "
+        "working directory: run the command without the cd.]"
+    )
+
+
 class BashTool(Tool):
     name = "bash"
     description = (
@@ -616,6 +635,9 @@ class BashTool(Tool):
             hint := python_hint(stderr, bash_pythons())
         ):
             parts.append(hint)
+        # Where the shell ended, which the next command starts in: an earlier
+        # cd in the same command may have worked.
+        parts.append(cd_hint(stderr, ctx.cwd))
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
 
