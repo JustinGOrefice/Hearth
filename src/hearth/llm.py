@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -87,6 +88,20 @@ class ToolCall:
         }
 
 
+@dataclass(frozen=True)
+class Timing:
+    """Where a streamed reply's time went, as the client saw it.
+
+    Lemonade reads the whole prompt before it writes the first token, so the
+    wait for that token is the time spent reading the prompt; the rest of the
+    stream is decoding. Timing the stream here costs nothing, where asking
+    Lemonade's /stats after each reply would cost a request per step.
+    """
+
+    first_token: float  # seconds from sending the request to the first token
+    decoding: float  # seconds from the first token to the end of the stream
+
+
 @dataclass
 class Completion:
     content: str
@@ -94,6 +109,8 @@ class Completion:
     reasoning: str = ""
     finish_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    # None when the reply had no generated text to time.
+    timing: Timing | None = None
 
 
 def new_call_id() -> str:
@@ -463,9 +480,11 @@ class LemonadeClient:
         timeout: float = 600.0,
         transport: httpx.BaseTransport | None = None,
         debug_log: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.debug_log = debug_log
+        self.clock = clock  # for Completion.timing; tests give a fake one
         self._http = httpx.Client(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout, connect=5.0),
@@ -586,7 +605,9 @@ class LemonadeClient:
         if tools:
             body["tools"] = tools
         self._debug(">>> REQUEST", json.dumps(body, indent=1))
+        first_token: list[float] = []
         try:
+            start = self.clock()
             with self._http.stream("POST", "/chat/completions", json=body) as response:
                 if response.status_code >= 400:
                     response.read()
@@ -594,8 +615,10 @@ class LemonadeClient:
                         _error_message(response.status_code, response.text)
                     )
                 lines = self._debug_lines(response.iter_lines())
-                return _collect_stream(
-                    _sse_events(lines, on_event),
+                completion = _collect_stream(
+                    _note_first_token(
+                        _sse_events(lines, on_event), self.clock, first_token
+                    ),
                     on_text,
                     on_reasoning,
                     repair_final_chunk,
@@ -605,6 +628,12 @@ class LemonadeClient:
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
+        if first_token:
+            completion.timing = Timing(
+                first_token=first_token[0] - start,
+                decoding=self.clock() - first_token[0],
+            )
+        return completion
 
     def _debug(self, *parts: str) -> None:
         if self.debug_log:
@@ -640,6 +669,24 @@ def _sse_events(
             continue
         if isinstance(event, dict):
             yield event
+
+
+def _note_first_token(
+    events: Iterator[dict[str, Any]], clock: Callable[[], float], noted: list[float]
+) -> Iterator[dict[str, Any]]:
+    """Pass events through, appending to noted the time the first token came.
+
+    The first chunk can carry only the role, so the first token is the first
+    chunk with text, thinking or a tool call in it.
+    """
+    for event in events:
+        if not noted and any(
+            (choice.get("delta") or {}).get(key)
+            for choice in event.get("choices") or []
+            for key in ("content", "reasoning_content", "tool_calls")
+        ):
+            noted.append(clock())
+        yield event
 
 
 def _collect_stream(

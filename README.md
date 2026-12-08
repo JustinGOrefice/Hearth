@@ -236,7 +236,7 @@ Less text in the conversation means less to read on every step:
 
 ### Choosing a model
 
-`hearth-bench` runs the assistant on sixteen tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on twenty-two tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -255,6 +255,24 @@ mistakes small models make:
 - `many-files`: the same call added to eight of twelve files, each with its
   own name, so `replace_in_files` cannot do it in one go.
 
+Those sixteen each have a few small files, mostly in one folder, where nothing
+can crowd out the question. The last six, `project-*`, run in a made-up news
+reader of about forty files in nested folders, with a source file longer than
+one `read_file` and a data file of long lines that floods a broad search. Each
+has a decoy a real project has:
+
+- `project-definition`: where a function is defined three folders down, with
+  a second `urls.py` that only mentions it.
+- `project-feeds`: how many feeds are allowlisted, and where. The README gives
+  an old count, and the file is found only by searching for the question's
+  word.
+- `project-retries`: how many tries and how many seconds of waiting before a
+  download gives up, which needs the config and the retry helper.
+- `project-explain`: what a file given by its relative path does.
+- `project-page-size`: change one page size of 50 and not the other.
+- `project-long-file`: which function reads an entry's date, past the end of
+  the first `read_file` of the longest file.
+
 On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 
 | Model | First ten | Harder six | Median s per task (ten / six) | Notes |
@@ -266,13 +284,19 @@ On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 No model passed `two-failing-tests`, `long-file-edit` or `many-files`.
 `many-files` needs at least one step per file, so most runs hit the step
 limit. Times vary with whatever else the machine is doing, so treat them as
-rough. Run on 2026-12-07 with the code at cd09ecb.
+rough. Run on 2026-12-07 with the code at cd09ecb, before the `project-*`
+tasks were added.
 
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
 picks models, `--report` compares saved runs), and switch models with
 `/model`. The results file lists, for each run, the tool calls that failed
-and the edits `edit_file` made only by ignoring blank lines or indentation.
+and the edits `edit_file` made only by ignoring blank lines or indentation,
+and for each step its prompt and reply tokens, the seconds to the first token
+(reading the prompt) and the seconds after it (decoding). The summary shows
+the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
+column, generated tokens over all the task's seconds, mixed them up with the
+time tools took, and showed 6.5 when decoding ran at about 10.
 
 ### In VS Code
 

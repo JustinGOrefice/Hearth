@@ -1,10 +1,12 @@
 """Tests for the model benchmark: its tasks' checkers and the runner."""
 
+import ast
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from hearth.bench.project import FEEDS, PROJECT_FILES
 from hearth.bench.run import (
     TaskResult,
     format_failures,
@@ -16,7 +18,7 @@ from hearth.bench.run import (
     summarize,
 )
 from hearth.bench.tasks import TASKS, Task, numbers_in
-from hearth.llm import Completion, LemonadeError, ToolCall
+from hearth.llm import Completion, LemonadeError, Timing, ToolCall
 
 BY_NAME = {task.name: task for task in TASKS}
 
@@ -30,7 +32,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 16
+    assert len(BY_NAME) == len(TASKS) == 22
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -57,6 +59,19 @@ def test_doing_nothing_fails(task: Task, tmp_path: Path) -> None:
         ("find-definition", "It is defined in billing/reports.py."),  # a caller
         ("longest-function", "slugify"),
         ("explain-script", "It prints the logs."),
+        ("project-definition", "It is defined in newsdesk/web/urls.py."),  # a user
+        ("project-definition", "In urls.py."),  # which one?
+        ("project-definition", "newsdesk/feeds/fetch.py"),  # a caller
+        ("project-feeds", "12 feeds, in newsdesk/feeds/sources.py."),  # the README
+        ("project-feeds", "9 feeds, defined in rss_feeds.py."),  # made up, as in #35
+        ("project-feeds", "8 feeds, in data/cache/items.jsonl."),  # the cache
+        ("project-retries", "3 tries, 6 seconds in all."),  # retry()'s default
+        ("project-retries", "5 tries, 62 seconds."),  # a wait after the last try
+        ("project-retries", "5 tries, 10 seconds."),  # no doubling
+        ("project-explain", "It prunes old articles."),  # from the name alone
+        ("project-explain", "It starts deleting articles after 30 days."),
+        ("project-long-file", "to_iso, in newsdesk/utils/dates.py."),
+        ("project-long-file", "parse_feed in newsdesk/feeds/parse.py."),
     ],
 )
 def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> None:
@@ -249,6 +264,92 @@ def test_many_files_accepts_the_module_form(tmp_path: Path) -> None:
     assert task.check("Done.", root) is None
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "newsdesk\\feeds\\normalize\\urls.py",  # as written on Windows
+        "It is in `urls.py`, under newsdesk/feeds/normalize/.",
+    ],
+)
+def test_project_definition_accepts_other_spellings(reply: str) -> None:
+    assert BY_NAME["project-definition"].check(reply, Path()) is None
+
+
+def test_project_retries_accepts_the_sum_written_out() -> None:
+    reply = "It tries 5 times; the waits are 2, 4, 8 and 16 seconds, 30 in all."
+    assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "change", "reason"),
+    [
+        (
+            "newsdesk/web/routes/search.py",
+            lambda text: text.replace("PAGE_SIZE = 50", "PAGE_SIZE = 25"),
+            "newsdesk/web/routes/search.py was changed",
+        ),
+        (
+            "newsdesk/web/routes/articles.py",
+            lambda text: text.replace("PAGE_SIZE = 25", "PAGE_SIZE = 25\n"),
+            "articles.py gained 1 lines",
+        ),
+        (
+            "newsdesk/web/routes/articles.py",
+            lambda text: text.replace("limit=PAGE_SIZE", "limit=25"),
+            "line 12 of newsdesk/web/routes/articles.py was changed",
+        ),
+    ],
+)
+def test_project_page_size_rejects_other_changes(
+    path: str, change: Any, reason: str, tmp_path: Path
+) -> None:
+    task = BY_NAME["project-page-size"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    target = root / path
+    target.write_text(change(target.read_text()))
+    assert reason in str(task.check("Done.", root))
+
+
+def test_project_page_size_needs_the_new_value(tmp_path: Path) -> None:
+    task = BY_NAME["project-page-size"]
+    root = prepared(task, tmp_path)
+    path = root / "newsdesk/web/routes/articles.py"
+    path.write_text(path.read_text().replace("= 50  #", "= 20  #"))
+    assert task.check("Done.", root) == "PAGE_SIZE in articles.py is not 25"
+    path.write_text(path.read_text().replace("= 20  # articles", "= 25  # was 50"))
+    assert task.check("Done.", root) is None
+
+
+def test_project_tasks_share_one_realistic_project() -> None:
+    files = PROJECT_FILES
+    assert all(BY_NAME[t].files is files for t in BY_NAME if t.startswith("project-"))
+    assert len(files) >= 40
+    assert max(path.count("/") for path in files) >= 3  # nested folders
+    assert all(text.isascii() for text in files.values())  # same on Windows
+    for path, text in files.items():
+        if path.endswith(".py"):
+            ast.parse(text, path)  # the code is real code
+
+
+def test_project_has_a_long_file_and_a_flooding_data_file() -> None:
+    # Near the limits #37 wants to tune: more than read_file shows at once,
+    # even at 12,000 characters, and a data file a broad grep fills up on.
+    parse = PROJECT_FILES["newsdesk/feeds/parse.py"]
+    assert parse.index("def _entry_datetime") > 12_000
+    lines = PROJECT_FILES["data/cache/items.jsonl"].splitlines()
+    assert len(lines) >= 100 and min(map(len, lines)) > 800
+    assert all("canonical_url" in line and '"feed"' in line for line in lines)
+
+
+def test_project_decoys_disagree_with_the_answers() -> None:
+    assert f"allowlist of {len(FEEDS)}" not in PROJECT_FILES["README.md"]
+    assert "allowlist of 12" in PROJECT_FILES["README.md"]
+    assert "retry(attempts=3," in PROJECT_FILES["newsdesk/utils/retry.py"]
+    assert "PAGE_SIZE = 50" in PROJECT_FILES["newsdesk/web/routes/search.py"]
+    assert "canonical_url" in PROJECT_FILES["newsdesk/web/urls.py"]
+
+
 def test_numbers_in_reads_thousands_and_decimals() -> None:
     assert numbers_in("about 1,234.50 or -3 and v2") == [1234.5, -3.0, 2.0]
 
@@ -379,6 +480,27 @@ def test_run_task_records_edits_that_matched_only_loosely() -> None:
     ]
 
 
+def test_run_task_records_each_steps_timing() -> None:
+    model = ScriptedModel(
+        Completion(
+            "",
+            tool_calls=[ToolCall(id="1", name="glob", arguments={"pattern": "*"})],
+            usage={"prompt_tokens": 1700, "completion_tokens": 30},
+            timing=Timing(first_token=4.4, decoding=2.9),
+        ),
+        Completion(
+            "There are 4 test files.",
+            usage={"prompt_tokens": 1800, "completion_tokens": 8},
+            timing=Timing(first_token=4.666, decoding=0.7),
+        ),
+    )
+    result = run_task(model, "m", BY_NAME["count-tests"])
+    assert result.step_timings == [
+        step(1700, 30, 4.4, 2.9),
+        step(1800, 8, 4.67, 0.7),
+    ]
+
+
 def test_run_task_records_request_errors_and_step_limits() -> None:
     failed = run_task(ScriptedModel(LemonadeError("down")), "m", BY_NAME["fix-bug"])
     assert not failed.passed and failed.reason == "request failed"
@@ -412,14 +534,40 @@ def test_summary_ranks_by_passes_then_speed() -> None:
     rows = summarize(results)
     assert [r["model"] for r in rows] == ["slow-NPU", "fast-NPU"]
     assert rows[0]["passed"] == 2 and rows[0]["median_seconds"] == 40.0
-    assert rows[0]["tokens_per_second"] == 10.0
 
     table = format_table(rows)
     assert table.splitlines()[0].startswith("model")
     assert "2/2" in table and "1/2" in table
+    assert table.splitlines()[2].split()[-2:] == ["-", "-"]  # no step was timed
     grid = format_grid(results).splitlines()
     assert grid[0].split() == ["slow", "fast"]
     assert grid[2].split() == ["b", "✓", "✗"]
+
+
+def step(prompt: int, completion: int, first: float, decode: float) -> dict:
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "first_token_seconds": first, "decode_seconds": decode}  # fmt: skip
+
+
+def test_summary_reports_prompt_reading_and_decoding_apart() -> None:
+    timed = TaskResult(
+        model="m", task="a", skill="s", run=1, passed=True, seconds=40.0,
+        completion_tokens=152,
+        step_timings=[step(1800, 101, 4.0, 10.0), step(2200, 51, 4.0, 5.0)],
+    )  # fmt: skip
+    # A reply cut off as a loop can come without token counts.
+    cut = TaskResult(model="m", task="b", skill="s", run=1, passed=False,
+                     seconds=70.0, step_timings=[step(0, 0, 3.0, 60.0)])  # fmt: skip
+
+    [row] = summarize([timed, cut])
+
+    assert row["prompt_tokens_per_second"] == 500.0  # 4,000 tokens in 8 s
+    assert row["decode_tokens_per_second"] == 10.0  # 150 after the first in 15 s
+    assert (row["reading_seconds"], row["decoding_seconds"]) == (11.0, 75.0)
+    table = format_table([row])
+    assert "prompt tok/s" in table and "decode tok/s" in table
+    assert "gen tok/s" not in table  # 152 tokens over 110 s would say 1.4
+    assert table.splitlines()[2].split()[-2:] == ["500.0", "10.0"]
 
 
 def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> None:
@@ -474,10 +622,12 @@ def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
     old = {"model": "m", "task": "fix-bug", "skill": "s", "run": 1, "passed": True}
     path = tmp_path / "old.json"
     path.write_text(json.dumps({"results": [old]}))
-    assert load_results([path])[0].failures == []
+    [loaded] = load_results([path])
+    assert loaded.failures == [] and loaded.step_timings == []
 
 
 def test_only_editing_tasks_check_files() -> None:
     assert {t.name for t in TASKS if t.checks_files} == {
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
-        "two-failing-tests", "long-file-edit", "many-files"}  # fmt: skip
+        "two-failing-tests", "long-file-edit", "many-files",
+        "project-page-size"}  # fmt: skip
