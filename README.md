@@ -144,17 +144,22 @@ Small models waste steps in a few regular ways, and the agent handles each:
   project can be meant. The correction is made before you are asked for
   permission, and the model is told. A name cut short in a `bash` command
   (`sed ... inventory.`) gets the rest of the one file it can be.
+- **True or false as a string.** The model sends `"ignore_case": "False"`,
+  which as text used to count as true: `grep` ignored case, and `edit_file`
+  with `"replace_all": "false"` replaced every match. A boolean argument given
+  as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
+  and false for anything else, and the model is told to send true or false.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message
   like one from you: a remark in the tool result did not stop it. If the same
   call comes yet again, the request ends with a note instead of using up its
-  steps. A path spelled another way (`api.py`, `./api.py`, the full path)
-  does not make it a different call. Reading a file once more before editing
+  steps. A path spelled another way (`api.py`, `./api.py`, the full path),
+  or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
   it gets no remark.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
-  (`stripe|Stripe`, then with `ignore_case`, then `"True"` for `true`), which
+  (`stripe|Stripe`, then `stripe` with `ignore_case`), which
   the check above does not catch. After three searches in a row that find
   nothing (`grep`, `glob`, or a `grep` or `find` in `bash`), whatever their
   arguments, it gets a message like one from you that lists them and says to

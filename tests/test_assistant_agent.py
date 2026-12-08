@@ -305,6 +305,43 @@ def test_a_wrong_path_with_several_matches_is_not_guessed(
     assert ("failed", "read_file", "tool-error") in agent.ui.events
 
 
+def test_a_boolean_given_as_the_string_false_is_false(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # As a non-empty string, "false" counted as true: grep ignored case and
+    # edit_file replaced every match instead of refusing (#62).
+    (tmp_path / "a.py").write_text("Stripe = 1\nx = 1\nx = 1\n")
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("grep", "g", pattern="stripe", ignore_case="False"),
+                call(
+                    "edit_file",
+                    "e",
+                    path="a.py",
+                    old_text="x = 1",
+                    new_text="x = 2",
+                    replace_all="false",
+                ),
+            ],
+        ),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("make x 2")
+
+    found, edited = tool_results(agent)
+    assert found == (
+        '(ignore_case takes true or false, not a string; read "False" as false.)\n'
+        "No matches in 1 file. The search is case-sensitive; set ignore_case to "
+        "match other capitalisations."
+    )
+    assert edited.startswith("Error: old_text appears 2 times")
+    assert (tmp_path / "a.py").read_text() == "Stripe = 1\nx = 1\nx = 1\n"
+
+
 def test_the_user_is_asked_about_the_corrected_path(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -437,7 +474,7 @@ def test_searches_in_a_row_that_find_nothing_get_a_word_from_the_user(
         [
             'grep {"pattern": "x|X"}',
             'grep {"pattern": "x", "ignore_case": true}',
-            'grep {"pattern": "x|X", "ignore_case": "True"}',
+            'grep {"pattern": "x|X", "ignore_case": true}',  # read as a boolean
         ]
     )
     assert said[1].startswith("Your last 3 searches found nothing:\n- grep ")

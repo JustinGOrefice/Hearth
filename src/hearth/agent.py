@@ -410,6 +410,11 @@ class Agent:
             )
         args = call.arguments
         if not call.parse_error:
+            # Before repair, the permission check and the repeat check, so
+            # each sees the boolean the tool will act on.
+            args, note = tool.coerce(args)
+            if note:
+                notes.append(note)
             try:
                 args, note = tool.repair(args, self.ctx)
             except (OSError, ValueError):  # an unreadable folder, a broken path

@@ -894,6 +894,40 @@ def test_repair_corrects_only_a_missing_path_with_one_match(ctx: ToolContext) ->
     assert WriteFileTool().repair(write, ctx) == (write, "")
 
 
+def test_coerce_reads_a_boolean_given_as_a_string() -> None:
+    # Qwen3.5 sends "ignore_case": "False", which as a string counted as true.
+    grep = GrepTool()
+    for given, read in [
+        ("False", False),
+        ("false", False),
+        ("0", False),
+        ("", False),
+        ("maybe", False),
+        ("True", True),
+        (" true ", True),
+        ("1", True),
+        ("YES", True),
+        ("on", True),
+    ]:
+        args, note = grep.coerce({"pattern": "x", "ignore_case": given})
+        assert args == {"pattern": "x", "ignore_case": read}
+        assert note.startswith("(ignore_case takes true or false, not a string")
+    assert grep.coerce({"pattern": "x", "ignore_case": "False"})[1] == (
+        '(ignore_case takes true or false, not a string; read "False" as false.)'
+    )
+    # Real booleans, and strings in arguments that are strings, stay as given.
+    for untouched in [
+        {"pattern": "x", "ignore_case": True},
+        {"pattern": "x", "ignore_case": False},
+        {"pattern": "true", "path": "false"},
+        {"pattern": "x", "made_up": "false"},
+        {},
+    ]:
+        assert grep.coerce(untouched) == (untouched, "")
+    edit = {"path": "a.py", "old_text": "1", "new_text": "2", "replace_all": "no"}
+    assert EditFileTool().coerce(edit)[0]["replace_all"] is False
+
+
 def test_the_search_for_a_file_gives_up_in_a_huge_project(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:

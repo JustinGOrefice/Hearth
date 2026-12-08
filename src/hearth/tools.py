@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import functools
+import json
 import os
 import re
 import shlex
@@ -189,6 +190,10 @@ class ToolContext:
         return [f for f in best if f.parent == folder] or best
 
 
+# The strings a boolean argument can be given as that mean true.
+_TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
+
+
 class Tool(ABC):
     name: ClassVar[str]
     description: ClassVar[str]
@@ -235,6 +240,27 @@ class Tool(ABC):
         known = self.parameters.get("properties", {})
         required = self.parameters.get("required", [])
         return all(k in args for k in required) and all(k in known for k in args)
+
+    def coerce(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Turn a boolean argument given as a string into a boolean.
+
+        Qwen3.5 sends `"ignore_case": "False"`, and as a non-empty string it
+        would count as true: grep ignored case, and edit_file with
+        `"replace_all": "false"` replaced every match (#62). "true", "1",
+        "yes" and "on" are true, whatever their case; any other string is
+        false. Returns the arguments to use and a note for the model, empty
+        when nothing was changed.
+        """
+        known = self.parameters.get("properties", {})
+        fixed, notes = dict(args), []
+        for key, value in args.items():
+            if isinstance(value, str) and known.get(key, {}).get("type") == "boolean":
+                fixed[key] = value.strip().lower() in _TRUE_WORDS
+                notes.append(
+                    f"({key} takes true or false, not a string; "
+                    f"read {json.dumps(value)} as {json.dumps(fixed[key])}.)"
+                )
+        return (fixed, "\n".join(notes)) if notes else (args, "")
 
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
