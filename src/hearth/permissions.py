@@ -58,6 +58,18 @@ SUBCOMMAND_GROUPS = {
     "poetry": {"env", "cache", "self", "source"},
     "dotnet": {"tool", "workload", "nuget", "sln", "dev-certs"},
 }  # fmt: skip
+# Groups inside those groups, by the words before them: `gh repo deploy-key
+# list` reads and `gh repo deploy-key delete` deletes. The key goes one word
+# past each.
+NESTED_GROUPS: dict[tuple[str, ...], set[str]] = {
+    ("gh", "repo"): {"deploy-key", "autolink"},
+    ("gh", "codespace"): {"ports"},
+    ("kubectl", "create"): {"secret", "service"},
+    ("docker", "buildx"): {"imagetools"},
+    ("docker", "trust"): {"key", "signer"},
+    ("podman", "machine"): {"os"},
+    ("podman", "system"): {"connection"},
+}
 # Subcommands that run what is named after them (`uv run pytest`,
 # `npm run build`), so "always" covers that much only.
 # run-script, rum and urn are npm's other names for run, and x for exec.
@@ -178,10 +190,14 @@ class PermissionPolicy:
                 )
                 break
         else:
-            if len(words) > 1 and words[1] in SUBCOMMAND_GROUPS.get(program, ()):
-                if len(words) < 3:
+            path: tuple[str, ...] = (program,)
+            groups = SUBCOMMAND_GROUPS.get(program, set())
+            while named <= len(words) and words[named - 1] in groups:
+                if named == len(words):
                     return None  # `git stash` alone stashes
-                named = 3
+                path += (words[named - 1],)
+                groups = NESTED_GROUPS.get(path, set())
+                named += 1
         key = words[:named]
         if any(word.startswith("-") for word in key[1:]):
             return None

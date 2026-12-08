@@ -1382,6 +1382,12 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("git stash list", "git stash"),
         ("git stash list", "git stash -u"),
         ("docker compose ps", "docker compose -f prod.yml down"),
+        # And in a group inside a group.
+        ("gh repo deploy-key list", "gh repo deploy-key delete 1"),
+        ("gh repo autolink list", "gh repo autolink delete 1"),
+        ("gh codespace ports -c x", "gh codespace ports visibility 80:public -c x"),
+        ("kubectl create secret generic a", "kubectl create secret tls b"),
+        ("gh repo deploy-key list", "gh repo deploy-key"),
     ],
 )  # fmt: skip
 def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
@@ -1406,6 +1412,8 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("npm exec eslint .", "npm exec eslint src"),
         ("gh pr view 105", "gh pr view 106 --comments"),
         ("docker compose logs web", "docker compose logs db"),
+        ("gh repo deploy-key list", "gh repo deploy-key list -R x/y"),
+        ("gh repo view x/y", "gh repo view a/b"),
     ],
 )
 def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> None:
