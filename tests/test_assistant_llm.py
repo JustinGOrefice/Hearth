@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from hearth.llm import (
+    CUT_OFF,
     REPETITION,
     LemonadeClient,
     LemonadeError,
@@ -586,7 +587,69 @@ def test_a_streamed_xml_call_is_read_with_the_tools_of_the_request() -> None:
     )
     (call,) = result.tool_calls
     assert call.arguments == {"path": "c.json", "content": '{"a": null}'}
-    assert call.parse_error is None
+    assert not call.cut_off and call.parse_error is None
+
+
+def chat_reply(*chunks: dict | str, model: str = "Qwen3.5-4B-NPU") -> Any:
+    return make_client(stream_response(sse(*chunks, "[DONE]"))).chat(
+        [], model=model, tools=TOOLS
+    )
+
+
+CUT_OFF_XML = (
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nbig.py\n</parameter>\n"
+    "<parameter=content>\ndef a():\n    return 1\n\n\ndef b():\n    retu"
+)
+
+
+def test_an_xml_call_cut_off_by_the_token_limit_is_marked() -> None:
+    # It reads as a whole call, and write_file wrote the first part of the
+    # file over all of it (#84).
+    result = chat_reply(delta(content=CUT_OFF_XML), delta(finish_reason="length"))
+    (call,) = result.tool_calls
+    assert call.name == "write_file" and call.arguments["path"] == "big.py"
+    assert call.cut_off and call.parse_error == CUT_OFF
+    assert result.finish_reason == "length"
+
+
+def test_only_the_last_call_of_a_reply_can_be_cut_off() -> None:
+    whole = xml_call("read_file", path="a.py")
+    result = chat_reply(
+        delta(content=whole + "\n" + CUT_OFF_XML), delta(finish_reason="length")
+    )
+    first, second = result.tool_calls
+    assert not first.cut_off and first.parse_error is None
+    assert second.cut_off
+
+
+def test_a_json_call_cut_off_by_the_token_limit_is_marked() -> None:
+    text = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.py", "con'
+    result = chat_reply(delta(content=text), delta(finish_reason="length"), model="m")
+    (call,) = result.tool_calls
+    assert call.cut_off and call.parse_error == CUT_OFF
+    # So is a structured call whose arguments stop in the middle.
+    part = {"index": 0, "id": "c1", "function": {"name": "write_file"}}
+    part["function"]["arguments"] = '{"path": "a.py", "content": "def a'  # type: ignore[index]
+    result = chat_reply(delta(tool_calls=[part], finish_reason="length"), model="m")
+    assert result.tool_calls[0].cut_off
+
+
+@pytest.mark.parametrize(
+    ("text", "finish"),
+    [
+        # A stream that ends without the closing tags, as before.
+        (CUT_OFF_XML, "stop"),
+        # A call that was closed before the limit; the limit cut what followed.
+        (xml_call("read_file", path="a.py") + "\nNow I will", "length"),
+        # Only the outer closing tag is missing: nothing of the call is.
+        (xml_call("read_file", path="a.py").removesuffix("\n</tool_call>"), "length"),
+        ('<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}', "length"),
+    ],
+)
+def test_a_complete_call_is_not_taken_for_cut_off(text: str, finish: str) -> None:
+    result = chat_reply(delta(content=text), delta(finish_reason=finish))
+    (call,) = result.tool_calls
+    assert not call.cut_off and call.parse_error is None
 
 
 def test_split_thinking() -> None:

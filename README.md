@@ -160,6 +160,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **Calls cut off by the token limit.** A reply that reaches
+  `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
+  with the arguments it got to: a long `write_file` wrote the first part of
+  the file over the whole of it and reported success. Such a call is not run.
+  The model is told that its reply was cut off and to send less at once, and
+  `hearth serve` leaves the call out, so an editor sees a reply that ended at
+  its length limit.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message

@@ -200,10 +200,17 @@ SAME_RESULT = (
 SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has changed."
 
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
-# missing arguments, refused by the permission policy, the tool reported an
-# error, or the tool crashed.
-FAILURE_KINDS = ("unknown-tool", "bad-json", "bad-args", "denied", "tool-error",
-                 "crash")  # fmt: skip
+# a call the reply's token limit cut short, missing arguments, refused by the
+# permission policy, the tool reported an error, or the tool crashed.
+FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
+                 "tool-error", "crash")  # fmt: skip
+# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
+# same place.
+CUT_OFF_ADVICE = (
+    "The same call again would be cut off again. Send less at once: change "
+    "only the lines that need it with edit_file, or write a long new file a "
+    "part at a time."
+)
 
 
 @dataclass
@@ -444,6 +451,12 @@ class Agent:
             if note:
                 notes.append(note)
         self.ui.tool_start(tool.name, tool.summary(args))
+        if call.cut_off:
+            # Its arguments are only what the reply got to: run, a write_file
+            # would replace the file with the first part of it.
+            return self._fail(
+                call, "cut-off", f"Error: {call.parse_error}. {CUT_OFF_ADVICE}"
+            )
         if call.parse_error:
             return self._fail(
                 call,

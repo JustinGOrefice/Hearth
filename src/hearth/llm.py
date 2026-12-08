@@ -12,6 +12,9 @@ smooths over:
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
   ``<function=name><parameter=key>value</parameter></function>``, where a
   value is text unless the tool declares another type for it.
+* A reply that runs out of tokens in the middle of a call still reads as a
+  call, with whatever arguments it got to. Such a call is marked ``cut_off``
+  and not run.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -77,6 +80,9 @@ class ToolCall:
     arguments: dict[str, Any]
     raw_arguments: str = ""
     parse_error: str | None = None
+    # The reply ran out of tokens before this call was complete: its
+    # arguments are only the part that was written. parse_error says so.
+    cut_off: bool = False
 
     def to_message(self) -> dict[str, Any]:
         return {
@@ -273,6 +279,30 @@ def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
 def _takes_text(spec: Any) -> bool:
     kind = spec.get("type") if isinstance(spec, dict) else None
     return kind == "string" or (isinstance(kind, list) and "string" in kind)
+
+
+# The parse_error of a call that the reply's token limit cut short.
+CUT_OFF = (
+    "the reply reached its length limit before this call was complete, so it "
+    "was not run"
+)
+
+
+def _was_cut_off(call: ToolCall, text: str) -> bool:
+    """Whether the last call of a reply that ran out of tokens is incomplete.
+
+    JSON that stops in the middle does not parse, which shows. An XML-style
+    call does not: one that lacks its closing tags reads as a whole call (the
+    stream may simply end before them), so a write_file cut off at the token
+    limit wrote the first part of the file and reported success (#84).
+    """
+    if call.parse_error:
+        return True
+    start = text.rfind(TOOL_CALL_OPEN)
+    if start == -1 or TOOL_CALL_CLOSE in text[start:]:
+        return False
+    function = text.rfind("<function=")
+    return function > start and "</function>" not in text[function:]
 
 
 def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
@@ -852,6 +882,8 @@ def _collect_stream(
     calls = _finish_calls(partial_calls) or harmony_calls
     if not calls:
         calls = parse_text_tool_calls(text, tools)
+    if finish_reason == "length" and calls and _was_cut_off(calls[-1], text):
+        calls[-1].cut_off, calls[-1].parse_error = True, CUT_OFF
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)

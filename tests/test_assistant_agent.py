@@ -8,6 +8,7 @@ import pytest
 
 from hearth.agent import (
     COMPACT_OVER,
+    CUT_OFF_ADVICE,
     DROPPED_OUTPUT,
     EMPTY_NOTE,
     EMPTY_NUDGE,
@@ -41,7 +42,14 @@ from hearth.config import (
     normalize_base_url,
     windows_host_ip,
 )
-from hearth.llm import REPETITION, Completion, LemonadeError, Timing, ToolCall
+from hearth.llm import (
+    CUT_OFF,
+    REPETITION,
+    Completion,
+    LemonadeError,
+    Timing,
+    ToolCall,
+)
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
 from hearth.tools import Tool, ToolContext
@@ -189,6 +197,29 @@ def test_tool_problems_are_reported_to_the_model(
     assert expected in agent.messages[2]["content"]
     ends = [e for e in agent.ui.events if e[0] in ("end", "failed")]
     assert ends == [("end", bad_call.name, False), ("failed", bad_call.name, kind)]
+
+
+def test_a_call_cut_off_by_the_token_limit_is_not_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "big.py").write_text("def a():\n    return 1\n")
+    cut = ToolCall(
+        "c1",
+        "write_file",
+        {"path": "big.py", "content": "def a():\n    retu"},
+        parse_error=CUT_OFF,
+        cut_off=True,
+    )
+    model = FakeModel(
+        Completion("", tool_calls=[cut], finish_reason="length"), Completion("ok")
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("add a docstring to big.py")
+
+    assert (tmp_path / "big.py").read_text() == "def a():\n    return 1\n"
+    assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    assert ("failed", "write_file", "cut-off") in agent.ui.events
 
 
 def test_repeating_a_failed_call_is_pointed_out(
