@@ -100,10 +100,14 @@ _LINKS = (
 # Just before a number: the number is someone else's, cited to correct it ("the
 # README claims 12 feeds", "says \"an allowlist of 12", "9 feeds, not 12").
 _QUOTE = r"[\s*_`\"'\u201c\u201d]"
+_DOCUMENT = r"\b(?:readme|docs?|documentation|docstring|comment)"
 _CITED = re.compile(
     # Words only, not numbers: the window stops at the cited count, and never
     # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
-    rf"\b(?:claims?|claimed|says|said|states|stated)\b(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
+    # "says" and "states" only after a document: "grep says there are 3 calls"
+    # is the reply's own count.
+    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:'s)?\s+(?:says|said|states|stated))\b"
+    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
     rf"{_QUOTE}*$|\bnot{_QUOTE}*$",
     re.IGNORECASE,
 )
@@ -142,10 +146,11 @@ def says_count(expected: float, noun: str) -> Check:
     else, as in "called 5 times: 3 in signup.py and 2 in billing.py" (#99).
     Here the answer is the largest number given with the noun, as a total is
     never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
-    billing.py"). A count the reply cites as someone else's to correct it
-    ("the README claims 12 feeds", "9 feeds, not 12") is left out, unless the
-    reply gives no count of its own: then the cited counts are its own
-    finding, as in "grep says there are 3 calls", and the largest is checked. A reply that gives no number
+    billing.py"). A count the reply cites to correct it ("the README claims 12
+    feeds", "the docstring says 3", "9 feeds, not 12") is left out, unless
+    the reply gives no count of its own: then the largest cited count is
+    checked. "says" after anything else ("grep says there are 3 calls")
+    gives the reply's own count. A reply that gives no number
     with the noun ("FETCH_ATTEMPTS is 5") is checked as says_number checks it.
     """
     anywhere = says_number(expected)

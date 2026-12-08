@@ -132,6 +132,9 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
                           "newsdesk/feeds/sources.py."),
         ("project-feeds", "The README claims twelve feeds but lists nine feeds, "
                           "in newsdesk/feeds/sources.py."),
+        # A total reported with "says" still beats its parts (#99).
+        ("count-calls", "signup.py has 2 calls and billing.py has 1 call; grep "
+                        "says there are 3 calls in total."),
         # "says" can also report the reply's own finding.
         ("project-feeds", "`newsdesk/feeds/sources.py` says there are 9 feeds."),
         ("count-calls", "grep says there are 3 calls to send_email."),
@@ -165,6 +168,10 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                         "line 3 of signup.py"),
         ("count-calls", "My search says send_email has 4 calls, at signup.py:3, "
                         "signup.py:20 and billing.py:30."),
+        # "says" after anything but a document is the reply's own answer.
+        ("count-calls", "I first counted 3 calls, but grep says there are 5 calls."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "the loader says there are 12 feeds."),
         # With every count cited, a right one beside the answer doesn't pass it.
         ("count-calls", "The docstring says 3 calls, but grep says there are 5 "
                         "calls."),
