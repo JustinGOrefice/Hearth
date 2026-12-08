@@ -52,12 +52,14 @@ one-line result underneath.
 | `/reset` | start a new conversation |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
-**Permissions.** In `ask` mode (the default), reads run freely. File writes,
-commands that can change things, web requests and saving to memory ask first:
-answer `y`, `n`, or `a` to allow that tool for the rest of the session. For
-`bash`, `a` covers one program (or one subcommand, such as `git commit`), and
-never a command that chains, pipes, redirects or nests others. `auto` runs
-everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
+**Permissions.** In `ask` mode (the default), reads run freely. That includes a
+`bash` command whose programs only read (such as `ls`, `grep`, `find` or
+`git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
+`> file` is not. File writes, commands that can change things, web requests
+and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
+the rest of the session. For `bash`, `a` covers one program (or one subcommand,
+such as `git commit`), and never a command that chains, pipes, redirects or
+nests others. `auto` runs everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
 `mkfs` are always blocked, but that list is a last-resort safety net, not a
 sandbox: use `auto` only in folders you can afford to lose.
 
@@ -385,11 +387,18 @@ coverage minimum on pull requests and pushes to `main`.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
 and leaves inline comments on problems it finds, or approves the pull request
-if it finds none. Merging into `main` waits for that review: it needs one
-approval and every review thread resolved. It runs on a Claude
-subscription through the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, made with
-`claude setup-token`. Drafts and Dependabot's pull requests are skipped, and
-Dependabot's pull requests don't need the approval.
+if it finds none. Merging into `main` waits for that review: the "Protect
+main" ruleset requires its `review` check along with CI and every review thread
+resolved, and the "Require an approval" ruleset requires one approval, which
+Claude's is enough for. Turn on auto-merge (`gh pr merge --auto --squash`) and
+a pull request merges as soon as all of that holds.
+
+The review runs on a Claude subscription through the repository secret
+`CLAUDE_CODE_OAUTH_TOKEN`, made with `claude setup-token`. Drafts and
+Dependabot's pull requests are skipped, and Dependabot's pull requests don't
+need the approval. A pull request that changes `claude-review.yml` is skipped
+too, because the action runs only the version on `main`, so it gets no
+approval: an admin merges it, bypassing the rule.
 
 Install the Git hooks:
 ```bash
@@ -441,6 +450,9 @@ uv run pytest -m "not slow"
 GitHub Actions runs CodeQL analysis and audits the locked Python dependencies on
 pushes, pull requests, and weekly. Pull requests also receive a dependency
 review, and Dependabot checks Python and GitHub Actions dependencies weekly.
+Its minor and patch updates turn on auto-merge
+(`.github/workflows/dependabot-auto-merge.yml`), so they merge once the
+required checks pass; major updates wait for a person.
 
 For private repositories, enable GitHub Code Security for CodeQL and the
 dependency graph for Dependabot and dependency review in the repository's
