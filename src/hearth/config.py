@@ -14,6 +14,8 @@ from pathlib import Path
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
 DEFAULT_PORT = 13305
 PERMISSION_MODES = ("ask", "auto", "readonly")
+# Tokens of the window kept back for the tool schemas (~1k) and estimation error.
+CONTEXT_MARGIN = 2048
 OFF = ("off", "0", "false", "no")
 
 
@@ -44,6 +46,11 @@ class Settings:
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
+
+    @property
+    def context_window(self) -> int:
+        """The window Hearth asks Lemonade for: the budget, a reply and the margin."""
+        return self.context_budget + self.max_tokens + CONTEXT_MARGIN
 
     @property
     def memory_path(self) -> Path:

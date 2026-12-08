@@ -222,10 +222,17 @@ Less text in the conversation means less to read on every step:
   at the default), not only when the model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
-- Lemonade picks the context window when it loads the model, unless its
-  `ctx_size` setting says otherwise. On the test machine that was 31,535
-  tokens one day and 9,007 the next. When the window leaves less room than
-  `HEARTH_CONTEXT_BUDGET`, Hearth says so at start-up.
+- Left to choose, Lemonade sizes the context window to the memory free when
+  it loads the model: on the test machine that was 31,535 tokens one day and
+  9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
+  the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
+  2,048 tokens for the tool list (20,096 at the defaults). A model already
+  loaded with at least that much is left as it is. A model that something
+  else loads, such as an editor through `hearth serve`, still gets
+  Lemonade's own choice. `hearth --doctor` loads the model the same way,
+  reports its window and fails when the window is too small, with the
+  Lemonade setting to change: `lemonade config set ctx_size=20096` (or your
+  own total), then `lemonade unload`.
 
 ### Choosing a model
 

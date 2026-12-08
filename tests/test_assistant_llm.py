@@ -1,6 +1,7 @@
 """Tests for the Lemonade client, using streams shaped like real NPU output."""
 
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -729,6 +730,36 @@ def test_unload_posts_to_unload_and_reports_errors() -> None:
     assert seen == ["POST /v1/unload"]
     with pytest.raises(LemonadeError, match="HTTP 500"):
         make_client(lambda r: httpx.Response(500, text="no")).unload()
+
+
+def test_load_asks_for_a_context_window() -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"status": "success"})
+
+    make_client(handler).load("Qwen3.5-4B-NPU", 20480)
+    assert seen == [("/v1/load", {"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20480})]
+    with pytest.raises(LemonadeError, match="HTTP 500: no room"):
+        make_client(lambda r: httpx.Response(500, text="no room")).load("m", 1)
+
+
+def test_loaded_window_reads_health() -> None:
+    loaded = [
+        {"model_name": "a", "recipe_options": {"ctx_size": 9007}},
+        {"model_name": "auto", "recipe_options": {"ctx_size": -1}},
+        {"model_name": "kokoro", "recipe_options": {}},
+    ]
+    client = make_client(
+        lambda r: httpx.Response(200, json={"all_models_loaded": loaded})
+    )
+    assert client.loaded_window("a") == 9007
+    assert client.loaded_window("auto") == 0
+    assert client.loaded_window("kokoro") == 0
+    assert client.loaded_window("not-loaded") == 0
+    older = make_client(lambda r: httpx.Response(200, json={"status": "ok"}))
+    assert older.loaded_window("a") == 0
 
 
 def test_flatten_tool_history_for_harmony_models() -> None:

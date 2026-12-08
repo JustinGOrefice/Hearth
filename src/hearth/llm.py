@@ -495,10 +495,31 @@ class LemonadeClient:
     def model_info(self, model: str) -> dict[str, Any]:
         return self._get_json(f"/models/{model}")
 
+    def loaded_window(self, model: str) -> int:
+        """The context window model is loaded with, or 0 when it is not loaded."""
+        for loaded in self.health().get("all_models_loaded") or []:
+            if isinstance(loaded, dict) and loaded.get("model_name") == model:
+                # An automatic window shows here as the number Lemonade chose.
+                size = (loaded.get("recipe_options") or {}).get("ctx_size")
+                return size if isinstance(size, int) and size > 0 else 0
+        return 0
+
+    def load(self, model: str, ctx_size: int) -> None:
+        """Load model with a context window of ctx_size tokens.
+
+        Lemonade does nothing if the model is already loaded with that window,
+        and loads it again if the window differs. Recipes that take no window
+        ignore ctx_size; the NPU models' recipe, ryzenai-llm, takes it.
+        """
+        self._post("/load", {"model_name": model, "ctx_size": ctx_size})
+
     def unload(self) -> None:
         """Unload every model, so the next load has the most memory to work with."""
+        self._post("/unload", {})
+
+    def _post(self, path: str, body: dict[str, Any]) -> None:
         try:
-            response = self._http.post("/unload", json={})
+            response = self._http.post(path, json=body)
         except httpx.HTTPError as exc:
             raise LemonadeError(
                 f"Cannot reach Lemonade at {self.base_url}: {exc}"

@@ -28,15 +28,51 @@ MODELS = {
 }
 
 
-def fake_lemonade(reply: str = "Hello from the NPU") -> httpx.MockTransport:
+def fake_lemonade(
+    reply: str = "Hello from the NPU",
+    *,
+    loaded: dict[str, int] | None = None,
+    loads: list[dict[str, Any]] | None = None,
+    window: int | None = None,
+    load_error: str | None = None,
+) -> httpx.MockTransport:
+    """A Lemonade that loads models with the window asked for.
+
+    loaded maps the models already loaded to their windows, and loads collects
+    the load requests. With window set, every load gets that window whatever
+    was asked, as when Lemonade ignores ctx_size.
+    """
+    loaded = {} if loaded is None else loaded
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/health"):
-            return httpx.Response(200, json={"status": "ok", "version": "2026.49.0"})
+            running = [
+                {"model_name": name, "recipe_options": {"ctx_size": size}}
+                for name, size in loaded.items()
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "version": "2026.49.0",
+                    "all_models_loaded": running,
+                },
+            )
+        if path.endswith("/load"):
+            if load_error:
+                return httpx.Response(500, json={"error": load_error})
+            body = json.loads(request.content)
+            if loads is not None:
+                loads.append(body)
+            loaded.clear()  # one LLM at a time, as Lemonade's default allows
+            loaded[body["model_name"]] = window or body["ctx_size"]
+            return httpx.Response(200, json={"status": "success"})
         if path.endswith("/models"):
             return httpx.Response(200, json=MODELS)
         if "/models/" in path:
-            return httpx.Response(200, json={"context_length": 32768})
+            name = path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json={"context_length": loaded.get(name, 32768)})
         if path.endswith("/chat/completions"):
             chunk = {"choices": [{"index": 0, "delta": {"content": reply}}]}
             body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
@@ -118,14 +154,72 @@ def test_connect_failure_explains_wsl_fix(
 
 
 def test_doctor(settings: Settings, ui: cli.TerminalUI) -> None:
-    assert cli.doctor(settings, ui, fake_lemonade()) == 0
+    loads: list[dict[str, Any]] = []
+    assert cli.doctor(settings, ui, fake_lemonade(loads=loads)) == 0
     assert "Lemonade 2026.49.0" in output(ui)
     assert "2 for the NPU" in output(ui)
+    # 16,000 of conversation + 2,048 for the reply + 2,048 for the tool list.
+    assert loads == [{"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20096}]
+    assert "Context window: 20,096 tokens (Hearth needs 20,096)" in output(ui)
 
     settings.model = "Missing-NPU"
     assert cli.doctor(settings, ui, fake_lemonade()) == 1
     assert "lemonade pull Missing-NPU" in output(ui)
     assert cli.doctor(settings, ui, down()) == 1
+
+
+def test_doctor_says_how_to_fix_a_small_window(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    # A Lemonade that ignores the ctx_size Hearth asks for, and picks 9,007
+    # tokens as it did on the test machine on 2026-12-06.
+    assert cli.doctor(settings, ui, fake_lemonade(window=9007)) == 1
+    text = " ".join(output(ui).split())
+    assert "loaded Qwen3.5-4B-NPU with a context window of 9,007 tokens" in text
+    assert "Hearth needs 20,096" in text
+    assert "`lemonade config set ctx_size=20096` and `lemonade unload`" in text
+    assert "Or set HEARTH_CONTEXT_BUDGET=4911 to fit this window." in text
+
+
+def test_doctor_reports_a_failed_load(settings: Settings, ui: cli.TerminalUI) -> None:
+    lemonade = fake_lemonade(load_error="not enough memory")
+    assert cli.doctor(settings, ui, lemonade) == 1
+    text = " ".join(output(ui).split())
+    assert "could not load Qwen3.5-4B-NPU with a context window of 20,096" in text
+    assert "not enough memory" in text
+    assert "Lower HEARTH_CONTEXT_BUDGET" in text
+
+
+def test_doctor_passes_when_lemonade_does_not_report_the_window(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    real = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/models/" in request.url.path:
+            return httpx.Response(200, json={"id": settings.model})
+        return real.handle_request(request)
+
+    assert cli.doctor(settings, ui, httpx.MockTransport(handler)) == 0
+    assert "Lemonade does not report it" in output(ui)
+
+
+def test_load_model_leaves_a_model_with_enough_room_alone(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    loads: list[dict[str, Any]] = []
+    lemonade = fake_lemonade(loaded={settings.model: 31535}, loads=loads)
+    client = LemonadeClient(settings.base_url or "", transport=lemonade)
+    cli.load_model(client, settings, ui)
+    assert loads == []
+    assert "Loading" not in output(ui)
+
+    # Loaded with too little room, it is loaded again with enough.
+    lemonade = fake_lemonade(loaded={settings.model: 9007}, loads=loads)
+    client = LemonadeClient(settings.base_url or "", transport=lemonade)
+    cli.load_model(client, settings, ui)
+    assert loads == [{"model_name": settings.model, "ctx_size": 20096}]
+    assert "Loading Qwen3.5-4B-NPU with a context window of 20,096" in output(ui)
 
 
 def make_agent(settings: Settings, tmp_path: Path, ui: cli.TerminalUI):
@@ -149,6 +243,8 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
     assert run("/help") and "/models" in output(ui)
     assert run("/models") and "* Qwen3.5-4B-NPU" in output(ui)
     assert run("/model Phi-4-NPU") and agent.settings.model == "Phi-4-NPU"
+    assert "Loading Phi-4-NPU with a context window of 20,096" in output(ui)
+    assert agent.context_tokens == 20096
     assert run("/model") and "Current model: Phi-4-NPU" in output(ui)
     assert run("/mode readonly") and agent.policy.mode == "readonly"
     assert run("/mode yolo") and "Unknown permission mode" in output(ui)
@@ -174,13 +270,32 @@ def test_models_command_reports_errors(
 def test_main_one_shot(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
 ) -> None:
+    loads: list[dict[str, Any]] = []
+    lemonade = fake_lemonade(loads=loads)
     monkeypatch.setattr(
         cli,
         "connect",
-        lambda s: LemonadeClient("http://lemonade.test/v1", transport=fake_lemonade()),
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
     )
     assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
     assert "Hello from the NPU" in capsys.readouterr().out
+    assert loads == [{"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20096}]
+
+
+def test_main_carries_on_when_the_load_fails(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    lemonade = fake_lemonade(load_error="not enough memory")
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Could not load Qwen3.5-4B-NPU" in text and "not enough memory" in text
+    assert "Lemonade will choose the window" in text
+    assert "Hello from the NPU" in text
 
 
 def test_main_reports_connection_failure(
@@ -230,6 +345,7 @@ def test_repl_says_when_the_model_was_loaded_with_a_small_window(
     text = " ".join(output(ui).split())
     assert "with a context window of 9,007 tokens" in text
     assert f"leaves about {agent.budget:,} for the conversation" in text
+    assert "`hearth --doctor` says how to fix it" in text
     agent.context_tokens = 32768
     assert cli.small_window_note(agent) is None
 

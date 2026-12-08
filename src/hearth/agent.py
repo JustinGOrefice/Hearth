@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .config import Settings
+from .config import CONTEXT_MARGIN, Settings
 from .llm import REPETITION, Completion, LemonadeClient, ToolCall, new_call_id
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
@@ -259,10 +259,11 @@ class Agent:
         """How many tokens of conversation are sent to the model at most.
 
         The margin covers the tool schemas (~1k tokens) and estimation error.
-        Lemonade decides the window when it loads the model, and it can be far
-        smaller than the model allows: 9,007 tokens one day, 31,535 another.
+        Hearth asks Lemonade for a window that fits the budget, but a model
+        loaded without that request gets whatever window fits in free memory:
+        9,007 tokens one day, 31,535 another.
         """
-        room = self.context_tokens - self.settings.max_tokens - 2048
+        room = self.context_tokens - self.settings.max_tokens - CONTEXT_MARGIN
         return min(room, self.settings.context_budget)
 
     def reset(self) -> None:
