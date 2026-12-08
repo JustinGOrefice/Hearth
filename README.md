@@ -2,11 +2,15 @@
 
 A personal assistant that runs entirely on your own computer. It chats in the
 terminal, reads and edits files, runs commands, fetches web pages, keeps a
-checklist and remembers your preferences, using a local model on an AMD Ryzen AI
-NPU served by [Lemonade Server](https://lemonade-server.ai). Nothing leaves the
-machine unless you ask it to fetch a URL.
+checklist and remembers your preferences, using a local model: on an AMD Ryzen
+AI NPU served by [Lemonade Server](https://lemonade-server.ai), or on a GPU
+served by [Ollama](https://ollama.com). Nothing leaves the machine unless you
+ask it to fetch a URL.
 
 ## Quick start
+
+These steps are for a Ryzen AI NPU. With an NVIDIA or AMD graphics card
+instead, see [On a GPU with Ollama](#on-a-gpu-with-ollama).
 
 1. Install Lemonade Server on Windows and download an NPU model. The default is
    `Qwen3.5-4B-NPU` (see [Choosing a model](#choosing-a-model)):
@@ -90,8 +94,9 @@ freely.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HEARTH_BASE_URL` | probe `localhost:13305`, then the Windows host | Lemonade URL |
-| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` | model to use |
+| `HEARTH_BACKEND` | whichever answers first | `lemonade` or `ollama` |
+| `HEARTH_BASE_URL` | probe `localhost` (Lemonade on 13305, then Ollama on 11434), then the same on the Windows host | server URL |
+| `HEARTH_MODEL` | `Qwen3.5-4B-NPU` on Lemonade, `gpt-oss:20b` on Ollama | model to use |
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
@@ -100,7 +105,8 @@ freely.
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
 
-Flags `--model`, `--base-url`, `--mode` and `--cwd` override these.
+Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
+these.
 
 ### Notes on the NPU
 
@@ -134,6 +140,68 @@ handles:
 
 Temperature defaults to 0. In testing, the model made real tool calls 9 of 9
 times at 0, and 6 of 9 at 0.3.
+
+### On a GPU with Ollama
+
+Without an NPU, Hearth runs on a graphics card through Ollama. Ollama runs
+natively in WSL or Linux, so there is no Windows setup and no networking step:
+
+Install Ollama from [ollama.com/download](https://ollama.com/download), then:
+
+```bash
+ollama pull gpt-oss:20b
+uv sync
+uv run hearth --doctor
+```
+
+With no `HEARTH_BACKEND` set, Hearth tries Lemonade first and then Ollama, on
+`localhost` and then on the Windows host. Set `HEARTH_BACKEND=ollama` to go
+straight to Ollama: probing a Windows host where nothing listens can take a
+few seconds. On Ollama the default model is `gpt-oss:20b`, which needs about
+12 GB of video memory with Hearth's window. `/models` lists what Ollama has
+downloaded, and `ollama pull` adds more; a model needs Ollama's `tools`
+capability to be of use.
+
+Hearth uses Ollama's own `/api/chat`, not its OpenAI-compatible `/v1`
+endpoint. `/v1` cannot set the context window: each request there loaded the
+model again with Ollama's default of 4,096 tokens, whatever window it had been
+loaded with, and a prompt longer than that was cut without a word. `/api/chat`
+takes the window with every request, so Hearth sends
+`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + 2,048 each time (20,096 at the
+defaults), the model is loaded once, and `hearth --doctor` reports it. A model
+whose own window is smaller gets its own, and `--doctor` says what
+`HEARTH_CONTEXT_BUDGET` fits it.
+
+Ollama sends thinking apart from the answer and each tool call whole, so none
+of the NPU stream's repairs above apply. With `HEARTH_THINKING` off, Hearth
+asks a model not to think; gpt-oss cannot stop, so it is asked to think
+little (`low`).
+
+Ollama also reads the tool calls itself, and when a model writes one that is
+not valid JSON it ends the request with `error parsing tool call` instead of
+returning the call. In the first benchmark run below, that ended 4 of 66 tasks.
+Hearth now gives such a call back to the model as one that did not parse, with
+the reason, as it does on Lemonade. The error does not name the tool, so the
+call goes to the one tool whose parameters include every key in its text
+(`command` is `bash`); when no tool fits, the error stands. `hearth serve`
+passes the error on to the editor for its own model, as a guessed call could
+be run there; `hearth-agent` asks again like the terminal.
+
+`hearth-bench` with `gpt-oss:20b` on an RTX 4080 SUPER (16 GB), Ollama
+0.40.19, each task three times with a 15-step limit, on 2026-12-08:
+
+| Run | First ten | Harder six | `project-*` six | Median s per task (ten / six / project) | Requests that failed |
+|---|---|---|---|---|---|
+| Before parse errors were handled | 27/30 | 11/18 | 10/18 | 0.9 / 2.5 / 1.5 | 4 |
+| After | 27/30 | 12/18 | 11/18 | 1.0 / 4.0 / 1.9 | 0 |
+
+The same model on the NPU passed 27/30 and 6/18, with medians of 50 and 452
+seconds (see [Choosing a model](#choosing-a-model)). On the GPU it read
+prompts at about 9,000 tokens/s and wrote at about 150, against about 450 and
+10 on the NPU. A single task moved between the two runs (`fix-root-cause`
+passed 3 of 3, then 0 of 3; `two-failing-tests` 1 of 3, then 3 of 3), so treat
+any one task's result as rough. `count-tests` failed every time: the model
+counts the four files `glob` lists as three.
 
 ### Keeping steps few and short
 
@@ -355,7 +423,9 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
     ```
 4. Pick the model in the chat's model picker.
 
-`id` is the Lemonade model name. The two token limits must add up to no more
+`id` is the Lemonade model name. On Ollama it is the Ollama name, such as
+`gpt-oss:20b`, and the window is always Hearth's (20,096 at the defaults), so
+set `maxInputTokens` to 18048. The two token limits must add up to no more
 than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
 Lemonade does not report one. If the terminal assistant or `hearth --doctor`
 has loaded the model, its window is 20,096 at the defaults (see [Keeping steps
@@ -435,12 +505,12 @@ How it differs from the editor's own agent:
 src/hearth/
 ├── cli.py           # terminal interface, slash commands, --doctor
 ├── agent.py         # agent loop, context trimming, nudges
-├── llm.py           # Lemonade streaming client and NPU stream fixes
+├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
 ├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
-├── config.py        # settings and Lemonade discovery
+├── config.py        # settings and server discovery
 └── bench/           # hearth-bench: tasks, the newsdesk project, the runner
 ```
 

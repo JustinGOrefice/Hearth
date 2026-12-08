@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
-from .llm import REPETITION, Completion, LemonadeClient, ToolCall, new_call_id
+from .llm import (
+    REPETITION,
+    ChatClient,
+    Completion,
+    ServerError,
+    ToolCall,
+    new_call_id,
+    unparsed_call,
+)
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -295,7 +303,7 @@ class Agent:
         """How many tokens of conversation are sent to the model at most.
 
         The margin covers the tool schemas (~1k tokens) and estimation error.
-        Hearth asks Lemonade for a window that fits the budget, but a model
+        Hearth asks the server for a window that fits the budget, but a model
         loaded without that request gets whatever window fits in free memory:
         9,007 tokens one day, 31,535 another.
         """
@@ -434,6 +442,12 @@ class Agent:
                 repair_final_chunk=self.settings.model.endswith("-NPU"),
                 options=None if self.settings.thinking else {"enable_thinking": False},
             )
+        except ServerError as exc:
+            # Ollama ends the request when a call is not valid JSON. Taken back
+            # as a call that did not parse, it is asked for again below.
+            if call := unparsed_call(str(exc), schemas):
+                return Completion(content="", tool_calls=[call], finish_reason="stop")
+            raise
         finally:
             self.ui.end_message()
 
@@ -852,8 +866,8 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return int(chars / CHARS_PER_TOKEN)
 
 
-def context_length(client: LemonadeClient, model: str, default: int = 32768) -> int:
-    """The model's context window as Lemonade reports it, or a default."""
+def context_length(client: ChatClient, model: str, default: int = 32768) -> int:
+    """The model's context window as the server reports it, or a default."""
     try:
         info = client.model_info(model)
     except Exception:  # noqa: BLE001 - any failure just means "unknown"

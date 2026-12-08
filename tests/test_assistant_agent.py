@@ -49,7 +49,7 @@ from hearth.llm import (
     CUT_OFF,
     REPETITION,
     Completion,
-    LemonadeError,
+    ServerError,
     Timing,
     ToolCall,
 )
@@ -790,9 +790,9 @@ def test_interrupt_leaves_a_valid_history(settings: Settings, tmp_path: Path) ->
 def test_lemonade_error_propagates_and_history_survives(
     settings: Settings, tmp_path: Path
 ) -> None:
-    model = FakeModel(LemonadeError("down"), Completion("back"))
+    model = FakeModel(ServerError("down"), Completion("back"))
     agent = make_agent(model, settings, tmp_path)
-    with pytest.raises(LemonadeError):
+    with pytest.raises(ServerError):
         agent.run("first")
     assert agent.run("second") == "back"
 
@@ -1218,7 +1218,7 @@ def test_context_length_reads_model_info() -> None:
     assert context_length(Info({"context_length": 4096}), "m") == 4096
     assert context_length(Info({"max_context_window": 8192}), "m") == 8192
     assert context_length(Info({}), "m") == 32768
-    assert context_length(Info(LemonadeError("x")), "m", default=7) == 7
+    assert context_length(Info(ServerError("x")), "m", default=7) == 7
 
 
 # -- system prompt ---------------------------------------------------------------

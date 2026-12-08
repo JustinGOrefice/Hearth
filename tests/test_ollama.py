@@ -1,0 +1,727 @@
+"""Tests for the Ollama backend, using streams shaped like Ollama 0.40's output."""
+
+import io
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from hearth import cli
+from hearth.agent import Agent, AgentUI
+from hearth.bench.run import pick_models, warm_up
+from hearth.config import Settings
+from hearth.llm import (
+    LemonadeClient,
+    OllamaClient,
+    ServerError,
+    ollama_format,
+    ollama_messages,
+    unparsed_call,
+)
+from hearth.permissions import PermissionPolicy
+from hearth.serve import ProxyServer
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+]
+
+TAGS = {
+    "models": [
+        {
+            "name": "gpt-oss:20b",
+            "details": {"parameter_size": "20.9B", "quantization_level": "MXFP4"},
+            "capabilities": ["completion", "tools", "thinking"],
+        },
+        {
+            "name": "llama3.2:latest",
+            "details": {"parameter_size": "3.2B", "quantization_level": "Q4_K_M"},
+            "capabilities": ["completion", "tools"],
+        },
+        {
+            "name": "nomic-embed-text:latest",
+            "details": {"parameter_size": "137M"},
+            "capabilities": ["embedding"],
+        },
+    ]
+}
+
+
+def lines(*events: dict[str, Any]) -> bytes:
+    return "".join(json.dumps(event) + "\n" for event in events).encode()
+
+
+def message(done: bool = False, **fields: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "model": "gpt-oss:20b",
+        "message": {"role": "assistant", "content": "", **fields},
+        "done": done,
+    }
+    return event
+
+
+def end(reason: str = "stop", **fields: Any) -> dict[str, Any]:
+    return {
+        **message(True, **fields),
+        "done_reason": reason,
+        "prompt_eval_count": 168,
+        "eval_count": 79,
+    }
+
+
+# As Ollama 0.40.19 streamed it for gpt-oss:20b: thinking a word at a time, then
+# the whole call, with its arguments as an object, on the line that ends it.
+TOOL_STREAM = lines(
+    message(thinking="We"),
+    message(thinking=" need to read README.md."),
+    end(
+        tool_calls=[
+            {
+                "id": "call_00zyfscm",
+                "function": {
+                    "index": 0,
+                    "name": "read_file",
+                    "arguments": {"path": "README.md"},
+                },
+            }
+        ]
+    ),
+)
+
+
+def fake_ollama(
+    chat: bytes = lines(message(content="Hello from the GPU"), end()),
+    *,
+    requests: list[httpx.Request] | None = None,
+    running: dict[str, int] | None = None,
+    limit: int = 131072,
+) -> httpx.MockTransport:
+    """An Ollama that answers each chat with chat and keeps one model loaded."""
+    running = {} if running is None else running
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        path = request.url.path
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.19"})
+        if path == "/api/tags":
+            return httpx.Response(200, json=TAGS)
+        if path == "/api/show":
+            return httpx.Response(
+                200,
+                json={
+                    "capabilities": ["completion", "tools"],
+                    "model_info": {
+                        "gpt-oss.context_length": limit,
+                        "gpt-oss.rope.scaling.original_context_length": 4096,
+                    },
+                },
+            )
+        if path == "/api/ps":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": name, "model": name, "context_length": size}
+                        for name, size in running.items()
+                    ]
+                },
+            )
+        if path == "/api/generate":
+            body = json.loads(request.content)
+            if body.get("keep_alive") == 0:
+                running.pop(body["model"], None)
+            else:
+                running.clear()
+                running[body["model"]] = body.get("options", {}).get("num_ctx", 4096)
+            return httpx.Response(200, json={"done": True, "done_reason": "load"})
+        if path == "/api/chat":
+            return httpx.Response(200, content=chat)
+        return httpx.Response(404, text="404 page not found")
+
+    return httpx.MockTransport(handler)
+
+
+def client_for(transport: httpx.MockTransport, **kwargs: Any) -> OllamaClient:
+    return OllamaClient("http://ollama.test:11434", transport=transport, **kwargs)
+
+
+def sent(requests: list[httpx.Request], path: str) -> dict[str, Any]:
+    return json.loads(next(r for r in requests if r.url.path == path).content)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:11434",
+        "http://localhost:11434/",
+        "http://localhost:11434/v1",
+        "http://localhost:11434/api",
+    ],
+)
+def test_base_url_is_the_server_root(url: str) -> None:
+    assert OllamaClient(url).base_url == "http://localhost:11434"
+
+
+def test_chat_sends_the_window_with_every_request() -> None:
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(requests=requests), num_ctx=20096)
+    completion = client.chat(
+        [{"role": "user", "content": "hi"}],
+        model="gpt-oss:20b",
+        max_tokens=512,
+        temperature=0.0,
+        options={"top_p": 0.9, "stop": ["\n\n"], "tool_choice": "auto"},
+    )
+    body = sent(requests, "/api/chat")
+    assert body["options"] == {
+        "num_ctx": 20096,
+        "num_predict": 512,
+        "temperature": 0.0,
+        "top_p": 0.9,
+        "stop": ["\n\n"],
+    }
+    assert body["stream"] is True
+    assert "think" not in body and "tools" not in body
+    assert completion.content == "Hello from the GPU"
+    assert completion.usage == {"prompt_tokens": 168, "completion_tokens": 79}
+    assert completion.timing is not None
+
+
+def test_one_stop_string_goes_as_a_list() -> None:
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(requests=requests))
+    client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b",
+                options={"stop": "\n"})  # fmt: skip
+    assert sent(requests, "/api/chat")["options"]["stop"] == ["\n"]
+
+
+def test_thinking_off() -> None:
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(requests=requests))
+    client.chat([{"role": "user", "content": "hi"}], model="qwen3:8b",
+                options={"enable_thinking": False})  # fmt: skip
+    # gpt-oss takes a level, not false.
+    client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b",
+                options={"enable_thinking": False})  # fmt: skip
+    chats = [json.loads(r.content) for r in requests if r.url.path == "/api/chat"]
+    assert [c["think"] for c in chats] == [False, "low"]
+    assert "enable_thinking" not in chats[0]["options"]
+
+
+def test_tool_call_and_thinking() -> None:
+    reasoning: list[str] = []
+    requests: list[httpx.Request] = []
+    client = client_for(fake_ollama(TOOL_STREAM, requests=requests))
+    completion = client.chat(
+        [{"role": "user", "content": "What is in README.md?"}],
+        model="gpt-oss:20b",
+        tools=TOOLS,
+        on_reasoning=reasoning.append,
+    )
+    assert sent(requests, "/api/chat")["tools"] == TOOLS
+    assert completion.reasoning == "We need to read README.md."
+    assert "".join(reasoning) == completion.reasoning
+    assert completion.content == ""
+    [call] = completion.tool_calls
+    assert (call.id, call.name, call.arguments) == (
+        "call_00zyfscm",
+        "read_file",
+        {"path": "README.md"},
+    )
+    assert call.parse_error is None
+
+
+def test_calls_on_separate_lines_stay_separate() -> None:
+    # Each line's calls are numbered from 0, so their own indices would merge
+    # the second call into the first.
+    def call(name: str, path: str) -> dict[str, Any]:
+        return {"function": {"index": 0, "name": name, "arguments": {"path": path}}}
+
+    stream = lines(
+        message(tool_calls=[call("read_file", "a.py")]),
+        end(tool_calls=[call("read_file", "b.py")]),
+    )
+    completion = client_for(fake_ollama(stream)).chat(
+        [{"role": "user", "content": "read both"}], model="gpt-oss:20b", tools=TOOLS
+    )
+    assert [c.arguments["path"] for c in completion.tool_calls] == ["a.py", "b.py"]
+    assert len({c.id for c in completion.tool_calls}) == 2
+
+
+def test_length_limit_is_reported() -> None:
+    stream = lines(message(content="It is a long"), end("length"))
+    completion = client_for(fake_ollama(stream)).chat(
+        [{"role": "user", "content": "hi"}], model="gpt-oss:20b"
+    )
+    assert completion.finish_reason == "length"
+
+
+def test_error_in_the_stream() -> None:
+    stream = lines(message(content="Hel"), {"error": "model runner has crashed"})
+    with pytest.raises(ServerError, match="Ollama error: model runner has crashed"):
+        client_for(fake_ollama(stream)).chat(
+            [{"role": "user", "content": "hi"}], model="gpt-oss:20b"
+        )
+
+
+def test_http_error_names_ollama() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "model 'nope' not found"})
+
+    with pytest.raises(ServerError, match="Ollama returned HTTP 404: model 'nope'"):
+        client_for(httpx.MockTransport(handler)).chat(
+            [{"role": "user", "content": "hi"}], model="nope"
+        )
+
+
+def test_history_in_ollama_form() -> None:
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "What is this?"},
+                                     {"type": "image_url",
+                                      "image_url": {"url": "data:image/png;base64,iVBOR"}}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "print(1)"},
+    ]  # fmt: skip
+    converted = ollama_messages(history)
+    assert converted[0] == {
+        "role": "user",
+        "content": "What is this?",
+        "images": ["iVBOR"],
+    }
+    assert converted[1]["content"] == ""
+    assert converted[1]["tool_calls"][0]["function"]["arguments"] == {"path": "a.py"}
+    assert converted[2]["tool_name"] == "read_file"
+    # The messages given are left as they were.
+    assert history[1]["tool_calls"][0]["function"]["arguments"] == '{"path": "a.py"}'
+
+
+def test_response_format() -> None:
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+    assert ollama_format({"type": "json_object"}) == "json"
+    assert ollama_format(
+        {"type": "json_schema", "json_schema": {"schema": schema}}
+    ) == (schema)
+    assert ollama_format({"type": "text"}) is None
+    assert ollama_format(None) is None
+
+
+def test_health_rejects_another_server() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "ok"})
+
+    with pytest.raises(ServerError, match="unexpected answer"):
+        client_for(httpx.MockTransport(handler)).health()
+
+
+def test_list_models() -> None:
+    models = client_for(fake_ollama()).list_models()
+    assert [m["id"] for m in models] == [
+        "gpt-oss:20b",
+        "llama3.2:latest",
+        "nomic-embed-text:latest",
+    ]
+    assert models[0]["recipe"] == "20.9B MXFP4"
+    assert models[0]["labels"] == ["completion", "tools", "thinking"]
+    assert models[0]["object"] == "model"
+
+
+def test_model_info_gives_the_window_requests_get() -> None:
+    assert (
+        client_for(fake_ollama(), num_ctx=20096).model_info("gpt-oss:20b")[
+            "context_length"
+        ]
+        == 20096
+    )
+    # The model's own limit, when it is smaller than the window asked for.
+    small = client_for(fake_ollama(limit=8192), num_ctx=20096)
+    assert small.model_info("gpt-oss:20b")["context_length"] == 8192
+    assert client_for(fake_ollama()).model_info("gpt-oss:20b")["context_length"] == (
+        131072
+    )
+
+
+def test_load_loaded_window_and_unload() -> None:
+    requests: list[httpx.Request] = []
+    running: dict[str, int] = {}
+    client = client_for(fake_ollama(requests=requests, running=running))
+    assert client.loaded_window("gpt-oss:20b") == 0
+    client.load("gpt-oss:20b", 20096)
+    assert sent(requests, "/api/generate") == {
+        "model": "gpt-oss:20b",
+        "options": {"num_ctx": 20096},
+    }
+    assert client.num_ctx == 20096  # later chats ask for the same window
+    assert client.loaded_models() == ["gpt-oss:20b"]
+    assert client.loaded_window("gpt-oss:20b") == 20096
+    client.unload()
+    assert running == {}
+    assert client.pull_command("qwen3:8b") == "ollama pull qwen3:8b"
+
+
+# -- choosing the server -------------------------------------------------------
+
+
+@pytest.fixture
+def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    for name in [
+        "HEARTH_BASE_URL",
+        "LEMONADE_BASE_URL",
+        "HEARTH_MODEL",
+        "HEARTH_BACKEND",
+    ]:
+        monkeypatch.delenv(name, raising=False)
+    return Settings(home=tmp_path / "home")
+
+
+def ollama_only(requests: list[httpx.Request] | None = None) -> httpx.MockTransport:
+    """Ollama on port 11434, and nothing listening on Lemonade's port."""
+    ollama = fake_ollama(requests=requests)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 11434:
+            return ollama.handle_request(request)
+        raise httpx.ConnectError("refused")
+
+    return httpx.MockTransport(handler)
+
+
+def test_candidates_try_localhost_first(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "candidate_base_urls",
+        lambda port: [f"http://localhost:{port}/v1", f"http://172.20.0.1:{port}/v1"],
+    )
+    assert cli.candidates(settings) == [
+        ("lemonade", "http://localhost:13305/v1"),
+        ("ollama", "http://localhost:11434/v1"),
+        ("lemonade", "http://172.20.0.1:13305/v1"),
+        ("ollama", "http://172.20.0.1:11434/v1"),
+    ]
+    settings.backend = "ollama"
+    assert [b for b, _ in cli.candidates(settings)] == ["ollama", "ollama"]
+    settings.base_url = "http://box:11434/v1"
+    assert cli.candidates(settings) == [("ollama", "http://box:11434/v1")]
+
+
+def test_connect_finds_ollama_when_lemonade_is_not_running(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    client = cli.connect(settings, ollama_only())
+    assert isinstance(client, OllamaClient)
+    assert client.base_url == "http://localhost:11434"
+    assert client.num_ctx == settings.context_window
+    # The NPU default means nothing to Ollama, so its own default is used.
+    assert (settings.backend, settings.model) == ("ollama", "gpt-oss:20b")
+
+
+def test_connect_keeps_a_chosen_model(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    settings.model = "llama3.2"
+    cli.connect(settings, ollama_only())
+    assert settings.model == "llama3.2"
+
+
+def test_connect_prefers_lemonade(settings: Settings) -> None:
+    settings.base_url = "http://both.test/v1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok", "version": "2026.49.0"})
+        return fake_ollama().handle_request(request)
+
+    client = cli.connect(settings, httpx.MockTransport(handler))
+    assert isinstance(client, LemonadeClient)
+    assert (settings.backend, settings.model) == ("lemonade", "Qwen3.5-4B-NPU")
+
+
+def test_connect_failure_names_both_servers(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    monkeypatch.setattr(cli, "is_wsl", lambda: False)
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(ServerError, match="Could not reach Lemonade or Ollama"):
+        cli.connect(settings, httpx.MockTransport(down))
+
+
+def test_backend_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings.from_env({"HEARTH_BACKEND": " Ollama "}).backend == "ollama"
+    assert Settings.from_env({}).backend is None
+    with pytest.raises(ValueError, match="Unknown backend 'vllm'"):
+        Settings.from_env({"HEARTH_BACKEND": "vllm"})
+    args = cli.parse_args(["--backend", "ollama"])
+    monkeypatch.delenv("HEARTH_BACKEND", raising=False)
+    assert cli.build_settings(args).backend == "ollama"
+
+
+def test_doctor_with_ollama(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    requests: list[httpx.Request] = []
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, ollama_only(requests)) == 0
+    out = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "Ollama 0.40.19 at http://localhost:11434" in out
+    assert "Downloaded models: 3\n" in out
+    assert f"Context window: {settings.context_window:,} tokens" in out
+    assert sent(requests, "/api/generate")["options"] == {
+        "num_ctx": settings.context_window
+    }
+
+
+def test_doctor_accepts_a_model_without_its_tag(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    settings.model = "llama3.2"  # Ollama lists it as llama3.2:latest
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, ollama_only()) == 0
+
+
+def test_doctor_names_the_pull_command(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    settings.model = "qwen3:8b"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, ollama_only()) == 1
+    assert "`ollama pull qwen3:8b`" in ui.out.getvalue()  # type: ignore[attr-defined]
+
+
+def test_doctor_when_the_model_window_is_too_small(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.backend, settings.base_url = "ollama", "http://localhost:11434"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, fake_ollama(limit=8192)) == 1
+    out = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "as large as gpt-oss:20b goes" in out
+    assert "HEARTH_CONTEXT_BUDGET=4096" in out
+    assert "lemonade config" not in out
+
+
+def test_bench_picks_models_that_call_tools() -> None:
+    client = client_for(fake_ollama())
+    assert pick_models(client, None) == ["gpt-oss:20b", "llama3.2:latest"]
+    assert pick_models(client, "gpt-oss:20b") == ["gpt-oss:20b"]
+    with pytest.raises(SystemExit, match="Not downloaded in Ollama: qwen3:8b"):
+        pick_models(client, "qwen3:8b")
+
+
+def test_bench_warm_up_unloads_another_model() -> None:
+    running = {"llama3.2:latest": 4096}
+    client = client_for(fake_ollama(running=running))
+    warm_up(client, "gpt-oss:20b")
+    assert "llama3.2:latest" not in running
+
+
+# -- calls Ollama could not parse ------------------------------------------------
+
+BASH = {
+    "type": "function",
+    "function": {
+        "name": "bash",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+    },
+}
+READ = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+# As Ollama 0.40.19 sent them in hearth-bench runs with gpt-oss:20b.
+BAD_READ = (
+    "error parsing tool call: "
+    """raw='{"path":"newsdesk/feeds/parse.py","offset":380,"limit":50"}', """
+    "err=invalid character '\"' after object key:value pair"
+)
+PROSE_FIRST = (
+    "error parsing tool call: raw='We need to add log_request call to each "
+    """handle that missing. Let's list files.{"limit":200,"offset":1,"""
+    """"path":"handlers/carts.py"}', err=invalid character 'W' looking for """
+    "beginning of value"
+)
+
+
+def test_unparsed_call_in_the_stream() -> None:
+    # The client raises the error, as for any other; the agent takes the call
+    # back from it (see the agent test below).
+    stream = lines(message(thinking="Read more."), {"error": BAD_READ})
+    with pytest.raises(ServerError) as raised:
+        client_for(fake_ollama(stream)).chat(
+            [{"role": "user", "content": "which function reads the date?"}],
+            model="gpt-oss:20b",
+            tools=[BASH, READ],
+        )
+    call = unparsed_call(str(raised.value), [BASH, READ])
+    assert call is not None
+    assert call.name == "read_file"
+    assert call.raw_arguments.startswith('{"path":"newsdesk/feeds/parse.py"')
+    assert call.parse_error == (
+        "the arguments could not be read (invalid character '\"' after object "
+        "key:value pair)"
+    )
+    assert not call.cut_off
+
+
+def test_unparsed_call_in_an_http_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": PROSE_FIRST})
+
+    with pytest.raises(ServerError) as raised:
+        client_for(httpx.MockTransport(handler)).chat(
+            [{"role": "user", "content": "add the call"}],
+            model="gpt-oss:20b",
+            tools=[BASH, READ],
+        )
+    call = unparsed_call(str(raised.value), [BASH, READ])
+    assert call is not None and call.name == "read_file"
+
+
+def replies(*chats: bytes) -> httpx.MockTransport:
+    """An Ollama that answers each chat with the next of chats."""
+    queue = list(chats)
+    rest = fake_ollama()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, content=queue.pop(0))
+        return rest.handle_request(request)
+
+    return httpx.MockTransport(handler)
+
+
+def test_agent_asks_again_for_a_call_ollama_could_not_parse(tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_text("the answer is 42\n")
+    bad = (
+        "error parsing tool call: "
+        """raw='{"path":"notes.txt",}', err=invalid character '}' looking for """
+        "beginning of object key string"
+    )
+    good = {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
+    client = client_for(
+        replies(
+            lines({"error": bad}),
+            lines(end(tool_calls=[good])),
+            lines(message(content="It says 42."), end()),
+        )
+    )
+    agent = Agent(
+        client=client,
+        settings=Settings(home=tmp_path / "home", model="gpt-oss:20b"),
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    assert agent.run("What does notes.txt say?") == "It says 42."
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results[0].startswith(
+        "Error: the arguments could not be read (invalid character '}' looking for "
+        "beginning of object key string). Call read_file again with valid JSON."
+    )
+    assert "the answer is 42" in results[1]
+
+
+def test_serve_passes_the_error_on_to_an_editor() -> None:
+    # An editor would run a guessed call, with arguments that are not JSON.
+    upstream = client_for(replies(lines({"error": BAD_READ})))
+    server = ProxyServer(("127.0.0.1", 0), upstream, Settings(model="gpt-oss:20b"))
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        with httpx.Client(base_url=server.url, trust_env=False, timeout=10) as http:
+            response = http.post(
+                "/chat/completions",
+                json={
+                    "model": "gpt-oss:20b",
+                    "messages": [{"role": "user", "content": "read it"}],
+                    "tools": [BASH, READ],
+                },
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert response.status_code == 502
+    assert "error parsing tool call" in response.json()["error"]["message"]
+
+
+def test_unparsed_call_picks_the_tool_its_keys_fit() -> None:
+    bad_bash = (
+        """error parsing tool call: raw='{"command":"python3 - <<'PY'\\nimport csv"""
+    )
+    call = unparsed_call(bad_bash, [READ, BASH])
+    assert call is not None and call.name == "bash"
+    # Cut short, as an HTTP error's text is, without the reason.
+    assert call.parse_error == "the arguments could not be read (it is not valid JSON)"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "model runner has crashed",
+        """error parsing tool call: raw='{"url":"https://example.com"}', err=x""",
+        "error parsing tool call: raw='no keys at all', err=x",
+    ],
+)
+def test_other_errors_are_still_errors(error: str) -> None:
+    assert unparsed_call(error, [BASH, READ]) is None
+    stream = lines({"error": error})
+    with pytest.raises(ServerError):
+        client_for(fake_ollama(stream)).chat(
+            [{"role": "user", "content": "hi"}], model="gpt-oss:20b", tools=[BASH]
+        )

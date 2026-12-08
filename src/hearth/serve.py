@@ -1,14 +1,15 @@
-"""`hearth serve`: an OpenAI-compatible server in front of Lemonade.
+"""`hearth serve`: an OpenAI-compatible server in front of Lemonade or Ollama.
 
 An editor such as VS Code can chat with any server that speaks OpenAI's Chat
 Completions API, but pointed straight at Lemonade's NPU backend it gets the raw
 stream: tool calls written as text, thinking mixed into the reply, a repeated
-last token. This server hands each request to ``LemonadeClient`` and answers
+last token. This server hands each request to Hearth's client and answers
 with a standard stream: thinking in ``reasoning_content``, the reply in
 ``content``, and each tool call as a structured ``tool_calls`` entry with its
-own id.
+own id. In front of Ollama it gives the model Hearth's context window, which
+Ollama's own OpenAI-compatible endpoint cannot set.
 
-For a model Lemonade serves, only the model is shared: the editor runs its own
+For a model the server runs, only the model is shared: the editor runs its own
 agent loop and tools, and Hearth's tools, permissions, memory and nudges play
 no part.
 
@@ -40,7 +41,7 @@ from urllib.parse import urlsplit
 
 from .agent import Agent, AgentUI
 from .config import Settings
-from .llm import REPETITION, Completion, LemonadeClient, LemonadeError, ToolCall
+from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
 
 SERVE_HOST = "127.0.0.1"
@@ -90,7 +91,7 @@ class ClientGone(Exception):
 
 
 def chat_arguments(body: Any, settings: Settings) -> dict[str, Any]:
-    """The ``LemonadeClient.chat`` arguments for a Chat Completions request."""
+    """The ``ChatClient.chat`` arguments for a Chat Completions request."""
     if not isinstance(body, dict):
         raise BadRequest("the request body must be a JSON object")
     messages = body.get("messages")
@@ -495,9 +496,9 @@ class Sessions:
 
 
 class _WatchedModel:
-    """Lemonade for one request, giving up once the editor has stopped reading."""
+    """The model server for one request, giving up once the editor has stopped reading."""
 
-    def __init__(self, client: LemonadeClient, check: Callable[[], None]) -> None:
+    def __init__(self, client: ChatClient, check: Callable[[], None]) -> None:
         self._client = client
         self._check = check
 
@@ -531,7 +532,7 @@ def from_browser(origin: str | None) -> bool:
 
 
 class ProxyServer(ThreadingHTTPServer):
-    """Serves Lemonade's models, and Hearth's agent, to OpenAI-compatible clients.
+    """Serves the server's models, and Hearth's agent, to OpenAI-compatible clients.
 
     Each request runs on a thread of its own.
     """
@@ -544,7 +545,7 @@ class ProxyServer(ThreadingHTTPServer):
     def __init__(
         self,
         address: tuple[str, int],
-        client: LemonadeClient,
+        client: ChatClient,
         settings: Settings,
         log: Callable[[str], None] | None = None,
         cwd: Path | None = None,
@@ -602,7 +603,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._fail(403, str(exc), "forbidden")
             except BadRequest as exc:
                 self._fail(400, str(exc), "invalid_request_error")
-            except LemonadeError as exc:
+            except ServerError as exc:
                 self._fail(502, str(exc), "upstream_error")
             except Exception as exc:  # noqa: BLE001 - a bug must not hang the editor
                 self._fail(500, f"{type(exc).__name__}: {exc}", "server_error")
