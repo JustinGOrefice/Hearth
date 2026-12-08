@@ -126,7 +126,10 @@ TEST_NUDGE_START = "You changed code, and this folder has tests you have not run
 # A runner may follow variables (PYTHONPATH=. pytest), a wrapper (timeout 60
 # pytest) or a folder (.venv/bin/pytest).
 _RUNNERS = r"(pytest|py\.test|tox|nox|jest|vitest|mocha)\b"
-_PYTHON = r"\b(python(\d(\.\d+)?)?|py)"
+# An interpreter as a command word, not the .py of a file name: cat parse.py
+# test_parse.py reads a test. A folder may come before it (.venv/bin/python).
+_COMMAND_WORD = r"(?<![\w.-])"
+_PYTHON = rf"{_COMMAND_WORD}(python(\d(\.\d+)?)?|py)"
 _RUNS_TESTS = re.compile(
     r"(^|[;&|(\"'])\s*(\w+=\S*\s+)*"
     r"((timeout|time|nice|env|exec|sudo|xvfb-run)\s+(-\S+\s+|\d\S*\s+)*)?"
@@ -134,7 +137,7 @@ _RUNS_TESTS = re.compile(
     rf"|\b(npx|uv\s+run|poetry\s+run)\s+{_RUNNERS}"
     rf"|{_PYTHON}\s+-m\s+(pytest|unittest|tox|nox)\b"
     r"|\b(go|cargo)\s+test\b|\b(npm|yarn|pnpm)\s+(run\s+)?test\b"
-    rf"|({_PYTHON}|\b(node|deno|bun))\s+(-\S+\s+)*\S*"
+    rf"|({_PYTHON}|{_COMMAND_WORD}(node|deno|bun))\s+(-\S+\s+)*\S*"
     r"(test_\w*\.py|\w_test\.py|\.(test|spec)\.\w+)\b"
 )
 # A bash command that writes files: Qwen3.5 makes some of its fixes with

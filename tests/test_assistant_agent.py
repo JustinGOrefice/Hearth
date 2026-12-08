@@ -570,6 +570,7 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
         ("timeout -s KILL 60 python -m pytest", True),
         (".venv/bin/pytest -x", True),
         ("python3.12 -m pytest", True),
+        (".venv/bin/python tests/test_parse.py", True),
         ("cd /work && CI=1 npx jest", True),
         ("python report.py", False),
         # Reading a test, or installing a runner, runs nothing.
@@ -583,6 +584,12 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
         ("pip install -U pytest", False),
         ("npm install --save-dev jest", False),
         ("uv add --dev pytest", False),
+        # Reading the code and its test together runs nothing either.
+        ("cat parse.py test_parse.py", False),
+        ("sed -n 1,40p parse.py tests/test_parse.py", False),
+        ("grep -n float report.py test_parse.py", False),
+        ("head -50 calc.py test_calc.py", False),
+        ("cat app.js app.test.js", False),
         ("cat sales.csv", False),
         ("grep -rn latest src", False),
         ("ls testdata", False),
