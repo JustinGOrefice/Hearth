@@ -304,14 +304,11 @@ def _gone(pid: int) -> bool:
     """Whether the process has ended (a zombie waiting to be reaped counts)."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        try:
-            if "\nState:\tZ" in Path(f"/proc/{pid}/status").read_text():
-                return True
-        except OSError:  # it ended while being read
+        # ps, not /proc: the same on Linux and macOS. No line: it has ended.
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
             return True
         time.sleep(0.05)
     return False
