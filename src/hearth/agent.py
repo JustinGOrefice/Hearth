@@ -971,7 +971,9 @@ def written_command(text: str) -> str | None:
     if (
         label not in _SHELL_FENCES
         and command.split()[0] not in _COMMANDS
-        and not runs_tests(command)
+        # A test command that starts the line: one in the middle of a
+        # sentence ("Done, and go test ./... passes.") is part of an answer.
+        and not _RUNS_TESTS.match(command)
     ):
         return None
     return command

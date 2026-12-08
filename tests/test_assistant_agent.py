@@ -1784,6 +1784,14 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/' inventory.py"
         (f"```\n{SED}\n```", SED),
         ("$ ls -la", "ls -la"),
         ("pytest -q", "pytest -q"),
+        ("PYTHONPATH=. pytest -q", "PYTHONPATH=. pytest -q"),
+        ("go test ./...", "go test ./..."),
+        ("npm test", "npm test"),
+        # An answer that mentions a test command is still an answer.
+        ("Fixed; python test_parse.py now passes.", None),
+        ("Done, and go test ./... passes.", None),
+        ("All tests pass with npm test.", None),
+        ("The tests pass (pytest).", None),
         # Not one shell command.
         ('```python\nedit_file(path="inventory.py", old_text="a", new_text="b")\n```',
          None),
