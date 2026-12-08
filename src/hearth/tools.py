@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -632,11 +633,16 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     The shell stays in Hearth's process group, the terminal's foreground one:
     in a group of its own, a password prompt from sudo, ssh or git would stop
     it (SIGTTIN) until the timeout, and in a session of its own there would
-    be no terminal to ask on. So what it started is found by parent process.
+    be no terminal to ask on. So what it started is found by parent process,
+    and on Linux also by a tag in its environment, which every process it
+    starts inherits: on Ctrl+C bash exits at once, and its jobs pass to init
+    before they can be found by parent.
     """
+    tag = uuid.uuid4().hex
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
+        env={**os.environ, _RUN_TAG: tag},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -646,13 +652,13 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _stop_tree(proc)
+        _stop_tree(proc, tag)
         raise ToolError(
             f"command timed out after {timeout}s, and was stopped along "
             "with everything it started"
         ) from None
     except BaseException:  # Ctrl+C
-        _stop_tree(proc)
+        _stop_tree(proc, tag)
         raise
     finally:
         # Whatever happened, keep what has come; nothing after it is kept.
@@ -712,8 +718,12 @@ class _Drain:
         return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
 
 
-def _stop_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Stop the shell and every process it started that is still its own."""
+# The environment variable that marks every process one bash call started.
+_RUN_TAG = "HEARTH_RUN"
+
+
+def _stop_tree(proc: subprocess.Popen[bytes], tag: str) -> None:
+    """Stop the shell and every process it started."""
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -726,7 +736,7 @@ def _stop_tree(proc: subprocess.Popen[bytes]) -> None:
         # or is handed to init by a parent that exits; then look again.
         stopped: set[int] = set()
         for _ in range(3):
-            found = _tree(proc.pid) - stopped
+            found = (_tree(proc.pid) | _tagged(tag)) - stopped
             if not found:
                 break
             _signal(found, signal.SIGSTOP)
@@ -761,6 +771,29 @@ def _tree(root: int) -> set[int]:
                 tree.add(child)
                 todo.append(child)
     return tree
+
+
+def _tagged(tag: str) -> set[int]:
+    """The processes whose environment carries this run's tag (Linux only).
+
+    A process can change its environment, but hardly any do: this catches
+    jobs that have left bash's tree, such as one whose parent has exited.
+    """
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return set()
+    mark = f"{_RUN_TAG}={tag}".encode()
+    found: set[int] = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:  # gone, or another user's
+            continue
+        if mark in environ.split(b"\0"):
+            found.add(int(entry.name))
+    return found
 
 
 def _signal(pids: Iterable[int], signum: int) -> None:

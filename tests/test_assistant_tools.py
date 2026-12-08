@@ -1,6 +1,7 @@
 """Tests for the assistant's tools and permission policy."""
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -381,12 +382,20 @@ def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
     os.kill(int(pid), 9)  # the job runs on, as `server &` should
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+def _parent(pid: int) -> int:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="Linux /proc")
 def test_bash_ctrl_c_stops_what_the_command_started(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The terminal's Ctrl+C reaches only its foreground process group, which a
-    # job the command started may have left: Hearth stops the whole tree.
+    # The terminal sends Ctrl+C to bash as well as to Hearth. bash exits at
+    # once, and its background job, which ignores SIGINT, passes to init
+    # before Hearth looks for bash's children: it must be found another way.
     wait = subprocess.Popen.wait
     pressed = False
 
@@ -394,9 +403,15 @@ def test_bash_ctrl_c_stops_what_the_command_started(
         nonlocal pressed
         if not pressed and timeout is not None:
             pressed = True
+            pid_file = ctx.cwd / "pid"
             deadline = time.monotonic() + 5
-            while not (ctx.cwd / "pid").exists() and time.monotonic() < deadline:
+            while not pid_file.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
+            job = int(pid_file.read_text())
+            os.kill(self.pid, signal.SIGINT)  # what the terminal does
+            while _parent(job) == self.pid and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert _parent(job) != self.pid  # the job has left bash's tree
             raise KeyboardInterrupt
         return wait(self, timeout)
 
@@ -405,6 +420,16 @@ def test_bash_ctrl_c_stops_what_the_command_started(
         BashTool().run(
             {"command": "sleep 30 & echo $! > pid; wait", "timeout": 60}, ctx
         )
+    assert _gone(int((ctx.cwd / "pid").read_text()))
+
+
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="Linux /proc")
+def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
+    # The subshell that started the job exits, so by parentage the job is
+    # init's (as with `nohup cmd &` in a script), but it came from this command.
+    command = "(sleep 30 & echo $! > pid); sleep 30"
+    with pytest.raises(ToolError, match="timed out"):
+        BashTool().run({"command": command, "timeout": 1}, ctx)
     assert _gone(int((ctx.cwd / "pid").read_text()))
 
 
