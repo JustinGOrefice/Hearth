@@ -274,15 +274,31 @@ Small models waste steps in a few regular ways, and the agent handles each:
   subtracted from it.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
-- **Edits with the wrong indentation.** `read_file` puts two spaces between
-  the line number and the line, so the model can misjudge how far a line is
-  indented. In `fix-root-cause` it sent a line with 8 spaces where the file
-  has 4, in every run, and repeated the failing edit until it ran out of
-  steps. When `old_text` is not found as written, `edit_file` now also accepts
+- **Edits with the wrong indentation.** When the first line of an edit
+  belongs 4 spaces deep, the model often sends it, and every line after it,
+  4 spaces deeper. How `read_file` shows the line makes no difference: with a
+  tab after the line number, or `6:`, or `6 |`, it did the same (#59, #73).
+  In `fix-root-cause` it sent a line with 8 spaces where the file has 4, in
+  every run, and repeated the failing edit until it ran out of steps. When
+  `old_text` is not found as written, `edit_file` now also accepts
   whole lines that are all indented by the same amount more or less than the
   file's. It shifts `new_text` by the same amount and says so in its result.
   As with an exact match, a match in more than one place is refused unless
   `replace_all` is set; then each place gets `new_text` at its own depth.
+- **Finishing without running the tests.** Asked to fix the cause of a crash,
+  the model fixed it where the crash showed, saw the script run, and said it
+  was done, while the test of the real cause still failed. A line in the
+  system prompt about causes or tests made no difference. When the model
+  answers after changing code, and the folder has tests in that language that
+  it has not run since, it is now asked once to run them, and to fix the code
+  a failing test tests, not the test. Told only to fix what fails, it changed
+  the test instead. In two sets of ten runs of `fix-root-cause` a side,
+  alternating with the code before it, the default model passed 9 of 20
+  instead of 1 of 20. The extra steps have a cost: in the second set, 7 of
+  the 10 runs hit the 15-step limit, 2 of the passes among them, so the fix
+  is made but the answer is "Stopped after 15 steps". `fix-bug` still passed
+  5 of 5 in each set, and `two-failing-tests` passed 0 of 5 against 1 of 5
+  without the nudge.
 - **Renames.** Asked to rename a function everywhere, the model made one edit
   after another and did not get through them: it changed the import and not
   the call below it, skipped a file, or cut the old name short and broke the

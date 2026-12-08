@@ -1197,6 +1197,25 @@ def _walk_files(root: Path) -> Iterator[Path]:
             yield from _walk_files(folder)
 
 
+# File names that hold tests: test_x.py and x_test.py (pytest, unittest),
+# x.test.js and x.spec.ts (Jest, Vitest, Mocha), x_test.go.
+_TEST_FILE = re.compile(
+    r"^(test_\w+\.py|\w+_test\.(py|go)|[\w.-]+\.(test|spec)\.(js|jsx|ts|tsx|mjs))$"
+)
+
+
+def find_test_files(root: Path, look_at: int = 5000) -> list[str]:
+    """The test files under root, as paths relative to it; at most look_at
+    files are looked at, so a big project costs no more than a small one."""
+    found = []
+    for n, path in enumerate(_walk_files(root)):
+        if n >= look_at:
+            break
+        if _TEST_FILE.match(path.name):
+            found.append(path.relative_to(root).as_posix())
+    return found
+
+
 NO_FILES = "No files matched."
 NO_MATCHES = "No matches in "
 

@@ -30,6 +30,7 @@ from hearth.tools import (
     bash_pythons,
     default_tools,
     find_bash,
+    find_test_files,
     html_to_text,
     is_read_only_command,
     python_hint,
@@ -408,6 +409,30 @@ def test_read_only_command_detection(command: str, read_only: bool) -> None:
 
 
 # -- files ---------------------------------------------------------------------
+
+
+def test_test_files_finds_tests_by_name(tmp_path: Path) -> None:
+    make_tree(
+        tmp_path,
+        "test_calc.py",
+        "pkg/parse_test.py",
+        "web/app.test.ts",
+        "web/form.spec.js",
+        "srv/main_test.go",
+        "calc.py",
+        "testing.py",
+        "test_data.csv",
+        "contest.py",
+        "node_modules/x/x.test.js",
+    )
+    assert sorted(find_test_files(tmp_path)) == [
+        "pkg/parse_test.py",
+        "srv/main_test.go",
+        "test_calc.py",
+        "web/app.test.ts",
+        "web/form.spec.js",
+    ]
+    assert find_test_files(tmp_path, look_at=1) == []  # only calc.py looked at
 
 
 def test_read_file_numbers_lines_and_pages(ctx: ToolContext) -> None:
