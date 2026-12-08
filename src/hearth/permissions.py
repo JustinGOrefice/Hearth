@@ -29,17 +29,37 @@ SUBCOMMAND_PROGRAMS = {
 }  # fmt: skip
 # Subcommands that run what is named after them (`uv run pytest`,
 # `npm run build`, `docker run image`), so "always" covers that much only.
-RUNNER_SUBCOMMANDS = {"run", "exec", "dlx"}
+# run-script, rum and urn are npm's other names for run, and x for exec.
+RUNNER_SUBCOMMANDS = {"run", "exec", "dlx", "x", "run-script", "rum", "urn"}
+# These run what is named after them with no subcommand between.
+RUNNER_PROGRAMS = {"npx", "uvx"}
+# `npm run watch` runs the script of that name in package.json, which is not
+# the program watch.
+SCRIPT_RUNNERS = {"npm", "pnpm", "yarn"}
+SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
+# Their exec is followed by a container that is already running, and then by
+# any command at all to run in it.
+CONTAINER_PROGRAMS = {"docker", "podman", "kubectl"}
 # Programs that only run the command given to them. "Always" for one of them
-# would cover every command there is, so it covers nothing.
+# would cover every command there is, so it covers nothing. The list cannot
+# be complete: it holds the ones in common use.
 WRAPPER_PROGRAMS = {
-    "sudo", "doas", "su", "env", "bash", "sh", "zsh", "dash", "ksh", "fish",
-    "xargs", "nohup", "time", "timeout", "nice", "ionice", "watch", "exec", "eval",
-    "command", "builtin", "ssh", "wsl", "cmd", "powershell", "pwsh",
+    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
+    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
+    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
+    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
+    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
+    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
+    "powershell", "pwsh",
 }  # fmt: skip
 # A command with any of these does more than run one program, so "always" for
 # its program must not cover it.
 _COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
+
+
+def _program_name(word: str) -> str:
+    """The name a program is known by: sudo for /usr/bin/sudo, bash for BASH.EXE."""
+    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
 
 
 @dataclass
@@ -103,21 +123,30 @@ class PermissionPolicy:
             return None
         if not words or "=" in words[0]:
             return None  # empty, or starts with VAR=value
-        program = words[0]
+        program = _program_name(words[0])
         if program in WRAPPER_PROGRAMS:
             return None
         if program not in SUBCOMMAND_PROGRAMS:
-            return f"bash:{program}"
+            return f"bash:{words[0]}"
         # The subcommand, and after one that runs a program (also one level
         # down, as in `uv tool run ruff`), that program. An option in their
         # place (`git -C dir push`, `uv run --with x y`) is neither, and what
         # follows it could be anything.
-        named = 2
+        named, runs_program = 2, program in RUNNER_PROGRAMS
         for index in (1, 2):
-            if words[index : index + 1] and words[index] in RUNNER_SUBCOMMANDS:
+            runner = words[index] if index < len(words) else ""
+            if runner in RUNNER_SUBCOMMANDS:
+                if runner == "exec" and program in CONTAINER_PROGRAMS:
+                    return None
                 named = index + 2
+                runs_program = not (
+                    program in SCRIPT_RUNNERS and runner in SCRIPT_SUBCOMMANDS
+                )
                 break
         key = words[:named]
         if any(word.startswith("-") for word in key[1:]):
+            return None
+        # `uv run bash -c ...` is bash again, with uv in front.
+        if runs_program and _program_name(key[-1]) in WRAPPER_PROGRAMS:
             return None
         return "bash:" + " ".join(key)

@@ -1319,8 +1319,28 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("sudo apt update", "sudo rm -rf /var/lib/x"),
         ("bash -c 'ls'", "bash -c 'rm -rf src'"),
         ("env FOO=1 make", "env FOO=1 rm -rf src"),
+        # Under any spelling, and behind a subcommand that runs programs.
+        ("/usr/bin/sudo apt update", "/usr/bin/sudo rm -rf /var/lib/x"),
+        ("/bin/bash -c ls", "/bin/bash -c 'rm -rf src'"),
+        ("bash.exe -c ls", "bash.exe -c 'rm -rf src'"),
+        (r"'C:\Windows\System32\BASH.EXE' -c ls", r"'C:\Windows\System32\BASH.EXE' -c x"),
+        ("pkexec apt update", "pkexec rm -rf /var/lib/x"),
+        ("stdbuf -oL make", "stdbuf -oL rm -rf src"),
+        ("uv run bash -c ls", "uv run bash -c 'rm -rf src'"),
+        ("uv tool run sh -c ls", "uv tool run sh -c 'rm -rf src'"),
+        ("poetry run sh -c ls", "poetry run sh -c 'rm -rf src'"),
+        ("npx bash -c ls", "npx bash -c 'rm -rf src'"),
+        ("pnpm dlx bash -c ls", "pnpm dlx bash -c 'rm -rf src'"),
+        ("npm x bash -c ls", "npm x bash -c 'rm -rf src'"),
+        # npm's other names for run are not one subcommand that covers every script.
+        ("npm run-script test", "npm run-script deploy"),
+        ("npm rum test", "npm rum deploy"),
+        # exec runs any command in a container that keeps what it changes.
+        ("docker exec db ls", "docker exec db rm -rf /var/lib/postgresql"),
+        ("docker compose exec db ls", "docker compose exec db dropdb app"),
+        ("kubectl exec pod -- ls", "kubectl exec pod -- rm -rf /data"),
     ],
-)
+)  # fmt: skip
 def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
     confirm, asked = answers("a", "n")
     policy = PermissionPolicy("ask", confirm)
@@ -1337,6 +1357,11 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("docker run alpine ls", "docker run alpine ls /etc"),
         ("cargo run", "cargo run"),
         ("make test", "make test"),
+        ("npm run-script test", "npm run-script test -- --watch"),
+        # A script named like a program that runs others is still a script.
+        ("npm run watch", "npm run watch"),
+        ("/usr/bin/git commit -m x", "/usr/bin/git commit -m y"),
+        ("npm exec eslint .", "npm exec eslint src"),
     ],
 )
 def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> None:
