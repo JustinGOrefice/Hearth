@@ -1087,6 +1087,13 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     assert agent._fit_context(trimmed) == trimmed
 
 
+def trimmed_once(agent: Agent) -> Agent:
+    """The agent after a request so long that text was taken out of its calls."""
+    agent._fit_context(writes(12, "x = 1\n" * 980))
+    assert agent._sent_note
+    return agent
+
+
 @pytest.mark.parametrize(
     "content", [ARGUMENT_REMOVED, f"\n{ARGUMENT_REMOVED}\nx = 2\n"]
 )
@@ -1098,13 +1105,82 @@ def test_the_note_for_removed_text_is_not_accepted_as_text(
     (tmp_path / "m0.py").write_text("x = 1\n")
     copied = call("write_file", path="m0.py", content=content)
     model = FakeModel(Completion("", tool_calls=[copied]), Completion("ok"))
-    agent = make_agent(model, settings, tmp_path)
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
 
     agent.run("write m0.py again")
 
     assert (tmp_path / "m0.py").read_text() == "x = 1\n"
     assert tool_results(agent) == [f"Error: {COPIED_NOTE}"]
     assert ("failed", "write_file", "bad-args") in agent.ui.events
+
+
+def test_the_note_is_text_like_any_other_until_one_has_been_sent(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It can only be copied from a call once it stands in one. Before that it
+    # comes from a file: Hearth's own agent.py holds it.
+    quoted = f'NOTE = "{ARGUMENT_REMOVED}"\n'
+    model = FakeModel(
+        Completion("", tool_calls=[call("write_file", path="notes.py", content=quoted)]),
+        Completion("ok"),
+    )  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert not agent._sent_note
+
+    agent.run("write notes.py")
+
+    assert (tmp_path / "notes.py").read_text() == quoted
+    # A request that fits sends no note, and a new conversation has sent none.
+    agent._fit_context([{"role": "system", "content": "sys"}, *agent.messages])
+    assert not agent._sent_note
+    trimmed_once(agent).reset()
+    assert not agent._sent_note
+
+
+def test_a_file_that_holds_the_note_can_still_be_changed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Working on its own source, Hearth could not edit the line that holds the
+    # note, or write the file again, once a note had been sent.
+    line = f'REMOVED = "{ARGUMENT_REMOVED}"\n'
+    source = tmp_path / "agent.py"
+    source.write_text("LIMIT = 500\n" + line)
+    edit = call(
+        "edit_file", "c1", path="agent.py", old_text=line, new_text="# The note.\n" + line
+    )  # fmt: skip
+    whole = "LIMIT = 600\n# The note.\n" + line
+    model = FakeModel(
+        Completion("", tool_calls=[edit]),
+        Completion("", tool_calls=[call("write_file", "c2", path="agent.py", content=whole)]),
+        # The note alone is still a copy, and so is the note for another file.
+        Completion("", tool_calls=[call("write_file", "c3", path="agent.py", content=ARGUMENT_REMOVED)]),
+        Completion("", tool_calls=[call("write_file", "c4", path="other.py", content=whole)]),
+        Completion("ok"),
+    )  # fmt: skip
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
+
+    agent.run("add a comment and raise the limit")
+
+    assert source.read_text() == whole
+    assert not (tmp_path / "other.py").exists()
+    results = tool_results(agent)
+    assert not results[0].startswith("Error") and not results[1].startswith("Error")
+    assert results[2:] == [f"Error: {COPIED_NOTE}"] * 2
+
+
+def test_text_to_find_may_hold_the_note(settings: Settings, tmp_path: Path) -> None:
+    # old_text writes nothing. If the file does not hold it, the edit fails
+    # as any edit does whose text is not found.
+    (tmp_path / "log.txt").write_text(f"sent: {ARGUMENT_REMOVED}\n")
+    edit = call(
+        "edit_file", path="log.txt", old_text=f"sent: {ARGUMENT_REMOVED}", new_text="sent"
+    )  # fmt: skip
+    model = FakeModel(Completion("", tool_calls=[edit]), Completion("ok"))
+    agent = trimmed_once(make_agent(model, settings, tmp_path))
+
+    agent.run("shorten the log")
+
+    assert (tmp_path / "log.txt").read_text() == "sent\n"
 
 
 def test_unexpected_tool_failure_becomes_a_result(

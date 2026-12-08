@@ -211,6 +211,8 @@ SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has cha
 # permission policy, the tool reported an error, or the tool crashed.
 FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
                  "tool-error", "crash")  # fmt: skip
+# A file larger than this is not searched for the note (see _holds_note).
+NOTE_SEARCH_BYTES = 5 * 1024 * 1024
 # The answer to a call that sends ARGUMENT_REMOVED as an argument.
 COPIED_NOTE = (
     "that is a note left in place of text that was removed from an earlier "
@@ -266,6 +268,9 @@ class Agent:
     )
     # Per call made this turn: how many times it has repeated its result.
     _repeats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    # Whether a request has gone out with ARGUMENT_REMOVED in an earlier
+    # call. Before that the model cannot have copied the note from one.
+    _sent_note: bool = field(default=False, init=False, repr=False)
     # The last call that succeeded this turn with nothing failing since, and
     # how many times in a row it has now repeated its result.
     _last_call: str | None = field(default=None, init=False, repr=False)
@@ -301,6 +306,7 @@ class Agent:
         self.messages.clear()
         self.ctx.todos.clear()
         self._latest.clear()
+        self._sent_note = False
 
     def run(self, user_text: str) -> str:
         """Handle one user message; returns the assistant's final reply."""
@@ -479,8 +485,7 @@ class Agent:
             tool.check_args(args)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}")
-        if any(isinstance(v, str) and ARGUMENT_REMOVED in v for v in args.values()):
-            # Copied from a call above: write_file would save the note.
+        if self._copies_note(args):
             return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         try:
             decision = self.policy.check(tool, args)
@@ -498,6 +503,45 @@ class Agent:
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
         self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _copies_note(self, args: dict[str, Any]) -> bool:
+        """Whether a call sends back the note that stands for removed text.
+
+        A small model copies from its own earlier calls, and write_file would
+        save the note over the file. That can only happen once a note has been
+        sent. It is not what happens when the text is for a file that holds
+        the note already, as this one does in ARGUMENT_REMOVED, unless the
+        text is the note and no more. old_text writes nothing: it only has to
+        be found.
+        """
+        if not self._sent_note:
+            return False
+        texts = [
+            value
+            for key, value in args.items()
+            if key != "old_text"
+            and isinstance(value, str)
+            and ARGUMENT_REMOVED in value
+        ]
+        if not texts:
+            return False
+        if any(text.strip() == ARGUMENT_REMOVED for text in texts):
+            return True
+        return not self._holds_note(args.get("path"))
+
+    def _holds_note(self, path: Any) -> bool:
+        """Whether the file a call names has ARGUMENT_REMOVED in it."""
+        if not isinstance(path, str) or not path:
+            return False
+        try:
+            file = self.ctx.resolve(path)
+            if not file.is_file() or file.stat().st_size > NOTE_SEARCH_BYTES:
+                return False
+            return ARGUMENT_REMOVED in file.read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except (OSError, ValueError):
+            return False
 
     def _asked_for_a_call(self) -> bool:
         """Whether the reply just added answers a nudge to make a tool call,
@@ -661,9 +705,8 @@ class Agent:
             self._shorten_call_arguments(messages, answered, budget)
         return messages
 
-    @staticmethod
     def _shorten_call_arguments(
-        messages: list[dict[str, Any]], ids: set[Any], budget: int
+        self, messages: list[dict[str, Any]], ids: set[Any], budget: int
     ) -> None:
         """Take the long text out of the calls with these ids, oldest first,
         until messages fit."""
@@ -672,10 +715,13 @@ class Agent:
             if message["role"] != "assistant" or not calls:
                 continue
             # A new list of new calls: the stored history shares the old ones.
-            message["tool_calls"] = [
+            shortened = [
                 _without_long_text(call) if call.get("id") in ids else call
                 for call in calls
             ]
+            if any(new is not old for new, old in zip(shortened, calls, strict=True)):
+                message["tool_calls"] = shortened
+                self._sent_note = True
             if estimate_tokens(messages) <= budget:
                 return
 
