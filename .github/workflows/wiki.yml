@@ -32,6 +32,8 @@ concurrency:
 jobs:
   publish:
     name: Publish wiki/ to the wiki
+    # Run by hand from another branch, it would publish that branch's unmerged pages.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
