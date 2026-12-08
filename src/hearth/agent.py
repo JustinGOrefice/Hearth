@@ -126,20 +126,25 @@ TEST_NUDGE_START = "You changed code, and this folder has tests you have not run
 # at that edit with it refused in these words, it went on to fix parse.py in
 # 12 of 12, and never tried the edit again. Words that let it say in its
 # answer that the test was wrong made it do that, or try the edit again, in 3
-# of 6. So the first edit to each test the nudge named is refused, and a
-# second goes through, for a change that does need the test to follow (a
-# renamed function). A request that speaks of tests is not refused at all.
+# of 6. So once a test run after the nudge fails, the first edit to each test
+# file its output names is refused. A second goes through, for a change that
+# does need the test to follow (a renamed function). A test added after the
+# tests passed is not refused, and nothing is when the request speaks of tests.
 TEST_EDIT_REFUSED = (
     "Error: {name} is the test that checks this code: leave it as it is. The "
     "code it tests is what is wrong. Read that code, fix it, and run the test "
     "again."
 )
 _MENTIONS_TESTS = re.compile(r"\btest", re.IGNORECASE)
+# A failing exit code, or a runner's word for a failure: some shells, such as
+# an old Windows bash.exe, lose the exit code.
+_TESTS_FAILED = re.compile(r"\[exit code [1-9]\d*\]|\bFAIL(ED)?\b")
 # A bash command that runs tests: a test runner run as a command or a module,
 # not merely named (pip install pytest), or a test file run by an interpreter,
 # not read (cat test_parse.py): reading the failing test is a usual step.
 # A runner may follow variables (PYTHONPATH=. pytest), a wrapper (timeout 60
-# pytest) or a folder (.venv/bin/pytest).
+# pytest) or a folder (.venv/bin/pytest). A test file may be a glob (python
+# test_*.py).
 _RUNNERS = r"(pytest|py\.test|tox|nox|jest|vitest|mocha)\b"
 # An interpreter as a command word, not the .py of a file name: cat parse.py
 # test_parse.py reads a test. A folder may come before it (.venv/bin/python).
@@ -153,7 +158,7 @@ _RUNS_TESTS = re.compile(
     rf"|{_PYTHON}\s+-m\s+(pytest|unittest|tox|nox)\b"
     r"|\b(go|cargo)\s+test\b|\b(npm|yarn|pnpm)\s+(run\s+)?test\b"
     rf"|({_PYTHON}|{_COMMAND_WORD}(node|deno|bun))\s+(-\S+\s+)*\S*"
-    r"(test_\w*\.py|\w_test\.py|\.(test|spec)\.\w+)\b"
+    r"(test_[\w*]*\.py|[\w*]_test\.py|\.(test|spec)\.\w+)\b"
 )
 # A bash command that writes files: Qwen3.5 makes some of its fixes with
 # sed -i, and a fix made that way is as untested as one made with edit_file.
@@ -347,8 +352,11 @@ class Agent:
     # the tool does not say which file), and whether run_tests_nudge was sent.
     _untested: set[str] = field(default_factory=set, init=False, repr=False)
     _test_nudged: bool = field(default=False, init=False, repr=False)
-    # The test files run_tests_nudge named, until an edit to each is refused.
+    # Whether the request speaks of tests; the test files a failing run after
+    # the nudge named, until an edit to each is refused; and those refused.
+    _tests_asked: bool = field(default=False, init=False, repr=False)
     _guarded_tests: set[Path] = field(default_factory=set, init=False, repr=False)
+    _refused_tests: set[Path] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -389,7 +397,9 @@ class Agent:
         self._written.clear()
         self._untested.clear()
         self._test_nudged = False
+        self._tests_asked = bool(_MENTIONS_TESTS.search(user_text))
         self._guarded_tests.clear()
+        self._refused_tests.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -448,8 +458,6 @@ class Agent:
                     last = step == self.settings.max_steps - 1
                     if not last and (tests := self._tests_not_run()):
                         self._test_nudged = True
-                        if not _MENTIONS_TESTS.search(user_text):
-                            self._guard(tests)
                         stats.nudges += 1
                         self.messages.append(
                             {"role": "user", "content": run_tests_nudge(tests)}
@@ -582,6 +590,7 @@ class Agent:
             return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         if test := self._guarded_test(tool, args):
             self._guarded_tests.discard(test)
+            self._refused_tests.add(test)
             return self._fail(
                 call, "test-edit", TEST_EDIT_REFUSED.format(name=test.name)
             )
@@ -606,6 +615,8 @@ class Agent:
                 self._untested.add("*")
             if runs_tests(command):
                 self._untested.clear()
+                if self._test_nudged and not self._tests_asked:
+                    self._guard_failing(result)
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -667,13 +678,19 @@ class Agent:
             return tests
         return [t for t in tests if Path(t).suffix in self._untested]
 
-    def _guard(self, tests: list[str]) -> None:
-        """Refuse the next edit to each of these test files: TEST_EDIT_REFUSED."""
+    def _guard_failing(self, output: str) -> None:
+        """When a test run failed, refuse the next edit to each test file its
+        output names, once a turn: TEST_EDIT_REFUSED."""
+        if not _TESTS_FAILED.search(output):
+            return
+        try:
+            tests = [self.ctx.resolve(t) for t in find_test_files(self.ctx.cwd)]
+        except (OSError, ValueError):
+            return
         for test in tests:
-            try:
-                self._guarded_tests.add(self.ctx.resolve(test))
-            except (OSError, ValueError):
-                pass
+            named = re.search(rf"(?<![\w.-]){re.escape(test.name)}\b", output)
+            if named and test not in self._refused_tests:
+                self._guarded_tests.add(test)
 
     def _guarded_test(self, tool: Tool, args: dict[str, Any]) -> Path | None:
         """The guarded test file a call would change, if it would change one."""

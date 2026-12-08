@@ -550,24 +550,58 @@ def test_an_answer_on_the_last_step_is_kept_without_a_test_nudge(
     assert agent.last_stats.nudges == 0
 
 
-def test_the_first_edit_to_a_test_the_nudge_named_is_refused(
+class CannedBash(EchoBash):
+    """Stands in for bash: every command prints the same output."""
+
+    def __init__(self, output: str) -> None:
+        self.output = output
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        return self.output
+
+
+FAILED = (
+    'FAIL: test_add\n  File "/work/test_calc.py", line 3\n'
+    "AssertionError: -1 != 3\nFAILED (failures=1)\n[exit code 1]"
+)
+RUN_TESTS = call("bash", "b", command="python -m unittest")
+
+
+def guarded_agent(
+    settings: Settings, tmp_path: Path, output: str, *after: Completion
+) -> Agent:
+    """An agent whose model fixes calc.py, answers, is sent to run the tests,
+    runs them (they print output), then replies as given."""
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
+    (tmp_path / "test_other.py").write_text("assert True\n")
+    model = edit_then(
+        Completion("Fixed."), Completion("", tool_calls=[RUN_TESTS]), *after
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools["bash"] = CannedBash(output)
+    return agent
+
+
+def test_the_first_edit_to_a_test_that_failed_is_refused(
     settings: Settings, tmp_path: Path
 ) -> None:
     # Sent to run the tests, Qwen3.5 changed the failing test to pass instead
     # of the code it tests (#73).
-    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
     to_test = call("edit_file", "t", path="./test_calc.py", old_text="3", new_text="-1")
-    model = edit_then(
-        Completion("Fixed."),
+    settings.max_steps = 10
+    agent = guarded_agent(
+        settings,
+        tmp_path,
+        FAILED,
         Completion("", tool_calls=[to_test]),
+        Completion("", tool_calls=[RUN_TESTS]),  # still failing: not refused again
         Completion("", tool_calls=[to_test]),
         Completion("Done."),
     )
-    agent = make_agent(model, settings, tmp_path)
 
     assert agent.run("fix add") == "Done."
-    refused = tool_results(agent)[1]
+    refused = tool_results(agent)[2]
     assert refused == TEST_EDIT_REFUSED.format(name="test_calc.py")
     assert refused == (
         "Error: test_calc.py is the test that checks this code: leave it as it "
@@ -579,31 +613,60 @@ def test_the_first_edit_to_a_test_the_nudge_named_is_refused(
     assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == -1\n"
 
 
-def test_a_test_edit_is_not_refused_before_the_nudge_or_when_asked_for(
+def test_a_test_edit_is_refused_only_after_a_run_that_failed_on_it(
     settings: Settings, tmp_path: Path
 ) -> None:
-    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
-    to_test = call("edit_file", "t", path="test_calc.py", old_text="3", new_text="4")
-
-    # Before the nudge, a test is the model's to change.
-    model = FakeModel(
-        Completion("", tool_calls=[to_test]), Completion("Done."), Completion("Ok.")
+    add_test = call(
+        "edit_file", "t", path="test_calc.py", old_text="3", new_text="3\nassert 1\n"
     )
-    agent = make_agent(model, settings, tmp_path)
-    assert agent.run("change the 3 to 4") == "Ok."
-    assert agent.last_stats.nudges == 1
-    assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == 4\n"
+    to_other = call("write_file", "w", path="test_other.py", content="assert 1\n")
 
-    # A request that speaks of tests may want them changed after it too.
-    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
-    model = edit_then(
-        Completion("Fixed."), Completion("", tool_calls=[to_test]), Completion("Ok.")
+    # The tests passed: a test added now is not a test changed to pass.
+    agent = guarded_agent(
+        settings,
+        tmp_path,
+        "OK",
+        Completion("", tool_calls=[add_test]),
+        Completion("Added."),
     )
-    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("add subtract to calc.py") == "Added."
+    assert "assert 1" in (tmp_path / "test_calc.py").read_text()
+
+    # A test the failing run did not name.
+    agent = guarded_agent(
+        settings,
+        tmp_path,
+        FAILED,
+        Completion("", tool_calls=[to_other]),
+        Completion("Done."),
+    )
+    assert agent.run("fix add") == "Done."
+    assert (tmp_path / "test_other.py").read_text() == "assert 1\n"
+
+    # A request that speaks of tests may want them changed.
+    agent = guarded_agent(
+        settings,
+        tmp_path,
+        FAILED,
+        Completion("", tool_calls=[add_test]),
+        Completion("Ok."),
+    )
     assert agent.run("fix add, and its Tests") == "Ok."
-    assert (tmp_path / "test_calc.py").read_text() == "assert add(1, 2) == 4\n"
+    assert "assert 1" in (tmp_path / "test_calc.py").read_text()
     assert not any(event[-1] == "test-edit" for event in agent.ui.events)
+
+    # Before the nudge, a failing test is the model's to change.
+    (tmp_path / "test_calc.py").write_text("assert add(1, 2) == 3\n")
+    model = FakeModel(
+        Completion("", tool_calls=[RUN_TESTS]),
+        Completion("", tool_calls=[add_test]),
+        Completion("Done."),
+        Completion("Ok."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.tools["bash"] = CannedBash(FAILED)
+    assert agent.run("why does add fail?") == "Ok."
+    assert "assert 1" in (tmp_path / "test_calc.py").read_text()
 
 
 @pytest.mark.parametrize(
@@ -613,6 +676,8 @@ def test_a_test_edit_is_not_refused_before_the_nudge_or_when_asked_for(
         ("python3 -m pytest tests/ -x", True),
         ("pytest", True),
         ("python test_parse.py", True),
+        ("python test_*.py", True),
+        ("python *_test.py", True),
         ("cd /work && python tests/calc_test.py", True),
         ("npm test", True),
         ("npm run test -- --watch=false", True),
