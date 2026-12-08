@@ -1,0 +1,105 @@
+## Project structure
+
+```
+src/hearth/
+├── cli.py           # terminal interface, slash commands, --doctor
+├── agent.py         # agent loop, context trimming, nudges
+├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
+├── serve.py         # hearth serve: OpenAI-compatible server for editors
+├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
+├── permissions.py   # ask / auto / readonly policy
+├── prompt.py        # system prompt, project instructions, memory
+├── config.py        # settings and server discovery
+└── bench/           # hearth-bench: tasks, the newsdesk project, the runner
+```
+
+## Tests and checks
+
+Install development dependencies:
+```bash
+uv sync --dev
+```
+
+GitHub Actions runs linting, formatting, type checks, and tests with an 80%
+coverage minimum on pull requests and pushes to `main`.
+
+Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
+and leaves inline comments on problems it finds, or approves the pull request
+if it finds none. Merging into `main` waits for that review: the "Protect
+main" ruleset requires its `review` check along with CI and every review thread
+resolved, and the "Require an approval" ruleset requires one approval, which
+Claude's is enough for. Turn on auto-merge (`gh pr merge --auto --squash`) and
+a pull request merges as soon as all of that holds.
+
+The review runs on a Claude subscription through the repository secret
+`CLAUDE_CODE_OAUTH_TOKEN`, made with `claude setup-token`. Drafts and
+Dependabot's pull requests are skipped, and Dependabot's pull requests don't
+need the approval. A pull request that changes `claude-review.yml` is skipped
+too, because the action runs only the version on `main`, so it gets no
+approval: an admin merges it, bypassing the rule.
+
+Install the Git hooks:
+```bash
+uv run pre-commit install
+```
+
+Run all pre-commit checks manually:
+```bash
+uv run pre-commit run --all-files
+```
+
+Run linting:
+```bash
+uv run ruff check .
+```
+
+Check formatting:
+```bash
+uv run ruff format --check .
+```
+
+Run type checks:
+```bash
+uv run mypy
+```
+
+Run tests:
+```bash
+uv run pytest
+```
+
+Run tests with coverage:
+```bash
+uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80
+```
+
+Run specific test file:
+```bash
+uv run pytest tests/test_assistant_agent.py
+```
+
+Run tests excluding slow tests:
+```bash
+uv run pytest -m "not slow"
+```
+
+## Security checks
+
+GitHub Actions runs CodeQL analysis and audits the locked Python dependencies on
+pushes, pull requests, and weekly. Pull requests also receive a dependency
+review, and Dependabot checks Python and GitHub Actions dependencies weekly.
+Its minor and patch updates of Python packages turn on auto-merge
+(`.github/workflows/dependabot-auto-merge.yml`), so they merge once the
+required checks pass; major updates wait for a person.
+
+Every action in the workflows is pinned to a commit, with its version in a
+comment (`actions/checkout@3d3c42e… # v7.0.1`), so a tag moved by an action's
+owner changes nothing here. Dependabot updates the commit and the comment
+together. Its updates to actions wait for a person even when minor: they're
+new code that runs with the repository's secrets, such as the Claude review's
+token, and Claude's review skips Dependabot's pull requests.
+
+For private repositories, enable GitHub Code Security for CodeQL and the
+dependency graph for Dependabot and dependency review in the repository's
+security settings. Enable Dependabot alerts and security updates there as well
+if you want automatic pull requests for vulnerable dependencies.

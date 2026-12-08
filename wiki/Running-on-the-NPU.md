@@ -1,0 +1,30 @@
+Measured on a Ryzen AI 9 365 with `Qwen3-4B-Instruct-2507-NPU`: about 450
+tokens/s prefill and 10 tokens/s generation, so a multi-step task takes a
+minute or so. The backend reads the whole conversation again on every step
+(with `Qwen3.5-4B-NPU`, three steps in a row of about 1,700 tokens each took
+4.4 s to the first token), so a step costs about 15 s and everything left in
+the conversation is paid for again on each later step.
+[Keeping steps few and short](Keeping-Steps-Short) is how Hearth
+deals with that. Lemonade's NPU backend also has some quirks the client
+handles:
+
+- It streams tool calls as `<tool_call>` text before the structured call, so
+  that text is hidden.
+- It sends the structured call after `finish_reason`, so streams are read
+  through to `[DONE]`.
+- It repeats the last token in the final chunk, which the client removes.
+- Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
+  XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
+  client reads all three, and moves streamed `</think>` thinking out of the
+  reply. An XML-style value has no quotes to tell text from a number, so it
+  is read as the type the tool declares: `20` for a line number is a number,
+  and the content of a file stays text even when it is JSON (it used to be
+  written as Python's `{'debug': True}`).
+- It drops tool calls from earlier assistant messages, which gpt-oss's chat
+  template rejects, so for gpt-oss the history is sent with tool results as
+  plain messages.
+- Large models need the current NPU driver. With a May 2025 driver, Phi-4 and
+  gpt-oss-20b failed to load with "Not enough video memory".
+
+Temperature defaults to 0. In testing, the model made real tool calls 9 of 9
+times at 0, and 6 of 9 at 0.3.

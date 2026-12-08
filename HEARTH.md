@@ -10,5 +10,7 @@ model on a Ryzen AI NPU through Lemonade Server, or on a GPU through Ollama.
 - Use `uv` for everything: `uv run pytest -q`, `uv run ruff check .`,
   `uv run ruff format .` and `uv run mypy`.
 - Every change to behaviour needs a test.
-- Update `README.md` when behaviour or a setting changes.
+- Update the wiki's pages in `wiki/` when behaviour or a setting changes, in
+  the same pull request. They are published to the GitHub wiki on merge; don't
+  edit the wiki on its site. `README.md` is only a landing page.
 - Do not commit to `main`. Changes go in through a pull request.
