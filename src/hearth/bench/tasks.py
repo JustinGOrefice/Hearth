@@ -101,7 +101,9 @@ _LINKS = (
 # README claims 12 feeds", "says \"an allowlist of 12", "9 feeds, not 12").
 _QUOTE = r"[\s*_`\"'\u201c\u201d]"
 _CITED = re.compile(
-    rf"\b(?:claims?|claimed|says|said|states|stated)\b(?:{_QUOTE}+[\w'-]+){{0,4}}"
+    # Words only, not numbers: the window stops at the cited count, and never
+    # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
+    rf"\b(?:claims?|claimed|says|said|states|stated)\b(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
     rf"{_QUOTE}*$|\bnot{_QUOTE}*$",
     re.IGNORECASE,
 )
