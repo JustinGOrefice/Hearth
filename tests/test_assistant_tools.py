@@ -341,6 +341,12 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("ls 2>/dev/nullx", False),
         ("ls >/dev/null/../../tmp/x", False),
         ("ls >&3", False),
+        # Bash does not end a word at a form feed, vertical tab or no-break space.
+        ("ls >&2\fx", False),
+        ("ls 2>&1\vx", False),
+        ("ls >/dev/null\vx", False),
+        ("ls >/dev/null\u00a0x", False),
+        ("grep x f 2>/dev/null\tx", True),
         # Removing a harmless redirect does not hide what is around it.
         ("ls 2>/dev/null; rm x", False),
         ("ls 2>/dev/null & rm x", False),

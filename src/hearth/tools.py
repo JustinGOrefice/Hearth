@@ -70,10 +70,12 @@ READ_ONLY_GIT_LISTING = {
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 # Redirects that cannot write a file: to /dev/null (`2>/dev/null`, `>/dev/null`,
 # `&>/dev/null`, `>>/dev/null`) or to standard output or error (`2>&1`, `>&2`).
-# A file descriptor counts only at the start of a word, as in bash.
+# A file descriptor counts only at the start of a word, as in bash. Words end
+# only at a space or tab here (or a newline, which `_UNSAFE_SHELL` refuses), not
+# at every `\s`: `ls >&2\fx`, with a form feed, writes the file `2\fx`.
 _HARMLESS_REDIRECT = re.compile(
-    r"(?:(?<![^\s;|&()])[0-9])?(?:&>>?|>>?|>\|)[ \t]*/dev/null(?=$|[\s;|&)])"
-    r"|(?:(?<![^\s;|&()])[0-9])?>&[12](?=$|[\s;|&)])"
+    r"(?:(?<![^ \t;|&()])[0-9])?(?:&>>?|>>?|>\|)[ \t]*/dev/null(?=$|[ \t;|&)])"
+    r"|(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
 _CWD_MARKER = "__HEARTH_CWD__"
 # A whole argument of a command that ends in a dot, such as `inventory.` or
