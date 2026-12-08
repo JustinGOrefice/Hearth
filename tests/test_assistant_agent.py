@@ -272,6 +272,34 @@ def test_a_made_up_tool_name_runs_the_tool_it_plainly_meant(
     assert not [e for e in agent.ui.events if e[0] == "failed"]
 
 
+def test_open_file_with_a_line_range_runs_read_file_on_those_lines(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # gpt-oss asks for its own open_file this way (#114). line_start and
+    # line_end are not read_file's, so the stand-in used to refuse it.
+    (tmp_path / "parse.py").write_text("".join(f"line {n}\n" for n in range(1, 21)))
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[call("open_file", path="parse.py", line_start=5, line_end=7)],
+        ),
+        Completion("Lines 5 to 7."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("show me lines 5 to 7 of parse.py")
+
+    stand_in, adapted, *content = tool_results(agent)[0].splitlines()
+    assert stand_in == "(There is no tool named open_file; ran read_file instead.)"
+    assert adapted == (
+        "(read_file takes offset and limit, not line_start and line_end: read "
+        "line_start=5, line_end=7 as offset=5, limit=3.)"
+    )
+    shown = [line.split(None, 1)[1] for line in content if line[:1].isdigit()]
+    assert shown == ["line 5", "line 6", "line 7"]
+    assert not [e for e in agent.ui.events if e[0] == "failed"]
+
+
 def test_a_stand_in_tool_still_needs_permission(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -450,7 +478,7 @@ def test_the_same_call_three_times_in_a_row_gets_a_word_from_the_user(
 
     assert agent.run("where are the feeds?") == "It is empty."
 
-    assert tool_results(agent)[:3] == ["feeds.py"] * 3
+    assert tool_results(agent)[:3] == ["feeds.py\n(1 file)"] * 3
     said = [m["content"] for m in agent.messages if m["role"] == "user"]
     assert said == ["where are the feeds?", REPEAT_NUDGE]
     assert [m["role"] for m in model.requests[3][-2:]] == ["tool", "user"]
@@ -462,7 +490,7 @@ def test_the_same_call_three_times_in_a_row_gets_a_word_from_the_user(
     agent.client = FakeModel(glob(4), Completion("Still feeds.py"))
     agent.run("check again")
     assert [m["content"] for m in agent.messages if m["role"] == "tool"].count(
-        "feeds.py"
+        "feeds.py\n(1 file)"
     ) == 4
 
 

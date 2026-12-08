@@ -3,12 +3,14 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from hearth.permissions import PermissionPolicy
 from hearth.tools import (
+    NO_FILES,
     BashLauncher,
     BashTool,
     EditFileTool,
@@ -988,15 +990,13 @@ def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
         (ctx.cwd / name).write_text("")
     glob = GlobTool()
-    assert sorted(glob.run({"pattern": "**/*.py"}, ctx).splitlines()) == [
-        "a.py",
-        "pkg/b.py",
-    ]
-    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt"
-    assert sorted(glob.run({"pattern": "*.py"}, ctx).splitlines()) == [
-        "a.py",
-        "pkg/b.py",
-    ]
+    *found, count = glob.run({"pattern": "**/*.py"}, ctx).splitlines()
+    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert count == "(2 files)"
+    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt\n(1 file)"
+    *found, count = glob.run({"pattern": "*.py"}, ctx).splitlines()
+    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert count == "(2 files)"
     assert glob.run({"pattern": "*.rs"}, ctx) == "No files matched."
     with pytest.raises(ToolError):
         glob.run({"pattern": "*", "path": "missing"}, ctx)
@@ -1120,7 +1120,7 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
         == "ci.yml:1: x = 1"
     )
-    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml"
+    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
 
 
@@ -1144,7 +1144,7 @@ def test_grep_and_glob_stay_within_the_output_limit(ctx: ToolContext) -> None:
     out = GlobTool().run({"pattern": "*.py"}, ctx)
     *files, last = out.splitlines()
     assert len("\n".join(files)) <= 1000
-    assert last == f"... and {100 - len(files)} more"
+    assert last == f"... and {100 - len(files)} more (100 files in all)"
 
 
 # -- web, todos, memory --------------------------------------------------------
@@ -1182,7 +1182,8 @@ def test_glob_reads_braces_as_a_choice(ctx: ToolContext) -> None:
     glob = GlobTool()
 
     def found(pattern: str) -> list[str]:
-        return sorted(glob.run({"pattern": pattern}, ctx).splitlines())
+        lines = glob.run({"pattern": pattern}, ctx).splitlines()
+        return sorted(lines if lines == [NO_FILES] else lines[:-1])
 
     assert found("**/*.{json,toml,ini}") == ["a.json", "conf/b.toml"]
     assert found("{conf,src}/*.{toml,y{a,}ml}") == ["conf/b.toml", "conf/c.yml"]
@@ -1199,8 +1200,9 @@ def test_glob_double_star_in_the_middle_matches_zero_folders(ctx: ToolContext) -
     for name in ["src/a.py", "src/pkg/b.py", "other/c.py"]:
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
         (ctx.cwd / name).write_text("")
-    out = GlobTool().run({"pattern": "src/**/*.py"}, ctx).splitlines()
+    *out, count = GlobTool().run({"pattern": "src/**/*.py"}, ctx).splitlines()
     assert sorted(out) == ["src/a.py", "src/pkg/b.py"]
+    assert count == "(2 files)"
 
 
 def test_web_fetch_invalid_url_is_a_tool_error(ctx: ToolContext) -> None:
@@ -1470,3 +1472,70 @@ def test_only_a_name_whose_first_word_picks_a_tool_can_stand_in() -> None:
     assert read.fits({"path": "a.py"}) and read.fits({"path": "a.py", "limit": 9})
     assert not read.fits({})  # nothing to read
     assert not read.fits({"path": "a.py", "symbol": "parse"})  # asks for more
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ({"path": "a.py", "line_start": 380, "line_end": 410},
+         {"path": "a.py", "offset": 380, "limit": 31}),
+        ({"path": "a.py", "start_line": "10", "end_line": "12"},
+         {"path": "a.py", "offset": 10, "limit": 3}),
+        # Only a first line: read on from it.
+        ({"path": "a.py", "line_start": 50}, {"path": "a.py", "offset": 50}),
+        # Only a last line: read up to it.
+        ({"path": "a.py", "line_end": 9}, {"path": "a.py", "offset": 1, "limit": 9}),
+        # A last line before the first still reads one line.
+        ({"path": "a.py", "line_start": 9, "line_end": 3},
+         {"path": "a.py", "offset": 9, "limit": 1}),
+    ],
+)  # fmt: skip
+def test_read_file_reads_a_line_range_as_offset_and_limit(
+    given: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    adapted, note = ReadFileTool().adapt(given)
+    assert adapted == expected
+    assert note.startswith("(read_file takes offset and limit, not ")
+    assert ReadFileTool().fits(adapted)
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        {"path": "a.py"},
+        {"path": "a.py", "offset": 3, "limit": 2},
+        # Both ways at once: which to believe is not clear.
+        {"path": "a.py", "offset": 3, "line_end": 9},
+        # Not a line number.
+        {"path": "a.py", "line_start": "top", "line_end": 9},
+    ],
+)
+def test_read_file_leaves_other_arguments_as_they_are(given: dict[str, Any]) -> None:
+    assert ReadFileTool().adapt(given) == (given, "")
+
+
+def test_read_file_called_with_a_line_range_reads_those_lines(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.py").write_text("".join(f"x{n}\n" for n in range(1, 11)))
+    args, _ = ReadFileTool().adapt({"path": "a.py", "line_start": 4, "line_end": 5})
+    out = ReadFileTool().run(args, ctx)
+    numbered = [line for line in out.splitlines() if line[:1].isdigit()]
+    assert [line.split(None, 1)[1] for line in numbered] == ["x4", "x5"]
+
+
+def test_glob_ends_with_a_count_and_grep_does_not(ctx: ToolContext) -> None:
+    # gpt-oss counted the four files glob listed as three, every time (#116).
+    make_tree(ctx.cwd, *(f"tests/test_{n}.py" for n in "abcd"), "tests/conftest.py")
+    *_, count = GlobTool().run({"pattern": "tests/test_*.py"}, ctx).splitlines()
+    assert count == "(4 files)"
+    (ctx.cwd / "tests/test_a.py").write_text(
+        "def test_one(): ...\ndef test_two(): ...\n"
+    )
+    # A count after grep's lines made gpt-oss worse at counting calls: it
+    # took the count as the answer and then subtracted from it (#116).
+    assert GrepTool().run({"pattern": "def test_"}, ctx) == (
+        "tests/test_a.py:1: def test_one(): ...\ntests/test_a.py:2: def test_two(): ..."
+    )
+    # Nothing found says so as before, with no count.
+    assert GlobTool().run({"pattern": "*.rs"}, ctx) == NO_FILES
