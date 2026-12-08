@@ -28,6 +28,7 @@ from hearth.tools import (
     _walk_files,
     bash_launcher,
     bash_pythons,
+    cd_hint,
     default_tools,
     find_bash,
     find_test_files,
@@ -258,6 +259,39 @@ def test_bash_keeps_working_directory_between_calls(ctx: ToolContext) -> None:
     bash.run({"command": "cd sub"}, ctx)
     assert ctx.cwd == start / "sub"
     assert bash.run({"command": "pwd"}, ctx).strip().endswith("/work/sub")
+
+
+def test_bash_says_a_cd_folder_does_not_exist_and_where_the_shell_is(
+    ctx: ToolContext,
+) -> None:
+    # Qwen3.5 ran `cd /w && python report.py` nine times in one run (#73).
+    out = BashTool().run({"command": "cd /no-such-folder && echo ran"}, ctx)
+    assert "ran" not in out.split("[stderr]")[0]
+    assert out.endswith(
+        "[There is no folder /no-such-folder. This shell is already in "
+        f"{ctx.cwd}, the working directory: run the command without the cd.]"
+    )
+    # A cd that works, and other errors, get no such note.
+    (ctx.cwd / "sub").mkdir()
+    assert "There is no folder" not in BashTool().run({"command": "cd sub"}, ctx)
+    assert "There is no folder" not in BashTool().run({"command": "ls nope"}, ctx)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "/usr/bin/bash: line 1: cd: /w: No such file or directory",  # Git Bash
+        "bash: line 1: cd: /d/work: No such file or directory",
+        "/bin/sh: 1: cd: can't cd to /w",  # dash says it otherwise: no note
+    ],
+)
+def test_cd_hint(stderr: str, tmp_path: Path) -> None:
+    hint = cd_hint(stderr, tmp_path)
+    if "can't cd" in stderr:
+        assert hint == ""
+    else:
+        folder = stderr.split("cd: ")[1].split(":")[0]
+        assert hint.startswith(f"[There is no folder {folder}. This shell is")
 
 
 def test_bash_no_output_and_timeout(ctx: ToolContext) -> None:
