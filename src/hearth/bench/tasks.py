@@ -107,15 +107,6 @@ _CITED = re.compile(
 )
 
 
-def _plain_numbers(text: str) -> list[float]:
-    """Numbers in text other than line numbers ("line 12", "signup.py:12")."""
-    values = []
-    for number in re.findall(rf"{_DIGITS}|{_WORD_NUMBER}", text, re.IGNORECASE):
-        value = _NUMBER_WORDS.get(number.lower())
-        values.append(float(value if value is not None else number.replace(",", "")))
-    return values
-
-
 def counted(text: str, noun: str) -> list[float]:
     """The numbers text gives as a count of noun: those the noun follows, with at
     most three words between that do not link to something else ("**9** RSS
@@ -124,8 +115,8 @@ def counted(text: str, noun: str) -> list[float]:
     return _counts(text, noun)[0]
 
 
-def _counts(text: str, noun: str) -> tuple[list[float], list[tuple[int, int]]]:
-    """counted(), and where the counts it left out as cited are."""
+def _counts(text: str, noun: str) -> tuple[list[float], list[float]]:
+    """counted(), and the counts it left out as cited."""
     word = rf"(?!{_LINKS})[a-z][\w'-]*"
     pattern = re.compile(
         rf"({_DIGITS}|{_WORD_NUMBER})"
@@ -133,14 +124,12 @@ def _counts(text: str, noun: str) -> tuple[list[float], list[tuple[int, int]]]:
         re.IGNORECASE,
     )
     values: list[float] = []
-    cited: list[tuple[int, int]] = []
+    cited: list[float] = []
     for match in pattern.finditer(text):
-        if _CITED.search(text, 0, match.start()):
-            cited.append(match.span(1))
-            continue
         number = match.group(1)
         value = _NUMBER_WORDS.get(number.lower())
-        values.append(float(value if value is not None else number.replace(",", "")))
+        count = float(value if value is not None else number.replace(",", ""))
+        (cited if _CITED.search(text, 0, match.start()) else values).append(count)
     return values, cited
 
 
@@ -159,14 +148,11 @@ def says_count(expected: float, noun: str) -> Check:
     def check(reply: str, root: Path) -> str | None:
         given, cited = _counts(reply, noun)
         if not given and cited:
-            # Only cited counts: the answer must be given some other way, and
-            # neither a cited number nor a line number is one.
-            rest = reply
-            for start, end in reversed(cited):
-                rest = rest[:start] + " " + rest[end:]
-            if any(abs(n - expected) < 0.005 for n in _plain_numbers(rest)):
+            # "grep says there are 3 calls": with no count of its own beside
+            # them, a cited count can be the reply's own finding.
+            if any(abs(n - expected) < 0.005 for n in cited):
                 return None
-            return f"reply does not give {expected:g} other than as a cited count"
+            return f"reply gives {max(cited):g}, not {expected:g}"
         if not given:
             return anywhere(reply, root)
         if abs(max(given) - expected) < 0.005:
