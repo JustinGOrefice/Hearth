@@ -766,6 +766,23 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     assert not out.with_name(out.name + ".part").exists()
 
 
+def test_main_leaves_keep_alive_to_ollama(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The benchmark unloads models itself and shouldn't hold one in video
+    # memory for 30 minutes after it ends (#110).
+    used: list[Any] = []
+
+    def connect(settings: Any) -> Server:
+        used.append(settings.keep_alive)
+        return Server(Completion("OK"), Completion("There are 4 test files."))
+
+    monkeypatch.setattr("hearth.bench.run.connect", connect)
+    out = tmp_path / "results.json"
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    assert used == [None]
+
+
 def test_main_runs_a_model_whose_window_cannot_be_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
