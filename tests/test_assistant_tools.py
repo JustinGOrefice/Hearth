@@ -636,6 +636,104 @@ def test_edit_with_extra_indentation_does_what_an_exact_edit_does(
     assert path.read_bytes().decode() == exact
 
 
+DOC = '    """Read sales rows as dicts: region (str) and amount (float)."""\n'
+PARSE = (
+    "import csv\n\n\n"
+    "def read_sales(path):\n"
+    f"{DOC}"
+    "    with open(path, newline='') as f:\n"
+    "        return [\n"
+    "            {'region': row['region'], 'amount': row['amount']}\n"
+    "            for row in csv.DictReader(f)\n"
+    "        ]\n"
+)
+
+
+def test_edit_matches_a_def_line_with_its_body_too_deep(ctx: ToolContext) -> None:
+    # In fix-root-cause, Qwen3.5 sent read_sales with its def line right and
+    # its body 4 spaces deeper than the file's: not one shift for every line,
+    # so the edit was refused (#73). Each depth stands for one in the file.
+    path = ctx.cwd / "parse.py"
+    path.write_text(PARSE)
+    out = EditFileTool().run(
+        {
+            "path": "parse.py",
+            "old_text": "def read_sales(path):\n"
+            f"    {DOC}"
+            "        with open(path, newline='') as f:\n"
+            "            return [\n"
+            "                {'region': row['region'], 'amount': row['amount']}\n",
+            "new_text": "def read_sales(path):\n"
+            f"    {DOC}"
+            "        with open(path, newline='') as f:\n"
+            "            return [\n"
+            "                {\n"
+            "                    'region': row['region'],\n"
+            "                    'amount': float(row['amount']),\n"
+            "                }\n",
+        },
+        ctx,
+    )
+    assert out.endswith(
+        "(1 replacement, matched ignoring indentation: old_text's lines are "
+        "indented 0, 8, 12 and 16 spaces where the file's are indented 0, 4, 8 "
+        "and 12 spaces, and new_text was re-indented to match)"
+    )
+    assert path.read_text() == PARSE.replace(
+        "            {'region': row['region'], 'amount': row['amount']}\n",
+        "            {\n"
+        "                'region': row['region'],\n"
+        "                'amount': float(row['amount']),\n"
+        "            }\n",
+    )
+
+
+def test_edit_by_depth_refuses_what_does_not_line_up(ctx: ToolContext) -> None:
+    edit = EditFileTool()
+    path = ctx.cwd / "f.py"
+    # A line outside the if in old_text is inside it in the file: one depth
+    # in old_text would stand for two.
+    path.write_text("if a:\n    b()\n    c()\n")
+    with pytest.raises(ToolError, match="old_text was not found"):
+        edit.run({"path": "f.py", "old_text": "if a:\n        b()\nc()",
+                  "new_text": "if a:\n        b()\nd()"}, ctx)  # fmt: skip
+    # Deeper in old_text but not in the file.
+    path.write_text("x = 1\ny = 2\n")
+    with pytest.raises(ToolError, match="old_text was not found"):
+        edit.run({"path": "f.py", "old_text": "x = 1\n    y = 2",
+                  "new_text": "x = 1\n    y = 3"}, ctx)  # fmt: skip
+    # A line in new_text between two of old_text's depths has no clear depth.
+    path.write_text("def f():\n    return 1\n")
+    with pytest.raises(ToolError, match="could not be re-indented"):
+        edit.run({"path": "f.py", "old_text": "def f():\n        return 1",
+                  "new_text": "def f():\n    x = 1\n        return x"}, ctx)  # fmt: skip
+    assert path.read_text() == "def f():\n    return 1\n"
+    # A depth new_text adds below old_text's deepest keeps its distance.
+    edit.run({"path": "f.py", "old_text": "def f():\n        return 1",
+              "new_text": "def f():\n        if g():\n            return 2\n"
+                          "        return 1"}, ctx)  # fmt: skip
+    assert path.read_text() == (
+        "def f():\n    if g():\n        return 2\n    return 1\n"
+    )
+
+
+def test_edit_by_depth_keeps_windows_line_endings_and_other_places(
+    ctx: ToolContext,
+) -> None:
+    # The same lines in two places, only one of which lines up.
+    text = "def f():\n    return 1\n\n\ndef g():\n    if x:\n        return 1\n"
+    path = ctx.cwd / "f.py"
+    path.write_bytes(text.replace("\n", "\r\n").encode())
+    EditFileTool().run(
+        {"path": "f.py", "old_text": "def f():\n        return 1",
+         "new_text": "def f():\n        return 2"},
+        ctx,
+    )  # fmt: skip
+    assert path.read_bytes().decode() == text.replace(
+        "def f():\n    return 1", "def f():\n    return 2"
+    ).replace("\n", "\r\n")
+
+
 def test_edit_refuses_an_uneven_or_ambiguous_indentation_match(
     ctx: ToolContext,
 ) -> None:
