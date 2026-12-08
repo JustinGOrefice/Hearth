@@ -1,6 +1,8 @@
 """Tests for the model benchmark: its tasks' checkers and the runner."""
 
 import ast
+import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from hearth.bench.run import (
     format_grid,
     format_table,
     load_results,
+    main,
     pick_tasks,
     run_task,
     summarize,
@@ -68,6 +71,21 @@ def test_doing_nothing_fails(task: Task, tmp_path: Path) -> None:
         ("project-retries", "3 tries, 6 seconds in all."),  # retry()'s default
         ("project-retries", "5 tries, 62 seconds."),  # a wait after the last try
         ("project-retries", "5 tries, 10 seconds."),  # no doubling
+        # The right number given for something else (#99).
+        (
+            "count-calls",
+            "send_email is called 5 times: 3 in signup.py and 2 in billing.py.",
+        ),
+        (
+            "project-retries",
+            "It tries 3 times (FETCH_ATTEMPTS is overridden to 5 "
+            "only in tests) and waits 30 seconds in all.",
+        ),
+        ("count-tests", "There are 3 test files (and 4 files in all)."),
+        (
+            "project-feeds",
+            "**10** feeds in newsdesk/feeds/sources.py (the 9th is commented out).",
+        ),
         ("project-explain", "It prunes old articles."),  # from the name alone
         ("project-explain", "It starts deleting articles after 30 days."),
         ("project-long-file", "to_iso, in newsdesk/utils/dates.py."),
@@ -77,6 +95,29 @@ def test_doing_nothing_fails(task: Task, tmp_path: Path) -> None:
 def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> None:
     task = BY_NAME[name]
     assert task.check(reply, prepared(task, tmp_path)) is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "reply"),
+    [
+        # A total with its parts: the parts are not the answer.
+        ("count-calls", "3 calls: 2 calls in signup.py and 1 call in billing.py."),
+        ("count-calls", "It is called three times."),
+        ("count-tests", "There are 5 files in tests, 4 of which are test files."),
+        ("count-tests", "**4**"),  # no noun: any number, as before
+        ("project-feeds", "There are **9** RSS feeds allowlisted, in "
+                          "`newsdesk/feeds/sources.py`."),
+        # 30 is seconds, not attempts; "1st" is not a count.
+        ("project-retries", "It tries **5 times**. The waits are 2\u202fs, 4\u202fs, "
+                            "8\u202fs, 16\u202fs: **30\u202fseconds** between attempts."),
+        ("project-retries", "The 1st attempt fails, then 4 retries: 5 tries in all, "
+                            "and 30s of waiting."),
+        ("project-retries", "FETCH_ATTEMPTS is **5**; it waits 2 + 4 + 8 + 16 = 30 "
+                            "seconds."),
+    ],
+)  # fmt: skip
+def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
+    assert BY_NAME[name].check(reply, Path()) is None
 
 
 def test_fix_bug_rejects_editing_the_tests(tmp_path: Path) -> None:
@@ -501,6 +542,18 @@ def test_run_task_records_each_steps_timing() -> None:
     ]
 
 
+def test_run_task_records_a_crash_and_removes_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    crashed = run_task(ScriptedModel(RuntimeError("boom")), "m", BY_NAME["fix-bug"])
+    assert not crashed.passed and crashed.reason == "crashed"
+    assert crashed.error == "RuntimeError: boom"
+    with pytest.raises(KeyboardInterrupt):
+        run_task(ScriptedModel(KeyboardInterrupt()), "m", BY_NAME["fix-bug"])
+    assert list(tmp_path.iterdir()) == []  # both folders are gone (#96)
+
+
 def test_run_task_records_request_errors_and_step_limits() -> None:
     failed = run_task(ScriptedModel(ServerError("down")), "m", BY_NAME["fix-bug"])
     assert not failed.passed and failed.reason == "request failed"
@@ -631,3 +684,75 @@ def test_only_editing_tasks_check_files() -> None:
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
         "two-failing-tests", "long-file-edit", "many-files",
         "project-page-size"}  # fmt: skip
+
+
+class Server(ScriptedModel):
+    """Enough of a ChatClient for main: one model, loaded with a 20096 window."""
+
+    backend = "ollama"
+    base_url = "http://localhost:11434"
+
+    def __enter__(self) -> "Server":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def health(self) -> dict[str, Any]:
+        return {"version": "0.13.2"}
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return [{"id": "m", "labels": ["tools"]}]
+
+    def loaded_models(self) -> list[str]:
+        return ["m"]
+
+    def loaded_window(self, model: str) -> int:
+        return 20096
+
+    def model_info(self, model: str) -> dict[str, Any]:
+        return {"context_length": 20096}
+
+
+def test_main_saves_after_every_run_and_records_what_it_ran_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "results.json"
+    saved: list[int] = []
+
+    class Stopping(Server):
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            if len(self.replies) == 1:  # the second run: the first is saved
+                saved.append(len(json.loads(out.read_text())["results"]))
+            return super().chat(messages, **kwargs)
+
+    server = Stopping(
+        Completion("OK"),  # the warm-up
+        Completion("There are 4 test files."),
+        KeyboardInterrupt(),  # Ctrl-C during the second run
+    )
+    monkeypatch.setattr("hearth.bench.run.connect", lambda settings: server)
+    argv = ["-m", "m", "-t", "count-tests", "--repeat", "2", "--out", str(out)]
+
+    assert main(argv) == 130
+
+    assert saved == [1]
+    record = json.loads(out.read_text())
+    assert record["stopped"] is True
+    assert [r["passed"] for r in record["results"]] == [True]
+    assert record["backend"] == "ollama"
+    assert record["base_url"] == "http://localhost:11434"
+    assert record["server_version"] == "0.13.2"
+    assert record["settings"] == {
+        "temperature": 0.0,
+        "max_tokens": 2048,
+        "context_budget": 16000,
+        "thinking": False,
+        "max_steps": 15,
+    }
+    about = record["models"]["m"]
+    assert (about["window"], about["context_tokens"]) == (20096, 20096)
+    assert isinstance(about["load_seconds"], float)
+    assert set(record["machine"]) == {"cpu", "gpus", "os"}
+    assert isinstance(record["commit"], str)
+    assert not out.with_name(out.name + ".part").exists()

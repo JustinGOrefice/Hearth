@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -119,6 +122,18 @@ class BenchUI(AgentUI):
         return text[:FAILURE_KEEP]
 
 
+def task_settings(model: str, max_steps: int, home: Path) -> Settings:
+    """The settings every task runs with. HEARTH_ variables are not read, so
+    that a run does not depend on the shell it was started from."""
+    return Settings(
+        model=model,
+        temperature=0.0,
+        permission_mode="auto",
+        max_steps=max_steps,
+        home=home,  # keeps the user's real memory out of it
+    )
+
+
 def run_task(
     client: ChatModel,
     model: str,
@@ -135,13 +150,7 @@ def run_task(
     work = root / "work"
     work.mkdir()
     task.write(work)
-    settings = Settings(
-        model=model,
-        temperature=0.0,
-        permission_mode="auto",
-        max_steps=max_steps,
-        home=root / "home",  # keeps the user's real memory out of it
-    )
+    settings = task_settings(model, max_steps, root / "home")
     ui = BenchUI(verbose, folder=work)
     agent = Agent(
         client=client,
@@ -153,12 +162,29 @@ def run_task(
     )
     result = TaskResult(model=model, task=task.name, skill=task.skill, run=run,
                         passed=False)  # fmt: skip
+    try:
+        _run_and_check(agent, task, work, result, ui)
+    finally:
+        if not keep:
+            shutil.rmtree(root, ignore_errors=True)
+    return result
+
+
+def _run_and_check(
+    agent: Agent, task: Task, work: Path, result: TaskResult, ui: BenchUI
+) -> None:
     start = time.monotonic()
+    crashed = False
     try:
         reply = agent.run(task.prompt)
     except ServerError as exc:
         reply = ""
         result.error = str(exc)[:300]
+    except Exception as exc:  # noqa: BLE001 - recorded, so the run goes on (#96)
+        traceback.print_exc()
+        reply = ""
+        result.error = f"{type(exc).__name__}: {exc}"[:300]
+        crashed = True
     result.seconds = round(time.monotonic() - start, 1)
 
     stats = agent.last_stats
@@ -183,7 +209,7 @@ def run_task(
     result.hit_step_limit = reply.startswith("(Stopped after")
     result.reply = reply[:REPLY_KEEP]
     if result.error:
-        result.reason = "request failed"
+        result.reason = "crashed" if crashed else "request failed"
     else:
         try:
             reason = task.check(reply, work)
@@ -191,9 +217,6 @@ def run_task(
             reason = f"checker failed: {type(exc).__name__}: {exc}"
         result.passed = reason is None
         result.reason = reason or ""
-    if not keep:
-        shutil.rmtree(root, ignore_errors=True)
-    return result
 
 
 def warm_up(client: ChatClient, model: str) -> float:
@@ -211,6 +234,72 @@ def warm_up(client: ChatClient, model: str) -> float:
         [{"role": "user", "content": "Reply with OK."}], model=model, max_tokens=5
     )
     return round(time.monotonic() - start, 1)
+
+
+def _output(*command: str, cwd: Path | None = None) -> str:
+    """What a command prints, or "" when it is missing or fails."""
+    try:
+        done = subprocess.run(
+            command, capture_output=True, text=True, timeout=10, cwd=cwd
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def cpu_name() -> str:
+    if sys.platform == "win32":
+        import winreg
+
+        key = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as cpu:
+                return str(winreg.QueryValueEx(cpu, "ProcessorNameString")[0]).strip()
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        if name := _output("sysctl", "-n", "machdep.cpu.brand_string"):
+            return name
+    else:
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+    return platform.processor()
+
+
+def machine() -> dict[str, Any]:
+    """What the run was on: the NPU and the GPU results come from different
+    computers, and the file has to say which (#113)."""
+    gpus = _output(
+        "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"
+    )
+    return {
+        "cpu": cpu_name(),
+        "gpus": gpus.splitlines(),  # NVIDIA only: "NVIDIA GeForce ..., 16376 MiB"
+        "os": platform.platform(),
+    }
+
+
+def commit() -> str:
+    """Hearth's commit, with "-dirty" when files differ from it; "" outside git."""
+    here = Path(__file__).parent
+    sha = _output("git", "rev-parse", "--short", "HEAD", cwd=here)
+    if sha and _output(
+        "git", "status", "--porcelain", "--untracked-files=no", cwd=here
+    ):
+        sha += "-dirty"
+    return sha
+
+
+def server_version(client: ChatClient) -> str:
+    try:
+        version = client.health().get("version")
+    except ServerError:
+        return ""
+    return version if isinstance(version, str) else ""
 
 
 def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
@@ -440,59 +529,85 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
 
+    out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     results: list[TaskResult] = []
-    loads: dict[str, float | str] = {}
+    stopped = False
     with client:
+        used = task_settings("", args.max_steps, Path())
+        record: dict[str, Any] = {
+            "date": datetime.now().isoformat(timespec="seconds"),
+            "machine": machine(),
+            "commit": commit(),
+            "backend": client.backend,
+            "base_url": client.base_url,
+            "server_version": server_version(client),
+            "settings": {
+                "temperature": used.temperature,
+                "max_tokens": used.max_tokens,
+                "context_budget": used.context_budget,
+                "thinking": used.thinking,
+                "max_steps": used.max_steps,
+            },
+            "repeat": args.repeat,
+            # Per model: load_seconds, and the window it was loaded with as the
+            # server reports it, beside the one Hearth worked to (#97).
+            "models": {},
+        }
+
+        def save() -> None:
+            """Write what there is so far: a stopped run keeps its results (#96)."""
+            record["stopped"] = stopped
+            record["summary"] = summarize(results)
+            record["results"] = [asdict(r) for r in results]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            partial = out.with_name(out.name + ".part")
+            partial.write_text(json.dumps(record, indent=2))
+            partial.replace(out)
+
         models = pick_models(client, args.models)
         print(f"{len(models)} model(s) × {len(tasks)} task(s) × {args.repeat} run(s)")
-        for model in models:
-            print(f"\n{model}")
-            try:
-                loads[model] = warm_up(client, model)
-            except ServerError as exc:
-                loads[model] = f"failed: {exc}"
-                print(f"  could not load: {exc}")
-                continue
-            print(f"  loaded in {loads[model]}s")
-            context = context_length(client, model)
-            for task in tasks:
-                for run in range(1, args.repeat + 1):
-                    result = run_task(
-                        client, model, task, run=run, context_tokens=context,
-                        max_steps=args.max_steps, verbose=args.verbose, keep=args.keep,
-                    )  # fmt: skip
-                    results.append(result)
-                    mark = "✓" if result.passed else "✗"
-                    detail = "" if result.passed else f"  ({result.reason})"
-                    print(
-                        f"  {mark} {task.name:18} {result.seconds:6.1f}s  "
-                        f"{result.tool_calls} tools, {result.tool_errors} errors, "
-                        f"{result.nudges} nudges{detail}",
-                        flush=True,
-                    )
+        try:
+            for model in models:
+                print(f"\n{model}")
+                about: dict[str, Any] = {}
+                record["models"][model] = about
+                try:
+                    about["load_seconds"] = warm_up(client, model)
+                    about["window"] = client.loaded_window(model)
+                except ServerError as exc:
+                    about["load_seconds"] = f"failed: {exc}"
+                    print(f"  could not load: {exc}")
+                    continue
+                print(f"  loaded in {about['load_seconds']}s")
+                context = context_length(client, model)
+                about["context_tokens"] = context
+                for task in tasks:
+                    for run in range(1, args.repeat + 1):
+                        result = run_task(
+                            client, model, task, run=run, context_tokens=context,
+                            max_steps=args.max_steps, verbose=args.verbose,
+                            keep=args.keep,
+                        )  # fmt: skip
+                        results.append(result)
+                        save()
+                        mark = "✓" if result.passed else "✗"
+                        detail = "" if result.passed else f"  ({result.reason})"
+                        print(
+                            f"  {mark} {task.name:18} {result.seconds:6.1f}s  "
+                            f"{result.tool_calls} tools, {result.tool_errors} errors, "
+                            f"{result.nudges} nudges{detail}",
+                            flush=True,
+                        )
+        except KeyboardInterrupt:
+            stopped = True
+            print("\nStopped.")
+            if results:
+                save()
 
     if not results:
-        return 1
-    rows = summarize(results)
-    print("\n" + format_table(rows) + "\n\n" + format_grid(results))
+        return 130 if stopped else 1
+    print("\n" + format_table(summarize(results)) + "\n\n" + format_grid(results))
     if failures := format_failures(results):
         print("\n" + failures)
-
-    out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(
-            {
-                "date": datetime.now().isoformat(timespec="seconds"),
-                "lemonade": settings.base_url or "auto",
-                "max_steps": args.max_steps,
-                "repeat": args.repeat,
-                "load_seconds": loads,
-                "summary": rows,
-                "results": [asdict(r) for r in results],
-            },
-            indent=2,
-        )
-    )
     print(f"\nSaved {out}")
-    return 0
+    return 130 if stopped else 0
