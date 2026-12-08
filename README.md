@@ -334,8 +334,11 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
 
 `id` is the Lemonade model name. The two token limits must add up to no more
 than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
-Lemonade does not report one. A request that sets no temperature or token limit
-gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
+Lemonade does not report one. If the terminal assistant or `hearth --doctor`
+has loaded the model, its window is 20,096 at the defaults (see [Keeping steps
+few and short](#keeping-steps-few-and-short)), so lower `maxInputTokens` to
+18048; `hearth --doctor` reports the window. A request that sets no temperature
+or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
 
 With this entry the editor runs its own agent loop and tools, so Hearth's
 tools, permissions, memory and nudges are not used, and the benchmark results
@@ -414,7 +417,8 @@ src/hearth/
 ├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
-└── config.py        # settings and Lemonade discovery
+├── config.py        # settings and Lemonade discovery
+└── bench/           # hearth-bench: tasks, the newsdesk project, the runner
 ```
 
 ## Development
