@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import socket
@@ -90,16 +91,44 @@ class Settings:
         if debug_log := env.get("HEARTH_DEBUG_LOG"):
             settings.debug_log = Path(debug_log).expanduser()
         if temperature := env.get("HEARTH_TEMPERATURE"):
-            settings.temperature = float(temperature)
+            settings.temperature = parse_temperature(temperature)
         if max_tokens := env.get("HEARTH_MAX_TOKENS"):
-            settings.max_tokens = int(max_tokens)
+            settings.max_tokens = parse_tokens("HEARTH_MAX_TOKENS", max_tokens)
         if context_budget := env.get("HEARTH_CONTEXT_BUDGET"):
-            settings.context_budget = int(context_budget)
+            settings.context_budget = parse_tokens(
+                "HEARTH_CONTEXT_BUDGET", context_budget
+            )
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
             settings.keep_alive = parse_keep_alive(keep_alive)
         return settings
+
+
+def parse_temperature(value: str) -> float:
+    """HEARTH_TEMPERATURE: a number from 0 up."""
+    try:
+        temperature = float(value)
+    except ValueError:
+        temperature = math.nan
+    if not (math.isfinite(temperature) and temperature >= 0):
+        raise ValueError(
+            f"HEARTH_TEMPERATURE={value!r}: give a number from 0 up, such as 0 or 0.7"
+        )
+    return temperature
+
+
+def parse_tokens(name: str, value: str) -> int:
+    """A count of tokens from the setting `name`: a whole number above 0."""
+    try:
+        tokens = int(value)
+    except ValueError:
+        tokens = 0
+    if tokens <= 0:
+        raise ValueError(
+            f"{name}={value!r}: give a whole number of tokens above 0, such as 4096"
+        )
+    return tokens
 
 
 # A duration as Ollama (Go) reads it: "30m", "1h30m", "90s".

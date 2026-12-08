@@ -766,6 +766,17 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     assert not out.with_name(out.name + ".part").exists()
 
 
+def test_main_names_a_bad_setting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Ended in a traceback before #93.
+    monkeypatch.setenv("HEARTH_MAX_TOKENS", "2k")
+    assert main(["-m", "m", "-t", "count-tests"]) == 2
+    assert (
+        "error: HEARTH_MAX_TOKENS='2k': give a whole number" in capsys.readouterr().err
+    )
+
+
 def test_main_leaves_keep_alive_to_ollama(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

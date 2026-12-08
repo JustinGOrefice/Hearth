@@ -105,7 +105,7 @@ freely.
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](#on-a-gpu-with-ollama) for what it costs |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
-| `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams |
+| `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams, and where an unexpected error happened |
 
 Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
 these.

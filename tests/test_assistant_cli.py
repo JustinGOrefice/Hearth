@@ -376,6 +376,7 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     class Raises:
         def __init__(self, exc: BaseException) -> None:
             self.exc = exc
+            self.settings = Settings()
 
         def run(self, text: str) -> str:
             raise self.exc
@@ -383,6 +384,86 @@ def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
     assert cli.run_turn(Raises(KeyboardInterrupt()), "x", ui) is None
     assert cli.run_turn(Raises(ServerError("boom")), "x", ui) is None
     assert "(stopped)" in output(ui) and "boom" in output(ui)
+    # Any other error is shown and the session goes on (#89).
+    assert cli.run_turn(Raises(AttributeError("no strip")), "x", ui) is None
+    assert "AttributeError: no strip (the conversation is kept)" in output(ui)
+    assert "Set HEARTH_DEBUG_LOG to a file to record where it happened" in output(ui)
+
+
+def test_one_shot_reports_an_unexpected_error_and_logs_where(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    log = tmp_path / "debug.log"
+    monkeypatch.setenv("HEARTH_DEBUG_LOG", str(log))
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=fake_lemonade()),
+    )
+
+    def breaks(self: Agent, schemas: Any) -> Any:
+        raise AttributeError("'list' object has no attribute 'strip'")
+
+    monkeypatch.setattr(Agent, "_complete", breaks)
+    assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 1
+    text = capsys.readouterr().out
+    assert "AttributeError: 'list' object has no attribute 'strip'" in text
+    assert "the conversation is kept" not in text  # -p ends here
+    assert f"Where it happened is in {log}." in text
+    assert "Traceback" in log.read_text() and "in breaks" in log.read_text()
+
+
+def test_an_unwritable_debug_log_does_not_end_the_session(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client writes every request to the log, so a log in a missing
+    # folder fails the turn; reporting that must not fail again.
+    log = tmp_path / "missing" / "debug.log"
+    monkeypatch.setenv("HEARTH_DEBUG_LOG", str(log))
+    settings = Settings.from_env()
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    client = LemonadeClient(
+        settings.base_url or "", transport=fake_lemonade(), debug_log=log
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("ask"),
+        cwd=tmp_path,
+        ui=ui,
+    )
+    lines = iter(["first", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    text = " ".join(output(ui).split())
+    assert "FileNotFoundError" in text and "(the conversation is kept)" in text
+    assert f"Could not write to {log}" in text
+
+
+def test_the_session_goes_on_after_an_unexpected_error(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before #89 a bug in one turn ended the session and lost the conversation.
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    calls = 0
+    complete = agent._complete
+
+    def breaks_once(schemas: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("bug")
+        return complete(schemas)
+
+    monkeypatch.setattr(agent, "_complete", breaks_once)
+    lines = iter(["first", "second", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    assert "RuntimeError: bug (the conversation is kept)" in output(ui)
+    asked = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert asked[:2] == ["first", "second"]
+    assert agent.messages[-1]["role"] == "assistant"
 
 
 def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
