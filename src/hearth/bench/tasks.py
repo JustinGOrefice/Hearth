@@ -142,8 +142,8 @@ def says_count(expected: float, noun: str) -> Check:
     never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
     billing.py"). A count the reply cites as someone else's to correct it
     ("the README claims 12 feeds", "9 feeds, not 12") is left out, unless the
-    reply gives no count of its own: then one of the cited counts must be
-    right, as in "grep says there are 3 calls". A reply that gives no number
+    reply gives no count of its own: then the cited counts are its own
+    finding, as in "grep says there are 3 calls", and the largest is checked. A reply that gives no number
     with the noun ("FETCH_ATTEMPTS is 5") is checked as says_number checks it.
     """
     anywhere = says_number(expected)
@@ -152,8 +152,9 @@ def says_count(expected: float, noun: str) -> Check:
         given, cited = _counts(reply, noun)
         if not given and cited:
             # "grep says there are 3 calls": with no count of its own beside
-            # them, a cited count can be the reply's own finding.
-            if any(abs(n - expected) < 0.005 for n in cited):
+            # them, the cited counts are the reply's own finding, and the
+            # largest is its answer, as for any other counts.
+            if abs(max(cited) - expected) < 0.005:
                 return None
             return f"reply gives {max(cited):g}, not {expected:g}"
         if not given:

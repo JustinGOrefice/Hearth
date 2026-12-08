@@ -129,8 +129,6 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
                           "feeds,\" which is out of date."),
         # "says" can also report the reply's own finding.
         ("project-feeds", "`newsdesk/feeds/sources.py` says there are 9 feeds."),
-        ("project-feeds", "The FEEDS list in `newsdesk/feeds/sources.py` states 9 "
-                          "feeds; the README claims 12 feeds."),
         ("count-calls", "grep says there are 3 calls to send_email."),
         ("count-calls", "My search says send_email has 3 calls."),
         # 30 is seconds, not attempts; "1st" is not a count.
@@ -162,6 +160,11 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                         "line 3 of signup.py"),
         ("count-calls", "My search says send_email has 4 calls, at signup.py:3, "
                         "signup.py:20 and billing.py:30."),
+        # With every count cited, a right one beside the answer doesn't pass it.
+        ("count-calls", "The docstring says 3 calls, but grep says there are 5 "
+                        "calls."),
+        ("project-feeds", "The README says 9 feeds, but "
+                          "`newsdesk/feeds/sources.py` says there are 12 feeds."),
     ],
 )  # fmt: skip
 def test_a_wrong_count_beside_a_cited_one_fails(name: str, reply: str) -> None:
