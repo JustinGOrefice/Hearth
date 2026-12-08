@@ -97,10 +97,20 @@ _LINKS = (
 )
 
 
+# Before a number in the same sentence: the number is someone else's, cited to
+# correct it ("the README claims 12 feeds", "9 feeds, not 12").
+_CITED = re.compile(
+    r"\b(?:claims?|claimed|says|said|states|stated)\b[^.!?\n]*$"
+    r"|\bnot[\s*_`\"']*$",
+    re.IGNORECASE,
+)
+
+
 def counted(text: str, noun: str) -> list[float]:
     """The numbers text gives as a count of noun: those the noun follows, with at
     most three words between that do not link to something else ("**9** RSS
-    feeds", "5 times", "30 s", "30s")."""
+    feeds", "5 times", "30 s", "30s"). A count cited as someone else's is left
+    out: in "9 feeds; the README claims 12 feeds" the answer is 9."""
     word = rf"(?!{_LINKS})[a-z][\w'-]*"
     pattern = re.compile(
         rf"({_DIGITS}|{_WORD_NUMBER})"
@@ -108,7 +118,10 @@ def counted(text: str, noun: str) -> list[float]:
         re.IGNORECASE,
     )
     values = []
-    for number in pattern.findall(text):
+    for match in pattern.finditer(text):
+        if _CITED.search(text, 0, match.start()):
+            continue
+        number = match.group(1)
         value = _NUMBER_WORDS.get(number.lower())
         values.append(float(value if value is not None else number.replace(",", "")))
     return values

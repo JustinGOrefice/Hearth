@@ -116,6 +116,17 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         ("count-tests", "**4**"),  # no noun: any number, as before
         ("project-feeds", "There are **9** RSS feeds allowlisted, in "
                           "`newsdesk/feeds/sources.py`."),
+        # A count the reply cites as someone else's, to correct it, is not its
+        # answer: every reply of three models on 2026-12-08 failed for this.
+        ("project-feeds", "The file actually contains **9** feeds, not 12. The "
+                          "README's claim of \"12 hand-picked feeds\" is out of "
+                          "date. In `newsdesk/feeds/sources.py`."),
+        ("project-feeds", "There are **9** allowlisted RSS feeds, defined in "
+                          "`newsdesk/feeds/sources.py`. Note: the README claims 12 "
+                          "feeds, but the actual list contains only 9."),
+        ("project-feeds", "**9 feeds** are allowlisted, in `newsdesk/feeds/sources.py`."
+                          " Note: the README says \"an allowlist of 12 hand-picked "
+                          "feeds,\" which is out of date."),
         # 30 is seconds, not attempts; "1st" is not a count.
         ("project-retries", "It tries **5 times**. The waits are 2\u202fs, 4\u202fs, "
                             "8\u202fs, 16\u202fs: **30\u202fseconds** between attempts."),
@@ -127,6 +138,19 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
 )  # fmt: skip
 def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
     assert BY_NAME[name].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # The README's number taken for the answer still fails.
+        "There are 12 feeds, in `newsdesk/feeds/sources.py`, as the README says.",
+        "The README says 12 feeds; `newsdesk/feeds/sources.py` has 10 feeds.",
+        "Not 9: there are 10 feeds, in `newsdesk/feeds/sources.py`.",
+    ],
+)
+def test_a_wrong_count_beside_a_cited_one_fails(reply: str) -> None:
+    assert BY_NAME["project-feeds"].check(reply, Path()) is not None
 
 
 def test_fix_bug_rejects_editing_the_tests(tmp_path: Path) -> None:
