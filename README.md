@@ -305,6 +305,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   file's. It shifts `new_text` by the same amount and says so in its result.
   As with an exact match, a match in more than one place is refused unless
   `replace_all` is set; then each place gets `new_text` at its own depth.
+  The model also sent a `def` line at the right depth with its body 4 spaces
+  too deep, which is not one shift for every line. So when the lines line up
+  depth for depth, they match too: each depth in `old_text` has to stand for
+  one depth in the file, and deeper lines have to stay deeper. `new_text` is
+  re-indented the same way, and a line of it between two of `old_text`'s
+  depths is refused, since which one it belongs to is not clear.
 - **Finishing without running the tests.** Asked to fix the cause of a crash,
   the model fixed it where the crash showed, saw the script run, and said it
   was done, while the test of the real cause still failed. A line in the

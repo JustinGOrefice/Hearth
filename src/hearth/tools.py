@@ -864,7 +864,7 @@ class EditFileTool(Tool):
                 old, new = crlf_old, _to_crlf(new)
         count = text.count(old)
         loose = ""
-        reindent: Callable[[re.Match[str]], str] | None = None
+        reindent: Callable[[re.Match[str]], str | None] | None = None
         if count == 0:
             # Small models miscount blank lines (PEP 8 puts two between
             # functions), so try again ignoring them, and trailing spaces.
@@ -872,17 +872,24 @@ class EditFileTool(Tool):
             count = len(pattern.findall(text)) if pattern else 0
             loose = ", matched ignoring blank lines"
         if count == 0:
-            # They also misjudge indentation: read_file puts two spaces after
-            # the line number, so 4 spaces of indentation can look like 6 or
-            # 8. Allow the same shift on every line, and shift new_text too.
+            # They also misjudge indentation: Qwen3.5 sends a line that is 4
+            # spaces deep 4 spaces deeper, and every line after it (#73).
+            # Allow the same shift on every line, and shift new_text too.
             pattern = _indent_pattern(old)
             matches = list(pattern.finditer(text)) if pattern else []
+            if matches:
+                reindent, loose = _reindenter(old, new, matches)
+            else:
+                # Or a def line right and its body 4 spaces too deep: each
+                # depth in old_text stands for one depth in the file.
+                pattern, matches = _level_matches(old, text)
+                if matches:
+                    reindent, loose = _level_reindenter(old, new, matches)
             count = len(matches)
             if count == 0:
                 raise ToolError(
                     "old_text was not found; read the file and copy it exactly"
                 )
-            reindent, loose = _reindenter(old, new, matches)
         if old == new:
             # Checked after the search: when old_text is not in the file,
             # that is the more useful thing to say.
@@ -901,6 +908,8 @@ class EditFileTool(Tool):
 
             def fill(match: re.Match[str]) -> str:
                 out = reindent(match) if reindent else new
+                if out is None:  # a match whose depths did not line up
+                    return match.group(0)
                 return _to_crlf(out) if crlf else out
 
             text = pattern.sub(fill, text)
@@ -1038,8 +1047,7 @@ def _loose_pattern(old: str) -> re.Pattern[str] | None:
     lines = [line for line in lines if line.strip()]
     if len(lines) < 2:
         return None
-    line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
-    return re.compile(line_break.join(re.escape(line) for line in lines))
+    return re.compile(_LINE_BREAK.join(re.escape(line) for line in lines))
 
 
 def _indent_pattern(old: str) -> re.Pattern[str] | None:
@@ -1057,12 +1065,39 @@ def _indent_pattern(old: str) -> re.Pattern[str] | None:
     if not lines:
         return None
     common = _shared_indent(lines)
+    start, end = _pattern_ends(old)
+    body = (_LINE_BREAK + r"\1").join(re.escape(line[len(common) :]) for line in lines)
+    return re.compile(start + r"^([ \t]*)" + body + end, re.MULTILINE)
+
+
+# Between two of old's lines: any blank lines, and trailing spaces.
+_LINE_BREAK = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
+
+
+def _pattern_ends(old: str) -> tuple[str, str]:
+    """What a pattern for old's lines starts and ends with. When old starts or
+    ends with a line break, the match takes in the file's line break there."""
     head, tail = _blank_ends(old)
-    line_break = r"[ \t]*\r?\n(?:[ \t]*\r?\n)*"
-    body = (line_break + r"\1").join(re.escape(line[len(common) :]) for line in lines)
     start = r"\r?\n" if head else ""
     end = r"[ \t]*(?:\r?\n|\Z)" if tail else r"[ \t]*(?=\r?$)"
-    return re.compile(start + r"^([ \t]*)" + body + end, re.MULTILINE)
+    return start, end
+
+
+def _new_lines(old: str, new: str) -> list[str]:
+    """new_text's lines, less the blank lines at its ends that a match of
+    old's lines would not take in.
+
+    A match takes in at most one line break at each end of old's lines, and
+    none of the blank lines beyond it. Blank lines that old has beyond that,
+    new_text drops too, or they would add to the file.
+    """
+    head, tail = _blank_ends(old)
+    lines = new.replace("\r\n", "\n").split("\n")
+    for end, blanks in ((0, head - 1), (-1, tail - 1)):
+        for _ in range(blanks):
+            if len(lines) > 1 and not lines[end].strip():
+                lines.pop(end)
+    return lines
 
 
 def _reindenter(
@@ -1076,15 +1111,7 @@ def _reindenter(
     no clear answer.
     """
     common = _shared_indent(_content_lines(old))
-    # A match takes in at most one line break at each end of old's lines,
-    # and none of the blank lines beyond it. Blank lines that old has beyond
-    # that, new_text drops too, or they would add to the file.
-    head, tail = _blank_ends(old)
-    new_lines = new.replace("\r\n", "\n").split("\n")
-    for end, blanks in ((0, head - 1), (-1, tail - 1)):
-        for _ in range(blanks):
-            if len(new_lines) > 1 and not new_lines[end].strip():
-                new_lines.pop(end)
+    new_lines = _new_lines(old, new)
     found = {match.group(1) for match in matches}
     texts = {indent: _shift(new_lines, common, indent) for indent in found}
     if found == {common}:
@@ -1098,6 +1125,118 @@ def _reindenter(
     else:
         note = ", matched ignoring indentation, and new_text was re-indented"
     return lambda match: texts[match.group(1)], note
+
+
+def _level_matches(
+    old: str, text: str
+) -> tuple[re.Pattern[str] | None, list[re.Match[str]]]:
+    """Where old's lines are in text, each at its own depth, and the depths
+    line up.
+
+    They line up when each depth in old stands for one depth in the file and
+    deeper stays deeper (see _depth_map). Spaces only, and two lines at least.
+    Returns the pattern, which may also match places that do not line up, and
+    the matches that do.
+    """
+    lines = _content_lines(old)
+    if len(lines) < 2 or any("\t" in _lead(line) for line in lines):
+        return None, []
+    start, end = _pattern_ends(old)
+    body = _LINE_BREAK.join(r"( *)" + re.escape(line.lstrip(" ")) for line in lines)
+    pattern = re.compile(start + "^" + body + end, re.MULTILINE)
+    depths = [len(_lead(line)) for line in lines]
+    matches = [
+        m
+        for m in pattern.finditer(text)
+        if _depth_map(depths, [len(lead) for lead in m.groups()])
+    ]
+    return pattern, matches
+
+
+def _depth_map(old: list[int], found: list[int]) -> dict[int, int] | None:
+    """Each depth in old with the depth the file has for it, or None when one
+    depth in old has two in the file, or a deeper one is not deeper there."""
+    depths: dict[int, int] = {}
+    for depth, there in zip(old, found, strict=True):
+        if depths.setdefault(depth, there) != there:
+            return None
+    order = sorted(depths)
+    if any(depths[a] >= depths[b] for a, b in zip(order, order[1:], strict=False)):
+        return None
+    return depths
+
+
+def _level_reindenter(
+    old: str, new: str, matches: list[re.Match[str]]
+) -> tuple[Callable[[re.Match[str]], str | None], str]:
+    """How to replace each match of _level_matches, and what to report.
+
+    Each line of new_text goes to the file's depth for its own depth in
+    old_text. A depth old_text does not have keeps its distance from the
+    nearest one shallower than it; one between two of old_text's depths has
+    no clear answer, and raises ToolError.
+    """
+    lines = _content_lines(old)
+    depths = [len(_lead(line)) for line in lines]
+    new_lines = _new_lines(old, new)
+    texts: dict[int, str] = {}
+    first: dict[int, int] = {}
+    for match in matches:
+        mapping = _depth_map(depths, [len(lead) for lead in match.groups()])
+        if mapping is None:  # _level_matches keeps only those that line up
+            continue
+        first = first or mapping
+        texts[match.start()] = _redepth(new_lines, mapping)
+    order = sorted(first)
+    note = (
+        ", matched ignoring indentation: old_text's lines are indented "
+        f"{_spaces([*order])} where the file's are indented "
+        f"{_spaces([first[d] for d in order])}, and new_text was re-indented to "
+        "match"
+    )
+    if len(matches) > 1:
+        note = ", matched ignoring indentation, and new_text was re-indented"
+    return lambda match: texts.get(match.start()), note
+
+
+def _redepth(lines: list[str], depths: dict[int, int]) -> str:
+    order = sorted(depths)
+    out = []
+    for line in lines:
+        rest = line.lstrip(" ")
+        if not rest.strip():
+            out.append(line)
+            continue
+        if rest.startswith("\t"):
+            raise ToolError(_cannot_redepth())
+        depth = len(line) - len(rest)
+        below = [d for d in order if d <= depth]
+        above = [d for d in order if d > depth]
+        if below and depth not in depths and above:
+            raise ToolError(_cannot_redepth())
+        base = below[-1] if below else order[0]
+        size = depths[base] + depth - base
+        if size < 0:
+            raise ToolError(_cannot_redepth())
+        out.append(" " * size + rest)
+    return "\n".join(out)
+
+
+def _cannot_redepth() -> str:
+    return (
+        "old_text was found only with other indentation, and new_text could not "
+        "be re-indented to match; copy the indentation from the file"
+    )
+
+
+def _lead(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _spaces(depths: list[int]) -> str:
+    """[0, 4, 8] as "0, 4 and 8 spaces"."""
+    *rest, last = [str(d) for d in depths]
+    return (f"{', '.join(rest)} and {last}" if rest else last) + " spaces"
 
 
 def _shift(lines: list[str], common: str, indent: str) -> str:
