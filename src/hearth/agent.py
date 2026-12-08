@@ -18,6 +18,7 @@ from .tools import (
     ToolError,
     bash_pythons,
     default_tools,
+    find_test_files,
     suggest_tool,
     tool_for_verb,
 )
@@ -94,6 +95,21 @@ UNFOUND_NUDGE_END = (
 UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
     "in other words.)"
+)
+# Sent once a turn when the model gives its answer after changing code without
+# running the tests the folder has. Asked to fix the cause of a crash, Qwen3.5
+# fixed it where it showed (report.py), saw the script run and said it was
+# done, while the test of the real cause (parse.py) still failed, in 6 of 8
+# runs. A line in the system prompt about causes or tests changed that at 1
+# point in 8. Told this at that point, it ran the tests and went on to fix
+# parse.py in 3 of 6 runs resumed there, and ran out of steps in 2 more (#73).
+# "Not the test": told only to fix what fails, it changed the test in 2 of 6.
+TEST_NUDGE_START = "You changed code, and this folder has tests you have not run"
+# A bash command that runs tests: a test runner, or a test file by name.
+_RUNS_TESTS = re.compile(
+    r"\b(pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|go\s+test|cargo\s+test"
+    r"|(npm|yarn|pnpm)\s+(run\s+)?test)\b"
+    r"|\btest_\w*\.py\b|\w_test\.(py|go)\b|\.(test|spec)\.\w+"
 )
 NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
@@ -256,6 +272,10 @@ class Agent:
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
+    # The suffixes of files changed this turn since tests last ran ("*" when
+    # the tool does not say which file), and whether run_tests_nudge was sent.
+    _untested: set[str] = field(default_factory=set, init=False, repr=False)
+    _test_nudged: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ctx = ToolContext(
@@ -293,6 +313,8 @@ class Agent:
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
         self._written.clear()
+        self._untested.clear()
+        self._test_nudged = False
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -346,6 +368,13 @@ class Agent:
                     if empty:
                         self.ui.notice(EMPTY_NOTE)
                         return EMPTY_NOTE
+                    if tests := self._tests_not_run():
+                        self._test_nudged = True
+                        stats.nudges += 1
+                        self.messages.append(
+                            {"role": "user", "content": run_tests_nudge(tests)}
+                        )
+                        continue
                     return completion.content
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
@@ -463,6 +492,13 @@ class Agent:
             return self._fail(call, "tool-error", f"Error: {exc}")
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(call, "crash", f"Error: {type(exc).__name__}: {exc}")
+        if tool.kind(args) == "write":
+            path = str(args.get("path") or "")
+            # replace_in_files can name a folder: any file in it may have changed.
+            one_file = path and tool.path_kind in (None, "file")
+            self._untested.add(Path(path).suffix if one_file else "*")
+        elif tool.name == "bash" and runs_tests(str(args.get("command", ""))):
+            self._untested.clear()
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -470,6 +506,20 @@ class Agent:
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
         self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _tests_not_run(self) -> list[str]:
+        """The tests to name in run_tests_nudge, or none when it is not due: it is
+        sent once a turn, after a change to code in the tests' language that
+        no test run has followed. A change only to .gitignore asks nothing."""
+        if self._test_nudged or not self._untested:
+            return []
+        try:
+            tests = find_test_files(self.ctx.cwd)
+        except OSError:
+            return []
+        if "*" in self._untested:
+            return tests
+        return [t for t in tests if Path(t).suffix in self._untested]
 
     def _asked_for_a_call(self) -> bool:
         """Whether the reply just added answers a nudge to make a tool call,
@@ -662,13 +712,30 @@ def unfound_nudge(searches: list[str]) -> str:
     )
 
 
+def run_tests_nudge(tests: list[str]) -> str:
+    """The message sent when code changed and the folder's tests were not run."""
+    names = ", ".join(tests[:3]) + (f" and {len(tests) - 3} more" * (len(tests) > 3))
+    return (
+        f"{TEST_NUDGE_START} ({names}). Run them before you finish. If one "
+        "fails, fix the code it tests, not the test."
+    )
+
+
+def runs_tests(command: str) -> bool:
+    """True when a bash command runs tests."""
+    return bool(_RUNS_TESTS.search(command))
+
+
 def is_turn_start(message: dict[str, Any]) -> bool:
     """A message from the user, not a nudge the agent added itself."""
     content = message.get("content")
     return (
         message["role"] == "user"
         and content not in NUDGES
-        and not (isinstance(content, str) and _UNFOUND_NUDGE.match(content))
+        and not (
+            isinstance(content, str)
+            and (_UNFOUND_NUDGE.match(content) or content.startswith(TEST_NUDGE_START))
+        )
     )
 
 
