@@ -115,7 +115,7 @@ class TerminalUI(AgentUI):
         self._streaming = self._thinking = False
 
     def tool_start(self, tool: str, summary: str) -> None:
-        summary = " ".join(summary.split())
+        summary = " ".join(_visible(summary).split())
         if len(summary) > 100:
             summary = summary[:97] + "..."
         self._write(self.style.cyan(f"● {tool}") + self.style.dim(f" {summary}") + "\n")
@@ -128,7 +128,14 @@ class TerminalUI(AgentUI):
         self._write(mark + self.style.dim(preview + more) + "\n")
 
     def confirm(self, tool: Tool, args: dict[str, Any]) -> str:
-        detail = args.get("command") if tool.name == "bash" else _describe_args(args)
+        # The user decides from this text whether the command runs, so it must
+        # show every character of it: a raw carriage return or escape sequence
+        # could overwrite or hide part of the line (#90). Other tools' arguments
+        # go through json.dumps, which escapes them already.
+        if tool.name == "bash":
+            detail = _visible(str(args.get("command")))
+        else:
+            detail = _describe_args(args)
         self._write(self.style.yellow(f"\nAllow {tool.name}?") + f"\n  {detail}\n")
         try:
             return input("  [y]es / [n]o / [a]lways for this session: ")
@@ -146,6 +153,21 @@ class TerminalUI(AgentUI):
 
     def error(self, text: str) -> None:
         self._write(self.style.red(text) + "\n")
+
+
+def _visible(text: str) -> str:
+    """Text with what a terminal would not show written as escapes, such as \\r.
+
+    Control characters (newlines and tabs too), invisible format characters
+    (such as bidirectional overrides and zero-width spaces) and spaces other
+    than the plain one can move the cursor, recolour, reorder or hide text, so
+    the terminal would not show what is really there (#90). They are written
+    as Python writes them, as in repr. When anything is escaped, a backslash is
+    doubled too, so that a shown \\n can only mean a newline.
+    """
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in text)
 
 
 def _describe_args(args: dict[str, Any]) -> str:

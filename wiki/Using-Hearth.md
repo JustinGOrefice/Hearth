@@ -16,7 +16,10 @@ one-line result underneath.
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
 `> file` is not. File writes, commands that can change things, web requests
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
-the rest of the session. For `bash`, `a` covers one program (or one subcommand,
+the rest of the session. The prompt shows characters a terminal would not, such
+as a carriage return, an escape sequence or a newline, as escapes like `\r`,
+`\x1b` or `\n`, so a command cannot hide part of itself; a command that has any
+also shows each backslash doubled. For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`
 or `docker compose ps`, the word after it too; for a subcommand that runs a
 program, such as `uv run pytest`, that program too). It never covers a command that chains,

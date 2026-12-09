@@ -500,6 +500,13 @@ def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
     assert "✗ Error: nope" in text
 
 
+def test_tool_start_shows_control_characters(ui: cli.TerminalUI) -> None:
+    ui.tool_start("bash", "rm -rf ~/work #   \rls\x1b[1A")
+    text = output(ui)
+    assert "\r" not in text and "\x1b" not in text
+    assert "● bash rm -rf ~/work # \\rls\\x1b[1A\n" in text
+
+
 def test_confirm_prompt(ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
     assert ui.confirm(BashTool(), {"command": "make test"}) == "y"
@@ -512,6 +519,32 @@ def test_confirm_prompt(ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr("builtins.input", eof)
     assert ui.confirm(BashTool(), {"command": "x"}) == "n"
+
+
+def test_confirm_prompt_shows_control_characters(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A carriage return would put "ls -la" over the rm, and an escape
+    # sequence could recolour or move it: the prompt shows them instead (#90).
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    command = "rm -rf ~/work #" + " " * 80 + "\rls -la\x1b[2K\x1b]0;x\x07"
+    ui.confirm(BashTool(), {"command": command})
+    text = output(ui)
+    assert "\r" not in text and "\x1b" not in text and "\x07" not in text
+    assert "rm -rf ~/work #" + " " * 80 + "\\rls -la\\x1b[2K\\x1b]0;x\\x07" in text
+
+
+def test_visible_escapes_what_a_terminal_would_not_show() -> None:
+    assert cli._visible("make test 'a\\nb'") == "make test 'a\\nb'"
+    # A backslash is doubled once anything is escaped, so \n means a newline.
+    assert cli._visible("printf 'a\\nb'\nrm x") == "printf 'a\\\\nb'\\nrm x"
+    assert cli._visible("a\tb\x00c\x7fd\x85e") == "a\\tb\\x00c\\x7fd\\x85e"
+    # A right-to-left override, a zero-width space, a tag character, a line
+    # separator and a no-break space would reorder, hide or disguise text.
+    assert cli._visible("ls ‮abc ​\U000e0041 \xa0") == (
+        "ls \\u202eabc \\u200b\\U000e0041\\u2028\\xa0"
+    )
+    assert cli._visible("héllo → wörld 日本") == "héllo → wörld 日本"
 
 
 def test_color_codes() -> None:
