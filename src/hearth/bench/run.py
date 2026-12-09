@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -41,6 +42,13 @@ DEFAULT_MAX_STEPS = 15
 # check again: one that ends "So there are 4 test files." can be longer.
 REPLY_KEEP = 600
 FAILURE_KEEP = 300  # characters of each failed call's arguments and error kept
+SOURCE_KEEP = 200  # characters kept of the line that named the benchmark's source
+
+# The checkout this runs from, if it is one (src/hearth/bench/run.py in it).
+# Its tasks.py and tests hold every expected answer, and a model searching the
+# whole disk found them (#135). Installed as a package there is no checkout.
+_ROOT = Path(__file__).resolve().parents[3]
+CHECKOUT = _ROOT if (_ROOT / "pyproject.toml").is_file() else None
 
 
 @dataclass
@@ -75,6 +83,10 @@ class TaskResult:
     step_timings: list[dict[str, float]] = field(default_factory=list)
     # False in results saved before #98, whose replies were cut to REPLY_KEEP.
     reply_whole: bool = False
+    # The first tool call or result that named the benchmark's own source
+    # (#135), as "tool call: line" or "tool result: line". Such a run fails,
+    # whatever its answer, and --report does not check it again.
+    read_source: str = ""
 
 
 class BenchUI(AgentUI):
@@ -124,6 +136,64 @@ class BenchUI(AgentUI):
             text = text.replace(self.folder + "/", "").replace(self.folder, ".")
             text = text.replace(self.scratch, "<scratch>")
         return text[:FAILURE_KEEP]
+
+
+def source_pattern(checkout: Path | None, home: Path) -> re.Pattern[str]:
+    """What names the benchmark's source in a tool call or result (#135).
+
+    Any copy of it (`hearth/bench`, `test_bench.py`), and the checkout this
+    runs from, written out or from `~`. The checkout's `.venv` does not count:
+    a traceback or `which python` shows it without the source being read.
+    Text is matched with `/` for every run of backslashes, as Windows paths
+    and JSON-escaped arguments write them.
+    """
+    parts = [r"hearth/bench\b", r"\btest_bench\.py\b"]
+    if checkout:
+        forms = {checkout.as_posix()}
+        if checkout.is_relative_to(home):
+            forms.add("~/" + checkout.relative_to(home).as_posix())
+        parts += [rf"{re.escape(form)}(?![\w.-])(?!/\.venv\b)" for form in forms]
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+SOURCE = source_pattern(CHECKOUT, Path.home())
+READ_SOURCE = "read the benchmark's own source"
+
+
+def read_source(messages: Sequence[dict[str, Any]], pattern: re.Pattern[str]) -> str:
+    """The first tool call or tool result in a conversation that names the
+    benchmark's source, as "<tool> call: <line>" or "<tool> result: <line>",
+    or "" when none does.
+
+    Read from the agent's messages after a task: within one turn they keep
+    every call and result whole, as the trimming for the context works on a
+    copy.
+    """
+    names: dict[Any, str] = {}
+    for message in messages:
+        if message["role"] == "assistant":
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                name = str(function.get("name", "tool"))
+                names[call.get("id")] = name
+                if line := _naming_line(str(function.get("arguments", "")), pattern):
+                    return f"{name} call: {line}"
+        elif message["role"] == "tool":
+            name = names.get(message.get("tool_call_id"), "tool")
+            if line := _naming_line(str(message.get("content", "")), pattern):
+                return f"{name} result: {line}"
+    return ""
+
+
+def _naming_line(text: str, pattern: re.Pattern[str]) -> str:
+    """The line of text that pattern matches in, stripped and cut short."""
+    text = re.sub(r"\\+", "/", text)
+    match = pattern.search(text)
+    if not match:
+        return ""
+    start = text.rfind("\n", 0, match.start()) + 1
+    end = text.find("\n", match.end())
+    return text[start : end if end >= 0 else len(text)].strip()[:SOURCE_KEEP]
 
 
 def task_settings(model: str, max_steps: int, home: Path) -> Settings:
@@ -213,8 +283,12 @@ def _run_and_check(
     result.hit_step_limit = reply.startswith("(Stopped after")
     result.reply = reply  # whole, so that --report can check it again (#98)
     result.reply_whole = True
+    result.read_source = read_source(agent.messages, SOURCE)
     if result.error:
         result.reason = "crashed" if crashed else "request failed"
+    elif result.read_source:
+        # The expected answers were in reach: a right answer proves nothing.
+        result.reason = READ_SOURCE
     else:
         try:
             reason = task.check(reply, work)
@@ -444,6 +518,16 @@ def format_failures(results: Sequence[TaskResult], top: int = 5) -> str:
     return "\n".join(out)
 
 
+def format_source_reads(results: Sequence[TaskResult]) -> str:
+    """The runs that failed for reading the benchmark's source, and what showed it."""
+    reads = [r for r in results if r.read_source]
+    if not reads:
+        return ""
+    lines = [f"{len(reads)} runs failed for reading the benchmark's own source:"]
+    lines += [f"  {r.model} {r.task} run {r.run}: {r.read_source}" for r in reads]
+    return "\n".join(lines)
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="hearth-bench", description="Compare models on the assistant's tasks."
@@ -510,7 +594,8 @@ def load_results(paths: Sequence[Path]) -> list[TaskResult]:
             result = TaskResult(**raw)
             task = by_name.get(result.task)
             whole = result.reply_whole or len(result.reply) < REPLY_KEEP
-            if task and not task.checks_files and not result.error and whole:
+            again = not (result.error or result.read_source)  # (#135)
+            if task and not task.checks_files and again and whole:
                 reason = task.check(result.reply, Path())
                 result.passed, result.reason = reason is None, reason or ""
             merged[(result.model, result.task, result.run)] = result
@@ -527,6 +612,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\n" + failures)
         elif any(r.tool_errors for r in saved):
             print("\n(These results predate per-call failure records.)")
+        if reads := format_source_reads(saved):
+            print("\n" + reads)
         return 0
     tasks = pick_tasks(args.tasks)
     if args.list:
@@ -645,5 +732,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("\n" + format_table(summarize(results)) + "\n\n" + format_grid(results))
     if failures := format_failures(results):
         print("\n" + failures)
+    if reads := format_source_reads(results):
+        print("\n" + reads)
     print(f"\nSaved {out}")
     return 130 if stopped else 0
