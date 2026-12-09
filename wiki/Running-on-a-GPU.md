@@ -13,7 +13,7 @@ With no `HEARTH_BACKEND` set, Hearth tries Lemonade first and then Ollama, on
 `localhost` and then on the Windows host. Set `HEARTH_BACKEND=ollama` to go
 straight to Ollama: probing a Windows host where nothing listens can take a
 few seconds. On Ollama the default model is `bonsai-2:27b`, which needs about
-8.5 GiB of video memory with Hearth's window; [Comparing
+9.5 GiB of video memory with Hearth's window; [Comparing
 models](#comparing-models) below says why it was chosen. `/models` lists what
 Ollama has downloaded, and `ollama pull` adds more; a model needs Ollama's
 `tools` capability to be of use.
@@ -23,8 +23,11 @@ endpoint. `/v1` cannot set the context window: each request there loaded the
 model again with Ollama's default of 4,096 tokens, whatever window it had been
 loaded with, and a prompt longer than that was cut without a word. `/api/chat`
 takes the window with every request, so Hearth sends
-`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + 2,048 each time (20,096 at the
-defaults), the model is loaded once, and `hearth --doctor` reports it. A model
+`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + 2,048 each time (36,096 at the
+defaults), the model is loaded once, and `hearth --doctor` reports it. On
+Ollama the budget is 32,000 unless `HEARTH_CONTEXT_BUDGET` is set, not the
+NPU's 16,000; [How much conversation to send](#how-much-conversation-to-send)
+below says why. A model
 whose own window is smaller gets its own, and `--doctor` says what
 `HEARTH_CONTEXT_BUDGET` fits it.
 
@@ -90,8 +93,9 @@ fix of #132 (a count a reply cites from a document is not its answer).
 | `mimo-v2.6:9b-q8_0` | 8.9 GiB | 30, 30, 30 | 16, 15, 16 | 18, 17, 18 | 64, 62, 64 | 5.2, 5.0, 5.3 | 5, 10, 7 |
 | `gpt-oss:20b` | 11.9 GiB | 30, 30, 29 | 13, 14, 12 | 10, 11, 12 | 53, 55, 53 | 1.8, 1.8, 2.0 | 24, 16, 19 |
 
-Video memory is with Hearth's 20,096-token window, all of it on the GPU.
-Passed is out of 66.
+Video memory is with the 20,096-token window of the 16,000 budget these runs
+used, all of it on the GPU. At Ollama's 36,096-token window it is 9.5, 6.4,
+9.4 and 11.9 GiB, still all on the GPU. Passed is out of 66.
 
 All four nearly always pass the first ten. The other twelve tasks are where
 they differ, and there `bonsai-2:27b` passed the most in every run (35, 36, 35
@@ -113,3 +117,42 @@ hit the step limit, so it is the default on Ollama. Its one steady failure is
 
 Every model wrote at about the same speed except `gpt-oss:20b`, so the
 differences in time come from how many steps and how many tokens each takes.
+
+## How much conversation to send
+
+`HEARTH_CONTEXT_BUDGET` was set to 16,000 for the NPU, where it is a limit on
+waiting: the NPU reads the whole conversation again on every step, at about
+400 tokens a second. Ollama on an RTX 4080 SUPER read 4,000 to 14,000 tokens a
+second, so a larger budget costs little time, and it lets the model keep what
+it read early in a long task (#111).
+
+Two models, `hearth-bench --repeat 3` on all 24 tasks (out of 72) at each
+budget, RTX 4080 SUPER, Ollama 0.40.19, 2026-12-08. Trimmed counts the runs
+whose conversation had to be cut to fit. The answers were checked with the
+fix of #142.
+
+| Budget | `bonsai-2:27b` | `ornith-1.5:9b` | Trimmed runs | Total s (bonsai / ornith) |
+|---|---|---|---|---|
+| 16,000 | 63 | 66 | 6 / 6 | 841 / 470 |
+| 32,000 | 69 | 67 | 0 / 0 | 542 / 542 |
+| 60,000 | 69 | 69 | 0 / 0 | 608 / 645 |
+
+At 16,000 the two `long-*` tasks fail: `bonsai-2:27b` passed none of their 6
+runs, and `ornith-1.5:9b` 2. Cut down to fit, a conversation loses what was
+read first, and `bonsai-2:27b` read the same files again until it ran out of
+steps, so it was slower in all as well. From 32,000 on, no run was cut and
+both pass the long tasks. 60,000 passed no more for `bonsai-2:27b`, and 2
+more for `ornith-1.5:9b`, which is within its spread from run to run: on the
+other 22 tasks it passed 64, 62 and 63 of 66 at the three budgets, and
+`bonsai-2:27b` 63 each time (it failed `count-calls` in every run, as
+before). So the default on Ollama is 32,000, which takes less memory.
+
+The window grows with the budget: `bonsai-2:27b` takes 8.5 GiB at 16,000, 9.5
+at 32,000 and 11.3 at 60,000. On a card with less memory, a smaller
+`HEARTH_CONTEXT_BUDGET` keeps the model off the CPU.
+
+More tool output did not help. With `HEARTH_TOOL_OUTPUT_CHARS` at 12,000
+instead of 6,000, `bonsai-2:27b` passed 69 at both 32,000 and 60,000, the same,
+and `ornith-1.5:9b` 66 and 67, against 67 and 69. `ornith-1.5:9b` read each
+long file in fewer, larger pieces and then missed the fields `long-compare`
+asks for (1 of 6 runs passed, against 5 of 6 at 6,000). It stays 6,000.

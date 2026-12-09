@@ -38,7 +38,7 @@ has a decoy a real project has:
 None of those comes near `HEARTH_CONTEXT_BUDGET`: the longest reached about
 3,800 prompt tokens, so the limits on conversation size were never met. The
 last two, `long-*`, run in a copy of the news reader with three long files
-added, and need more than the 16,000-token budget if a file is read whole. In
+added, and need more than a 16,000-token budget if a file is read whole. In
 both, what was read early is needed again at the end:
 
 - `long-report-doc`: write `docs/reports.md`, one line for each of 42 report
@@ -49,12 +49,14 @@ both, what was read early is needed again at the end:
   no longer reads. Each file has one function per field, in a different order.
 
 A model that searches well can need far less than the budget for either. On
-an RTX 4080 SUPER (Ollama 0.40.19, each task twice), `bonsai-2:27b` and
-`ornith-1.5:9b` passed 1 of 8 runs at the 16,000-token budget, every one of
-them trimmed, and 8 of 8 at 60,000. At 16,000, `ornith-1.5:9b`'s report list
-left out the reports it had read first, and `bonsai-2:27b` read the files
-again until it ran out of steps. Which budget is best for the time it costs is
-for #37 (NPU) and #111 (GPU) to measure.
+an RTX 4080 SUPER, `bonsai-2:27b` and `ornith-1.5:9b` passed 2 of their 12
+runs at a 16,000-token budget and 11 of 12 at 32,000, which is now Ollama's
+default (#111; see [How much conversation to
+send](Running-on-a-GPU#how-much-conversation-to-send)). At 16,000,
+`ornith-1.5:9b`'s report list left out the reports it had read first, and
+`bonsai-2:27b` read the files again until it ran out of steps. The best
+budget on the NPU, where reading the conversation is slow, is for #37 to
+measure.
 `trimmed` in the summary counts the runs in which the conversation had to be
 cut to fit, and `--context-budget` and `--tool-output-chars` run the tasks
 with other limits than Hearth's (they set `HEARTH_CONTEXT_BUDGET` and
@@ -88,8 +90,9 @@ time tools took, and showed 6.5 when decoding ran at about 10.
 The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
 (`-dirty` when files differ from it), the server and its version, each model's
 window as loaded, and the settings the tasks ran with, which are Hearth's
-defaults whatever `HEARTH_` variables are set. Each model is loaded with
-Hearth's window (20,096 tokens), as `hearth` does: left to choose, Lemonade
+defaults for the server whatever `HEARTH_` variables are set. Each model is
+loaded with Hearth's window (20,096 tokens on Lemonade, 36,096 on Ollama), as
+`hearth` does: left to choose, Lemonade
 fits the window to the memory free at the time, once 4,501 tokens, and the
 tasks then fail for want of room. If the server keeps a smaller window, the
 run says so. It is written after every run,
