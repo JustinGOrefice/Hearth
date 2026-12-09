@@ -29,6 +29,7 @@ from hearth.bench.run import (
     format_table,
     load_results,
     main,
+    parse_args,
     pick_tasks,
     read_source,
     run_task,
@@ -1127,6 +1128,22 @@ def test_main_runs_the_tasks_with_the_limits_it_is_given(
     assert (used.context_budget, used.tool_output_chars) == (32000, 3000)
     record = json.loads(out.read_text())["settings"]
     assert (record["context_budget"], record["tool_output_chars"]) == (32000, 3000)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--context-budget", "0"), ("--context-budget", "-4000"),
+     ("--context-budget", "16k"), ("--tool-output-chars", "-1"),
+     ("--tool-output-chars", "0")],
+)  # fmt: skip
+def test_a_bad_limit_is_an_error_that_names_the_option(
+    option: str, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Not ignored (0) or let through (a negative budget trims everything).
+    with pytest.raises(SystemExit) as exit_:
+        parse_args([option, value])
+    assert exit_.value.code == 2
+    assert f"{option}={value!r}: give a whole number" in capsys.readouterr().err
 
 
 def test_trimmed_steps_are_counted_per_run_and_shown(tmp_path: Path) -> None:

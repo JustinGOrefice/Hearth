@@ -24,7 +24,7 @@ import tempfile
 import time
 import traceback
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +32,13 @@ from typing import Any
 
 from ..agent import Agent, AgentUI, ChatModel, context_length
 from ..cli import connect, write_utf8
-from ..config import BACKENDS, Settings, normalize_base_url
+from ..config import (
+    BACKENDS,
+    Settings,
+    normalize_base_url,
+    parse_count,
+    parse_tokens,
+)
 from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
@@ -216,9 +222,9 @@ def task_settings(
         max_steps=max_steps,
         home=home,  # keeps the user's real memory out of it
     )
-    if context_budget:
+    if context_budget is not None:
         settings.context_budget = context_budget
-    if tool_output_chars:
+    if tool_output_chars is not None:
         settings.tool_output_chars = tool_output_chars
     return settings
 
@@ -554,6 +560,19 @@ def format_source_reads(results: Sequence[TaskResult]) -> str:
     return "\n".join(lines)
 
 
+def _above_zero(name: str, parse: Callable[[str, str], int]) -> Callable[[str], int]:
+    """An argparse type that reads a limit as Hearth's own setting does, so
+    0, a negative number or "16k" is an error that names the option (#93)."""
+
+    def convert(value: str) -> int:
+        try:
+            return parse(name, value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return convert
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="hearth-bench", description="Compare models on the assistant's tasks."
@@ -564,13 +583,13 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     parser.add_argument(
         "--context-budget",
-        type=int,
+        type=_above_zero("--context-budget", parse_tokens),
         metavar="TOKENS",
         help="HEARTH_CONTEXT_BUDGET for the tasks (default: Hearth's)",
     )
     parser.add_argument(
         "--tool-output-chars",
-        type=int,
+        type=_above_zero("--tool-output-chars", parse_count),
         metavar="CHARS",
         help="HEARTH_TOOL_OUTPUT_CHARS for the tasks (default: Hearth's)",
     )
@@ -668,7 +687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.base_url = normalize_base_url(args.base_url)
     if args.backend:
         settings.backend = args.backend
-    if args.context_budget:  # before connecting: Ollama's window follows it
+    if args.context_budget is not None:  # before connecting: the window follows
         settings.context_budget = args.context_budget
     # Ollama's own 5 minutes: the benchmark loads and unloads models itself,
     # and shouldn't hold one in video memory for long after it ends (#110).
