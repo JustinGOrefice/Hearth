@@ -17,12 +17,14 @@ from hearth.llm import (
     Timing,
     ToolCallTextFilter,
     _in_tool_call,
+    alias_note,
     drop_repeated_token,
     flatten_tool_history,
     loop_start,
     parse_arguments,
     parse_harmony,
     parse_text_tool_calls,
+    rename_aliases,
     split_thinking,
     strip_leaked_turns,
     strip_tool_call_text,
@@ -823,7 +825,55 @@ def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
     content = "x = 1\n</parameter>\n<parameter=offset>\n20\ny = 2"
     text = xml_call("write_file", path="t.py", content=content)
     (call,) = parse_text_tool_calls(text, TOOLS)
-    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+    assert call.arguments == {}
+    assert call.parse_error == (
+        f"{UNCLEAR_XML}, or a parameter has a name write_file does not have "
+        "(offset): its parameters are content, path"
+    )
+
+
+def test_a_models_usual_parameter_names_are_read_as_hearths() -> None:
+    # Qwen3.5 on the NPU, as streamed: taken for a value that held a closing
+    # tag, its edit was refused, and it sent the same call five times (#58).
+    text = xml_call(
+        "edit_file",
+        file_path="inventory.py",
+        old_content="PERISHABLE_RESTOCK_AT = 10",
+        new_content="PERISHABLE_RESTOCK_AT = 5",
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.parse_error is None
+    assert call.arguments == {
+        "path": "inventory.py",
+        "old_text": "PERISHABLE_RESTOCK_AT = 10",
+        "new_text": "PERISHABLE_RESTOCK_AT = 5",
+    }
+    assert call.note == (
+        "(edit_file has no file_path, old_content, new_content: "
+        "read as path, old_text, new_text.)"
+    )
+
+
+def test_an_alias_given_beside_its_name_is_not_read_as_it() -> None:
+    # Which of the two was meant is not known: the call is sent back.
+    text = xml_call("read_file", path="a.py", file_path="b.py")
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.note == ""
+    assert call.parse_error == (
+        f"{UNCLEAR_XML}, or a parameter has a name read_file does not have "
+        "(file_path): its parameters are offset, path"
+    )
+
+
+def test_rename_aliases_only_renames_what_the_tool_lacks() -> None:
+    pairs = [("file_path", "a.py"), ("old_string", "x")]
+    assert rename_aliases(pairs, {"path", "old_text"}) == (
+        [("path", "a.py"), ("old_text", "x")],
+        [("file_path", "path"), ("old_string", "old_text")],
+    )
+    # A tool that declares file_path itself keeps it.
+    assert rename_aliases(pairs, {"file_path"}) == (pairs, [])
+    assert alias_note("read_file", []) == ""
 
 
 WRITE_A = (
