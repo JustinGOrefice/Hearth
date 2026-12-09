@@ -46,7 +46,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
@@ -350,10 +350,15 @@ def _parse_xml_calls(
         # A name the tool does not declare: a value may have held
         # "</parameter>\n<parameter=offset>", which write_file would ignore
         # and write the part before it. Only XML-style calls are read so;
-        # names that adapt reads come from gpt-oss, in Harmony.
+        # names that adapt reads come from gpt-oss, in Harmony. A model's
+        # usual name for a parameter (file_path) is read as Hearth's first.
         declared = _declared_parameters(tools, name)
-        if declared is not None and any(key not in declared for key, _ in pairs):
-            stray = True
+        renamed: list[tuple[str, str]] = []
+        unknown: list[str] = []
+        if declared is not None:
+            pairs, renamed = rename_aliases(pairs, declared)
+            unknown = [key for key, _ in pairs if key not in declared]
+            stray = stray or bool(unknown)
         # Run to the end of the block with a </function> in it: either a value
         # holds one and the call's own is missing, or text follows the call
         # in a reply that left out </tool_call>. Which is not known.
@@ -378,6 +383,7 @@ def _parse_xml_calls(
             name=name,
             arguments=arguments,
             raw_arguments=json.dumps(arguments),
+            note=alias_note(name, renamed),
         )
         calls.append(call)
         # Text outside the parameters: a value held a closing tag where it
@@ -389,6 +395,10 @@ def _parse_xml_calls(
                 _mark_unclear(earlier)
         elif unclear:
             _mark_unclear(call)
+        # Told only that a value may hold a closing tag, Qwen3.5 sent the
+        # same edit_file, with old_content for old_text, five times (#58).
+        if unknown and call.parse_error == UNCLEAR_XML and declared is not None:
+            call.parse_error = unknown_parameters(name, unknown, declared)
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
@@ -409,6 +419,7 @@ def _declared_parameters(
 
 def _mark_unclear(call: ToolCall) -> None:
     call.arguments, call.raw_arguments, call.parse_error = {}, "{}", UNCLEAR_XML
+    call.note = ""
 
 
 # The parse_error of an XML-style call whose values cannot be told apart.
@@ -416,6 +427,58 @@ UNCLEAR_XML = (
     "its text could not be read as <parameter=name>value</parameter> pairs; a "
     "value may hold </parameter> or </function>"
 )
+
+
+def unknown_parameters(tool: str, unknown: Sequence[str], declared: set[str]) -> str:
+    """UNCLEAR_XML for a call that gives names its tool does not have."""
+    return (
+        f"{UNCLEAR_XML}, or a parameter has a name {tool} does not have "
+        f"({', '.join(unknown)}): its parameters are {', '.join(sorted(declared))}"
+    )
+
+
+# Names models give Hearth's parameters. Qwen3.5 wrote file_path for path,
+# and old_content and new_content for edit_file's old_text and new_text:
+# taken for text that held a closing tag, its edit was refused, and it sent
+# the same call until it gave up (#58). It also wrote length for read_file's
+# limit. old_string and new_string are what other tools call them.
+PARAMETER_ALIASES = {
+    "file_path": "path",
+    "old_content": "old_text",
+    "new_content": "new_text",
+    "old_string": "old_text",
+    "new_string": "new_text",
+    "length": "limit",
+}
+
+
+def rename_aliases(
+    pairs: Sequence[tuple[str, Any]], declared: Iterable[str]
+) -> tuple[list[tuple[str, Any]], list[tuple[str, str]]]:
+    """pairs with each alias the tool does not declare given the name it
+    stands for, when the tool declares that and it is not given as well.
+    Returns the pairs and the (alias, name) renamed."""
+    names = set(declared)
+    given = {key for key, _ in pairs}
+    renamed: list[tuple[str, str]] = []
+    result: list[tuple[str, Any]] = []
+    for key, value in pairs:
+        target = PARAMETER_ALIASES.get(key)
+        if key not in names and target in names and target not in given:
+            renamed.append((key, target))
+            given.add(target)
+            key = target
+        result.append((key, value))
+    return result, renamed
+
+
+def alias_note(tool: str, renamed: Sequence[tuple[str, str]]) -> str:
+    """The note for the model on parameters read under Hearth's names."""
+    if not renamed:
+        return ""
+    aliases = ", ".join(alias for alias, _ in renamed)
+    names = ", ".join(name for _, name in renamed)
+    return f"({tool} has no {aliases}: read as {names}.)"
 
 
 def _xml_parameters(text: str) -> tuple[list[tuple[str, str]], bool, bool]:

@@ -14,6 +14,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
   `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
   the model is told how to ask next time.
+- **Other names for parameters.** Every tool reads a model's usual names for
+  its parameters as its own: `file_path` as `path`, `old_content` or
+  `old_string` as `old_text`, `new_content` or `new_string` as `new_text`,
+  and `length` as `limit`, when the tool has the name and not the alias. The
+  model is told which names it used. A name that is still unknown gets an
+  error that lists the tool's parameters.
 - **Wrong paths.** A path that does not exist (a relative path with a leading
   slash, a pieced-together absolute path, a bare file name, a name cut short
   as in `calc.` for `calc.py`) is corrected when exactly one file in the

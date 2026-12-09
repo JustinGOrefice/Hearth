@@ -31,6 +31,8 @@ from typing import Any, ClassVar, Literal
 
 import httpx
 
+from .llm import alias_note, rename_aliases
+
 Kind = Literal["read", "write", "exec", "network", "memory"]
 
 SKIP_DIRS = {
@@ -264,9 +266,13 @@ class Tool(ABC):
 
         Returns the arguments to use and a note for the model, empty when
         nothing was changed. Runs before ``fits``, so that a made-up tool name
-        with such arguments can still stand in for this tool.
+        with such arguments can still stand in for this tool. Every tool reads
+        a model's usual names for its parameters (file_path for path), as an
+        XML-style call is read (PARAMETER_ALIASES).
         """
-        return args, ""
+        known = self.parameters.get("properties", {})
+        pairs, renamed = rename_aliases(list(args.items()), known)
+        return (dict(pairs), alias_note(self.name, renamed)) if renamed else (args, "")
 
     def fits(self, args: dict[str, Any]) -> bool:
         """True when args are a complete call of this tool and nothing else."""
@@ -970,6 +976,11 @@ class ReadFileTool(Tool):
     LINE_RANGES = (("line_start", "line_end"), ("start_line", "end_line"))
 
     def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        args, renamed = super().adapt(args)
+        args, ranged = self._line_range(args)
+        return args, "\n".join(note for note in (renamed, ranged) if note)
+
+    def _line_range(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Read a first and last line as offset and limit.
 
         Left as they are when offset or limit is also given, or when a line
