@@ -409,6 +409,7 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
+        self.ctx.read_on.clear()  # a new request reads files from the start
         self._written.clear()
         self._untested.clear()
         self._test_nudged = False
@@ -479,15 +480,26 @@ class Agent:
                         )
                         continue
                     return completion.content
-                for call in completion.tool_calls:
-                    stats.tool_calls += 1
-                    message = {"role": "tool", "tool_call_id": call.id, "content": ""}
-                    message["content"] = self._run_tool(call, message)
-                    if call is written:
-                        message["content"] = (
-                            f"{WRITTEN_COMMAND_NOTE}\n{message['content']}"
-                        )
-                    self.messages.append(message)
+                # The calls of one reply share the output limit (#174).
+                self.ctx.output_limit = output_share(
+                    self.settings.tool_output_chars, len(completion.tool_calls)
+                )
+                try:
+                    for call in completion.tool_calls:
+                        stats.tool_calls += 1
+                        message = {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": "",
+                        }
+                        message["content"] = self._run_tool(call, message)
+                        if call is written:
+                            message["content"] = (
+                                f"{WRITTEN_COMMAND_NOTE}\n{message['content']}"
+                            )
+                        self.messages.append(message)
+                finally:
+                    self.ctx.output_limit = self.settings.tool_output_chars
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
                 if stuck or lost:
@@ -984,6 +996,23 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     if completion.tool_calls:
         message["tool_calls"] = [call.to_message() for call in completion.tool_calls]
     return message
+
+
+# Least output one call of a reply gets, however many calls share the limit.
+MIN_OUTPUT_SHARE = 1500
+
+
+def output_share(limit: int, calls: int) -> int:
+    """The output limit for each of a reply's calls.
+
+    Qwen3.5-4B-NPU forgets the request when a step brings back much more than
+    6,000 characters (#58, #60). Two reads in one reply brought back 12,000 in
+    long-compare, and it summarised both files instead of answering. Given
+    3,000 each, it read on (#174).
+    """
+    if calls <= 1:
+        return limit
+    return min(limit, max(limit // calls, MIN_OUTPUT_SHARE))
 
 
 def unfound_nudge(searches: list[str]) -> str:

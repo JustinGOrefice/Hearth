@@ -134,6 +134,9 @@ class ToolContext:
     output_limit: int = 6000
     todos: list[dict[str, str]] = field(default_factory=list)
     http_transport: httpx.BaseTransport | None = None
+    # Each file last read only in part: the line to read on from, and the
+    # file's modification time and size then (#174).
+    read_on: dict[Path, tuple[int, tuple[int, int]]] = field(default_factory=dict)
 
     def resolve(self, path: str) -> Path:
         candidate = Path(os.path.expanduser(path))
@@ -380,6 +383,49 @@ def suggest_tool(name: str, available: Iterable[str]) -> str | None:
         return guess
     close = difflib.get_close_matches(name.lower(), available, n=1, cutoff=0.6)
     return close[0] if close else None
+
+
+# A line that defines a function or class, in the usual languages. A cut
+# read_file lists those in the part not shown: given the names of both files'
+# functions that way, Qwen3.5-4B-NPU compared them, where reading page by page
+# it answered from the first (#174).
+_DEFINITION = re.compile(
+    r"^\s*(?:export\s+)?(?:pub(?:\([\w:]+\))?\s+)?(?:async\s+)?"
+    r"(?:def|class|function|func|fn|interface|struct|enum)\s+([A-Za-z_$][\w$]*)"
+)
+
+
+def _outline(lines: Sequence[str], start: int, limit: int) -> str:
+    """The functions and classes defined from line start on, with their lines.
+
+    At most limit characters: the rest are counted, not named.
+    """
+    found = [
+        f"{match[1]} {number}"
+        for number, line in enumerate(lines[start - 1 :], start=start)
+        if (match := _DEFINITION.match(line))
+    ]
+    if not found:
+        return ""
+    head = "(Defined in the lines not shown: "
+    named: list[str] = []
+    size = len(head) + 1
+    for item in found:
+        if size + len(item) + 2 > limit - 20:
+            break
+        named.append(item)
+        size += len(item) + 2
+    more = len(found) - len(named)
+    if not named:
+        return ""
+    tail = f", and {more} more)" if more else ")"
+    return head + ", ".join(named) + tail
+
+
+def _signature(path: Path) -> tuple[int, int]:
+    """A file's modification time and size, to tell whether it has changed."""
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size
 
 
 def _is_kind(path: Path, kind: PathKind) -> bool:
@@ -1073,6 +1119,9 @@ class ReadFileTool(Tool):
         # it was asked about at up to 6,760 characters; at 8,458 it edited a
         # line it had not seen, and at 10,159 it made no call (#58).
         budget = ctx.output_limit
+        # Room for the outline of the rest, when the file is not shown whole.
+        if offset > 1 or len(chosen) < len(lines) or len(raw) > budget:
+            budget -= len(_outline(lines, offset, budget // 3))
         width = len(str(offset + len(chosen)))
         shown: list[str] = []
         size = 0
@@ -1090,7 +1139,39 @@ class ReadFileTool(Tool):
             body += (
                 f"\n... ({remaining} more lines; read again with offset {next_line})"
             )
+            if outline := _outline(lines, next_line, ctx.output_limit // 3):
+                body += f"\n{outline}"
+            ctx.read_on[path] = (next_line, _signature(path))
+        else:
+            ctx.read_on.pop(path, None)
         return body
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Read on from where the last read of a file stopped, given no offset.
+
+        Qwen3.5-4B-NPU read a long file again without an offset after a part
+        of it, and was shown the start again: it then answered from the start
+        of the file (#174). A file changed since is read from the start.
+        """
+        args, note = super().repair(args, ctx)
+        given = args.get("path")
+        if "offset" in args or not isinstance(given, str) or not given:
+            return args, note
+        try:
+            path = ctx.resolve(given)
+            known = ctx.read_on.get(path)
+            if known is None or known[1] != _signature(path):
+                return args, note
+        except (OSError, ValueError):
+            return args, note
+        next_line = known[0]
+        read_on = (
+            f"(The last read of this file stopped before line {next_line}, so this "
+            "reads on from there. Give an offset to read other lines.)"
+        )
+        return {**args, "offset": next_line}, "\n".join(n for n in (note, read_on) if n)
 
 
 class WriteFileTool(Tool):

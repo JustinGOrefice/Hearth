@@ -39,6 +39,7 @@ from hearth.agent import (
     context_length,
     estimate_tokens,
     is_turn_start,
+    output_share,
     run_tests_nudge,
     runs_tests,
     unfound_nudge,
@@ -382,6 +383,67 @@ def test_container_exec_runs_bash_and_is_checked_as_the_command_it_runs(
     assert "Blocked" in tool_results(agent)[0]
     assert ("start", "bash", "rm -rf /") in agent.ui.events
     assert ("failed", "container.exec", "denied") in agent.ui.events
+
+
+def test_output_share() -> None:
+    assert output_share(6000, 1) == 6000
+    assert output_share(6000, 2) == 3000
+    assert output_share(6000, 3) == 2000
+    assert output_share(6000, 10) == 1500  # at least MIN_OUTPUT_SHARE
+    assert output_share(1000, 2) == 1000  # never more than the limit
+
+
+def test_the_calls_of_one_reply_share_the_output_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Two reads of 6,000 characters in one reply made Qwen3.5-4B-NPU forget
+    # the question and summarise both files (#174).
+    for name in ("a.py", "b.py"):
+        (tmp_path / name).write_text("".join(f"x = {n:05}\n" for n in range(2000)))
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("read_file", "a", path="a.py"),
+                call("read_file", "b", path="b.py"),
+            ],
+        ),
+        Completion("", tool_calls=[call("read_file", "c", path="a.py", offset=1)]),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("compare a.py and b.py")
+
+    first, second, alone = (len(r) for r in tool_results(agent))
+    limit = settings.tool_output_chars
+    assert limit // 2 - 100 < first <= limit // 2 + 100
+    assert limit // 2 - 100 < second <= limit // 2 + 100
+    assert limit - 100 < alone <= limit + 100
+    assert agent.ctx.output_limit == limit
+
+
+def test_a_new_request_reads_a_file_from_the_start(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "a.py").write_text("".join(f"x = {n:05}\n" for n in range(2000)))
+    read = call("read_file", path="a.py")
+    model = FakeModel(
+        Completion("", tool_calls=[read]),
+        Completion("", tool_calls=[read]),
+        Completion("Read."),
+        Completion("", tool_calls=[read]),
+        Completion("Read."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("read a.py")
+    agent.run("read a.py again")
+
+    first, on, again = tool_results(agent)[-3:]
+    assert first == SUPERSEDED  # the same call, and the same result, as again
+    assert on.startswith("(The last read of this file stopped before line")
+    assert again.startswith("  1  x = 00000")
 
 
 def test_a_stand_in_tool_still_needs_permission(

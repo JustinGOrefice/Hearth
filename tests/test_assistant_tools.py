@@ -708,6 +708,76 @@ def test_read_file_cuts_a_line_longer_than_the_whole_budget(ctx: ToolContext) ->
     assert out.endswith("(1 more lines; read again with offset 2)")
 
 
+def test_a_cut_read_file_lists_what_the_rest_defines(ctx: ToolContext) -> None:
+    # The function names of two long files answer long-compare (#174).
+    functions = "".join(
+        f"def copy_{n}(node):\n" + "    pass\n" * 8 for n in ("a", "b", "c", "d")
+    )
+    (ctx.cwd / "old.py").write_text(
+        "import sys\n\n\n" + functions + "class Last:\n    x = 1\n"
+    )
+    read = ReadFileTool()
+
+    out = read.run({"path": "old.py", "limit": 10}, ctx)
+
+    assert out.splitlines()[-1] == (
+        "(Defined in the lines not shown: copy_b 13, copy_c 22, copy_d 31, Last 40)"
+    )
+    fresh = ToolContext(cwd=ctx.cwd, memory_path=ctx.memory_path)
+    assert "Defined in" not in read.run({"path": "old.py"}, fresh)  # shown whole
+
+
+def test_the_outline_is_kept_within_the_limit(ctx: ToolContext) -> None:
+    ctx.output_limit = 900
+    (ctx.cwd / "many.js").write_text(
+        "".join(f"export function handler{n:03}() {{}}\n" for n in range(200))
+    )
+    out = ReadFileTool().run({"path": "many.js"}, ctx)
+
+    assert len(out) <= 900 + 80  # the pointer to read on is not counted
+    outline = out.splitlines()[-1]
+    assert outline.startswith("(Defined in the lines not shown: handler")
+    assert outline.endswith(" more)")
+
+
+def test_read_file_without_an_offset_reads_on_from_the_last_part(
+    ctx: ToolContext,
+) -> None:
+    # Qwen3.5-4B-NPU read a long file again without an offset, was shown its
+    # start again, and answered from it (#174).
+    (ctx.cwd / "f.txt").write_text("".join(f"line {i}\n" for i in range(1, 11)))
+    read = ReadFileTool()
+
+    def first_line(args: dict[str, Any]) -> tuple[str, str]:
+        args, note = read.repair(args, ctx)
+        return read.run(args, ctx).splitlines()[0], note
+
+    assert first_line({"path": "f.txt", "limit": 4}) == ("1  line 1", "")
+    line, note = first_line({"path": "f.txt", "limit": 4})
+    assert line == "5  line 5"
+    assert note == (
+        "(The last read of this file stopped before line 5, so this reads on "
+        "from there. Give an offset to read other lines.)"
+    )
+    assert first_line({"path": "f.txt"})[0] == " 9  line 9"  # to the end
+    assert first_line({"path": "f.txt"}) == (" 1  line 1", "")  # so from the start
+
+
+def test_read_file_reads_from_an_offset_or_a_changed_file_as_asked(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "f.txt").write_text("".join(f"line {i}\n" for i in range(1, 11)))
+    read = ReadFileTool()
+    read.run({"path": "f.txt", "limit": 4}, ctx)
+
+    args, note = read.repair({"path": "f.txt", "offset": 1}, ctx)
+    assert (args, note) == ({"path": "f.txt", "offset": 1}, "")
+
+    (ctx.cwd / "f.txt").write_text("".join(f"new {i}\n" for i in range(1, 12)))
+    args, note = read.repair({"path": "f.txt"}, ctx)
+    assert (args, note) == ({"path": "f.txt"}, "")
+
+
 def test_read_file_errors(ctx: ToolContext) -> None:
     with pytest.raises(ToolError, match="no such file"):
         ReadFileTool().run({"path": "missing"}, ctx)
