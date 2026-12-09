@@ -44,11 +44,16 @@ BLOCKED_COMMANDS = [
     re.compile(
         r"\brm\s+(-[\w-]*\s+)*[\"']?(/|~/?|\$HOME/?|\$\{HOME\}/?)[\"']?(\s|$|\*)"
     ),
-    re.compile(r"\bmkfs(\.\w+)?\b"),
-    re.compile(r"\bdd\b.*\bof=/dev/"),
+    # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
+    # only throw the data away or print it (#80).
+    re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)(?=$|[\s;|&)]))"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     re.compile(r">\s*/dev/sd[a-z]"),
 ]
+# mkfs formats a disk, so it is never run either. A command that only reads,
+# such as `grep mkfs notes.txt` or `ls /sbin/mkfs*`, cannot run it, so a
+# mention of it there is let through (#80).
+_FORMATS_DISK = re.compile(r"\bmkfs(\.\w+)?\b")
 
 # Programs that only read. `env` is left out on purpose: it runs its arguments.
 READ_ONLY_COMMANDS = {
@@ -599,7 +604,9 @@ class BashTool(Tool):
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
-        if any(p.search(command) for p in BLOCKED_COMMANDS):
+        if any(p.search(command) for p in BLOCKED_COMMANDS) or (
+            _FORMATS_DISK.search(command) and not is_read_only_command(command)
+        ):
             return "this command could destroy the system and is never run"
         return None
 
