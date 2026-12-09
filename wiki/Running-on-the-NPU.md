@@ -30,7 +30,13 @@ handles:
   before the next call or the end of the block. A call whose text still
   cannot be split into parameters, or that gives a parameter twice or one its
   tool does not have, is sent back as unreadable, with every other call in its block, instead of being
-  run with part of a value (#103).
+  run with part of a value (#103). The error names the parameter the tool
+  does not have and lists the ones it does. A model's usual name for a
+  parameter is not unknown: Qwen3.5 writes `file_path`, `old_content` and
+  `new_content`, and `length` for `limit`, and these (with `old_string` and
+  `new_string`) are read as Hearth's names, with a note for the model. Taken
+  for unreadable, its `edit_file` was refused and sent again until it gave
+  up, and `long-file-edit` fell from 9 of 10 to 0 of 10 (#58).
 - Qwen3.5 sometimes opens a parameter with its bare name (`<path>` for
   `<parameter=path>`), which Lemonade drops, so `read_file` arrived with no
   path. A call with no `<parameter=` is read by the names the tool declares
