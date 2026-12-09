@@ -846,6 +846,26 @@ def test_long_compare_reads_the_answer_not_the_lists_before_it() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # A loose list: a blank line between the items (#138's review)
+        "The old importer kept three fields that the new parser no longer "
+        "reads:\n\n- **comments_url**: where the comments are.\n\n"
+        "- **enclosure_length**: the attached file size.\n\n"
+        "- **geo_point**: a latitude and longitude.",
+        # The same after a list of every old field, which the answer is not
+        "Old fields: title, comments_url, enclosure_length, geo_point, "
+        "entry_id, author_name, author_email, author_uri, content_type, "
+        "source_title, source_link, enclosure_url, enclosure_type.\n\n"
+        "1. comments_url\n\n2. enclosure_length\n\n3. geo_point",
+    ],
+    ids=["loose-list", "after-a-field-list"],
+)
+def test_long_compare_reads_a_list_as_one_answer(reply: str) -> None:
+    assert BY_NAME["long-compare"].check(reply, Path()) is None
+
+
 def test_long_compare_accepts_other_fields_named_beside_the_answer() -> None:
     # As ornith-1.5:9b answered: both files' fields listed, then the three.
     reply = (

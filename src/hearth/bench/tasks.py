@@ -876,6 +876,28 @@ def _solve_report_doc(root: Path) -> str:
     return f"Wrote {REPORTS_DOC} with all {len(REPORT_DAYS)} reports."
 
 
+_LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
+
+
+def _blocks(text: str) -> list[str]:
+    """The paragraphs of a reply, then each run of list items as one block,
+    alone and with the paragraph before it (the list's lead-in line)."""
+    paragraphs = re.split(r"\n\s*\n", text)
+    blocks = list(paragraphs)
+    start = 0
+    while start < len(paragraphs):
+        end = start
+        while end < len(paragraphs) and _LIST_ITEM.match(paragraphs[end]):
+            end += 1
+        if end > start:
+            items = "\n".join(paragraphs[start:end])
+            blocks.append(items)
+            if start:
+                blocks.append(paragraphs[start - 1] + "\n" + items)
+        start = max(end, start + 1)
+    return blocks
+
+
 def _check_dropped_fields(reply: str, root: Path) -> str | None:
     """The three dropped fields, given together in one paragraph.
 
@@ -883,17 +905,19 @@ def _check_dropped_fields(reply: str, root: Path) -> str | None:
     way: ornith-1.5:9b listed both, then gave the three in a paragraph of
     their own, and another time listed them and said none were dropped. So
     the answer is a paragraph that names the three and few of the fields the
-    new parser reads, not the reply as a whole.
+    new parser reads, not the reply as a whole. A list, with blank lines
+    between its items or not, counts as one paragraph, alone or with the line
+    that leads into it.
     """
     wanted = [_field(name) for name, *_ in DROPPED_FIELDS]
     if reason := says_all(*wanted)(reply, root):
         return reason
-    for paragraph in re.split(r"\n\s*\n", reply):
-        if all(re.search(rf"\b{w}\b", paragraph, re.IGNORECASE) for w in wanted):
+    for block in _blocks(reply):
+        if all(re.search(rf"\b{w}\b", block, re.IGNORECASE) for w in wanted):
             kept = [
                 name
                 for name in KEPT_FIELDS
-                if re.search(rf"\b{_field(name)}\b", paragraph, re.IGNORECASE)
+                if re.search(rf"\b{_field(name)}\b", block, re.IGNORECASE)
             ]
             if len(kept) <= 4:
                 return None
