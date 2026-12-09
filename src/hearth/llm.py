@@ -655,16 +655,24 @@ def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     return flat
 
 
-def split_thinking(text: str) -> tuple[str, str]:
-    """Split ``thinking</think>answer`` into (thinking, answer).
+def split_thinking(text: str, opened: bool = False) -> tuple[str, str]:
+    """Split ``<think>thinking</think>answer`` into (thinking, answer).
 
-    The first ``</think>`` ends the thinking, so that one further on, in the
-    answer or in a tool call's arguments, stays where it is.
+    Only a reply that starts with ``<think>`` has thinking, or with opened,
+    one whose chat template already wrote that tag (``thinks_first``), as in
+    ThinkingFilter. A ``</think>`` anywhere else is text: a model that does
+    not think, working on Hearth's own llm.py, greps for "</think>", and the
+    call was cut in two and lost (#88). The first ``</think>`` ends the
+    thinking, so that one further on, in the answer or in a tool call's
+    arguments, stays where it is.
     """
-    if THINK_CLOSE not in text:
+    start = text.lstrip()
+    if start.startswith(THINK_OPEN):
+        text, opened = start[len(THINK_OPEN) :], True
+    if not opened or THINK_CLOSE not in text:
         return "", text
     thinking, _, answer = text.partition(THINK_CLOSE)
-    return thinking.replace("<think>", "").strip(), answer
+    return thinking.strip(), answer
 
 
 _ROLE_LINE = re.compile(r"^[ \t]*(user|assistant|system)[ \t]*$", re.MULTILINE)
@@ -755,7 +763,7 @@ class ThinkingFilter:
     """
 
     def __init__(self, opened: bool = False) -> None:
-        self._opened = opened
+        self.opened = opened
         self._held = ""
         self._thinking: bool | None = None  # None until the start is decided
 
@@ -770,7 +778,7 @@ class ThinkingFilter:
                 self._thinking, self._held = True, start[len(THINK_OPEN) :]
             elif THINK_OPEN.startswith(start):
                 return "", ""  # nothing yet, or what may become the tag
-            elif self._opened:
+            elif self.opened:
                 self._thinking = True
             else:
                 self._thinking, answer, self._held = False, self._held, ""
@@ -787,7 +795,7 @@ class ThinkingFilter:
     def flush(self) -> tuple[str, str]:
         """The (thinking, answer) text still held back when the stream ends."""
         held, self._held = self._held, ""
-        thinking = self._opened if self._thinking is None else self._thinking
+        thinking = self.opened if self._thinking is None else self._thinking
         return (held, "") if thinking else ("", held)
 
 
@@ -1662,7 +1670,8 @@ def _collect_stream(
     if thinking_filter:
         show(*thinking_filter.flush())
 
-    thinking, text = split_thinking("".join(content))
+    opened = thinking_filter is not None and thinking_filter.opened
+    thinking, text = split_thinking("".join(content), opened)
     harmony_calls: list[ToolCall] = []
     if HARMONY_MESSAGE in text:
         harmony_thinking, text, harmony_calls = parse_harmony(text)

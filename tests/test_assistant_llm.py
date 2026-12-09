@@ -1188,9 +1188,50 @@ def test_a_complete_call_is_not_taken_for_cut_off(text: str, finish: str) -> Non
 
 
 def test_split_thinking() -> None:
-    assert split_thinking("plan it\n</think>\n\nanswer") == ("plan it", "\n\nanswer")
+    assert split_thinking("plan it\n</think>\n\nanswer", opened=True) == (
+        "plan it",
+        "\n\nanswer",
+    )
     assert split_thinking("<think>a</think>b") == ("a", "b")
+    assert split_thinking("\n<think>a</think>b") == ("a", "b")
     assert split_thinking("no thinking here") == ("", "no thinking here")
+    assert split_thinking("no thinking here", opened=True) == ("", "no thinking here")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>{"name": "grep", "arguments": {"pattern": "</think>"}}</tool_call>',
+        "The tag that ends thinking is </think>.",
+        "a <think>b</think> c",
+    ],
+)
+def test_a_think_tag_not_at_the_start_is_text(text: str) -> None:
+    # Took everything before it for thinking, whatever the model (#88).
+    assert split_thinking(text) == ("", text)
+
+
+def test_a_model_that_does_not_think_keeps_a_think_tag_in_its_call() -> None:
+    # Was split in the middle: the call was lost and the reply became
+    # '"}}</tool_call>' (#88).
+    text = (
+        '<tool_call>{"name": "grep", "arguments": {"pattern": "</think>"}}</tool_call>'
+    )
+    shown: list[str] = []
+    thoughts: list[str] = []
+    result = make_client(stream_response(sse(delta(content=text), "[DONE]"))).chat(
+        [], model="m", tools=TOOLS, on_text=shown.append, on_reasoning=thoughts.append
+    )
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("grep", {"pattern": "</think>"})
+    assert result.content == "" and result.reasoning == "" and not thoughts
+    # An answer that names the tag is the answer, as it was shown.
+    answer = "Thinking ends at </think>, then the answer."
+    result = make_client(stream_response(sse(delta(content=answer), "[DONE]"))).chat(
+        [], model="m", on_text=shown.append
+    )
+    assert result.content == answer and result.reasoning == ""
+    assert "".join(shown) == answer
 
 
 def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
@@ -1254,7 +1295,7 @@ def test_a_think_tag_streams_apart_from_the_answer_on_any_model() -> None:
 
 
 def test_a_think_tag_after_the_thinking_is_left_alone() -> None:
-    assert split_thinking("a</think>b</think>c") == ("a", "b</think>c")
+    assert split_thinking("a</think>b</think>c", opened=True) == ("a", "b</think>c")
     # Editing this very file: the tag is in the call's arguments.
     body = sse(
         delta(
