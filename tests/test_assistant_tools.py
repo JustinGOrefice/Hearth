@@ -483,10 +483,30 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "dd if=/dev/zero of=/dev/sda", ":(){ :|:& };:",
      # Long options and quoting must not slip past the block.
      "rm --recursive --force /", "rm --no-preserve-root -rf /", "rm -rf -- /",
-     "rm -rf ~/", 'rm -rf "$HOME"', "rm -rf ${HOME}/*"],
+     "rm -rf ~/", 'rm -rf "$HOME"', "rm -rf ${HOME}/*",
+     # mkfs is blocked wherever it could run, not only first in a command (#80).
+     "sudo mkfs.ext4 /dev/sdb1", "mkfs -t ext4 /dev/sdb", "/sbin/mkfs.vfat /dev/sdc1",
+     "grep -q x f && mkfs.ext4 /dev/sda", "echo mkfs.ext4 /dev/sda | sh",
+     "bash -c 'mkfs.ext4 /dev/sda'", "find /dev -name sda1 -exec mkfs.ext4 {} ;",
+     "rg --pre mkfs.ext4 x", "grep mkfs notes.txt > /dev/sda",
+     # dd onto any device but /dev/null, /dev/zero or /dev/stdout (#80).
+     "sudo dd if=disk.iso of=/dev/sdb bs=4M", "dd if=/dev/zero of=/dev/nvme0n1",
+     "dd if=/dev/zero of=/dev/null of=/dev/sda", "dd if=/dev/zero of=/dev/null2"],
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["grep mkfs notes.txt", "grep -rn mkfs src | head", "ls /sbin/mkfs*",
+     "which mkfs.ext4", "git log --grep mkfs",
+     "dd if=/dev/zero of=/dev/null count=1", "dd if=/dev/sda of=/dev/null bs=1M count=1",
+     "dd if=/dev/urandom of=/dev/stdout count=1 | od -x", "dd if=x of=/dev/zero"],
+)  # fmt: skip
+def test_bash_allows_harmless_mentions_of_mkfs_and_dd(command: str) -> None:
+    # Reading about mkfs, or dd that throws its data away, harms nothing (#80).
+    assert BashTool().blocked_reason({"command": command}) is None
 
 
 @pytest.mark.parametrize(

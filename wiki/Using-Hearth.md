@@ -27,9 +27,11 @@ pipes, redirects or nests others, one with an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
-everything; `readonly` refuses all changes. Commands such as `rm -rf /` or
-`mkfs` are always blocked, but that list is a last-resort safety net, not a
-sandbox: use `auto` only in folders you can afford to lose.
+everything; `readonly` refuses all changes. Commands such as `rm -rf /`,
+`mkfs` or `dd` onto a disk are always blocked (a command that only reads, such
+as `grep mkfs notes.txt`, or `dd` onto `/dev/null`, is not), but that list is a
+last-resort safety net, not a sandbox: use `auto` only in folders you can
+afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
 whichever `bash` comes first on the PATH. When that is Git Bash, commands run
