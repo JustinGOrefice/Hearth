@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,12 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ("grep -n 'RESTOCK_AT.' inventory.py", None),
         ('git commit -m "Lower the threshold in inventory."', None),
         ('echo "Updated inventory."', None),
+        # Inside a quoted message, though the word is followed by a space (#79).
+        ('git commit -m "Update the inventory. Fix typos"', None),
+        ("echo 'See inventory. Thanks' > note.txt", None),
+        ('git commit -m "Fix inventory. now" && cat inventory.',
+         'git commit -m "Fix inventory. now" && cat inventory.py'),
+        ("echo a\\ inventory.", None),  # one argument, `a inventory.`
         ('grep -rn "def inventory." .', None),
         ("echo inventory.:", None),
         (f"{SED} /inventory.", None),  # the root folder has no inventory.py
@@ -1380,6 +1387,18 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "x", "path": "missing"}, ctx)
 
 
+def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
+    # As glob does, so *.{py,md} searches both kinds of file (#82).
+    make_tree(ctx.cwd, "a.py", "docs/b.md", "c.txt")
+    for name in ["a.py", "docs/b.md", "c.txt"]:
+        (ctx.cwd / name).write_text("TODO\n")
+    grep = GrepTool()
+    out = grep.run({"pattern": "TODO", "include": "*.{py,md}"}, ctx)
+    assert sorted(out.splitlines()) == ["a.py:1: TODO", "docs/b.md:1: TODO"]
+    nothing = {"pattern": "TODO", "include": "*.{rs,go}"}
+    assert grep.run(nothing, ctx).startswith("No matches in 0 files.")
+
+
 def test_searches_say_when_they_found_nothing(ctx: ToolContext) -> None:
     (ctx.cwd / "a.py").write_text("def foo():\n")
     grep, glob, bash = GrepTool(), GlobTool(), BashTool()
@@ -1571,6 +1590,60 @@ def test_web_fetch_network_error(ctx: ToolContext) -> None:
     ctx.http_transport = httpx.MockTransport(handler)
     with pytest.raises(ToolError, match="could not fetch"):
         WebFetchTool().run({"url": "https://example.test"}, ctx)
+
+
+def endless_body(pulled: list[int]) -> httpx.MockTransport:
+    """A server that sends far more than web_fetch should read, counting each piece."""
+
+    def body() -> Iterator[bytes]:
+        for _ in range(1000):
+            pulled.append(1)
+            yield b"a" * 1000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=body(), headers={"content-type": "text/plain"}
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def test_web_fetch_stops_reading_a_huge_response(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A huge download is cut off at the byte cap, not read whole (#81).
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", 10_000)
+    pulled: list[int] = []
+    ctx.http_transport = endless_body(pulled)
+    out = WebFetchTool().run({"url": "https://example.test/big"}, ctx)
+    assert len(pulled) == 10
+    assert out.startswith("[https://example.test/big]\naaa")
+    assert out.endswith("aaa\n[stopped reading after 10,000 bytes]")
+
+
+def test_web_fetch_stops_reading_after_the_deadline(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A server that keeps sending is cut off after an overall time limit (#81).
+    monkeypatch.setattr("hearth.tools._FETCH_SECONDS", -1)
+    pulled: list[int] = []
+    ctx.http_transport = endless_body(pulled)
+    out = WebFetchTool().run({"url": "https://example.test/slow"}, ctx)
+    assert len(pulled) == 1
+    assert out.startswith("[https://example.test/slow]\n" + "a" * 1000 + "\n")
+    assert out.endswith("[stopped reading after -1 seconds]")
+
+
+def test_web_fetch_decodes_the_declared_charset(ctx: ToolContext) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content="café".encode("latin-1"),
+            headers={"content-type": "text/plain; charset=latin-1"},
+        )
+
+    ctx.http_transport = httpx.MockTransport(handler)
+    assert WebFetchTool().run({"url": "https://example.test"}, ctx).endswith("\ncafé")
 
 
 def test_html_to_text_collapses_whitespace() -> None:
