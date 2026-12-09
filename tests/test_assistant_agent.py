@@ -368,6 +368,41 @@ def test_a_tool_name_after_a_namespace_runs_that_tool(
     assert not [e for e in agent.ui.events if e[0] == "failed"]
 
 
+def test_gpt_oss_search_runs_grep(settings: Settings, tmp_path: Path) -> None:
+    # It searched this way 14 times in recorded runs, and each was refused (#175).
+    (tmp_path / "reports.py").write_text("def stars_per_day():\n    pass\n")
+    search = call("repo_browser.search", path="", query="def stars", max_results=20)
+    answer = Completion("stars_per_day is defined in reports.py.")
+    model = FakeModel(Completion("", tool_calls=[search]), answer)
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("where is stars_per_day?")
+
+    result = tool_results(agent)[0]
+    assert result.startswith(
+        "(There is no tool named repo_browser.search; ran grep instead.)"
+    )
+    assert "reports.py:1: def stars_per_day():" in result
+    assert not [e for e in agent.ui.events if e[0] == "failed"]
+
+
+def test_file_write_with_file_content_runs_write_file(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Qwen3.5-4B-NPU's call, which was asked whether it meant todo_write (#175).
+    write = call("file_write", file_path="docs/r.md", file_content="# Reports\n")
+    model = FakeModel(Completion("", tool_calls=[write]), Completion("Wrote it."))
+    (tmp_path / "docs").mkdir()
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("write docs/r.md")
+
+    assert (tmp_path / "docs" / "r.md").read_text() == "# Reports\n"
+    assert tool_results(agent)[0].startswith(
+        "(There is no tool named file_write; ran write_file instead.)"
+    )
+
+
 def test_container_exec_runs_bash_and_is_checked_as_the_command_it_runs(
     settings: Settings, tmp_path: Path
 ) -> None:

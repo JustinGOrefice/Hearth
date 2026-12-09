@@ -17,11 +17,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   out, so gpt-oss's `container.write_file` runs `write_file`, and
   `repo_browser.open_file` runs `read_file`. Its `container.exec` runs `bash`,
   which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions
-  are checked on the command inside.
+  are checked on the command inside. Its `repo_browser.search` runs `grep`,
+  which leaves out `max_results`. A name that starts with `file` has its verb
+  second: `file_write` runs `write_file`.
 - **Other names for parameters.** Every tool reads a model's usual names for
   its parameters as its own: `file_path` as `path`, `old_content` or
   `old_string` as `old_text`, `new_content` or `new_string` as `new_text`,
-  and `length` as `limit`, when the tool has the name and not the alias. The
+  `length` as `limit`, `query` as `pattern` and `file_content` as `content`,
+  when the tool has the name and not the alias. The
   model is told which names it used. A name that is still unknown gets an
   error that lists the tool's parameters.
 - **Wrong paths.** A path that does not exist (a relative path with a leading
