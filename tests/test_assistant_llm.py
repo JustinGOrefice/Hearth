@@ -600,6 +600,29 @@ def test_bare_names_in_a_well_formed_call_stay_text() -> None:
     assert parse_text_tool_calls(text, TOOLS)[0].arguments == {}
 
 
+def test_a_bare_call_keeps_tags_in_a_value_as_text() -> None:
+    # Ended where <path> opened, the content was "<root>", and the path the
+    # x of <path>x</path>: the wrong file written, with no error.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\na.xml\n</parameter>\n"
+        "<content>\n<root>\n<path>x</path>\n</root>\n</parameter>\n</function>\n"
+        "</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {
+        "path": "a.xml",
+        "content": "<root>\n<path>x</path>\n</root>",
+    }
+    # A value can end early at a closing tag in it; a name after that is
+    # still not taken over the first.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\na.xml\n</parameter>\n"
+        "<content>\n<content>a</content>\n<path>y</path>\n</parameter>\n</function>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments["path"] == "a.xml"
+
+
 def test_xml_values_of_a_made_up_tool_go_by_the_parameter_name() -> None:
     # create_file is no tool, but the agent may run write_file in its place.
     text = xml_call("create_file", path="a.json", content="[1, 2]", offset="3")

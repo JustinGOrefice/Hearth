@@ -251,7 +251,11 @@ def _parse_xml_calls(
         name = function.group(1)
         pairs = _XML_PARAMETER.findall(function.group(2))
         if not pairs and (bare := _bare_parameter(tools, name)):
-            pairs = bare.findall(function.group(2))
+            # The first of each name: a later one may be a tag in a value.
+            first: dict[str, str] = {}
+            for key, value in bare.findall(function.group(2)):
+                first.setdefault(key, value)
+            pairs = list(first.items())
         arguments = {
             key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
             for key, value in pairs
@@ -283,8 +287,11 @@ def _bare_parameter(
     read_file call came back with no arguments: 10 times in 20 fix-root-cause
     runs, each a step lost (#140). The pattern is used only for a call with
     no ``<parameter=`` in it, so that text such as ``<content>`` inside a
-    well-formed call's value stays text. For a tool that is not among the
-    schemas, any tool's parameter names count, as in _is_text_parameter.
+    well-formed call's value stays text. In a bare call, a value ends only
+    at a closing tag, not where another name opens: a file's content can
+    hold ``<path>x</path>``, and ended there, it wrote ``<root>`` to x. For a
+    tool that is not among the schemas, any tool's parameter names count,
+    as in _is_text_parameter.
     """
     declared = [
         (name, list(properties)) for name, properties in map(_properties, tools or ())
@@ -295,9 +302,7 @@ def _bare_parameter(
     if not keys:
         return None
     names = "|".join(map(re.escape, sorted(set(keys), key=len, reverse=True)))
-    return re.compile(
-        rf"<({names})>(.*?)(?:</parameter>|</\1>|(?=<(?:{names})>)|$)", re.DOTALL
-    )
+    return re.compile(rf"<({names})>(.*?)(?:</parameter>|</\1>|$)", re.DOTALL)
 
 
 def _stops_short(function: re.Match[str]) -> bool:
