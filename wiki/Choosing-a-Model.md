@@ -57,6 +57,10 @@ send](Running-on-a-GPU#how-much-conversation-to-send)). At 16,000,
 `bonsai-2:27b` read the files again until it ran out of steps. The best
 budget on the NPU, where reading the conversation is slow, is for #37 to
 measure.
+Each task gets Hearth's own step limit, 25 (`--max-steps` sets another), and
+`answered` in the summary counts the passes that ended with an answer rather
+than at the limit. Until #139 the benchmark stopped at 15 steps, and the NPU
+numbers below were measured then.
 `trimmed` in the summary counts the runs in which the conversation had to be
 cut to fit, and `--context-budget` and `--tool-output-chars` run the tasks
 with other limits than Hearth's (they set `HEARTH_CONTEXT_BUDGET` and

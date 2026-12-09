@@ -85,7 +85,9 @@ counts the four files `glob` lists as three.
 
 Four models with Ollama's `tools` capability that fit a 16 GB card, each run
 through `hearth-bench --repeat 3` three times on an RTX 4080 SUPER, Ollama
-0.40.19, at 6b3799a on 2026-12-08. Each run tries every task three times, so a
+0.40.19, at 6b3799a on 2026-12-08, with the 15-step limit the benchmark had
+then (see [At Hearth's 25 steps](#at-hearths-25-steps) for the same models
+at today's limit). Each run tries every task three times, so a
 group of ten tasks scores out of 30. The answers were checked with the counting
 fix of #132 (a count a reply cites from a document is not its answer).
 
@@ -121,6 +123,43 @@ hit the step limit, so it is the default on Ollama. Its one steady failure is
 Every model wrote at about the same speed except `gpt-oss:20b`, so the
 differences in time come from how many steps and how many tokens each takes.
 
+### At Hearth's 25 steps
+
+The benchmark used to stop each task at 15 steps, against Hearth's 25, so a
+run could pass on its files and still end "Stopped after 15 steps" (#139).
+It now runs with Hearth's own limit, and `answered` counts the passes that
+ended with an answer. The same four models, `hearth-bench --repeat 3` on all
+24 tasks (out of 72), RTX 4080 SUPER, Ollama 0.40.19, the 32,000-token
+budget, at 79fbb51 on 2026-12-09:
+
+| Model | Passed | Answered | Hit the step limit | Median s per task | Failed tool calls | Not passed every time |
+|---|---|---|---|---|---|---|
+| `bonsai-2:27b` | 69 | 69 | 0 | 5.2 | 0 | `count-calls` 0/3 |
+| `ornith-1.5:9b` | 67 | 67 | 0 | 3.2 | 1 | `project-retries` 1/3; `config-port`, `project-feeds`, `long-compare` 2/3 |
+| `mimo-v2.6:9b-q8_0` | 65 | 64 | 5 | 5.7 | 36 | `two-failing-tests` 0/3, `project-retries` 1/3; `project-feeds`, `long-report-doc` 2/3 |
+| `gpt-oss:20b` | 56 | 56 | 3 | 2.0 | 17 | `project-retries`, `project-page-size`, `long-report-doc` 0/3; `two-failing-tests`, `many-files`, `long-compare` 1/3; `long-file-edit` 2/3 |
+
+Against the same models at 15 steps and the same budget (the 32,000 row of
+[How much conversation to send](#how-much-conversation-to-send) and two
+`gpt-oss:20b` runs for #115, all checked again with today's code), the
+higher limit passed no more tasks, but more of the passes now end with an
+answer:
+
+| Model | 15 steps: passed / answered / hit the limit | 25 steps: passed / answered / hit the limit |
+|---|---|---|
+| `bonsai-2:27b` | 69 / 66 / 3 | 69 / 69 / 0 |
+| `ornith-1.5:9b` | 67 / 66 / 3 | 67 / 67 / 0 |
+| `gpt-oss:20b` | 57 / 57 / 8 and 58 / 58 / 6 | 56 / 56 / 3 |
+
+At 15 steps `bonsai-2:27b` passed `long-report-doc` all three times on the
+file it wrote, but each run ended "Stopped after 15 steps"; at 25 it
+finished in 19 to 23 steps and answered. `mimo-v2.6:9b-q8_0` still reached
+the limit in all three `two-failing-tests` runs, with 6 to 17 failed
+`edit_file` calls in each (the old and new text the same, or old text that
+isn't in the file), and `gpt-oss:20b` in all three `project-page-size` runs:
+more steps did not help either. Only one run passed at the limit
+(`mimo-v2.6:9b-q8_0`, `many-files`).
+
 ## How much conversation to send
 
 `HEARTH_CONTEXT_BUDGET` was set to 16,000 for the NPU, where it is a limit on
@@ -130,7 +169,7 @@ second, so a larger budget costs little time, and it lets the model keep what
 it read early in a long task (#111).
 
 Two models, `hearth-bench --repeat 3` on all 24 tasks (out of 72) at each
-budget, RTX 4080 SUPER, Ollama 0.40.19, 2026-12-08. Trimmed counts the runs
+budget, RTX 4080 SUPER, Ollama 0.40.19, 15-step limit, 2026-12-08. Trimmed counts the runs
 whose conversation had to be cut to fit. The answers were checked with the
 fix of #142.
 
