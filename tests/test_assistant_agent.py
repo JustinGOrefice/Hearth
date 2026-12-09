@@ -330,6 +330,60 @@ def test_open_file_with_a_line_range_runs_read_file_on_those_lines(
     assert not [e for e in agent.ui.events if e[0] == "failed"]
 
 
+def test_a_tool_name_after_a_namespace_runs_that_tool(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # gpt-oss-20b-NPU calls container.write_file and repo_browser.open_file
+    # (#172): 210 of 256 calls in 12 runs were refused as unknown tools.
+    (tmp_path / "parse.py").write_text("".join(f"line {n}\n" for n in range(1, 21)))
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call(
+                    "repo_browser.open_file",
+                    "a",
+                    path="parse.py",
+                    line_start=5,
+                    line_end=6,
+                ),
+                call("container.write_file", "b", path="out.md", content="done\n"),
+            ],
+        ),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("copy lines 5 and 6 of parse.py")
+
+    read, write = tool_results(agent)
+    assert read.startswith(
+        "(There is no tool named repo_browser.open_file; ran read_file instead.)"
+    )
+    assert "line 5" in read and "line 7" not in read
+    assert write.startswith(
+        "(There is no tool named container.write_file; ran write_file instead.)"
+    )
+    assert (tmp_path / "out.md").read_text() == "done\n"
+    assert not [e for e in agent.ui.events if e[0] == "failed"]
+
+
+def test_container_exec_runs_bash_and_is_checked_as_the_command_it_runs(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # gpt-oss sends {"cmd": ["bash", "-lc", ...]} (#172). The permission check
+    # sees the command inside, so the blocklist still applies.
+    exec_call = call("container.exec", cmd=["bash", "-lc", "rm -rf /"])
+    model = FakeModel(Completion("", tool_calls=[exec_call]), Completion("I can't."))
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("clean up")
+
+    assert "Blocked" in tool_results(agent)[0]
+    assert ("start", "bash", "rm -rf /") in agent.ui.events
+    assert ("failed", "container.exec", "denied") in agent.ui.events
+
+
 def test_a_stand_in_tool_still_needs_permission(
     settings: Settings, tmp_path: Path
 ) -> None:
