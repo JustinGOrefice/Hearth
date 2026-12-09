@@ -60,11 +60,14 @@ TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
 _TOOL_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
 # Qwen3.5 does not escape </function> or </parameter> inside a value, so each
-# closes only where the format lets it: </function> before the next call or
-# the end of the block, </parameter> before the next parameter or the end of
-# the call (#103).
+# closes only where the format lets it: </function> before the next call (in
+# this block, or in a new one when </tool_call> was left out) or the end of
+# the block, </parameter> before the next parameter or the end of the call
+# (#103).
 _XML_FUNCTION = re.compile(
-    r"<function=([^>\s]+)>(.*?)(?:</function>(?=\s*(?:<function=|\Z))|\Z)", re.DOTALL
+    r"<function=([^>\s]+)>(.*?)"
+    r"(?:</function>(?=\s*(?:<function=|<tool_call>\s*<function=|\Z))|\Z)",
+    re.DOTALL,
 )
 _XML_PARAMETER_OPEN = re.compile(r"<parameter=([^>\s]+)>")
 _XML_VALUE_CLOSED = re.compile(r"(.*?)</parameter>(?=\s*(?:<parameter=|\Z))", re.DOTALL)
@@ -345,6 +348,13 @@ def _parse_xml_calls(
         # names that adapt reads come from gpt-oss, in Harmony.
         declared = _declared_parameters(tools, name)
         if declared is not None and any(key not in declared for key, _ in pairs):
+            stray = True
+        # Run to the end of the block with a </function> in it: either a value
+        # holds one and the call's own is missing, or text follows the call
+        # in a reply that left out </tool_call>. Which is not known.
+        if not function.group(0).endswith("</function>") and (
+            "</function>" in function.group(2)
+        ):
             stray = True
         bare = None
         if not pairs and (bare := _bare_parameter(tools, name)):

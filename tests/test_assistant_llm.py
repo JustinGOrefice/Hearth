@@ -715,6 +715,35 @@ def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
     assert call.arguments == {} and call.parse_error == UNCLEAR_XML
 
 
+WRITE_A = (
+    "<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n"
+    "<parameter=content>\nx = 1\n</parameter>\n</function>"
+)
+
+
+def test_text_after_a_call_without_its_closing_block_tag_is_not_content() -> None:
+    # Found in review: the reply left out </tool_call>, and the prose after
+    # the call was written into the file. Which tag ends the call is not
+    # known, so it does not run.
+    (call,) = parse_text_tool_calls(WRITE_A + "\nI wrote the file.", TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
+def test_a_new_block_after_a_call_without_its_closing_tag_is_a_new_call() -> None:
+    # Found in review: the next call was written into the first one's file.
+    text = (
+        WRITE_A + "\n<tool_call>\n<function=read_file>\n<parameter=path>\nb.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    first, second = parse_text_tool_calls(text, TOOLS)
+    assert (first.name, first.arguments) == (
+        "write_file",
+        {"path": "a.py", "content": "x = 1"},
+    )
+    assert (second.name, second.arguments) == ("read_file", {"path": "b.py"})
+    assert first.parse_error is None and second.parse_error is None
+
+
 def test_text_before_the_first_parameter_is_unclear() -> None:
     text = (
         "<tool_call>\n<function=write_file>\nstray\n<parameter=path>\na.py\n"
