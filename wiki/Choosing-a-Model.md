@@ -84,3 +84,16 @@ so older results use the new check too. Replies are saved whole for that.
 Results from before this change kept only the first 600 characters, so a reply
 that long keeps the verdict it was given, as the answer may come after the
 cut.
+
+A task's tools can reach the whole machine, not only its scratch folder, and
+Hearth's own source holds every expected answer: asked for a function that
+does not exist, `ornith-1.5:9b` ran `grep -r` over the whole disk and found
+`src/hearth/bench/tasks.py`. So after each task the benchmark looks through
+its tool calls and results, and a run in which one names the source fails as
+`read the benchmark's own source`, whatever it answered. It counts as naming
+the source if it contains `hearth/bench`, `test_bench.py`, or the path of the
+checkout the benchmark runs from (written out or from `~`), but not the
+checkout's `.venv`, which `which python` shows. The report lists each such run
+with the line that named the source, and `--report` does not check its reply
+again. The check goes by paths, so a model that copied the source elsewhere
+under another name first would not be caught; none has been seen to.

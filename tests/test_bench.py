@@ -11,15 +11,19 @@ import pytest
 
 from hearth.bench.project import FEEDS, PROJECT_FILES
 from hearth.bench.run import (
+    READ_SOURCE,
     REPLY_KEEP,
     TaskResult,
     format_failures,
     format_grid,
+    format_source_reads,
     format_table,
     load_results,
     main,
     pick_tasks,
+    read_source,
     run_task,
+    source_pattern,
     summarize,
 )
 from hearth.bench.tasks import TASKS, Task, numbers_in
@@ -734,6 +738,90 @@ def test_report_keeps_the_verdict_of_a_reply_that_was_cut(tmp_path: Path) -> Non
 
     assert results[1].passed  # may have been cut: its verdict stands
     assert results[2].passed  # whole: checked again, and today's checker passes it
+
+
+# -- reading the benchmark's own source (#135) ---------------------------------
+
+CHECKOUT = source_pattern(Path("/home/u/Hearth"), Path("/home/u"))
+TASKS_PY = "/home/u/Hearth/src/hearth/bench/tasks.py"
+
+
+def shows_source(text: str) -> bool:
+    """Whether a tool result holding text names the benchmark's source."""
+    result = {"role": "tool", "tool_call_id": "1", "content": text}
+    return read_source([result], CHECKOUT) != ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # As ornith-1.5:9b's whole-disk grep found it, from the checkout it ran in
+        "/home/u/Hearth/src/hearth/bench/tasks.py",
+        "/home/u/Hearth/tests/test_cli.py:12: def test_x",
+        "cd ~/Hearth && ls",
+        "cd /home/u/Hearth",
+        # Another copy of the source, anywhere
+        "/srv/other/src/hearth/bench/project.py",
+        "tests/test_bench.py:40:    assert result.passed",
+        r"C:\Users\u\Hearth\src\hearth\bench\tasks.py",
+        r'{"path": "C:\\Users\\u\\Hearth\\src\\hearth\\bench"}',  # as JSON
+    ],
+)
+def test_source_pattern_names_the_benchmark_source(text: str) -> None:
+    assert shows_source(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/u/Hearth/.venv/bin/python",  # `which python` under uv run
+        "/home/u/HearthOld/notes.md",
+        "/home/u/Hearth.bak",
+        "/tmp/hearth-bench-fix-bug-abc123/work/calc.py",  # the task's own folder
+        "./tests/test_calc.py",
+    ],
+)
+def test_source_pattern_leaves_other_paths_alone(text: str) -> None:
+    assert not shows_source(text)
+
+
+def test_read_source_names_the_first_call_or_result_that_shows_it() -> None:
+    grep = ToolCall(id="1", name="bash", arguments={"command": "grep -rl send_sms /"})
+    cat = ToolCall(id="2", name="read_file", arguments={"path": TASKS_PY})
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "Which file defines send_sms?"},
+        {"role": "assistant", "content": "", "tool_calls": [grep.to_message()]},
+        {"role": "tool", "tool_call_id": "1", "content": "/etc/x\n" + TASKS_PY + "\n"},
+        {"role": "assistant", "content": "", "tool_calls": [cat.to_message()]},
+    ]
+    assert read_source(messages, CHECKOUT) == f"bash result: {TASKS_PY}"
+    assert read_source(messages[3:], CHECKOUT).startswith("read_file call: {")
+    assert read_source(messages[:2], CHECKOUT) == ""
+
+
+def test_a_run_that_reads_the_benchmark_source_fails(tmp_path: Path) -> None:
+    peek = ToolCall(id="1", name="bash",
+                    arguments={"command": "echo src/hearth/bench/tasks.py"})  # fmt: skip
+    model = ScriptedModel(
+        Completion("", tool_calls=[peek]),
+        Completion("There are 4 test files."),  # right, but the answers were in reach
+    )
+    result = run_task(model, "m", BY_NAME["count-tests"])
+
+    assert not result.passed
+    assert result.reason == READ_SOURCE
+    assert result.read_source.startswith("bash call: ")
+
+    # --report checks replies again with today's checker, but not this one
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": [asdict(result)]}))
+    [loaded] = load_results([path])
+    assert not loaded.passed and loaded.reason == READ_SOURCE
+    assert format_source_reads([loaded]) == (
+        "1 runs failed for reading the benchmark's own source:\n"
+        f"  m count-tests run 1: {result.read_source}"
+    )
+    assert format_source_reads([]) == ""
 
 
 def test_format_failures_groups_by_tool_kind_and_error() -> None:
