@@ -20,6 +20,7 @@ from hearth.bench.longer import (
 )
 from hearth.bench.project import FEEDS, PROJECT_FILES
 from hearth.bench.run import (
+    DEFAULT_MAX_STEPS,
     READ_SOURCE,
     REPLY_KEEP,
     TaskResult,
@@ -679,6 +680,27 @@ def test_run_task_records_request_errors_and_step_limits() -> None:
     assert limited.hit_step_limit and not limited.passed
 
 
+def test_the_benchmark_runs_with_hearths_own_step_limit() -> None:
+    # At 15 steps, against Hearth's 25, a pass could end "Stopped after 15
+    # steps", which no user would see (#139).
+    assert DEFAULT_MAX_STEPS == Settings().max_steps == 25
+
+
+def test_summary_counts_passes_that_ended_with_an_answer() -> None:
+    answered = result("m", "a", True, 5)
+    at_limit = result("m", "b", True, 5)
+    at_limit.hit_step_limit = True
+    failed = result("m", "c", False, 5)
+    [row] = summarize([answered, at_limit, failed])
+    assert (row["passed"], row["answered"], row["step_limits"]) == (2, 1, 1)
+    table = format_table([row]).splitlines()
+    assert table[0].split()[:3] == ["model", "passed", "answered"]
+    assert table[2].split()[1:3] == ["2/3", "1/3"]
+    # A summary saved before #139 has no count of answers.
+    del row["answered"]
+    assert format_table([row]).splitlines()[2].split()[2] == "-"
+
+
 def result(model: str, task: str, passed: bool, seconds: float) -> TaskResult:
     return TaskResult(
         model=model, task=task, skill="s", run=1, passed=passed, seconds=seconds,
@@ -1241,7 +1263,7 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
         "context_budget": 16000,
         "tool_output_chars": 6000,
         "thinking": False,
-        "max_steps": 15,
+        "max_steps": 25,
     }
     about = record["models"]["m"]
     assert (about["window"], about["context_tokens"]) == (20096, 20096)
