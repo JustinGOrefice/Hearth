@@ -25,8 +25,8 @@ handles:
   success. A `</parameter>` now closes a value only before the next
   parameter or the end of the call, and a `</function>` closes a call only
   before the next call or the end of the block. A call whose text still
-  cannot be split into parameters, or that gives a parameter twice, is sent
-  back as unreadable, with every other call in its block, instead of being
+  cannot be split into parameters, or that gives a parameter twice or one its
+  tool does not have, is sent back as unreadable, with every other call in its block, instead of being
   run with part of a value (#103).
 - Qwen3.5 sometimes opens a parameter with its bare name (`<path>` for
   `<parameter=path>`), which Lemonade drops, so `read_file` arrived with no

@@ -706,6 +706,15 @@ def test_a_value_holding_a_parameter_of_its_own_call_is_unclear() -> None:
     assert call.arguments == {} and call.parse_error == UNCLEAR_XML
 
 
+def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
+    # Found in review: read as a separate offset, which write_file ignores,
+    # the content ended at the first </parameter>.
+    content = "x = 1\n</parameter>\n<parameter=offset>\n20\ny = 2"
+    text = xml_call("write_file", path="t.py", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
 def test_text_before_the_first_parameter_is_unclear() -> None:
     text = (
         "<tool_call>\n<function=write_file>\nstray\n<parameter=path>\na.py\n"

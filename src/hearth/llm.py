@@ -339,6 +339,13 @@ def _parse_xml_calls(
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
         pairs, last_closed, stray = _xml_parameters(function.group(2))
+        # A name the tool does not declare: a value may have held
+        # "</parameter>\n<parameter=offset>", which write_file would ignore
+        # and write the part before it. Only XML-style calls are read so;
+        # names that adapt reads come from gpt-oss, in Harmony.
+        declared = _declared_parameters(tools, name)
+        if declared is not None and any(key not in declared for key, _ in pairs):
+            stray = True
         bare = None
         if not pairs and (bare := _bare_parameter(tools, name)):
             # The first of each name: a later one may be a tag in a value.
@@ -375,6 +382,14 @@ def _parse_xml_calls(
         ):
             _mark_cut_off(calls[-1])
     return calls
+
+
+def _declared_parameters(
+    tools: Sequence[dict[str, Any]] | None, tool: str
+) -> set[str] | None:
+    """The parameter names the schemas in tools give tool; None if not among them."""
+    found = [set(keys) for name, keys in map(_properties, tools or ()) if name == tool]
+    return set().union(*found) if found else None
 
 
 def _mark_unclear(call: ToolCall) -> None:
