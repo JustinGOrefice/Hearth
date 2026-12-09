@@ -1,4 +1,4 @@
-`hearth-bench` runs the assistant on twenty-two tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on twenty-four tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -34,6 +34,31 @@ has a decoy a real project has:
 - `project-page-size`: change one page size of 50 and not the other.
 - `project-long-file`: which function reads an entry's date, past the end of
   the first `read_file` of the longest file.
+
+None of those comes near `HEARTH_CONTEXT_BUDGET`: the longest reached about
+3,800 prompt tokens, so the limits on conversation size were never met. The
+last two, `long-*`, run in a copy of the news reader with three long files
+added, and need more than the 16,000-token budget if a file is read whole. In
+both, what was read early is needed again at the end:
+
+- `long-report-doc`: write `docs/reports.md`, one line for each of 42 report
+  functions in a 1,500-line file, with how many days of history each covers.
+  The number is in each function's body, not in its name, and up to two may
+  be wrong.
+- `long-compare`: which fields an old Atom importer kept that the new parser
+  no longer reads. Each file has one function per field, in a different order.
+
+A model that searches well can need far less than the budget for either. On
+an RTX 4080 SUPER (Ollama 0.40.19, each task twice), `bonsai-2:27b` and
+`ornith-1.5:9b` passed 1 of 8 runs at the 16,000-token budget, every one of
+them trimmed, and 8 of 8 at 60,000. At 16,000, `ornith-1.5:9b`'s report list
+left out the reports it had read first, and `bonsai-2:27b` read the files
+again until it ran out of steps. Which budget is best for the time it costs is
+for #37 (NPU) and #111 (GPU) to measure.
+`trimmed` in the summary counts the runs in which the conversation had to be
+cut to fit, and `--context-budget` and `--tool-output-chars` run the tasks
+with other limits than Hearth's (they set `HEARTH_CONTEXT_BUDGET` and
+`HEARTH_TOOL_OUTPUT_CHARS` for the tasks alone).
 
 On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 

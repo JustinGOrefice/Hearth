@@ -64,6 +64,8 @@ class TaskResult:
     tool_calls: int = 0
     tool_errors: int = 0
     nudges: int = 0
+    # Steps whose conversation was cut to fit the budget (#137).
+    trimmed_steps: int = 0
     hit_step_limit: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -196,16 +198,29 @@ def _naming_line(text: str, pattern: re.Pattern[str]) -> str:
     return text[start : end if end >= 0 else len(text)].strip()[:SOURCE_KEEP]
 
 
-def task_settings(model: str, max_steps: int, home: Path) -> Settings:
+def task_settings(
+    model: str,
+    max_steps: int,
+    home: Path,
+    *,
+    context_budget: int | None = None,
+    tool_output_chars: int | None = None,
+) -> Settings:
     """The settings every task runs with. HEARTH_ variables are not read, so
-    that a run does not depend on the shell it was started from."""
-    return Settings(
+    that a run does not depend on the shell it was started from; the limits
+    on conversation size come from hearth-bench's own options (#137)."""
+    settings = Settings(
         model=model,
         temperature=0.0,
         permission_mode="auto",
         max_steps=max_steps,
         home=home,  # keeps the user's real memory out of it
     )
+    if context_budget:
+        settings.context_budget = context_budget
+    if tool_output_chars:
+        settings.tool_output_chars = tool_output_chars
+    return settings
 
 
 def run_task(
@@ -218,13 +233,21 @@ def run_task(
     max_steps: int = DEFAULT_MAX_STEPS,
     verbose: bool = False,
     keep: bool = False,
+    context_budget: int | None = None,
+    tool_output_chars: int | None = None,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
     root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-"))
     work = root / "work"
     work.mkdir()
     task.write(work)
-    settings = task_settings(model, max_steps, root / "home")
+    settings = task_settings(
+        model,
+        max_steps,
+        root / "home",
+        context_budget=context_budget,
+        tool_output_chars=tool_output_chars,
+    )
     ui = BenchUI(verbose, folder=work)
     agent = Agent(
         client=client,
@@ -265,6 +288,7 @@ def _run_and_check(
     result.steps = stats.steps
     result.tool_calls = stats.tool_calls
     result.nudges = stats.nudges
+    result.trimmed_steps = stats.trimmed
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
     result.step_timings = [
@@ -435,6 +459,7 @@ def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
                 "tool_errors": sum(r.tool_errors for r in mine),
                 "nudges": sum(r.nudges for r in mine),
                 "step_limits": sum(r.hit_step_limit for r in mine),
+                "trimmed_runs": sum(r.trimmed_steps > 0 for r in mine),
                 "request_errors": sum(bool(r.error) for r in mine),
                 **speeds(mine),
             }
@@ -449,7 +474,7 @@ def _rate(value: float | None) -> str:
 
 def format_table(rows: Sequence[dict[str, Any]]) -> str:
     header = ("model", "passed", "median s", "total s", "tool errs", "nudges",
-              "step limit", "prompt tok/s", "decode tok/s")  # fmt: skip
+              "step limit", "trimmed", "prompt tok/s", "decode tok/s")  # fmt: skip
     lines = [header] + [
         (
             r["model"],
@@ -459,6 +484,7 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
             str(r["tool_errors"]),
             str(r["nudges"]),
             str(r["step_limits"]),
+            str(r.get("trimmed_runs", 0)),  # not in summaries before #137
             _rate(r["prompt_tokens_per_second"]),
             _rate(r["decode_tokens_per_second"]),
         )
@@ -536,6 +562,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("-t", "--tasks", help="comma-separated task names")
     parser.add_argument("--repeat", type=int, default=1, help="runs per task")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+    parser.add_argument(
+        "--context-budget",
+        type=int,
+        metavar="TOKENS",
+        help="HEARTH_CONTEXT_BUDGET for the tasks (default: Hearth's)",
+    )
+    parser.add_argument(
+        "--tool-output-chars",
+        type=int,
+        metavar="CHARS",
+        help="HEARTH_TOOL_OUTPUT_CHARS for the tasks (default: Hearth's)",
+    )
     parser.add_argument("--base-url", help="server URL (Lemonade or Ollama)")
     parser.add_argument("--backend", choices=BACKENDS, help="model server")
     parser.add_argument("--out", type=Path, help="results file (JSON)")
@@ -630,6 +668,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.base_url = normalize_base_url(args.base_url)
     if args.backend:
         settings.backend = args.backend
+    if args.context_budget:  # before connecting: Ollama's window follows it
+        settings.context_budget = args.context_budget
     # Ollama's own 5 minutes: the benchmark loads and unloads models itself,
     # and shouldn't hold one in video memory for long after it ends (#110).
     settings.keep_alive = None
@@ -643,7 +683,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     results: list[TaskResult] = []
     stopped = False
     with client:
-        used = task_settings("", args.max_steps, Path())
+        used = task_settings(
+            "",
+            args.max_steps,
+            Path(),
+            context_budget=args.context_budget,
+            tool_output_chars=args.tool_output_chars,
+        )
         record: dict[str, Any] = {
             "date": datetime.now().isoformat(timespec="seconds"),
             "machine": machine(),
@@ -656,6 +702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "temperature": used.temperature,
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
+                "tool_output_chars": used.tool_output_chars,
                 "thinking": used.thinking,
                 "max_steps": used.max_steps,
             },
@@ -709,7 +756,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         result = run_task(
                             client, model, task, run=run, context_tokens=context,
                             max_steps=args.max_steps, verbose=args.verbose,
-                            keep=args.keep,
+                            keep=args.keep, context_budget=args.context_budget,
+                            tool_output_chars=args.tool_output_chars,
                         )  # fmt: skip
                         results.append(result)
                         save()

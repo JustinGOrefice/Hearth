@@ -319,6 +319,9 @@ class TurnStats:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     nudges: int = 0
+    # Steps whose conversation was cut to fit the budget or window: old tool
+    # output blanked, or old turns dropped (#137).
+    trimmed: int = 0
     # One per step whose reply the client timed.
     timings: list[StepTiming] = field(default_factory=list)
 
@@ -517,9 +520,10 @@ class Agent:
             self.settings.model,
             pythons=bash_pythons(),
         )
-        messages = self._fit_context(
-            [{"role": "system", "content": system}, *self.messages]
-        )
+        whole = [{"role": "system", "content": system}, *self.messages]
+        messages = self._fit_context(whole)
+        if messages is not whole:
+            self.last_stats.trimmed += 1
         try:
             return self.client.chat(
                 messages,

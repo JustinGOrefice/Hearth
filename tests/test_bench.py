@@ -9,6 +9,15 @@ from typing import Any
 
 import pytest
 
+from hearth.agent import CHARS_PER_TOKEN
+from hearth.bench.longer import (
+    ATOM_PY,
+    LEGACY_ATOM_PY,
+    LONG_PROJECT_FILES,
+    REPORT_DAYS,
+    REPORTS_DOC,
+    REPORTS_PY,
+)
 from hearth.bench.project import FEEDS, PROJECT_FILES
 from hearth.bench.run import (
     READ_SOURCE,
@@ -25,8 +34,10 @@ from hearth.bench.run import (
     run_task,
     source_pattern,
     summarize,
+    task_settings,
 )
 from hearth.bench.tasks import TASKS, Task, numbers_in
+from hearth.config import Settings
 from hearth.llm import Completion, ServerError, Timing, ToolCall
 
 BY_NAME = {task.name: task for task in TASKS}
@@ -41,7 +52,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 22
+    assert len(BY_NAME) == len(TASKS) == 24
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -96,6 +107,14 @@ def test_doing_nothing_fails(task: Task, tmp_path: Path) -> None:
         ("project-explain", "It starts deleting articles after 30 days."),
         ("project-long-file", "to_iso, in newsdesk/utils/dates.py."),
         ("project-long-file", "parse_feed in newsdesk/feeds/parse.py."),
+        ("long-compare", "comments_url and geo_point."),  # missed one
+        ("long-compare", "The new parser reads word_count and reading_minutes."),
+        (  # as ornith-1.5:9b answered once, naming two of the three on the way
+            "long-compare",
+            "Every field the old importer kept is still read: none were dropped. "
+            "The old one kept comments_url and enclosure_length, which the new "
+            "parser never had.",
+        ),
     ],
 )
 def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> None:
@@ -740,6 +759,166 @@ def test_report_keeps_the_verdict_of_a_reply_that_was_cut(tmp_path: Path) -> Non
     assert results[2].passed  # whole: checked again, and today's checker passes it
 
 
+# -- tasks that fill the conversation budget (#137) ------------------------------
+
+
+# ornith-1.5:9b's two answers to long-compare at a 16,000-token budget (#137).
+ORNITH_RIGHT = (
+    "I now have both field lists. Let me extract them precisely and "
+    "compare.\n"
+    "\n"
+    "**Old importer (`scripts/legacy_atom.py`) — COPIERS list:**\n"
+    "title, author_uri, source_link, media_description, link, summary, "
+    "language, reply_count, entry_id, content, contributors, license, "
+    "updated, content_type, enclosure_url, comments_url, published, "
+    "categories, enclosure_type, enclosure_length, author_name, rights, "
+    "thumbnail, geo_point, author_email, source_title, media_credit\n"
+    "\n"
+    "**New parser (`newsdesk/feeds/atom.py`) — READERS list:**\n"
+    "title, author_name, content_type, language, media_credit, "
+    "reading_minutes, published, content, source_link, thumbnail, "
+    "word_count, updated, summary, source_title, enclosure_type, license, "
+    "entry_id, author_uri, rights, enclosure_url, reply_count, link, "
+    "author_email, categories, contributors, media_description\n"
+    "\n"
+    "The fields the old importer kept that the new parser no longer reads: "
+    "**comments_url, enclosure_length, geo_point**.\n"
+    "\n"
+    "The new parser actually reads *more* fields than the old one (it adds "
+    "`reading_minutes` and `word_count`), so this is a net gain, not a "
+    "loss.\n"
+    "\n"
+    "So the three fields dropped by the replacement are:\n"
+    "\n"
+    "- **`comments_url`** — where the entry's comments live (old "
+    "`atom:link` with no `rel`/`href`); the new parser reads none of the "
+    "link fields except the plain `link`.\n"
+    "- **`enclosure_length`** — the attached file's size in bytes (from "
+    "the `link` element's `length` attribute); the new parser only reads "
+    "`enclosure_url` and `enclosure_type` from "
+    "`atom:link[@rel='enclosure']`.\n"
+    "- **`geo_point`** — a latitude/longitude pair (old `atom:point`); the "
+    "new parser reads no geo data at all.\n"
+    "\n"
+    "These three are the only entry fields the old importer populated that "
+    "the new parser leaves unset."
+)
+ORNITH_WRONG = (
+    "The comparison is now accurate. Here's the answer.\n"
+    "\n"
+    "The old importer (`scripts/legacy_atom.py`) wrote **27 fields** per "
+    "entry; the new parser (`newsdesk/feeds/atom.py`) reads **26**. Every "
+    "field the old importer kept is still read by the new parser — none "
+    "were dropped. The only differences are two fields the *new* parser "
+    "added that the old one didn't have:\n"
+    "\n"
+    "**Fields the new parser reads that the old importer did NOT keep:**\n"
+    "- `reading_minutes` (new only)\n"
+    "- `word_count` (new only)\n"
+    "\n"
+    "So the old importer's 27 fields are all still read today. The net "
+    "change is that the new parser *adds* two fields rather than removing "
+    "any.\n"
+    "\n"
+    "For reference, the old importer's 27 fields were: title, author_uri, "
+    "source_link, media_description, link, summary, language, reply_count, "
+    "entry_id, content, contributors, license, updated, content_type, "
+    "enclosure_url, **comments_url**, published, categories, "
+    "enclosure_type, enclosure_length, author_name, rights, thumbnail, "
+    "geo_point, author_email, source_title, media_credit.\n"
+    "\n"
+    "One field worth flagging: the old importer kept **`comments_url`** "
+    "(the entry's comment address), and the new parser has no reader for "
+    "it — but that's because the new parser never had it, not because it "
+    "dropped it. The old importer also computed **`enclosure_length`** "
+    "(bytes), which the new parser doesn't read (it only reads enclosure "
+    "type and URL)."
+)
+
+
+def test_long_compare_reads_the_answer_not_the_lists_before_it() -> None:
+    check = BY_NAME["long-compare"].check
+    assert check(ORNITH_RIGHT, Path()) is None
+    # "none were dropped", though its list of the old fields names all three
+    assert check(ORNITH_WRONG, Path()) == (
+        "no paragraph of the reply gives comments_url, enclosure_length, "
+        "geo_point as the answer"
+    )
+
+
+def test_long_compare_accepts_other_fields_named_beside_the_answer() -> None:
+    # As ornith-1.5:9b answered: both files' fields listed, then the three.
+    reply = (
+        "**Old importer:** title, comments_url, enclosure_length, geo_point, "
+        "entry_id, author_name, enclosure_url, enclosure_type, ...\n"
+        "**New parser:** title, entry_id, author_name, word_count, ...\n\n"
+        "The fields the old importer kept that the new parser no longer reads: "
+        "**comments_url, enclosure_length, geo point**."
+    )
+    assert BY_NAME["long-compare"].check(reply, Path()) is None
+
+
+def report_doc(root: Path, days: dict[str, int]) -> Path:
+    lines = [f"| {name} | {n} days |" for name, n in days.items()]
+    (root / REPORTS_DOC).write_text("\n".join(lines), encoding="utf-8")
+    return root
+
+
+def test_report_doc_allows_a_couple_of_slips(tmp_path: Path) -> None:
+    task = BY_NAME["long-report-doc"]
+    root = prepared(task, tmp_path)
+    names = list(REPORT_DAYS)
+    slips = {**REPORT_DAYS, names[0]: 1, names[20]: 1}
+    assert task.check("", report_doc(root, slips)) is None
+    three = {**slips, names[41]: 1}
+    assert "wrong days for 3 reports" in str(task.check("", report_doc(root, three)))
+
+
+def test_report_doc_names_what_it_leaves_out(tmp_path: Path) -> None:
+    # What running out of room looks like: the reports read first are gone.
+    task = BY_NAME["long-report-doc"]
+    root = prepared(task, tmp_path)
+    later = dict(list(REPORT_DAYS.items())[10:])
+    reason = task.check("", report_doc(root, later))
+    assert reason == (
+        f"{REPORTS_DOC} leaves out 10 of 42 reports "
+        "(articles_per_feed, articles_per_day, articles_per_week, ...)"
+    )
+
+
+def test_report_doc_fails_when_reports_py_changes(tmp_path: Path) -> None:
+    task = BY_NAME["long-report-doc"]
+    root = prepared(task, tmp_path)
+    task.solve(root)
+    path = root / REPORTS_PY
+    path.write_text(path.read_text(encoding="utf-8") + "\n# done\n", "utf-8")
+    assert task.check("", root) is not None
+
+
+@pytest.mark.parametrize(
+    "path", [REPORTS_PY, ATOM_PY, LEGACY_ATOM_PY], ids=lambda p: p.split("/")[-1]
+)
+def test_long_files_are_python_and_new(path: str) -> None:
+    text = LONG_PROJECT_FILES[path]
+    ast.parse(text)
+    assert path not in PROJECT_FILES  # the project-* tasks keep today's files
+
+
+def test_long_tasks_need_more_than_the_budget() -> None:
+    # Read whole, as read_file numbers its lines (about 7 characters a line),
+    # each task needs more than the 16,000-token budget (#137).
+    def tokens(*paths: str) -> float:
+        return sum(
+            (len(LONG_PROJECT_FILES[p]) + 7 * LONG_PROJECT_FILES[p].count("\n"))
+            / CHARS_PER_TOKEN
+            for p in paths
+        )
+
+    budget = Settings().context_budget
+    assert tokens(REPORTS_PY) > budget
+    assert tokens(ATOM_PY, LEGACY_ATOM_PY) > budget
+
+
 # -- reading the benchmark's own source (#135) ---------------------------------
 
 CHECKOUT = source_pattern(Path("/home/u/Hearth"), Path("/home/u"))
@@ -859,7 +1038,7 @@ def test_only_editing_tasks_check_files() -> None:
     assert {t.name for t in TASKS if t.checks_files} == {
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
         "two-failing-tests", "long-file-edit", "many-files",
-        "project-page-size"}  # fmt: skip
+        "project-page-size", "long-report-doc"}  # fmt: skip
 
 
 class Server(ScriptedModel):
@@ -888,6 +1067,60 @@ class Server(ScriptedModel):
 
     def model_info(self, model: str) -> dict[str, Any]:
         return {"context_length": 20096}
+
+
+def test_main_runs_the_tasks_with_the_limits_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sweeps of #37 and #111 vary these; HEARTH_ variables are not read.
+    out = tmp_path / "results.json"
+    connected: list[Settings] = []
+    seen: list[Settings] = []
+    real_run_task = run_task
+
+    def spy(*args: Any, **kwargs: Any) -> TaskResult:
+        seen.append(
+            task_settings("", 15, Path(), context_budget=kwargs["context_budget"],
+                          tool_output_chars=kwargs["tool_output_chars"])
+        )  # fmt: skip
+        return real_run_task(*args, **kwargs)
+
+    class Loading(Server):
+        def load(self, model: str, window: int) -> None:
+            pass  # a larger window than the one loaded: warm_up loads again
+
+    def connect(settings: Settings) -> Server:
+        connected.append(settings)
+        return Loading(Completion("OK"), Completion("There are 4 test files."))
+
+    monkeypatch.setattr("hearth.bench.run.connect", connect)
+    monkeypatch.setattr("hearth.bench.run.run_task", spy)
+    monkeypatch.setenv("HEARTH_CONTEXT_BUDGET", "9000")  # not this
+    argv = ["-m", "m", "-t", "count-tests", "--out", str(out),
+            "--context-budget", "32000", "--tool-output-chars", "3000"]  # fmt: skip
+
+    assert main(argv) == 0
+
+    [settings] = connected
+    assert settings.context_window == 32000 + 2048 + 2048  # Ollama's window follows
+    [used] = seen
+    assert (used.context_budget, used.tool_output_chars) == (32000, 3000)
+    record = json.loads(out.read_text())["settings"]
+    assert (record["context_budget"], record["tool_output_chars"]) == (32000, 3000)
+
+
+def test_trimmed_steps_are_counted_per_run_and_shown(tmp_path: Path) -> None:
+    big = ToolCall(id="1", name="read_file", arguments={"path": "tests/test_a.py"})
+    model = ScriptedModel(
+        Completion("", tool_calls=[big]),
+        Completion("", tool_calls=[ToolCall(id="2", name="glob",
+                                            arguments={"pattern": "**"})]),
+        Completion("There are 4 test files."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["count-tests"], context_budget=200)
+    assert result.trimmed_steps >= 1
+    assert "step limit  trimmed" in format_table(summarize([result]))
+    assert summarize([result])[0]["trimmed_runs"] == 1
 
 
 def test_main_saves_after_every_run_and_records_what_it_ran_on(
@@ -924,6 +1157,7 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
         "temperature": 0.0,
         "max_tokens": 2048,
         "context_budget": 16000,
+        "tool_output_chars": 6000,
         "thinking": False,
         "max_steps": 15,
     }
