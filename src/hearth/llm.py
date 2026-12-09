@@ -59,10 +59,17 @@ EventCallback = Callable[[], None]
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
 _TOOL_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
-_XML_FUNCTION = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.DOTALL)
-_XML_PARAMETER = re.compile(
-    r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL
+# Qwen3.5 does not escape </function> or </parameter> inside a value, so each
+# closes only where the format lets it: </function> before the next call or
+# the end of the block, </parameter> before the next parameter or the end of
+# the call (#103).
+_XML_FUNCTION = re.compile(
+    r"<function=([^>\s]+)>(.*?)(?:</function>(?=\s*(?:<function=|\Z))|\Z)", re.DOTALL
 )
+_XML_PARAMETER_OPEN = re.compile(r"<parameter=([^>\s]+)>")
+_XML_VALUE_CLOSED = re.compile(r"(.*?)</parameter>(?=\s*(?:<parameter=|\Z))", re.DOTALL)
+# Without its closing tag, a value ends where the next parameter opens.
+_XML_VALUE_OPEN = re.compile(r"(.*?)(?=<parameter=|\Z)", re.DOTALL)
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 HARMONY_MESSAGE = "<|message|>"
@@ -249,34 +256,71 @@ def _parse_xml_calls(
     calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
-        pattern = _XML_PARAMETER
-        pairs = pattern.findall(function.group(2))
+        pairs, last_closed, stray = _xml_parameters(function.group(2))
+        bare = None
         if not pairs and (bare := _bare_parameter(tools, name)):
-            pattern = bare
             # The first of each name: a later one may be a tag in a value.
             first: dict[str, str] = {}
             for key, value in bare.findall(function.group(2)):
                 first.setdefault(key, value)
             pairs = list(first.items())
+            stray = stray and not pairs
         arguments = {
             key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
             for key, value in pairs
         }
-        calls.append(
-            ToolCall(
-                id=new_call_id(),
-                name=name,
-                arguments=arguments,
-                raw_arguments=json.dumps(arguments),
-            )
+        call = ToolCall(
+            id=new_call_id(),
+            name=name,
+            arguments=arguments,
+            raw_arguments=json.dumps(arguments),
         )
+        calls.append(call)
+        if stray:
+            # Text outside the parameters: a value held a closing tag where it
+            # could also end. A call before this one in the block may then
+            # have ended at such a tag too, so none of them runs (#103).
+            for unclear in calls:
+                unclear.arguments, unclear.parse_error = {}, UNCLEAR_XML
+                unclear.raw_arguments = "{}"
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
-            _stops_short(function, pattern) or (len(calls) > 1 and calls[-2].cut_off)
+            _stops_short(function, bare, last_closed)
+            or (len(calls) > 1 and calls[-2].cut_off)
         ):
             _mark_cut_off(calls[-1])
     return calls
+
+
+# The parse_error of an XML-style call whose values cannot be told apart.
+UNCLEAR_XML = (
+    "its text could not be read as <parameter=name>value</parameter> pairs; a "
+    "value may hold </parameter> or </function>"
+)
+
+
+def _xml_parameters(text: str) -> tuple[list[tuple[str, str]], bool, bool]:
+    """A call's ``<parameter=key>value</parameter>`` pairs, in order.
+
+    Returns the pairs, whether the last value had its closing tag, and
+    whether any text was left outside them (or there are no pairs but some
+    text), which shows that a value was read as ending too soon. A value ends at the first ``</parameter>``
+    that the next parameter or the end of the call follows: a file's
+    content can hold ``</parameter>`` itself, as Hearth's own files do.
+    """
+    pairs: list[tuple[str, str]] = []
+    position, closed, stray = 0, False, False
+    while opening := _XML_PARAMETER_OPEN.search(text, position):
+        stray = stray or bool(text[position : opening.start()].strip())
+        value = _XML_VALUE_CLOSED.match(text, opening.end())
+        closed = value is not None
+        value = value or _XML_VALUE_OPEN.match(text, opening.end())
+        assert value is not None  # the open pattern matches anywhere
+        pairs.append((opening.group(1), value.group(1)))
+        position = value.end()
+    stray = stray or bool(text[position:].strip())
+    return pairs, closed, stray
 
 
 def _bare_parameter(
@@ -308,25 +352,25 @@ def _bare_parameter(
 
 
 def _stops_short(
-    function: re.Match[str], parameter: re.Pattern[str] = _XML_PARAMETER
+    function: re.Match[str], bare: re.Pattern[str] | None, last_closed: bool
 ) -> bool:
     """Whether an XML-style call lacks its closing tag or its last parameter's.
 
     A </function> alone does not show that the call is whole: the content of
-    a file can hold one, as this project's own files do. parameter is the
-    pattern the call's parameters were read with: a bare one (``<path>``)
-    may also close with its own name.
+    a file can hold one, as this project's own files do. bare is the pattern
+    a call without ``<parameter=`` was read with, if any: a bare parameter
+    (``<path>``) may also close with its own name. last_closed says whether
+    a ``<parameter=`` call's last value had its closing tag.
     """
     if not function.group(0).endswith("</function>"):
         return True
-    parameters = list(parameter.finditer(function.group(2)))
+    if bare is None:
+        return bool(_XML_PARAMETER_OPEN.search(function.group(2))) and not last_closed
+    parameters = list(bare.finditer(function.group(2)))
     if not parameters:
         return False
     last = parameters[-1]
-    closers = ["</parameter>"]
-    if parameter is not _XML_PARAMETER:
-        closers.append(f"</{last.group(1)}>")
-    return not last.group(0).endswith(tuple(closers))
+    return not last.group(0).endswith(("</parameter>", f"</{last.group(1)}>"))
 
 
 def _xml_value(text: str, is_text: bool = False) -> Any:
