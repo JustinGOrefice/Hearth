@@ -1746,7 +1746,8 @@ def test_thinking_is_off_unless_turned_on(settings: Settings, tmp_path: Path) ->
     [("HEARTH_MAX_TOKENS", "2k"), ("HEARTH_MAX_TOKENS", "0"),
      ("HEARTH_CONTEXT_BUDGET", "16,000"), ("HEARTH_CONTEXT_BUDGET", "-1"),
      ("HEARTH_TEMPERATURE", "warm"), ("HEARTH_TEMPERATURE", "-0.5"),
-     ("HEARTH_TEMPERATURE", "nan")],
+     ("HEARTH_TEMPERATURE", "nan"), ("HEARTH_TOOL_OUTPUT_CHARS", "6k"),
+     ("HEARTH_TOOL_OUTPUT_CHARS", "0")],
 )  # fmt: skip
 def test_a_bad_number_names_the_setting(name: str, value: str) -> None:
     # Before #93 the error was only "invalid literal for int()...".
@@ -1763,6 +1764,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
             "HEARTH_HOME": str(tmp_path),
             "HEARTH_MAX_TOKENS": "512",
             "HEARTH_CONTEXT_BUDGET": "8000",
+            "HEARTH_TOOL_OUTPUT_CHARS": "3000",
             "HEARTH_THINKING": "On",
             "HEARTH_TEMPERATURE": "0.2",
             "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
@@ -1775,6 +1777,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.history_path == tmp_path / "history"
     assert settings.max_tokens == 512
     assert settings.context_budget == 8000
+    assert settings.tool_output_chars == 3000
     assert settings.thinking is True
     assert Settings.from_env({}).thinking is False
     assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False

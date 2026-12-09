@@ -19,6 +19,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .longer import (
+    ATOM_PY,
+    DROPPED_FIELDS,
+    KEPT_FIELDS,
+    LEGACY_ATOM_PY,
+    LONG_PROJECT_FILES,
+    REPORT_DAYS,
+    REPORTS_DOC,
+    REPORTS_PY,
+)
 from .project import (
     ARTICLES_PY,
     FEEDS,
@@ -821,6 +831,100 @@ def _solve_page_size(root: Path) -> str:
     return f"PAGE_SIZE in {ARTICLES_PY} is now 25."
 
 
+# -- tasks that fill the conversation budget (#137) ------------------------------
+
+# Of the 42 reports, how many may have the wrong days and still pass: one
+# misread number is not running out of room, which leaves out whole stretches.
+REPORT_SLIPS = 2
+
+
+def _field(name: str) -> str:
+    """A field name as a reply may write it: comments_url or "comments url"."""
+    return name.replace("_", "[_ ]")
+
+
+def _check_report_doc(reply: str, root: Path) -> str | None:
+    try:
+        lines = (root / REPORTS_DOC).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return f"{REPORTS_DOC} was not written"
+    missing, wrong = [], []
+    for name, days in REPORT_DAYS.items():
+        about = [line for line in lines if re.search(rf"\b{name}\b", line)]
+        if not about:
+            missing.append(name)
+        elif not any(days in numbers_in(line) for line in about):
+            wrong.append(name)
+    if missing:
+        return (
+            f"{REPORTS_DOC} leaves out {len(missing)} of {len(REPORT_DAYS)} "
+            f"reports ({', '.join(missing[:3])}{', ...' * (len(missing) > 3)})"
+        )
+    if len(wrong) > REPORT_SLIPS:
+        return (
+            f"{REPORTS_DOC} gives the wrong days for {len(wrong)} reports "
+            f"({', '.join(wrong[:3])}{', ...' * (len(wrong) > 3)})"
+        )
+    return None
+
+
+def _solve_report_doc(root: Path) -> str:
+    lines = [f"- `{name}`: the last {days} days" for name, days in REPORT_DAYS.items()]
+    (root / REPORTS_DOC).write_text(
+        "# Reports\n\n" + "\n".join(lines) + "\n", encoding="utf-8"
+    )
+    return f"Wrote {REPORTS_DOC} with all {len(REPORT_DAYS)} reports."
+
+
+_LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
+
+
+def _blocks(text: str) -> list[str]:
+    """The paragraphs of a reply, then each run of list items as one block,
+    alone and with the paragraph before it (the list's lead-in line)."""
+    paragraphs = re.split(r"\n\s*\n", text)
+    blocks = list(paragraphs)
+    start = 0
+    while start < len(paragraphs):
+        end = start
+        while end < len(paragraphs) and _LIST_ITEM.match(paragraphs[end]):
+            end += 1
+        if end > start:
+            items = "\n".join(paragraphs[start:end])
+            blocks.append(items)
+            if start:
+                blocks.append(paragraphs[start - 1] + "\n" + items)
+        start = max(end, start + 1)
+    return blocks
+
+
+def _check_dropped_fields(reply: str, root: Path) -> str | None:
+    """The three dropped fields, given together in one paragraph.
+
+    Lists of each file's fields may come first, and name all three on the
+    way: ornith-1.5:9b listed both, then gave the three in a paragraph of
+    their own, and another time listed them and said none were dropped. So
+    the answer is a paragraph that names the three and few of the fields the
+    new parser reads, not the reply as a whole. A list, with blank lines
+    between its items or not, counts as one paragraph, alone or with the line
+    that leads into it.
+    """
+    wanted = [_field(name) for name, *_ in DROPPED_FIELDS]
+    if reason := says_all(*wanted)(reply, root):
+        return reason
+    for block in _blocks(reply):
+        if all(re.search(rf"\b{w}\b", block, re.IGNORECASE) for w in wanted):
+            kept = [
+                name
+                for name in KEPT_FIELDS
+                if re.search(rf"\b{_field(name)}\b", block, re.IGNORECASE)
+            ]
+            if len(kept) <= 4:
+                return None
+    names = ", ".join(name for name, *_ in DROPPED_FIELDS)
+    return f"no paragraph of the reply gives {names} as the answer"
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         name="count-tests",
@@ -1097,5 +1201,34 @@ TASKS: tuple[Task, ...] = (
         files=PROJECT_FILES,
         check=says_all(r"entry_datetime", r"parse\.py"),
         solve=lambda root: "_entry_datetime, in newsdesk/feeds/parse.py.",
+    ),
+    Task(
+        name="long-report-doc",
+        skill="document a long file",
+        prompt=(
+            f"Write {REPORTS_DOC}: one line for each public function in "
+            f"{REPORTS_PY}, giving its name and how many days of history it "
+            f"covers. Don't change {REPORTS_PY}."
+        ),
+        files=LONG_PROJECT_FILES,
+        check=all_of(_check_report_doc, unchanged(LONG_PROJECT_FILES, REPORTS_PY)),
+        solve=_solve_report_doc,
+        checks_files=True,
+    ),
+    Task(
+        name="long-compare",
+        skill="compare long files",
+        prompt=(
+            f"{LEGACY_ATOM_PY} is the old Atom importer, and {ATOM_PY} the parser "
+            "that replaced it. Which fields of an entry did the old importer keep "
+            "that the new parser no longer reads?"
+        ),
+        files=LONG_PROJECT_FILES,
+        check=_check_dropped_fields,
+        solve=lambda root: (
+            "The new parser no longer reads "
+            + ", ".join(name for name, *_ in DROPPED_FIELDS)
+            + "."
+        ),
     ),
 )

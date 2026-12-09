@@ -94,6 +94,8 @@ class Settings:
             settings.temperature = parse_temperature(temperature)
         if max_tokens := env.get("HEARTH_MAX_TOKENS"):
             settings.max_tokens = parse_tokens("HEARTH_MAX_TOKENS", max_tokens)
+        if output := env.get("HEARTH_TOOL_OUTPUT_CHARS"):
+            settings.tool_output_chars = parse_count("HEARTH_TOOL_OUTPUT_CHARS", output)
         if context_budget := env.get("HEARTH_CONTEXT_BUDGET"):
             settings.context_budget = parse_tokens(
                 "HEARTH_CONTEXT_BUDGET", context_budget
@@ -116,6 +118,19 @@ def parse_temperature(value: str) -> float:
             f"HEARTH_TEMPERATURE={value!r}: give a number from 0 up, such as 0 or 0.7"
         )
     return temperature
+
+
+def parse_count(name: str, value: str) -> int:
+    """A count of characters from the setting `name`: a whole number above 0."""
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if count <= 0:
+        raise ValueError(
+            f"{name}={value!r}: give a whole number of characters above 0, such as 6000"
+        )
+    return count
 
 
 def parse_tokens(name: str, value: str) -> int:
