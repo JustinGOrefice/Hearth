@@ -254,6 +254,7 @@ def _parse_xml_calls(
 ) -> list[ToolCall]:
     """The calls in a block. open_ended: the reply ran out of tokens in it."""
     calls: list[ToolCall] = []
+    unclear = False
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
         pairs, last_closed, stray = _xml_parameters(function.group(2))
@@ -276,13 +277,15 @@ def _parse_xml_calls(
             raw_arguments=json.dumps(arguments),
         )
         calls.append(call)
-        if stray:
-            # Text outside the parameters: a value held a closing tag where it
-            # could also end. A call before this one in the block may then
-            # have ended at such a tag too, so none of them runs (#103).
-            for unclear in calls:
-                unclear.arguments, unclear.parse_error = {}, UNCLEAR_XML
-                unclear.raw_arguments = "{}"
+        # Text outside the parameters: a value held a closing tag where it
+        # could also end. Any call in the block, before this one or after it,
+        # may then be part of that value, so none of them runs (#103).
+        if stray and not unclear:
+            unclear = True
+            for earlier in calls:
+                _mark_unclear(earlier)
+        elif unclear:
+            _mark_unclear(call)
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
@@ -291,6 +294,10 @@ def _parse_xml_calls(
         ):
             _mark_cut_off(calls[-1])
     return calls
+
+
+def _mark_unclear(call: ToolCall) -> None:
+    call.arguments, call.raw_arguments, call.parse_error = {}, "{}", UNCLEAR_XML
 
 
 # The parse_error of an XML-style call whose values cannot be told apart.
@@ -304,15 +311,21 @@ def _xml_parameters(text: str) -> tuple[list[tuple[str, str]], bool, bool]:
     """A call's ``<parameter=key>value</parameter>`` pairs, in order.
 
     Returns the pairs, whether the last value had its closing tag, and
-    whether any text was left outside them (or there are no pairs but some
-    text), which shows that a value was read as ending too soon. A value ends at the first ``</parameter>``
+    whether the call is unclear: text left outside the pairs (or text but no
+    pairs), or a name given twice, as when a value holds
+    ``</parameter>\n<parameter=content>``. Each shows that a value was read
+    as ending too soon. A value ends at the first ``</parameter>``
     that the next parameter or the end of the call follows: a file's
     content can hold ``</parameter>`` itself, as Hearth's own files do.
     """
     pairs: list[tuple[str, str]] = []
     position, closed, stray = 0, False, False
     while opening := _XML_PARAMETER_OPEN.search(text, position):
-        stray = stray or bool(text[position : opening.start()].strip())
+        stray = (
+            stray
+            or bool(text[position : opening.start()].strip())
+            or any(key == opening.group(1) for key, _ in pairs)
+        )
         value = _XML_VALUE_CLOSED.match(text, opening.end())
         closed = value is not None
         value = value or _XML_VALUE_OPEN.match(text, opening.end())

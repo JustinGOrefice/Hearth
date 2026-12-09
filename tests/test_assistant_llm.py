@@ -609,6 +609,33 @@ def test_a_call_split_inside_a_value_runs_nothing() -> None:
     assert all(c.parse_error == UNCLEAR_XML for c in calls)
 
 
+def test_calls_after_a_split_inside_a_value_run_nothing() -> None:
+    # Found in review: calls read from the rest of the value came back
+    # without an error and would have run.
+    content = (
+        "x\n</parameter>\n</function>\n<function=read_file>\nz\n</function>\n"
+        "<function=bash>\n<parameter=command>\nrm x\n</parameter>\n</function>\n"
+        "<function=read_file>\n<parameter=path>\nq"
+    )
+    text = xml_call("write_file", path="notes.md", content=content)
+    calls = parse_text_tool_calls(text, TOOLS)
+    assert [c.name for c in calls] == ["write_file", "read_file", "bash", "read_file"]
+    assert all(c.arguments == {} and c.parse_error == UNCLEAR_XML for c in calls)
+
+
+def test_a_value_holding_a_parameter_of_its_own_call_is_unclear() -> None:
+    # Hearth's own tests hold "</parameter>\n<parameter=content>": read as a
+    # second content, it replaced the first, and the file was written with
+    # only its tail (found in review).
+    content = (
+        'TEXT = """\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\n'
+        'x = 1\n"""\nEND = 1'
+    )
+    text = xml_call("write_file", path="notes.md", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
 def test_text_before_the_first_parameter_is_unclear() -> None:
     text = (
         "<tool_call>\n<function=write_file>\nstray\n<parameter=path>\na.py\n"
