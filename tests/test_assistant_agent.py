@@ -39,6 +39,7 @@ from hearth.agent import (
     context_length,
     estimate_tokens,
     is_turn_start,
+    page_removed,
     run_tests_nudge,
     runs_tests,
     unfound_nudge,
@@ -280,6 +281,80 @@ def test_repeating_a_failed_call_is_pointed_out(
 
 def tool_results(agent: Agent) -> list[str]:
     return [m["content"] for m in agent.messages if m["role"] == "tool"]
+
+
+def reads(*calls: dict[str, Any]) -> FakeModel:
+    """A model that reads as given, one call a step, then answers "Done."."""
+    steps = [
+        Completion("", tool_calls=[call("read_file", f"r{n}", **args)])
+        for n, args in enumerate(calls)
+    ]
+    return FakeModel(*steps, Completion("Done."))
+
+
+def long_file(path: Path, lines: int = 400) -> None:
+    path.write_text("".join(f"value_{n:03} = '{'x' * 30}'\n" for n in range(lines)))
+
+
+def test_reading_on_in_a_file_replaces_its_earlier_page_with_a_note(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # With two pages of a file in front of it, 12,000 characters, Qwen3.5
+    # forgot the request and answered with a change it had not made (#58).
+    settings.tool_output_chars = 5000
+    long_file(tmp_path / "big.py")
+    agent = make_agent(
+        reads({"path": "big.py"}, {"path": "big.py", "offset": 101}),
+        settings,
+        tmp_path,
+    )
+    agent.run("change value_390")
+
+    first, second = tool_results(agent)
+    assert first == page_removed(1, 100, "big.py")
+    assert first == "[lines 1-100 of big.py, read above; not shown again]"
+    assert second.startswith("101  value_100")
+
+
+def test_pages_that_come_to_little_or_are_of_other_files_are_kept(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Replaced, a short page that followed the first made the model search
+    # for a misspelt name until it ran out of steps (#58).
+    settings.tool_output_chars = 5000
+    long_file(tmp_path / "big.py")
+    long_file(tmp_path / "other.py")
+    agent = make_agent(
+        reads(
+            {"path": "big.py"},
+            {"path": "big.py", "offset": 101, "limit": 20},
+            {"path": "other.py"},
+        ),
+        settings,
+        tmp_path,
+    )
+    agent.run("read them")
+
+    first, second, third = tool_results(agent)
+    assert first.startswith("  1  value_000")
+    assert second.startswith("101  value_100")
+    assert third.startswith("  1  value_000")
+
+
+def test_a_page_read_for_an_earlier_request_is_kept(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.tool_output_chars = 5000
+    long_file(tmp_path / "big.py")
+    model = reads({"path": "big.py"})
+    model.replies += reads({"path": "big.py", "offset": 101}).replies
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("read big.py")
+    agent.run("read on")
+
+    first, second = tool_results(agent)
+    assert first.startswith("  1  value_000")
+    assert second.startswith("101  value_100")
 
 
 def test_a_made_up_tool_name_runs_the_tool_it_plainly_meant(

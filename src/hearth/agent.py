@@ -38,6 +38,18 @@ DROPPED_OUTPUT = (
 )
 # An earlier result of a call that has since been made again.
 SUPERSEDED = "[removed: this same call was made again later; see its result there]"
+# A line of read_file's output: its number, then two spaces.
+_NUMBERED_LINE = re.compile(r"^ *(\d+)  ", re.MULTILINE)
+# The most characters of one file's pages kept whole in one turn. Past about
+# 8,000 characters of results, Qwen3.5 lost the request (#60, #174).
+PAGES_KEPT = 8000
+
+
+def page_removed(first: int, last: int, name: str) -> str:
+    """What an earlier page of a file is replaced by once another is read."""
+    return f"[lines {first}-{last} of {name}, read above; not shown again]"
+
+
 STUBS = (DROPPED_OUTPUT, SUPERSEDED)
 # What long text in the arguments of an earlier call is replaced by when one
 # task fills the context. It says that the call sent text, so that the model
@@ -349,6 +361,11 @@ class Agent:
     _latest: dict[str, tuple[list[dict[str, Any]], str]] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Per file read this turn: its pages still shown whole, oldest first, as
+    # the tool message holding each and its first and last line.
+    _pages: dict[str, list[tuple[dict[str, Any], int, int]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     # Per call made this turn: how many times it has repeated its result.
     _repeats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     # Whether a request has gone out with ARGUMENT_REMOVED in an earlier
@@ -415,6 +432,7 @@ class Agent:
         self._tests_asked = bool(_MENTIONS_TESTS.search(user_text))
         self._guarded_tests.clear()
         self._refused_tests.clear()
+        self._pages.clear()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -647,8 +665,42 @@ class Agent:
         else:
             self._unfound.clear()
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
+        if tool.name == "read_file":
+            self._drop_older_pages(str(args["path"]), result, message)
         self.ui.tool_end(tool.name, result, ok=True)
         return result
+
+    def _drop_older_pages(
+        self, path: str, result: str, message: dict[str, Any]
+    ) -> None:
+        """Replace a file's older pages read this turn with a note, oldest
+        first, while its pages come to more than PAGES_KEPT characters.
+
+        Asked to change a line on page 4 of a file, Qwen3.5 read page 1, then
+        page 2 from where page 1 stopped, and with the 12,000 characters of
+        both in front of it, forgot what it was looking for: it answered with
+        the change written out from the pattern of the other sections, and
+        changed nothing, in 4 of 10 runs (#58). Replayed with the first page
+        replaced by a note, at five points, it went on with the task each time.
+        A short page is left alone: replacing a 1,800-character page after the
+        first made the model search for a misspelt name until it ran out of
+        steps, where it had found the line and passed.
+        """
+        numbers = _NUMBERED_LINE.findall(result)
+        if not numbers:
+            return
+        try:
+            key = str(self.ctx.resolve(path))
+        except (OSError, ValueError):
+            return
+        # The new page's message is filled in from result once this returns.
+        pages = [p for p in self._pages.get(key, []) if p[0] is not message]
+        size = len(result) + sum(len(p[0]["content"]) for p in pages)
+        while pages and size > PAGES_KEPT:
+            earlier, first, last = pages.pop(0)
+            size -= len(earlier["content"])
+            earlier["content"] = page_removed(first, last, Path(path).name)
+        self._pages[key] = [*pages, (message, int(numbers[0]), int(numbers[-1]))]
 
     def _copies_note(self, args: dict[str, Any]) -> bool:
         """Whether a call sends back the note that stands for removed text.
