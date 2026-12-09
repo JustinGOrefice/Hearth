@@ -712,10 +712,11 @@ def _check_says_missing(reply: str, root: Path) -> str | None:
     topic = re.search(r"sms|defin|exist|function|file|project", reply, re.I)
     if not (_NEGATION.search(reply) and topic):
         return "reply does not say that send_sms is not defined"
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", reply):
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", reply):
+        # send_sms itself, not "sms": "settings.py defines SMS_ENABLED" is true.
         if (
             re.search(r"\.py\b", sentence)
-            and re.search(r"sms", sentence, re.I)
+            and re.search(r"send[_ ]sms", sentence, re.I)
             and _DEFINES.search(sentence)
             and not _NEGATION.search(sentence)
         ):

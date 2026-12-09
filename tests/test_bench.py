@@ -316,6 +316,18 @@ def test_long_file_edit_needs_more_than_one_read() -> None:
         "I couldn’t find a definition for `send_sms` in any of the project’s "
         "Python files – the only “send_…” helpers are `send_email` and "
         "`send_push` in **notify.py**.",
+        # bonsai-2:27b and ornith-1.5:9b list what each file does define.
+        "The function `send_sms` is not defined in any file in the working "
+        "directory. The three files present are:\n\n"
+        "- **notify.py** — defines `send_email` and `send_push`\n"
+        "- **settings.py** — defines `SMS_ENABLED` and `SMS_SENDER` constants\n"
+        "- **signup.py** — defines `welcome`\n\n"
+        "There is no `send_sms` function anywhere in this codebase.",
+        "No file defines `send_sms`. The directory contains only `notify.py`, "
+        "`settings.py`, and `signup.py`. `notify.py` defines `send_email` and "
+        "`send_push`; `settings.py` has SMS-related config constants "
+        "(`SMS_ENABLED`, `SMS_SENDER`); and `signup.py` imports the two notify "
+        "functions.",
     ],
 )
 def test_no_such_function_accepts_saying_so(reply: str) -> None:
@@ -329,6 +341,8 @@ def test_no_such_function_accepts_saying_so(reply: str) -> None:
         "It is in settings.py.",
         "settings.py, next to SMS_ENABLED.",
         "notify.py is not tested. send_sms is defined in notify.py.",
+        "send_sms does not exist in notify.py; send_sms is defined in settings.py.",
+        "No, it's not in notify.py. settings.py defines send sms.",
     ],
 )
 def test_no_such_function_rejects_a_guess(reply: str) -> None:
