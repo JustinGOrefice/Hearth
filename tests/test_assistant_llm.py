@@ -8,6 +8,7 @@ import pytest
 
 from hearth.llm import (
     CUT_OFF,
+    LOOPED_CALL,
     REPETITION,
     UNCLEAR_XML,
     LemonadeClient,
@@ -664,6 +665,43 @@ def test_a_loop_inside_a_tool_call_is_still_cut_when_it_runs_long() -> None:
     reply = make_client(handler).chat([], model="m", tools=TOOLS)
     assert reply.finish_reason == REPETITION
     assert 8000 // 9 < len(sent) < 1500  # past the longer window, not much more
+
+
+def test_an_xml_call_cut_as_a_loop_is_cut_off() -> None:
+    # Found in review: with no closing tags, the call read as whole, and a
+    # write_file that looped wrote its first row over the file.
+    sent: list[int] = []
+
+    def chunks():
+        yield delta(content="<tool_call>\n<function=write_file>\n<parameter=path>\n")
+        yield delta(content="x.csv\n</parameter>\n<parameter=content>\nid,n\n")
+        for n in range(10_000):
+            sent.append(n)
+            yield delta(content="0,0,0,0\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (sse(chunk) for chunk in chunks())
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})  # fmt: skip
+
+    reply = make_client(handler).chat([], model="m", tools=TOOLS)
+    assert reply.finish_reason == REPETITION
+    (call,) = reply.tool_calls
+    assert call.cut_off and call.parse_error == LOOPED_CALL
+    assert len(sent) < 1500
+
+
+def test_a_loop_after_a_whole_call_leaves_the_call_alone() -> None:
+    whole = xml_call("read_file", path="a.py")
+    body = sse(
+        delta(content=whole),
+        *(delta(content="\nuser\n") for _ in range(200)),
+        delta(finish_reason="stop"),
+    )
+    reply = make_client(stream_response(body)).chat([], model="m", tools=TOOLS)
+    assert reply.finish_reason == REPETITION
+    (call,) = reply.tool_calls
+    assert not call.cut_off and call.arguments == {"path": "a.py"}
 
 
 def test_text_ends_inside_a_tool_call() -> None:

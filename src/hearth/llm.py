@@ -247,6 +247,11 @@ CUT_OFF = (
     "the reply reached its length limit before this call was complete, so it "
     "was not run"
 )
+# The parse_error of a call cut short where the reply got stuck in a loop.
+LOOPED_CALL = (
+    "the reply got stuck repeating itself inside this call and was cut off, "
+    "so it was not run"
+)
 
 
 def parse_text_tool_calls(
@@ -1667,7 +1672,9 @@ def _collect_stream(
     calls = _finish_calls(partial_calls) or harmony_calls
     if finish_reason in (None, "stop") and _used_up(usage, max_tokens):
         finish_reason = "length"
-    cut_short = finish_reason == "length"
+    # Cut as a loop, a reply is cut short as at the token limit: a call it
+    # stopped in is only the part written before the loop.
+    cut_short = finish_reason in ("length", REPETITION)
     if not calls:
         calls = parse_text_tool_calls(text, tools, cut_short)
     elif cut_short and (
@@ -1679,6 +1686,10 @@ def _collect_stream(
         # arguments parsed only after a repair: a call that may be cut off is
         # never repaired (#115).
         _mark_cut_off(calls[-1])
+    if finish_reason == REPETITION:
+        for call in calls:
+            if call.cut_off:
+                call.parse_error = LOOPED_CALL
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)

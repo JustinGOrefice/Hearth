@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
 from .llm import (
+    LOOPED_CALL,
     REPETITION,
     ChatClient,
     Completion,
@@ -300,6 +301,10 @@ CUT_OFF_ADVICE = (
     "only the lines that need it with edit_file, or write a long new file a "
     "part at a time."
 )
+LOOPED_CALL_ADVICE = (
+    "Make the call again without the repeated part, or write a long file a "
+    "part at a time."
+)
 
 
 @dataclass
@@ -587,7 +592,14 @@ class Agent:
             # Its arguments are only what the reply got to: run, a write_file
             # would replace the file with the first part of it.
             return self._fail(
-                call, "cut-off", f"Error: {call.parse_error}. {CUT_OFF_ADVICE}"
+                call,
+                "cut-off",
+                f"Error: {call.parse_error}. "
+                + (
+                    LOOPED_CALL_ADVICE
+                    if call.parse_error == LOOPED_CALL
+                    else CUT_OFF_ADVICE
+                ),
             )
         if call.parse_error:
             return self._fail(
