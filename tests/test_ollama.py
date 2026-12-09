@@ -446,9 +446,25 @@ def test_connect_finds_ollama_when_lemonade_is_not_running(
     client = cli.connect(settings, ollama_only())
     assert isinstance(client, OllamaClient)
     assert client.base_url == "http://localhost:11434"
-    assert client.num_ctx == settings.context_window
-    # The NPU default means nothing to Ollama, so its own default is used.
+    # The NPU defaults mean nothing to Ollama, so its own are used (#111).
     assert (settings.backend, settings.model) == ("ollama", "bonsai-2:27b")
+    assert settings.context_budget == 32000
+    assert client.num_ctx == settings.context_window == 32000 + 2048 + 2048
+
+
+def test_connect_keeps_a_chosen_budget_on_ollama(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "candidate_base_urls", lambda port: [f"http://localhost:{port}/v1"]
+    )
+    # Even the NPU's own value, when it is chosen.
+    chosen = Settings.from_env({"HEARTH_CONTEXT_BUDGET": "16000"})
+    chosen.home = settings.home
+    client = cli.connect(chosen, ollama_only())
+    assert isinstance(client, OllamaClient)
+    assert chosen.context_budget == 16000
+    assert client.num_ctx == 16000 + 2048 + 2048
 
 
 def test_connect_keeps_a_chosen_model(
@@ -473,6 +489,7 @@ def test_connect_prefers_lemonade(settings: Settings) -> None:
     client = cli.connect(settings, httpx.MockTransport(handler))
     assert isinstance(client, LemonadeClient)
     assert (settings.backend, settings.model) == ("lemonade", "Qwen3.5-4B-NPU")
+    assert settings.context_budget == 16000  # a limit on waiting for the NPU
 
 
 def test_connect_failure_names_both_servers(
@@ -792,7 +809,7 @@ def test_doctor_warns_when_part_of_the_model_is_on_the_cpu(
     assert cli.doctor(settings, ui, fake_ollama(memory=split)) == 0  # still works
     out = ui.out.getvalue()  # type: ignore[attr-defined]
     assert "1.3 GiB of gpt-oss:20b's 11.9 GiB runs on the CPU" in out
-    assert "HEARTH_CONTEXT_BUDGET (now 16,000)" in out
+    assert "HEARTH_CONTEXT_BUDGET (now 32,000)" in out  # Ollama's default
 
 
 @pytest.mark.parametrize(

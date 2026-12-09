@@ -585,7 +585,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--context-budget",
         type=_above_zero("--context-budget", parse_tokens),
         metavar="TOKENS",
-        help="HEARTH_CONTEXT_BUDGET for the tasks (default: Hearth's)",
+        help="HEARTH_CONTEXT_BUDGET for the tasks (default: the server's)",
     )
     parser.add_argument(
         "--tool-output-chars",
@@ -687,7 +687,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.base_url = normalize_base_url(args.base_url)
     if args.backend:
         settings.backend = args.backend
-    if args.context_budget is not None:  # before connecting: the window follows
+    # Not HEARTH_CONTEXT_BUDGET (#137): the option, or else the server's
+    # default, which connect() puts in; set before connecting, as the window
+    # follows it.
+    settings.context_budget = Settings().context_budget
+    settings.context_budget_set = args.context_budget is not None
+    if args.context_budget is not None:
         settings.context_budget = args.context_budget
     # Ollama's own 5 minutes: the benchmark loads and unloads models itself,
     # and shouldn't hold one in video memory for long after it ends (#110).
@@ -697,6 +702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ServerError as exc:
         print(exc, file=sys.stderr)
         return 1
+    context_budget = settings.context_budget
 
     out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     results: list[TaskResult] = []
@@ -706,7 +712,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "",
             args.max_steps,
             Path(),
-            context_budget=args.context_budget,
+            context_budget=context_budget,
             tool_output_chars=args.tool_output_chars,
         )
         record: dict[str, Any] = {
@@ -775,7 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         result = run_task(
                             client, model, task, run=run, context_tokens=context,
                             max_steps=args.max_steps, verbose=args.verbose,
-                            keep=args.keep, context_budget=args.context_budget,
+                            keep=args.keep, context_budget=context_budget,
                             tool_output_chars=args.tool_output_chars,
                         )  # fmt: skip
                         results.append(result)
