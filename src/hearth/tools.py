@@ -1806,6 +1806,17 @@ def html_to_text(html: str) -> str:
     return parser.text()
 
 
+# web_fetch stops reading a response after this many bytes, or once the
+# download has taken this many seconds, and returns what it has (#81). Only
+# about 6,000 characters reach the model, so a multi-gigabyte download used
+# to fill memory for nothing, and a server that kept sending slowly never let
+# the call return: the 30 s timeout is for each read, not the whole download.
+# The time is checked after each piece, so a read already waiting can add up
+# to its own 30 s.
+_FETCH_MAX_BYTES = 2_000_000
+_FETCH_SECONDS = 60
+
+
 class WebFetchTool(Tool):
     name = "web_fetch"
     description = "Download a web page and return its text."
@@ -1816,20 +1827,39 @@ class WebFetchTool(Tool):
         url = str(args["url"])
         if not url.startswith(("http://", "https://")):
             raise ToolError("only http and https URLs can be fetched")
+        stopped = ""
         try:
-            with httpx.Client(
-                follow_redirects=True,
-                timeout=30,
-                transport=ctx.http_transport,
-                headers={"User-Agent": "hearth-assistant/0.2"},
-            ) as client:
-                response = client.get(url)
+            with (
+                httpx.Client(
+                    follow_redirects=True,
+                    timeout=30,
+                    transport=ctx.http_transport,
+                    headers={"User-Agent": "hearth-assistant/0.2"},
+                ) as client,
+                client.stream("GET", url) as response,
+            ):
+                if response.status_code >= 400:
+                    raise ToolError(f"{url} returned HTTP {response.status_code}")
+                # Read the body a piece at a time, so a huge or endless one
+                # is cut off rather than read whole (#81).
+                deadline = time.monotonic() + _FETCH_SECONDS
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    body += chunk
+                    if len(body) >= _FETCH_MAX_BYTES:
+                        del body[_FETCH_MAX_BYTES:]
+                        stopped = f"[stopped reading after {_FETCH_MAX_BYTES:,} bytes]"
+                        break
+                    if time.monotonic() > deadline:
+                        stopped = f"[stopped reading after {_FETCH_SECONDS} seconds]"
+                        break
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
-        if response.status_code >= 400:
-            raise ToolError(f"{url} returned HTTP {response.status_code}")
+        raw = bytes(body).decode(response.encoding or "utf-8", errors="replace")
         content_type = response.headers.get("content-type", "")
-        text = html_to_text(response.text) if "html" in content_type else response.text
+        text = html_to_text(raw) if "html" in content_type else raw
+        if stopped:
+            text = f"{text}\n{stopped}"
         return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
 
 

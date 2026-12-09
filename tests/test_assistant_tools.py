@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1569,6 +1570,60 @@ def test_web_fetch_network_error(ctx: ToolContext) -> None:
     ctx.http_transport = httpx.MockTransport(handler)
     with pytest.raises(ToolError, match="could not fetch"):
         WebFetchTool().run({"url": "https://example.test"}, ctx)
+
+
+def endless_body(pulled: list[int]) -> httpx.MockTransport:
+    """A server that sends far more than web_fetch should read, counting each piece."""
+
+    def body() -> Iterator[bytes]:
+        for _ in range(1000):
+            pulled.append(1)
+            yield b"a" * 1000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=body(), headers={"content-type": "text/plain"}
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def test_web_fetch_stops_reading_a_huge_response(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A huge download is cut off at the byte cap, not read whole (#81).
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", 10_000)
+    pulled: list[int] = []
+    ctx.http_transport = endless_body(pulled)
+    out = WebFetchTool().run({"url": "https://example.test/big"}, ctx)
+    assert len(pulled) == 10
+    assert out.startswith("[https://example.test/big]\naaa")
+    assert out.endswith("aaa\n[stopped reading after 10,000 bytes]")
+
+
+def test_web_fetch_stops_reading_after_the_deadline(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A server that keeps sending is cut off after an overall time limit (#81).
+    monkeypatch.setattr("hearth.tools._FETCH_SECONDS", -1)
+    pulled: list[int] = []
+    ctx.http_transport = endless_body(pulled)
+    out = WebFetchTool().run({"url": "https://example.test/slow"}, ctx)
+    assert len(pulled) == 1
+    assert out.startswith("[https://example.test/slow]\n" + "a" * 1000 + "\n")
+    assert out.endswith("[stopped reading after -1 seconds]")
+
+
+def test_web_fetch_decodes_the_declared_charset(ctx: ToolContext) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content="café".encode("latin-1"),
+            headers={"content-type": "text/plain; charset=latin-1"},
+        )
+
+    ctx.http_transport = httpx.MockTransport(handler)
+    assert WebFetchTool().run({"url": "https://example.test"}, ctx).endswith("\ncafé")
 
 
 def test_html_to_text_collapses_whitespace() -> None:
