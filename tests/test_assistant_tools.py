@@ -1916,11 +1916,45 @@ def test_only_a_name_whose_first_word_picks_a_tool_can_stand_in() -> None:
     assert tool_for_verb("create_file", tools) == "write_file"
     assert tool_for_verb("remove_file", tools) is None  # read_file by spelling only
     assert tool_for_verb("read_function", ["bash"]) is None
+    # gpt-oss puts a namespace first (#172).
+    assert tool_for_verb("container.write_file", tools) == "write_file"
+    assert tool_for_verb("container.bash", tools) == "bash"
+    assert tool_for_verb("container.exec", tools) == "bash"
+    assert tool_for_verb("repo_browser.open_file", tools) == "read_file"
+    assert tool_for_verb("container.apply_patch", tools) is None
+    assert tool_for_verb("container.", tools) is None
 
     read = tools["read_file"]
     assert read.fits({"path": "a.py"}) and read.fits({"path": "a.py", "limit": 9})
     assert not read.fits({})  # nothing to read
     assert not read.fits({"path": "a.py", "symbol": "parse"})  # asks for more
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        # gpt-oss's container.exec (#172)
+        ({"cmd": ["bash", "-lc", "sed -n '1,200p' a.py"]},
+         {"command": "sed -n '1,200p' a.py"}),
+        ({"cmd": ["sh", "-c", "ls"], "timeout": 5}, {"command": "ls", "timeout": 5}),
+        ({"cmd": ["grep", "-n", "def x", "a.py"]}, {"command": "grep -n 'def x' a.py"}),
+        ({"cmd": "ls -R"}, {"command": "ls -R"}),
+        # Left alone: nothing to read, or command given as well.
+        ({"cmd": []}, {"cmd": []}),
+        ({"cmd": [1, 2]}, {"cmd": [1, 2]}),
+        ({"command": "ls", "cmd": "pwd"}, {"command": "ls", "cmd": "pwd"}),
+        ({"command": "ls"}, {"command": "ls"}),
+    ],
+)  # fmt: skip
+def test_bash_reads_cmd_as_command(
+    given: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    bash = BashTool()
+    adapted, note = bash.adapt(given)
+    assert adapted == expected
+    changed = "cmd" in given and "command" not in given and "command" in adapted
+    assert bool(note) == changed
+    assert bash.fits(adapted) == ("command" in adapted and "cmd" not in adapted)
 
 
 @pytest.mark.parametrize(

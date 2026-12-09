@@ -354,10 +354,19 @@ _TOOL_BY_VERB = {
 
 
 def tool_for_verb(name: str, available: Iterable[str]) -> str | None:
-    """The tool an unknown name asks for by its first word (read_function)."""
+    """The tool an unknown name asks for by its first word (read_function).
+
+    A namespace before the name is left out: gpt-oss calls container.exec,
+    container.write_file and repo_browser.open_file (#172). What is left may
+    be a tool's own name.
+    """
+    available = list(available)
+    name = name.rpartition(".")[2]
+    if name in available:
+        return name
     verb = re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
     guess = _TOOL_BY_VERB.get(verb)
-    return guess if guess in list(available) else None
+    return guess if guess in available else None
 
 
 def suggest_tool(name: str, available: Iterable[str]) -> str | None:
@@ -571,6 +580,35 @@ class BashTool(Tool):
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
+
+    # gpt-oss runs a command through its container.exec as a program's
+    # arguments: {"cmd": ["bash", "-lc", "sed -n '1,200p' a.py"]} (#172).
+    _SHELLS = {"bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/usr/bin/bash"}
+    _SHELL_FLAGS = {"-c", "-lc", "-cl", "-ic"}
+
+    def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Read cmd as command: a string as it is, a list as the command it runs.
+
+        Before the permission check, so that it sees the command that runs.
+        Left as it is when command is also given, or cmd is neither.
+        """
+        args, renamed = super().adapt(args)
+        cmd = args.get("cmd")
+        if "command" in args or "cmd" not in args:
+            return args, renamed
+        if isinstance(cmd, str):
+            command = cmd
+        elif isinstance(cmd, list) and cmd and all(isinstance(a, str) for a in cmd):
+            shell_line = (
+                len(cmd) == 3 and cmd[0] in self._SHELLS and cmd[1] in self._SHELL_FLAGS
+            )
+            command = cmd[2] if shell_line else shlex.join(cmd)
+        else:
+            return args, renamed
+        adapted = {k: v for k, v in args.items() if k != "cmd"}
+        adapted["command"] = command
+        note = "(bash takes the command as a string in command, not cmd.)"
+        return adapted, "\n".join(n for n in (renamed, note) if n)
 
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
