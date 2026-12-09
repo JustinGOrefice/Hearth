@@ -25,6 +25,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **Arguments that are almost JSON.** gpt-oss writes a trailing comma
+  (`{"path": "notes.txt",}`) or a stray quote after a number
+  (`"limit": 50"}`), and asking again for valid JSON costs a step. Outside
+  string values, a comma before `}` or `]` is dropped, and so is a `"`
+  straight after a number, `true`, `false` or `null` and before `,`, `}` or
+  `]`. The call then runs and the model is told what was dropped. Nothing
+  inside a string is changed, any other mistake is still sent back as not
+  valid JSON, and a call cut off by the token limit is never repaired (#115).
 - **Calls cut off by the token limit.** A reply that reaches
   `HEARTH_MAX_TOKENS` in the middle of a tool call can still read as a call,
   with the arguments it got to: a long `write_file` wrote the first part of

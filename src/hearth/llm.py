@@ -99,6 +99,8 @@ class ToolCall:
     # The reply ran out of tokens before this call was complete: its
     # arguments are only the part that was written. parse_error says so.
     cut_off: bool = False
+    # For the model, when its arguments were read only after a repair (#115).
+    note: str = ""
 
     def to_message(self) -> dict[str, Any]:
         return {
@@ -140,27 +142,101 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
-def parse_arguments(raw: object) -> tuple[dict[str, Any], str | None]:
-    """Decode a tool call's arguments; returns (arguments, error message).
+def parse_arguments(
+    raw: object, repair: bool = True
+) -> tuple[dict[str, Any], str | None, str]:
+    """Decode a tool call's arguments; returns (arguments, error, note).
 
     A tool call written as text can hold any JSON value, such as a list.
+    JSON that :func:`load_json` reads only after a repair comes with a note
+    for the model, as ``Tool.coerce`` gives one; otherwise the note is empty.
+    repair=False reads the JSON as it is, for arguments that may be cut off.
     """
     if raw is None or raw == "":
-        return {}, None
+        return {}, None, ""
     if isinstance(raw, dict):
-        return raw, None
+        return raw, None, ""
     if not isinstance(raw, str):
-        return {}, "arguments must be a JSON object"
+        return {}, "arguments must be a JSON object", ""
     text = raw.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
     try:
-        value = json.loads(text)
+        value, note = load_json(text) if repair else (json.loads(text), "")
     except json.JSONDecodeError as exc:
-        return {}, f"arguments are not valid JSON ({exc.msg})"
+        return {}, f"arguments are not valid JSON ({exc.msg})", ""
     if not isinstance(value, dict):
-        return {}, "arguments must be a JSON object"
-    return value, None
+        return {}, "arguments must be a JSON object", ""
+    return value, None, note
+
+
+# A number, true, false or null that is a value: after a colon, a comma or [.
+_LITERAL_BEFORE = re.compile(
+    r"[:,\[]\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)$"
+)
+
+# The next character that is not white space; empty at the end of the text.
+_NEXT_CHAR = re.compile(r"\s*(\S?)")
+
+
+def load_json(text: str) -> tuple[Any, str]:
+    """``json.loads``, putting right two slips that have only one reading.
+
+    Models write a trailing comma (``{"path": "notes.txt",}``) or a stray
+    quote straight after a number (``"limit": 50"}``), and asking again costs
+    a whole step (#115). Outside string values, a comma before ``}`` or
+    ``]`` and a ``"`` straight after a number, true, false or null and before
+    ``,``, ``}`` or ``]`` are dropped. Nothing inside a string is touched:
+    a guess there could change what write_file or bash is given.
+
+    Returns the value and a note for the model, empty when the text was
+    valid as it was. Raises the first ``JSONDecodeError`` when the repaired
+    text does not parse either. Repairs only drop characters, so text that
+    stops in the middle (a call cut off at the token limit) cannot become
+    whole.
+    """
+    try:
+        return json.loads(text), ""
+    except json.JSONDecodeError as first:
+        repaired, dropped = _drop_slips(text)
+        if not dropped:
+            raise
+        try:
+            value = json.loads(repaired)
+        except json.JSONDecodeError:
+            raise first from None
+    fixes = " and ".join(dict.fromkeys(dropped))
+    return value, f"(The arguments were not valid JSON; read them without {fixes}.)"
+
+
+def _drop_slips(text: str) -> tuple[str, list[str]]:
+    """The text without the slips :func:`load_json` puts right, and what they were."""
+    out: list[str] = []
+    dropped: list[str] = []
+    in_string = escaped = False
+    for i, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            out.append(char)
+            continue
+        if char in ',"':
+            after = _NEXT_CHAR.match(text, i + 1).group(1)  # type: ignore[union-attr]
+            if char == "," and after in ("}", "]"):
+                dropped.append(f"the comma before {after}")
+                continue
+            if char == '"' and after in (",", "}", "]"):
+                if literal := _LITERAL_BEFORE.search("".join(out[-40:])):
+                    dropped.append(f'the " after {literal.group(1)}')
+                    continue
+        if char == '"':
+            in_string = True
+        out.append(char)
+    return "".join(out), dropped
 
 
 # The parse_error of a call that the reply's token limit cut short.
@@ -198,7 +274,7 @@ def parse_text_tool_calls(
         open_ended = cut_short and not match.group(0).endswith(TOOL_CALL_CLOSE)
         if body.startswith("<function="):
             calls.extend(_parse_xml_calls(body, tools, open_ended))
-        elif call := _parse_json_call(body):
+        elif call := _parse_json_call(body, repair=not open_ended):
             if open_ended and call.parse_error:
                 _mark_cut_off(call)
             calls.append(call)
@@ -206,7 +282,7 @@ def parse_text_tool_calls(
 
 
 def _mark_cut_off(call: ToolCall) -> None:
-    call.cut_off, call.parse_error = True, CUT_OFF
+    call.cut_off, call.parse_error, call.note = True, CUT_OFF, ""
 
 
 # Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
@@ -214,10 +290,14 @@ _NAME_KEYS = ("name", "function", "tool", "tool_name")
 _NAME_IN_TEXT = re.compile(r'"(?:name|function|tool|tool_name)"\s*:\s*"([\w.-]+)"')
 
 
-def _parse_json_call(body: str) -> ToolCall | None:
-    """One JSON tool call; None when no tool name can be found in it."""
+def _parse_json_call(body: str, repair: bool = True) -> ToolCall | None:
+    """One JSON tool call; None when no tool name can be found in it.
+
+    repair: put right the slips that :func:`load_json` can. Never for a call
+    that may have been cut off at the token limit: it is only part of one.
+    """
     try:
-        data = json.loads(body)
+        data, note = load_json(body) if repair else (json.loads(body), "")
     except json.JSONDecodeError as exc:
         # Broken JSON with a readable name: tell the model to try again.
         if match := _NAME_IN_TEXT.search(body):
@@ -237,13 +317,14 @@ def _parse_json_call(body: str) -> ToolCall | None:
     if not name:
         return None
     raw = data.get("arguments", data.get("parameters", {}))
-    arguments, error = parse_arguments(raw)
+    arguments, error, arguments_note = parse_arguments(raw, repair=repair)
     return ToolCall(
         id=new_call_id(),
         name=name,
         arguments=arguments,
         raw_arguments=json.dumps(arguments),
         parse_error=error,
+        note=note or arguments_note,
     )
 
 
@@ -462,14 +543,17 @@ def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
         channel = channel_match.group(1) if channel_match else ""
         recipient = _HARMONY_RECIPIENT.search(header)
         if recipient:
-            arguments, error = parse_arguments(body.strip())
+            arguments, error, note = parse_arguments(body.strip())
             calls.append(
                 ToolCall(
                     id=new_call_id(),
                     name=recipient.group(1),
                     arguments=arguments,
-                    raw_arguments=body.strip() or "{}",
+                    raw_arguments=json.dumps(arguments)
+                    if note
+                    else body.strip() or "{}",
                     parse_error=error,
+                    note=note,
                 )
             )
         elif channel == "final":
@@ -1217,8 +1301,9 @@ def unparsed_call(
     Ollama reads tool calls itself, and when a model writes one that is not
     valid JSON it ends the request with this error instead of the call.
     Hearth's agent takes the call back from it, as one that did not parse,
-    and asks for it again; ``hearth serve`` passes the error on, since an
-    editor would run whatever call it was given.
+    and asks for it again, unless :func:`load_json` can put it right;
+    ``hearth serve`` passes the error on, since an editor would run whatever
+    call it was given.
 
     The error gives the call's text but not its tool. The tool is the one
     whose parameters include every key in the text, needing the fewest it
@@ -1228,7 +1313,9 @@ def unparsed_call(
     if not match or not tools:
         return None
     raw = match["raw"]
-    keys = set(_JSON_KEY.findall(raw))
+    # Without its reason, the error was cut short, and the call with it.
+    arguments, _, note = parse_arguments(raw, repair=bool(match["err"]))
+    keys = set(arguments) if note else set(_JSON_KEY.findall(raw))
     best: tuple[int, str] | None = None
     for tool in tools:
         function = tool.get("function") or {}
@@ -1242,6 +1329,14 @@ def unparsed_call(
             best = (missing, str(function.get("name", "")))
     if best is None or not best[1]:
         return None
+    if note:  # a slip load_json put right, so the call runs
+        return ToolCall(
+            id=new_call_id(),
+            name=best[1],
+            arguments=arguments,
+            raw_arguments=json.dumps(arguments),
+            note=note,
+        )
     reason = (match["err"] or "").strip() or "it is not valid JSON"
     return ToolCall(
         id=new_call_id(),
@@ -1535,10 +1630,14 @@ def _collect_stream(
     cut_short = finish_reason == "length"
     if not calls:
         calls = parse_text_tool_calls(text, tools, cut_short)
-    elif cut_short and (calls[-1].parse_error or _text_call_cut_off(text)):
+    elif cut_short and (
+        calls[-1].parse_error or calls[-1].note or _text_call_cut_off(text)
+    ):
         # A structured call follows the same call as text on the NPU backend,
         # so when the text stopped short, the call made from it is no more
-        # complete, whether or not its arguments parse.
+        # complete, whether or not its arguments parse. Nor is one whose
+        # arguments parsed only after a repair: a call that may be cut off is
+        # never repaired (#115).
         _mark_cut_off(calls[-1])
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
@@ -1619,14 +1718,18 @@ def _finish_calls(partial_calls: dict[int, dict[str, str]]) -> list[ToolCall]:
         if not call_id or call_id == "-" or call_id in seen:
             call_id = new_call_id()
         seen.add(call_id)
-        arguments, error = parse_arguments(slot["arguments"])
+        arguments, error, note = parse_arguments(slot["arguments"])
         calls.append(
             ToolCall(
                 id=call_id,
                 name=slot["name"],
                 arguments=arguments,
-                raw_arguments=slot["arguments"] or "{}",
+                # Repaired, the call goes back into the conversation as valid JSON.
+                raw_arguments=json.dumps(arguments)
+                if note
+                else slot["arguments"] or "{}",
                 parse_error=error,
+                note=note,
             )
         )
     return calls

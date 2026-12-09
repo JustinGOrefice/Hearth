@@ -564,6 +564,8 @@ class Agent:
             notes.append(
                 f"(There is no tool named {call.name}; ran {tool.name} instead.)"
             )
+        if call.note:  # the arguments were read after a repair (#115)
+            notes.append(call.note)
         args = call.arguments
         if not call.parse_error:
             args, note = tool.adapt(args)
