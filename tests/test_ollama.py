@@ -643,12 +643,38 @@ def test_unparsed_call_in_the_stream() -> None:
     call = unparsed_call(str(raised.value), [BASH, READ])
     assert call is not None
     assert call.name == "read_file"
-    assert call.raw_arguments.startswith('{"path":"newsdesk/feeds/parse.py"')
+    # A stray quote after a number has one reading, so the call runs (#115).
+    assert call.arguments == {
+        "path": "newsdesk/feeds/parse.py",
+        "offset": 380,
+        "limit": 50,
+    }
+    assert call.parse_error is None and 'the " after 50' in call.note
+    assert json.loads(call.raw_arguments) == call.arguments
+    assert not call.cut_off
+
+
+def test_unparsed_call_that_is_unclear_is_asked_for_again() -> None:
+    error = (
+        "error parsing tool call: "
+        """raw='{"path":"notes.txt""}', err=invalid character '"' after object """
+        "key:value pair"
+    )
+    call = unparsed_call(error, [BASH, READ])
+    assert call is not None and call.name == "read_file"
+    assert call.arguments == {} and call.note == ""
     assert call.parse_error == (
         "the arguments could not be read (invalid character '\"' after object "
         "key:value pair)"
     )
-    assert not call.cut_off
+
+
+def test_unparsed_call_cut_short_is_not_repaired() -> None:
+    # Without its reason, an HTTP error's text was cut, and the call may be too.
+    error = """error parsing tool call: raw='{"path":"notes.txt",}"""
+    call = unparsed_call(error, [BASH, READ])
+    assert call is not None and call.arguments == {} and call.note == ""
+    assert call.parse_error == "the arguments could not be read (it is not valid JSON)"
 
 
 def test_unparsed_call_in_an_http_error() -> None:
@@ -678,12 +704,44 @@ def replies(*chats: bytes) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
-def test_agent_asks_again_for_a_call_ollama_could_not_parse(tmp_path: Path) -> None:
+def test_agent_runs_a_call_with_a_slip_ollama_could_not_parse(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "notes.txt").write_text("the answer is 42\n")
     bad = (
         "error parsing tool call: "
         """raw='{"path":"notes.txt",}', err=invalid character '}' looking for """
         "beginning of object key string"
+    )
+    client = client_for(
+        replies(
+            lines({"error": bad}),
+            lines(message(content="It says 42."), end()),
+        )
+    )
+    agent = Agent(
+        client=client,
+        settings=Settings(home=tmp_path / "home", model="gpt-oss:20b"),
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    assert agent.run("What does notes.txt say?") == "It says 42."
+    (result,) = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert result.startswith(
+        "(The arguments were not valid JSON; read them without the comma before }.)"
+    )
+    assert "the answer is 42" in result
+    (asked,) = [m for m in agent.messages if m.get("tool_calls")]
+    assert asked["tool_calls"][0]["function"]["arguments"] == '{"path": "notes.txt"}'
+
+
+def test_agent_asks_again_for_a_call_ollama_could_not_parse(tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_text("the answer is 42\n")
+    bad = (
+        "error parsing tool call: "
+        """raw='{"path":"notes.txt""}', err=invalid character '"' after object """
+        "key:value pair"
     )
     good = {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
     client = client_for(
@@ -703,8 +761,8 @@ def test_agent_asks_again_for_a_call_ollama_could_not_parse(tmp_path: Path) -> N
     assert agent.run("What does notes.txt say?") == "It says 42."
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert results[0].startswith(
-        "Error: the arguments could not be read (invalid character '}' looking for "
-        "beginning of object key string). Call read_file again with valid JSON."
+        "Error: the arguments could not be read (invalid character '\"' after "
+        "object key:value pair). Call read_file again with valid JSON."
     )
     assert "the answer is 42" in results[1]
 
