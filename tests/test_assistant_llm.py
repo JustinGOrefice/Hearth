@@ -860,6 +860,23 @@ def test_a_structured_call_made_from_cut_off_text_is_marked() -> None:
     assert not result.tool_calls[0].cut_off
 
 
+def test_a_streamed_call_with_a_slip_runs_with_a_note() -> None:
+    part = {"index": 0, "id": "c1", "function": {"name": "read_file"}}
+    part["function"]["arguments"] = '{"path": "a.txt",}'  # type: ignore[index]
+    result = chat_reply(delta(tool_calls=[part], finish_reason="tool_calls"), model="m")
+    (call,) = result.tool_calls
+    assert call.arguments == {"path": "a.txt"} and call.parse_error is None
+    assert "the comma before }" in call.note
+    # What goes back into the conversation, and to hearth serve's editor, is
+    # the repaired call.
+    assert json.loads(call.raw_arguments) == call.arguments
+    assert call.to_message()["function"]["arguments"] == '{"path": "a.txt"}'
+    # Cut off at the token limit, it may not be whole: not repaired, not run.
+    result = chat_reply(delta(tool_calls=[part], finish_reason="length"), model="m")
+    (call,) = result.tool_calls
+    assert call.cut_off and call.parse_error == CUT_OFF and call.note == ""
+
+
 def npu_reply(text: str, written: int | None, max_tokens: int = 200) -> Any:
     """A reply as the NPU backend ends one: "stop", then the usage alone."""
     usage = {"choices": [{"index": 0, "delta": {}, "finish_reason": None}]}

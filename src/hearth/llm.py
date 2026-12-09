@@ -275,7 +275,7 @@ def parse_text_tool_calls(
 
 
 def _mark_cut_off(call: ToolCall) -> None:
-    call.cut_off, call.parse_error = True, CUT_OFF
+    call.cut_off, call.parse_error, call.note = True, CUT_OFF, ""
 
 
 # Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
@@ -1586,10 +1586,14 @@ def _collect_stream(
     cut_short = finish_reason == "length"
     if not calls:
         calls = parse_text_tool_calls(text, tools, cut_short)
-    elif cut_short and (calls[-1].parse_error or _text_call_cut_off(text)):
+    elif cut_short and (
+        calls[-1].parse_error or calls[-1].note or _text_call_cut_off(text)
+    ):
         # A structured call follows the same call as text on the NPU backend,
         # so when the text stopped short, the call made from it is no more
-        # complete, whether or not its arguments parse.
+        # complete, whether or not its arguments parse. Nor is one whose
+        # arguments parsed only after a repair: a call that may be cut off is
+        # never repaired (#115).
         _mark_cut_off(calls[-1])
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
