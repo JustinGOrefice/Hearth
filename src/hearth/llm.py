@@ -441,7 +441,9 @@ def unknown_parameters(tool: str, unknown: Sequence[str], declared: set[str]) ->
 # and old_content and new_content for edit_file's old_text and new_text:
 # taken for text that held a closing tag, its edit was refused, and it sent
 # the same call until it gave up (#58). It also wrote length for read_file's
-# limit. old_string and new_string are what other tools call them.
+# limit. old_string and new_string are what other tools call them. gpt-oss's
+# repo_browser.search and repo_browser.grep give grep's pattern as query, and
+# Qwen3.5 called file_write with file_content (#175).
 PARAMETER_ALIASES = {
     "file_path": "path",
     "old_content": "old_text",
@@ -449,6 +451,8 @@ PARAMETER_ALIASES = {
     "old_string": "old_text",
     "new_string": "new_text",
     "length": "limit",
+    "query": "pattern",
+    "file_content": "content",
 }
 
 

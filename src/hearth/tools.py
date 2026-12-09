@@ -364,7 +364,10 @@ def tool_for_verb(name: str, available: Iterable[str]) -> str | None:
     name = name.rpartition(".")[2]
     if name in available:
         return name
-    verb = re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
+    words = re.split(r"[_\W]", name.lower())
+    # Qwen3.5-4B-NPU called file_write, and was asked whether it meant
+    # todo_write (#175): a name that starts with "file" has its verb second.
+    verb = words[1] if words[0] in ("file", "files") and len(words) > 1 else words[0]
     guess = _TOOL_BY_VERB.get(verb)
     return guess if guess in available else None
 
@@ -1740,6 +1743,18 @@ class GrepTool(Tool):
     line_preview = 200  # characters of each matching line shown
     path_kind = "file or folder"
     shows_state = True
+
+    def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Leave out max_results, which gpt-oss's own search takes (#175).
+
+        The output is cut at the usual limit anyway.
+        """
+        args, renamed = super().adapt(args)
+        if "max_results" not in args:
+            return args, renamed
+        adapted = {k: v for k, v in args.items() if k != "max_results"}
+        note = "(grep has no max_results; its output is cut at the usual limit.)"
+        return adapted, "\n".join(n for n in (renamed, note) if n)
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
         return result.startswith(NO_MATCHES)

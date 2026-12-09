@@ -1923,11 +1923,30 @@ def test_only_a_name_whose_first_word_picks_a_tool_can_stand_in() -> None:
     assert tool_for_verb("repo_browser.open_file", tools) == "read_file"
     assert tool_for_verb("container.apply_patch", tools) is None
     assert tool_for_verb("container.", tools) is None
+    # A name that starts with "file" has its verb second (#175).
+    assert tool_for_verb("file_write", tools) == "write_file"
+    assert suggest_tool("file_write", tools) == "write_file"  # not todo_write
+    assert tool_for_verb("file_read", tools) == "read_file"
+    assert tool_for_verb("file", tools) is None
+    assert tool_for_verb("repo_browser.search", tools) == "grep"
 
     read = tools["read_file"]
     assert read.fits({"path": "a.py"}) and read.fits({"path": "a.py", "limit": 9})
     assert not read.fits({})  # nothing to read
     assert not read.fits({"path": "a.py", "symbol": "parse"})  # asks for more
+
+
+def test_grep_reads_gpt_oss_search_arguments() -> None:
+    # gpt-oss's repo_browser.search: {"path": "", "query": ..., "max_results": 20}
+    grep = GrepTool()
+    adapted, note = grep.adapt({"path": "", "query": "def x", "max_results": 20})
+    assert adapted == {"path": "", "pattern": "def x"}
+    assert note == (
+        "(grep has no query: read as pattern.)\n"
+        "(grep has no max_results; its output is cut at the usual limit.)"
+    )
+    assert grep.fits(adapted)
+    assert grep.adapt({"pattern": "x"}) == ({"pattern": "x"}, "")
 
 
 @pytest.mark.parametrize(
