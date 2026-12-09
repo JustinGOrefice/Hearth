@@ -735,6 +735,27 @@ def test_a_closing_tag_in_the_content_does_not_make_a_cut_off_call_whole() -> No
     assert result.tool_calls and all(call.cut_off for call in result.tool_calls)
 
 
+def test_a_bare_call_cut_off_by_the_token_limit_is_marked() -> None:
+    # Parameters opened with their bare names (#140) are read by another
+    # pattern; a closing tag in the content must not make the call whole.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\nt.py\n</parameter>\n"
+        "<content>\nCLOSE = '</function>'\nmore ="
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
+    assert call.arguments["path"] == "t.py"
+    assert call.cut_off and call.parse_error == CUT_OFF
+    # Closed with </parameter> or with its own name, it is whole, though the
+    # reply stopped before </tool_call>.
+    for close in ("</parameter>", "</content>"):
+        whole = (
+            "<tool_call>\n<function=write_file>\n<path>\nt.py\n</parameter>\n"
+            f"<content>\nx = 1\n{close}\n</function>"
+        )
+        (call,) = parse_text_tool_calls(whole, TOOLS, cut_short=True)
+        assert not call.cut_off and call.arguments["content"] == "x = 1"
+
+
 @pytest.mark.parametrize(
     "start_of_next",
     ["\n<function=wri", "\n</tool_call>\n<tool_call>\n<function=write_fi",

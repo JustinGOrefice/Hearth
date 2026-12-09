@@ -249,8 +249,10 @@ def _parse_xml_calls(
     calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
-        pairs = _XML_PARAMETER.findall(function.group(2))
+        pattern = _XML_PARAMETER
+        pairs = pattern.findall(function.group(2))
         if not pairs and (bare := _bare_parameter(tools, name)):
+            pattern = bare
             # The first of each name: a later one may be a tag in a value.
             first: dict[str, str] = {}
             for key, value in bare.findall(function.group(2)):
@@ -271,7 +273,7 @@ def _parse_xml_calls(
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
-            _stops_short(function) or (len(calls) > 1 and calls[-2].cut_off)
+            _stops_short(function, pattern) or (len(calls) > 1 and calls[-2].cut_off)
         ):
             _mark_cut_off(calls[-1])
     return calls
@@ -305,16 +307,26 @@ def _bare_parameter(
     return re.compile(rf"<({names})>(.*?)(?:</parameter>|</\1>|$)", re.DOTALL)
 
 
-def _stops_short(function: re.Match[str]) -> bool:
+def _stops_short(
+    function: re.Match[str], parameter: re.Pattern[str] = _XML_PARAMETER
+) -> bool:
     """Whether an XML-style call lacks its closing tag or its last parameter's.
 
     A </function> alone does not show that the call is whole: the content of
-    a file can hold one, as this project's own files do.
+    a file can hold one, as this project's own files do. parameter is the
+    pattern the call's parameters were read with: a bare one (``<path>``)
+    may also close with its own name.
     """
     if not function.group(0).endswith("</function>"):
         return True
-    parameters = list(_XML_PARAMETER.finditer(function.group(2)))
-    return bool(parameters) and not parameters[-1].group(0).endswith("</parameter>")
+    parameters = list(parameter.finditer(function.group(2)))
+    if not parameters:
+        return False
+    last = parameters[-1]
+    closers = ["</parameter>"]
+    if parameter is not _XML_PARAMETER:
+        closers.append(f"</{last.group(1)}>")
+    return not last.group(0).endswith(tuple(closers))
 
 
 def _xml_value(text: str, is_text: bool = False) -> Any:
