@@ -15,7 +15,9 @@ smooths over:
 * Some models only ever write the text form; it is parsed as a fallback.
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
   ``<function=name><parameter=key>value</parameter></function>``, where a
-  value is text unless the tool declares another type for it.
+  value is text unless the tool declares another type for it. It sometimes
+  opens a parameter with its bare name (``<path>``), which the server's
+  parser drops; a call with no ``<parameter=`` reads those instead.
 * A reply that runs out of tokens in the middle of a call still reads as a
   call, with whatever arguments it got to. Such a call is marked ``cut_off``
   and not run. The backend ends such a reply with ``"stop"``, not
@@ -247,9 +249,12 @@ def _parse_xml_calls(
     calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
+        pairs = _XML_PARAMETER.findall(function.group(2))
+        if not pairs and (bare := _bare_parameter(tools, name)):
+            pairs = bare.findall(function.group(2))
         arguments = {
             key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
-            for key, value in _XML_PARAMETER.findall(function.group(2))
+            for key, value in pairs
         }
         calls.append(
             ToolCall(
@@ -266,6 +271,33 @@ def _parse_xml_calls(
         ):
             _mark_cut_off(calls[-1])
     return calls
+
+
+def _bare_parameter(
+    tools: Sequence[dict[str, Any]] | None, tool: str
+) -> re.Pattern[str] | None:
+    """A parameter opened with its bare name, as ``<path>`` for
+    ``<parameter=path>``, by the names the tool declares.
+
+    Qwen3.5 sometimes writes ``<path>\\nreport.py\\n</parameter>``, and its
+    read_file call came back with no arguments: 10 times in 20 fix-root-cause
+    runs, each a step lost (#140). The pattern is used only for a call with
+    no ``<parameter=`` in it, so that text such as ``<content>`` inside a
+    well-formed call's value stays text. For a tool that is not among the
+    schemas, any tool's parameter names count, as in _is_text_parameter.
+    """
+    declared = [
+        (name, list(properties)) for name, properties in map(_properties, tools or ())
+    ]
+    keys = [key for name, keys in declared if name == tool for key in keys] or [
+        key for _, keys in declared for key in keys
+    ]
+    if not keys:
+        return None
+    names = "|".join(map(re.escape, sorted(set(keys), key=len, reverse=True)))
+    return re.compile(
+        rf"<({names})>(.*?)(?:</parameter>|</\1>|(?=<(?:{names})>)|$)", re.DOTALL
+    )
 
 
 def _stops_short(function: re.Match[str]) -> bool:
