@@ -13,7 +13,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the arguments are a complete call of it. Permissions apply to the real tool.
   gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
   `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
-  the model is told how to ask next time.
+  the model is told how to ask next time. A namespace before the name is left
+  out, so gpt-oss's `container.write_file` runs `write_file`, and
+  `repo_browser.open_file` runs `read_file`. Its `container.exec` runs `bash`,
+  which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions
+  are checked on the command inside.
 - **Other names for parameters.** Every tool reads a model's usual names for
   its parameters as its own: `file_path` as `path`, `old_content` or
   `old_string` as `old_text`, `new_content` or `new_string` as `new_text`,
