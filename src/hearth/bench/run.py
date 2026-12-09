@@ -43,7 +43,9 @@ from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
 
-DEFAULT_MAX_STEPS = 15
+# Hearth's own step limit, so a pass is what a user would see: at 15, a run
+# could pass on its files and still end "Stopped after 15 steps" (#139).
+DEFAULT_MAX_STEPS = Settings().max_steps
 # Replies saved before #98 were cut to this many characters, too few to
 # check again: one that ends "So there are 4 test files." can be longer.
 REPLY_KEEP = 600
@@ -459,6 +461,10 @@ def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
             {
                 "model": model,
                 "passed": sum(r.passed for r in mine),
+                # Passed and ended with an answer, not at the step limit (#139).
+                "answered": sum(
+                    r.passed and not r.hit_step_limit and not r.error for r in mine
+                ),
                 "runs": len(mine),
                 "median_seconds": round(statistics.median(seconds), 1),
                 "total_seconds": round(sum(seconds), 1),
@@ -479,12 +485,14 @@ def _rate(value: float | None) -> str:
 
 
 def format_table(rows: Sequence[dict[str, Any]]) -> str:
-    header = ("model", "passed", "median s", "total s", "tool errs", "nudges",
-              "step limit", "trimmed", "prompt tok/s", "decode tok/s")  # fmt: skip
+    header = ("model", "passed", "answered", "median s", "total s", "tool errs",
+              "nudges", "step limit", "trimmed", "prompt tok/s",
+              "decode tok/s")  # fmt: skip
     lines = [header] + [
         (
             r["model"],
             f"{r['passed']}/{r['runs']}",
+            f"{r['answered']}/{r['runs']}" if "answered" in r else "-",  # #139
             f"{r['median_seconds']:.1f}",
             f"{r['total_seconds']:.0f}",
             str(r["tool_errors"]),
