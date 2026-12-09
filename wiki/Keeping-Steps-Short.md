@@ -43,6 +43,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   at once, and
   `hearth serve` leaves the call out, so an editor sees a reply that ended at
   its length limit.
+- **Replies stuck in a loop.** A small model sometimes writes one piece
+  over and over ("user\n\nuser\n\n...") until the token limit. When a
+  streamed reply ends in a piece repeated across 600 characters, it is cut
+  there and the model is nudged to go on. Inside a tool call written as
+  text, the piece has to repeat across 8,000 characters, about a default
+  reply's worth, since a file can repeat a line: a CSV of identical rows
+  was cut as a loop and its `write_file` call lost (#87). A call cut in a
+  loop is not run, as one cut off by the token limit is not, and the model
+  is told to send it without the repeated part.
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message

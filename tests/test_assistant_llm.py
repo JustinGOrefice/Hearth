@@ -8,6 +8,7 @@ import pytest
 
 from hearth.llm import (
     CUT_OFF,
+    LOOPED_CALL,
     REPETITION,
     UNCLEAR_XML,
     LemonadeClient,
@@ -15,6 +16,7 @@ from hearth.llm import (
     ThinkingFilter,
     Timing,
     ToolCallTextFilter,
+    _in_tool_call,
     drop_repeated_token,
     flatten_tool_history,
     loop_start,
@@ -605,6 +607,115 @@ def xml_call(name: str, **parameters: str) -> str:
         for key, value in parameters.items()
     )
     return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+
+
+ROWS = "0,0,0,0,0,0,0,0\n" * 80  # 1,280 characters of one repeated line
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        xml_call("write_file", path="zeros.csv", content=ROWS.rstrip("\n")),
+        '<tool_call>\n{"name": "write_file", "arguments": {"path": "zeros.csv", '
+        f'"content": {json.dumps(ROWS)}}}}}\n</tool_call>',
+    ],
+)
+def test_a_tool_call_that_writes_repeated_lines_is_not_a_loop(call: str) -> None:
+    # Was cut as a loop with finish_reason "repetition", and the call came
+    # back as not valid JSON (#87). Streamed a line at a time, as the NPU does.
+    chunks = [call[i : i + 16] for i in range(0, len(call), 16)]
+    body = sse(*(delta(content=c) for c in chunks), delta(finish_reason="stop"))
+    result = make_client(stream_response(body)).chat([], model="m", tools=TOOLS)
+    assert result.finish_reason == "stop"
+    (call_read,) = result.tool_calls
+    assert call_read.parse_error is None
+    assert call_read.arguments["content"].rstrip("\n") == ROWS.rstrip("\n")
+
+
+def test_a_harmony_call_that_writes_repeated_lines_is_not_a_loop() -> None:
+    text = (
+        "<|channel|>analysis<|message|>Write the file.<|end|><|start|>assistant"
+        "<|channel|>commentary to=functions.write_file <|constrain|>json<|message|>"
+        + json.dumps({"path": "zeros.csv", "content": ROWS})
+        + "<|call|>"
+    )
+    chunks = [text[i : i + 16] for i in range(0, len(text), 16)]
+    body = sse(*(delta(content=c) for c in chunks), delta(finish_reason="stop"))
+    result = make_client(stream_response(body)).chat([], model="gpt-oss-20b")
+    assert result.finish_reason == "stop"
+    (call,) = result.tool_calls
+    assert call.arguments == {"path": "zeros.csv", "content": ROWS}
+
+
+def test_a_loop_inside_a_tool_call_is_still_cut_when_it_runs_long() -> None:
+    sent: list[int] = []
+
+    def chunks():
+        yield delta(content='<tool_call>\n{"name": "write_file", "arguments": ')
+        yield delta(content='{"path": "x.csv", "content": "')
+        for n in range(10_000):
+            sent.append(n)
+            yield delta(content="0,0,0,0\\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (sse(chunk) for chunk in chunks())
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})  # fmt: skip
+
+    reply = make_client(handler).chat([], model="m", tools=TOOLS)
+    assert reply.finish_reason == REPETITION
+    assert 8000 // 9 < len(sent) < 1500  # past the longer window, not much more
+
+
+def test_an_xml_call_cut_as_a_loop_is_cut_off() -> None:
+    # Found in review: with no closing tags, the call read as whole, and a
+    # write_file that looped wrote its first row over the file.
+    sent: list[int] = []
+
+    def chunks():
+        yield delta(content="<tool_call>\n<function=write_file>\n<parameter=path>\n")
+        yield delta(content="x.csv\n</parameter>\n<parameter=content>\nid,n\n")
+        for n in range(10_000):
+            sent.append(n)
+            yield delta(content="0,0,0,0\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (sse(chunk) for chunk in chunks())
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})  # fmt: skip
+
+    reply = make_client(handler).chat([], model="m", tools=TOOLS)
+    assert reply.finish_reason == REPETITION
+    (call,) = reply.tool_calls
+    assert call.cut_off and call.parse_error == LOOPED_CALL
+    assert len(sent) < 1500
+
+
+def test_a_loop_after_a_whole_call_leaves_the_call_alone() -> None:
+    whole = xml_call("read_file", path="a.py")
+    body = sse(
+        delta(content=whole),
+        *(delta(content="\nuser\n") for _ in range(200)),
+        delta(finish_reason="stop"),
+    )
+    reply = make_client(stream_response(body)).chat([], model="m", tools=TOOLS)
+    assert reply.finish_reason == REPETITION
+    (call,) = reply.tool_calls
+    assert not call.cut_off and call.arguments == {"path": "a.py"}
+
+
+def test_text_ends_inside_a_tool_call() -> None:
+    assert _in_tool_call("I'll write it.\n<tool_call>\n<function=write_file>")
+    assert not _in_tool_call("<tool_call>{}</tool_call>\nuser\nuser")
+    assert not _in_tool_call("no call at all")
+    harmony = '<|channel|>commentary to=functions.write_file <|message|>{"a'
+    assert _in_tool_call(harmony)
+    assert not _in_tool_call(harmony + '"}<|call|>')
+    assert not _in_tool_call("<|channel|>analysis<|message|>thinking")
+    assert not _in_tool_call(
+        "<|channel|>commentary to=functions.x <|message|>{}<|call|>"
+        "<|start|>assistant<|channel|>final<|message|>done"
+    )
 
 
 @pytest.mark.parametrize(

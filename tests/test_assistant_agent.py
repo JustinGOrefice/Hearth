@@ -18,6 +18,7 @@ from hearth.agent import (
     KEEP_RECENT_TOOL_RESULTS,
     LOOP_NOTE,
     LOOP_NUDGE,
+    LOOPED_CALL_ADVICE,
     MAX_NUDGES,
     NUDGE,
     REPEAT_NOTE,
@@ -52,6 +53,7 @@ from hearth.config import (
 )
 from hearth.llm import (
     CUT_OFF,
+    LOOPED_CALL,
     REPETITION,
     Completion,
     ServerError,
@@ -227,6 +229,29 @@ def test_a_call_cut_off_by_the_token_limit_is_not_run(
 
     assert (tmp_path / "big.py").read_text() == "def a():\n    return 1\n"
     assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    assert ("failed", "write_file", "cut-off") in agent.ui.events
+
+
+def test_a_call_cut_off_by_a_loop_is_not_run_and_said_so(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "x.csv").write_text("id,n\n1,2\n")
+    cut = ToolCall(
+        "c1",
+        "write_file",
+        {"path": "x.csv", "content": "id,n\n0,0,0,0"},
+        parse_error=LOOPED_CALL,
+        cut_off=True,
+    )
+    model = FakeModel(
+        Completion("", tool_calls=[cut], finish_reason=REPETITION), Completion("ok")
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("fill x.csv")
+
+    assert (tmp_path / "x.csv").read_text() == "id,n\n1,2\n"
+    assert agent.messages[2]["content"] == f"Error: {LOOPED_CALL}. {LOOPED_CALL_ADVICE}"
     assert ("failed", "write_file", "cut-off") in agent.ui.events
 
 

@@ -247,6 +247,11 @@ CUT_OFF = (
     "the reply reached its length limit before this call was complete, so it "
     "was not run"
 )
+# The parse_error of a call cut short where the reply got stuck in a loop.
+LOOPED_CALL = (
+    "the reply got stuck repeating itself inside this call and was cut off, "
+    "so it was not run"
+)
 
 
 def parse_text_tool_calls(
@@ -1599,7 +1604,9 @@ def _collect_stream(
             return False
         checked[name] = total
         text = "".join(parts)
-        if (start := loop_start(text)) is None:
+        in_call = name == "content" and _in_tool_call(text)
+        min_chars = LOOP_IN_CALL_CHARS if in_call else LOOP_CHARS
+        if (start := loop_start(text, min_chars=min_chars)) is None:
             return False
         parts[:] = [text[:start]]
         return True
@@ -1674,7 +1681,9 @@ def _collect_stream(
     calls = _finish_calls(partial_calls) or harmony_calls
     if finish_reason in (None, "stop") and _used_up(usage, max_tokens):
         finish_reason = "length"
-    cut_short = finish_reason == "length"
+    # Cut as a loop, a reply is cut short as at the token limit: a call it
+    # stopped in is only the part written before the loop.
+    cut_short = finish_reason in ("length", REPETITION)
     if not calls:
         calls = parse_text_tool_calls(text, tools, cut_short)
     elif cut_short and (
@@ -1686,6 +1695,10 @@ def _collect_stream(
         # arguments parsed only after a repair: a call that may be cut off is
         # never repaired (#115).
         _mark_cut_off(calls[-1])
+    if finish_reason == REPETITION:
+        for call in calls:
+            if call.cut_off:
+                call.parse_error = LOOPED_CALL
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)
@@ -1712,10 +1725,31 @@ def _used_up(usage: dict[str, Any], max_tokens: int | None) -> bool:
 
 REPETITION = "repetition"  # finish_reason when a looping reply was cut off
 LOOP_CHECK_EVERY = 256  # characters of new text between loop checks
+LOOP_CHARS = 600  # how long one piece must repeat to count as a loop
+# Inside a tool call: a file can repeat a line, as a CSV of identical rows
+# does, and cut as a loop, its call was lost (#87). About Hearth's default
+# max_tokens (2048), so a call cut here would have hit the limit anyway.
+LOOP_IN_CALL_CHARS = 8000
+_HARMONY_ENDS = ("<|end|>", "<|call|>", "<|return|>")
+
+
+def _in_tool_call(text: str) -> bool:
+    """Whether streamed text ends inside a tool call written as text.
+
+    A ``<tool_call>`` not yet closed, or a Harmony message to a tool
+    (``to=functions.write_file``) not yet ended.
+    """
+    if text.rfind(TOOL_CALL_OPEN) > text.rfind(TOOL_CALL_CLOSE):
+        return True
+    message = text.rfind(HARMONY_MESSAGE)
+    if message == -1 or any(end in text[message:] for end in _HARMONY_ENDS):
+        return False
+    header_start = max(text.rfind(m, 0, message) for m in ("<|start|>", *_HARMONY_ENDS))
+    return bool(_HARMONY_RECIPIENT.search(text[max(header_start, 0) : message]))
 
 
 def loop_start(
-    text: str, min_chars: int = 600, min_repeats: int = 8, longest: int = 200
+    text: str, min_chars: int = LOOP_CHARS, min_repeats: int = 8, longest: int = 200
 ) -> int | None:
     """Where a loop begins when text ends in one piece repeated over and over.
 
