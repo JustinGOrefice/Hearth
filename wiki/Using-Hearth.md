@@ -49,6 +49,12 @@ outlives Hearth. A command that reaches its timeout (120 seconds unless the
 model sets one) is stopped along with everything it started. Password prompts
 from `sudo`, `ssh` or `git` work as in a terminal.
 
+**Web pages.** `web_fetch` reads at most the first 2 MB of a response and
+stops after 60 seconds, then returns what it has with a line saying where it
+stopped. Only about 6,000 characters reach the model anyway, so a large
+download no longer fills memory, and a server that keeps sending slowly can
+no longer hold the step up for ever.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the

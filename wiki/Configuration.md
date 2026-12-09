@@ -14,4 +14,5 @@
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams, and where an unexpected error happened |
 
 Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
-these.
+these. `--cwd` must name a folder that exists: if it does not, `hearth` and
+`hearth serve` stop with "... is not a folder." instead of starting.

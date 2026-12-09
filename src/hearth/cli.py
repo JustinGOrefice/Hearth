@@ -670,6 +670,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return doctor(settings, ui)
     if args.command == "serve":
         return serve(settings, ui, args.host, args.port, cwd=args.cwd)
+    # Stop on a working folder that is not there, as serve does: started
+    # anyway, every bash call failed with FileNotFoundError, which the model
+    # took for a tool crash and retried (#92).
+    if args.cwd is not None and not args.cwd.is_dir():
+        ui.error(f"{args.cwd} is not a folder.")
+        return 1
     try:
         client = connect(settings)
     except ServerError as exc:

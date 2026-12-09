@@ -318,6 +318,24 @@ def test_main_reports_connection_failure(
     assert "Could not reach" in capsys.readouterr().out
 
 
+def test_main_stops_on_a_working_folder_that_is_not_there(
+    monkeypatch: pytest.MonkeyPatch, capsys, settings: Settings, tmp_path: Path
+) -> None:
+    # A typo in --cwd stops before connecting, rather than starting a session
+    # in which every command fails (#92).
+    connects: list[Settings] = []
+    monkeypatch.setattr(cli, "connect", connects.append)
+    gone = tmp_path / "mispelled"
+    assert cli.main(["-p", "run the tests", "--cwd", str(gone)]) == 1
+    assert f"{gone} is not a folder." in capsys.readouterr().out
+    # A file is not a folder either.
+    file = tmp_path / "notes.txt"
+    file.write_text("x")
+    assert cli.main(["--cwd", str(file)]) == 1
+    assert f"{file} is not a folder." in capsys.readouterr().out
+    assert connects == []
+
+
 def test_main_doctor_and_bad_env(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
