@@ -20,6 +20,11 @@ handles:
   is read as the type the tool declares: `20` for a line number is a number,
   and the content of a file stays text even when it is JSON (it used to be
   written as Python's `{'debug': True}`).
+- Qwen3.5 sometimes opens a parameter with its bare name (`<path>` for
+  `<parameter=path>`), which Lemonade drops, so `read_file` arrived with no
+  path. A call with no `<parameter=` is read by the names the tool declares
+  instead, and each value ends only at its closing tag, so tags in a file's
+  content stay text.
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
