@@ -15,7 +15,9 @@ smooths over:
 * Some models only ever write the text form; it is parsed as a fallback.
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
   ``<function=name><parameter=key>value</parameter></function>``, where a
-  value is text unless the tool declares another type for it.
+  value is text unless the tool declares another type for it. It sometimes
+  opens a parameter with its bare name (``<path>``), which the server's
+  parser drops; a call with no ``<parameter=`` reads those instead.
 * A reply that runs out of tokens in the middle of a call still reads as a
   call, with whatever arguments it got to. Such a call is marked ``cut_off``
   and not run. The backend ends such a reply with ``"stop"``, not
@@ -247,9 +249,18 @@ def _parse_xml_calls(
     calls: list[ToolCall] = []
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
+        pattern = _XML_PARAMETER
+        pairs = pattern.findall(function.group(2))
+        if not pairs and (bare := _bare_parameter(tools, name)):
+            pattern = bare
+            # The first of each name: a later one may be a tag in a value.
+            first: dict[str, str] = {}
+            for key, value in bare.findall(function.group(2)):
+                first.setdefault(key, value)
+            pairs = list(first.items())
         arguments = {
             key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
-            for key, value in _XML_PARAMETER.findall(function.group(2))
+            for key, value in pairs
         }
         calls.append(
             ToolCall(
@@ -262,22 +273,60 @@ def _parse_xml_calls(
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
-            _stops_short(function) or (len(calls) > 1 and calls[-2].cut_off)
+            _stops_short(function, pattern) or (len(calls) > 1 and calls[-2].cut_off)
         ):
             _mark_cut_off(calls[-1])
     return calls
 
 
-def _stops_short(function: re.Match[str]) -> bool:
+def _bare_parameter(
+    tools: Sequence[dict[str, Any]] | None, tool: str
+) -> re.Pattern[str] | None:
+    """A parameter opened with its bare name, as ``<path>`` for
+    ``<parameter=path>``, by the names the tool declares.
+
+    Qwen3.5 sometimes writes ``<path>\\nreport.py\\n</parameter>``, and its
+    read_file call came back with no arguments: 10 times in 20 fix-root-cause
+    runs, each a step lost (#140). The pattern is used only for a call with
+    no ``<parameter=`` in it, so that text such as ``<content>`` inside a
+    well-formed call's value stays text. In a bare call, a value ends only
+    at a closing tag, not where another name opens: a file's content can
+    hold ``<path>x</path>``, and ended there, it wrote ``<root>`` to x. For a
+    tool that is not among the schemas, any tool's parameter names count,
+    as in _is_text_parameter.
+    """
+    declared = [
+        (name, list(properties)) for name, properties in map(_properties, tools or ())
+    ]
+    keys = [key for name, keys in declared if name == tool for key in keys] or [
+        key for _, keys in declared for key in keys
+    ]
+    if not keys:
+        return None
+    names = "|".join(map(re.escape, sorted(set(keys), key=len, reverse=True)))
+    return re.compile(rf"<({names})>(.*?)(?:</parameter>|</\1>|$)", re.DOTALL)
+
+
+def _stops_short(
+    function: re.Match[str], parameter: re.Pattern[str] = _XML_PARAMETER
+) -> bool:
     """Whether an XML-style call lacks its closing tag or its last parameter's.
 
     A </function> alone does not show that the call is whole: the content of
-    a file can hold one, as this project's own files do.
+    a file can hold one, as this project's own files do. parameter is the
+    pattern the call's parameters were read with: a bare one (``<path>``)
+    may also close with its own name.
     """
     if not function.group(0).endswith("</function>"):
         return True
-    parameters = list(_XML_PARAMETER.finditer(function.group(2)))
-    return bool(parameters) and not parameters[-1].group(0).endswith("</parameter>")
+    parameters = list(parameter.finditer(function.group(2)))
+    if not parameters:
+        return False
+    last = parameters[-1]
+    closers = ["</parameter>"]
+    if parameter is not _XML_PARAMETER:
+        closers.append(f"</{last.group(1)}>")
+    return not last.group(0).endswith(tuple(closers))
 
 
 def _xml_value(text: str, is_text: bool = False) -> Any:

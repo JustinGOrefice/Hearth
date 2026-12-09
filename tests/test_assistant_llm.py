@@ -566,6 +566,63 @@ def test_xml_parameters_of_other_types_are_still_read_as_json() -> None:
     assert parse_text_tool_calls(text, TOOLS)[0].arguments["replace_all"] == "False"
 
 
+def test_a_parameter_opened_with_its_bare_name_is_read() -> None:
+    # Qwen3.5 on the NPU, as streamed: <path> where <parameter=path> belongs.
+    # Its read_file came back with no arguments, a step lost each time (#140).
+    text = (
+        "<tool_call>\n<function=read_file>\n<path>\n"
+        "C:\\work\\test_parse.py\n</parameter>\n</function>\n</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "C:\\work\\test_parse.py"}
+    # Closed with its own name too, and read by type like any parameter.
+    text = (
+        "<tool_call>\n<function=read_file>\n<path>\na.py\n</path>\n"
+        "<offset>\n20\n</offset>\n</function>\n</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "a.py", "offset": 20}
+    # A made-up tool: any tool's parameter names count.
+    text = (
+        "<tool_call>\n<function=create_file>\n<path>\nb.py\n</parameter>\n</function>"
+    )
+    assert parse_text_tool_calls(text, TOOLS)[0].arguments == {"path": "b.py"}
+
+
+def test_bare_names_in_a_well_formed_call_stay_text() -> None:
+    # A file's content can hold tags named like parameters.
+    content = "<content>\n<path>x</path>\n</content>"
+    text = xml_call("write_file", path="a.xml", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "a.xml", "content": content}
+    # Nor is a tag the tool does not declare read as a parameter.
+    text = "<tool_call>\n<function=read_file>\n<file>\na.py\n</parameter>\n</function>"
+    assert parse_text_tool_calls(text, TOOLS)[0].arguments == {}
+
+
+def test_a_bare_call_keeps_tags_in_a_value_as_text() -> None:
+    # Ended where <path> opened, the content was "<root>", and the path the
+    # x of <path>x</path>: the wrong file written, with no error.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\na.xml\n</parameter>\n"
+        "<content>\n<root>\n<path>x</path>\n</root>\n</parameter>\n</function>\n"
+        "</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {
+        "path": "a.xml",
+        "content": "<root>\n<path>x</path>\n</root>",
+    }
+    # A value can end early at a closing tag in it; a name after that is
+    # still not taken over the first.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\na.xml\n</parameter>\n"
+        "<content>\n<content>a</content>\n<path>y</path>\n</parameter>\n</function>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments["path"] == "a.xml"
+
+
 def test_xml_values_of_a_made_up_tool_go_by_the_parameter_name() -> None:
     # create_file is no tool, but the agent may run write_file in its place.
     text = xml_call("create_file", path="a.json", content="[1, 2]", offset="3")
@@ -676,6 +733,27 @@ def test_a_closing_tag_in_the_content_does_not_make_a_cut_off_call_whole() -> No
     result = chat_reply(delta(content=text), delta(finish_reason="length"))
     assert result.tool_calls[0].name == "write_file"
     assert result.tool_calls and all(call.cut_off for call in result.tool_calls)
+
+
+def test_a_bare_call_cut_off_by_the_token_limit_is_marked() -> None:
+    # Parameters opened with their bare names (#140) are read by another
+    # pattern; a closing tag in the content must not make the call whole.
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\nt.py\n</parameter>\n"
+        "<content>\nCLOSE = '</function>'\nmore ="
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
+    assert call.arguments["path"] == "t.py"
+    assert call.cut_off and call.parse_error == CUT_OFF
+    # Closed with </parameter> or with its own name, it is whole, though the
+    # reply stopped before </tool_call>.
+    for close in ("</parameter>", "</content>"):
+        whole = (
+            "<tool_call>\n<function=write_file>\n<path>\nt.py\n</parameter>\n"
+            f"<content>\nx = 1\n{close}\n</function>"
+        )
+        (call,) = parse_text_tool_calls(whole, TOOLS, cut_short=True)
+        assert not call.cut_off and call.arguments["content"] == "x = 1"
 
 
 @pytest.mark.parametrize(
