@@ -669,6 +669,8 @@ class ChatClient:
     name = "the model server"  # for messages: "Cannot reach Lemonade at ..."
     backend = ""  # the HEARTH_BACKEND value that picks this client
     default_model = ""
+    # The context budget when none was chosen; None keeps Settings' own.
+    default_context_budget: int | None = None
 
     def __init__(
         self,
@@ -997,6 +999,11 @@ class OllamaClient(ChatClient):
     # Best of the models tried on an RTX 4080 SUPER (16 GB); see the wiki's
     # Running-on-a-GPU page.
     default_model = "bonsai-2:27b"
+    # Settings' 16,000 limits waiting on the NPU, which reads 400 tokens a
+    # second. The GPU reads 4,000 to 14,000, and at 16,000 the benchmark's
+    # long tasks failed; at 32,000 they passed, and bonsai-2:27b took 542 s
+    # for the 24 tasks three times against 841 s (#111). 60,000 did no better.
+    default_context_budget = 32000
 
     def __init__(
         self,

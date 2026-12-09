@@ -31,13 +31,13 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
 4. Pick the model in the chat's model picker.
 
 `id` is the Lemonade model name. On Ollama it is the Ollama name, such as
-`bonsai-2:27b`, and the window is always Hearth's (20,096 at the defaults), so
-set `maxInputTokens` to 18048. The two token limits must add up to no more
+`bonsai-2:27b`, and the window is always Hearth's (36,096 at Ollama's
+defaults), so set `maxInputTokens` to 34048. The two token limits must add up to no more
 than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
 Lemonade does not report one. If the terminal assistant or `hearth --doctor`
-has loaded the model, its window is 20,096 at the defaults (see [Keeping steps
-few and short](Keeping-Steps-Short)), so lower `maxInputTokens` to
-18048; `hearth --doctor` reports the window. A request that sets no temperature
+has loaded the model on Lemonade, its window is 20,096 at the defaults (see
+[Keeping steps few and short](Keeping-Steps-Short)), so lower
+`maxInputTokens` to 18048; `hearth --doctor` reports the window. A request that sets no temperature
 or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
 
 With this entry the editor runs its own agent loop and tools, so Hearth's

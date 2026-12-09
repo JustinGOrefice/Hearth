@@ -1144,6 +1144,37 @@ def test_main_runs_the_tasks_with_the_limits_it_is_given(
     assert (record["context_budget"], record["tool_output_chars"]) == (32000, 3000)
 
 
+def test_main_runs_the_tasks_with_the_servers_budget_if_given_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "results.json"
+    chosen: list[bool] = []
+    seen: list[int] = []
+    real_run_task = run_task
+
+    def spy(*args: Any, **kwargs: Any) -> TaskResult:
+        seen.append(kwargs["context_budget"])
+        return real_run_task(*args, **kwargs)
+
+    class Loading(Server):
+        def load(self, model: str, window: int) -> None:
+            pass
+
+    def connect(settings: Settings) -> Server:
+        chosen.append(settings.context_budget_set)
+        settings.context_budget = 32000  # as connect() does on Ollama
+        return Loading(Completion("OK"), Completion("There are 4 test files."))
+
+    monkeypatch.setattr("hearth.bench.run.connect", connect)
+    monkeypatch.setattr("hearth.bench.run.run_task", spy)
+    monkeypatch.setenv("HEARTH_CONTEXT_BUDGET", "9000")  # not this
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+
+    assert chosen == [False]
+    assert seen == [32000]
+    assert json.loads(out.read_text())["settings"]["context_budget"] == 32000
+
+
 @pytest.mark.parametrize(
     ("option", "value"),
     [("--context-budget", "0"), ("--context-budget", "-4000"),

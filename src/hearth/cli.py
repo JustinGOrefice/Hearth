@@ -274,7 +274,8 @@ def connect(
     """Return a client for the first server that answers.
 
     settings.backend becomes the server found. When no model was chosen and
-    that server is not Lemonade, the model becomes the server's default.
+    that server is not Lemonade, the model becomes the server's default; so
+    does the context budget, if none was chosen and the server has one.
     """
     errors: list[str] = []
     tried: list[str] = []
@@ -290,6 +291,10 @@ def connect(
         settings.backend = client.backend
         if settings.model == DEFAULT_MODEL:
             settings.model = client.default_model
+        if not settings.context_budget_set and client.default_context_budget:
+            settings.context_budget = client.default_context_budget
+            if isinstance(client, OllamaClient):  # made with the old window
+                client.num_ctx = settings.context_window
         return client
     names = " or ".join(dict.fromkeys(tried))
     message = f"Could not reach {names}.\n  " + "\n  ".join(errors)

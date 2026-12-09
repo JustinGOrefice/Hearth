@@ -138,7 +138,8 @@ Less text in the conversation means less to read on every step:
 - When you send a new request, long tool results from before the previous
   request are dropped; the answers they led to stay.
 - History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading
-  at the default), not only when the model's window is full. Long tool results
+  at the NPU's default of 16,000; on Ollama it is 32,000), not only when the
+  model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
   is never dropped.
 - One long request can fill the budget alone, and most of what it sends is

@@ -42,6 +42,9 @@ class Settings:
     # The NPU reads all of it again on every step at about 400 tokens a second,
     # so this is a limit on waiting: 16,000 is at most about 40 seconds.
     context_budget: int = 16000
+    # Whether HEARTH_CONTEXT_BUDGET or an option chose the budget. If not, the
+    # server's own default replaces it once Hearth connects (32,000 on Ollama).
+    context_budget_set: bool = False
     # Whether a model that can think before it answers is left to. The NPU
     # writes under 10 tokens a second, so thinking is a good part of a reply's
     # time. Off does not stop Qwen3.5 thinking when it has tools, as it always
@@ -100,6 +103,7 @@ class Settings:
             settings.context_budget = parse_tokens(
                 "HEARTH_CONTEXT_BUDGET", context_budget
             )
+            settings.context_budget_set = True
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
