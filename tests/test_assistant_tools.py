@@ -74,6 +74,12 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ("grep -n 'RESTOCK_AT.' inventory.py", None),
         ('git commit -m "Lower the threshold in inventory."', None),
         ('echo "Updated inventory."', None),
+        # Inside a quoted message, though the word is followed by a space (#79).
+        ('git commit -m "Update the inventory. Fix typos"', None),
+        ("echo 'See inventory. Thanks' > note.txt", None),
+        ('git commit -m "Fix inventory. now" && cat inventory.',
+         'git commit -m "Fix inventory. now" && cat inventory.py'),
+        ("echo a\\ inventory.", None),  # one argument, `a inventory.`
         ('grep -rn "def inventory." .', None),
         ("echo inventory.:", None),
         (f"{SED} /inventory.", None),  # the root folder has no inventory.py

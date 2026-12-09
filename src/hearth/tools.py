@@ -97,8 +97,9 @@ _HARMLESS_REDIRECT = re.compile(
 _CWD_MARKER = "__HEARTH_CWD__"
 _CWD_END = "__HEARTH_CWD_END__"
 _CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
-# A whole argument of a command that ends in a dot, such as `inventory.` or
-# "inventory.", but not a word inside a quoted message or pattern.
+# A word of a command that ends in a dot, such as `inventory.` or "inventory.".
+# It may still be inside a quoted message (`-m "Update the README. Fix typos"`):
+# `_starts_an_argument` tells (#79).
 _CUT_NAME = re.compile(r"(?<!\S)(['\"]?)([\w./-]*\w\.)\1(?=$|[\s;|&)])")
 # Before such a name, something that runs in another folder: `cd src && ...`,
 # `pushd`, `git -C dir`, `make -C dir`.
@@ -527,6 +528,22 @@ def cd_hint(output: str, cwd: Path) -> str:
     )
 
 
+def _starts_an_argument(command: str, at: int) -> bool:
+    """Whether a whole argument of the command starts at `at`.
+
+    A pattern sees only the characters next to a word, so `README.` in
+    `git commit -m "Update the README. Fix typos"` looked like an argument and
+    was completed to README.md (#79). shlex reads the quotes: before a word
+    inside a quoted string a quote is still open, and after an escaped space
+    (`a\\ README.`) the word goes on instead of a new one starting.
+    """
+    before = command[:at]
+    try:
+        return len(shlex.split(before + "x")) > len(shlex.split(before))
+    except ValueError:  # a quote still open: `at` is inside a quoted string
+        return False
+
+
 class BashTool(Tool):
     name = "bash"
     description = (
@@ -560,6 +577,8 @@ class BashTool(Tool):
         done: list[str] = []
 
         def complete(match: re.Match[str]) -> str:
+            if not _starts_an_argument(command, match.start()):
+                return match[0]  # a word in a quoted message, not a name (#79)
             if _CHANGES_FOLDER.search(command, 0, match.start()):
                 return match[0]  # not known which folder the name is in
             if _SEARCH_PROGRAM.search(command, 0, match.start()):
