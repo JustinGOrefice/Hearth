@@ -16,7 +16,10 @@ handles:
 - Models write tool calls in different formats: JSON in `<tool_call>` (Qwen3),
   XML-style `<function=...>` (Qwen3.5) or OpenAI's Harmony (gpt-oss). The
   client reads all three, and moves streamed `</think>` thinking out of the
-  reply. An XML-style value has no quotes to tell text from a number, so it
+  reply. Only a reply that starts with `<think>`, or one from Qwen3.5, whose
+  template opens the thinking itself, has thinking: a `</think>` anywhere
+  else is text, such as a `grep` for it while working on Hearth's own code
+  (#88). An XML-style value has no quotes to tell text from a number, so it
   is read as the type the tool declares: `20` for a line number is a number,
   and the content of a file stays text even when it is JSON (it used to be
   written as Python's `{'debug': True}`).
