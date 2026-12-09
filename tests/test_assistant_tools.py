@@ -1963,6 +1963,29 @@ def test_read_file_leaves_other_arguments_as_they_are(given: dict[str, Any]) -> 
     assert ReadFileTool().adapt(given) == (given, "")
 
 
+def test_a_tool_reads_a_models_usual_parameter_names() -> None:
+    # As an XML-style call is read: Qwen3.5 wrote file_path, old_content and
+    # new_content (#58).
+    given = {"file_path": "a.py", "old_content": "x = 1", "new_content": "x = 2"}
+    adapted, note = EditFileTool().adapt(given)
+    assert adapted == {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2"}
+    assert note == (
+        "(edit_file has no file_path, old_content, new_content: "
+        "read as path, old_text, new_text.)"
+    )
+    assert EditFileTool().fits(adapted)
+    # read_file's line range is read too, after the name.
+    adapted, note = ReadFileTool().adapt(
+        {"file_path": "a.py", "line_start": 4, "line_end": 5}
+    )
+    assert adapted == {"path": "a.py", "offset": 4, "limit": 2}
+    assert note.splitlines()[0] == "(read_file has no file_path: read as path.)"
+    assert note.splitlines()[1].startswith("(read_file takes offset and limit")
+    # length for limit, as Qwen3.5 wrote it.
+    adapted, _ = ReadFileTool().adapt({"path": "a.py", "offset": 555, "length": 30})
+    assert adapted == {"path": "a.py", "offset": 555, "limit": 30}
+
+
 def test_read_file_called_with_a_line_range_reads_those_lines(
     ctx: ToolContext,
 ) -> None:
