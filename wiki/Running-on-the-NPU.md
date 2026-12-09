@@ -36,7 +36,10 @@ handles:
   `new_content`, and `length` for `limit`, and these (with `old_string` and
   `new_string`) are read as Hearth's names, with a note for the model. Taken
   for unreadable, its `edit_file` was refused and sent again until it gave
-  up, and `long-file-edit` fell from 9 of 10 to 0 of 10 (#58).
+  up, and `long-file-edit` fell from 9 of 10 to 0 of 10 (#58). A range of
+  lines is not unknown to `read_file` either: Qwen3.5's `offset_start` and
+  `offset_end` are read as `offset` and `limit`, as gpt-oss's `line_start`
+  and `line_end` are.
 - Qwen3.5 sometimes opens a parameter with its bare name (`<path>` for
   `<parameter=path>`), which Lemonade drops, so `read_file` arrived with no
   path. A call with no `<parameter=` is read by the names the tool declares

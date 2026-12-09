@@ -12,8 +12,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
   gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
-  `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
-  the model is told how to ask next time. A namespace before the name is left
+  `read_file` reads as `offset` and `limit` (from `read_file` itself too, and
+  so are Qwen3.5's `offset_start` and `offset_end`), and the model is told how
+  to ask next time. A namespace before the name is left
   out, so gpt-oss's `container.write_file` runs `write_file`, and
   `repo_browser.open_file` runs `read_file`. Its `container.exec` runs `bash`,
   which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions

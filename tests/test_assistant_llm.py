@@ -30,6 +30,7 @@ from hearth.llm import (
     strip_tool_call_text,
     thinks_first,
 )
+from hearth.tools import ReadFileTool
 
 
 def sse(*chunks: dict | str) -> bytes:
@@ -863,6 +864,26 @@ def test_an_alias_given_beside_its_name_is_not_read_as_it() -> None:
         f"{UNCLEAR_XML}, or a parameter has a name read_file does not have "
         "(file_path): its parameters are offset, path"
     )
+
+
+def test_a_line_range_is_left_for_read_file_to_read() -> None:
+    # Qwen3.5's names for a range of lines were refused as a value that may
+    # hold a closing tag, before read_file could read them (#58).
+    text = xml_call(
+        "read_file", path="inventory.py", offset_start="550", offset_end="580"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.parse_error is None
+    assert ReadFileTool().adapt(call.arguments)[0] == {
+        "path": "inventory.py",
+        "offset": 550,
+        "limit": 31,
+    }
+    # A tool with no offset does not read a range: there the name is still
+    # taken for a value that held a closing tag.
+    text = xml_call("write_file", path="t.py", content="x", offset_start="5")
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error is not None
 
 
 def test_rename_aliases_only_renames_what_the_tool_lacks() -> None:

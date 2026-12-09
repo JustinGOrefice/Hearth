@@ -1983,6 +1983,9 @@ def test_bash_reads_cmd_as_command(
          {"path": "a.py", "offset": 380, "limit": 31}),
         ({"path": "a.py", "start_line": "10", "end_line": "12"},
          {"path": "a.py", "offset": 10, "limit": 3}),
+        # Qwen3.5's names for it (#58).
+        ({"path": "a.py", "offset_start": "550", "offset_end": "580"},
+         {"path": "a.py", "offset": 550, "limit": 31}),
         # Only a first line: read on from it.
         ({"path": "a.py", "line_start": 50}, {"path": "a.py", "offset": 50}),
         # Only a last line: read up to it.

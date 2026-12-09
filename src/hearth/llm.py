@@ -351,13 +351,15 @@ def _parse_xml_calls(
         # "</parameter>\n<parameter=offset>", which write_file would ignore
         # and write the part before it. Only XML-style calls are read so;
         # names that adapt reads come from gpt-oss, in Harmony. A model's
-        # usual name for a parameter (file_path) is read as Hearth's first.
+        # usual name for a parameter (file_path) is read as Hearth's first,
+        # and a line range (offset_start) is left for read_file's adapt.
         declared = _declared_parameters(tools, name)
         renamed: list[tuple[str, str]] = []
         unknown: list[str] = []
         if declared is not None:
             pairs, renamed = rename_aliases(pairs, declared)
-            unknown = [key for key, _ in pairs if key not in declared]
+            readable = declared | line_range_names(declared)
+            unknown = [key for key, _ in pairs if key not in readable]
             stray = stray or bool(unknown)
         # Run to the end of the block with a </function> in it: either a value
         # holds one and the call's own is missing, or text follows the call
@@ -454,6 +456,23 @@ PARAMETER_ALIASES = {
     "query": "pattern",
     "file_content": "content",
 }
+
+# A range of lines by its first and last line, which a tool that takes an
+# offset reads as offset and limit (ReadFileTool.adapt). gpt-oss asks for one
+# in its own open_file as line_start and line_end (#114); Qwen3.5 wrote
+# offset_start and offset_end (#58).
+LINE_RANGES = (
+    ("line_start", "line_end"),
+    ("start_line", "end_line"),
+    ("offset_start", "offset_end"),
+)
+
+
+def line_range_names(declared: Iterable[str]) -> set[str]:
+    """The line-range names a tool with these parameters reads, if any."""
+    if "offset" not in set(declared):
+        return set()
+    return {name for pair in LINE_RANGES for name in pair}
 
 
 def rename_aliases(
