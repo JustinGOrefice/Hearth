@@ -78,8 +78,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   which of the two runs Python 3, and when only one does, the system prompt
   names it. A command that fails with `python: command not found` also gets a
   note saying which one to use.
-- **Searches and edits that cannot work.** `glob` reads `*.{json,toml}` as a
-  choice, as a shell does, where it used to match nothing. A `grep` that finds
+- **Searches and edits that cannot work.** `glob`, and `grep`'s `include`,
+  read `*.{json,toml}` as a choice, as a shell does, where they used to match
+  nothing. A `grep` that finds
   nothing says how many files it searched and that it was case-sensitive.
   What `glob` finds ends with how many files there are, such as `(4 files)`:
   gpt-oss counted a list of four files as three, every time. `grep` gives no

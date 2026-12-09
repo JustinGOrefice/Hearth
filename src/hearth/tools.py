@@ -1698,7 +1698,10 @@ class GrepTool(Tool):
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.exists():
             raise ctx.missing("file or folder", root)
+        # *.{py,md} is a choice, as glob reads it: fnmatch alone has no braces
+        # and matched no file at all (#82).
         include = args.get("include")
+        includes = _expand_braces(str(include)) if include else []
         files = [root] if root.is_file() else _walk_files(root)
         searched = 0
         base = root.parent if root.is_file() else root
@@ -1710,7 +1713,7 @@ class GrepTool(Tool):
         results: list[str] = []
         size = 0
         for file in files:
-            if include and not fnmatch.fnmatch(file.name, str(include)):
+            if includes and not any(fnmatch.fnmatch(file.name, q) for q in includes):
                 continue
             name = file.relative_to(base)
             searched += 1

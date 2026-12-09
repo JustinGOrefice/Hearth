@@ -1366,6 +1366,18 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "x", "path": "missing"}, ctx)
 
 
+def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
+    # As glob does, so *.{py,md} searches both kinds of file (#82).
+    make_tree(ctx.cwd, "a.py", "docs/b.md", "c.txt")
+    for name in ["a.py", "docs/b.md", "c.txt"]:
+        (ctx.cwd / name).write_text("TODO\n")
+    grep = GrepTool()
+    out = grep.run({"pattern": "TODO", "include": "*.{py,md}"}, ctx)
+    assert sorted(out.splitlines()) == ["a.py:1: TODO", "docs/b.md:1: TODO"]
+    nothing = {"pattern": "TODO", "include": "*.{rs,go}"}
+    assert grep.run(nothing, ctx).startswith("No matches in 0 files.")
+
+
 def test_searches_say_when_they_found_nothing(ctx: ToolContext) -> None:
     (ctx.cwd / "a.py").write_text("def foo():\n")
     grep, glob, bash = GrepTool(), GlobTool(), BashTool()
