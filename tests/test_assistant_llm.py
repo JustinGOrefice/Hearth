@@ -9,6 +9,7 @@ import pytest
 from hearth.llm import (
     CUT_OFF,
     REPETITION,
+    UNCLEAR_XML,
     LemonadeClient,
     ServerError,
     ThinkingFilter,
@@ -621,6 +622,145 @@ def test_xml_text_parameters_stay_as_written(content: str) -> None:
     text = xml_call("edit_file", path="a.py", old_text="X = 1", new_text=content)
     (call,) = parse_text_tool_calls(text, TOOLS)
     assert call.arguments["new_text"] == content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # The issue's example: Qwen3.5 does not escape the tags in a value.
+        "Qwen3.5 ends a value with </parameter> and a call with </function>.\n"
+        "Second line.",
+        # Each closing tag on a line of its own, then more of the file.
+        "a\n</parameter>\n</function>\nb",
+        # Hearth's own source, with a call's text in it.
+        'TEXT = "<function=read_file>\\n</function>"\nEND = "</parameter>"',
+        "</parameter>",
+        "</function>",
+    ],
+)
+def test_a_value_holding_a_closing_tag_is_written_whole(content: str) -> None:
+    # Was written cut short at the first </parameter> or </function>, and the
+    # tool reported success (#103).
+    text = xml_call("write_file", path="notes.md", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.parse_error is None
+    assert call.arguments == {"path": "notes.md", "content": content}
+
+
+def test_a_value_holding_a_closing_tag_streams_whole() -> None:
+    content = "ends with </parameter> and </function>\nmore"
+    text = xml_call("write_file", path="notes.md", content=content)
+    result = chat_reply(delta(content=text), delta(finish_reason="stop"))
+    (call,) = result.tool_calls
+    assert call.arguments == {"path": "notes.md", "content": content}
+
+
+def test_calls_still_end_at_their_closing_tags() -> None:
+    # Two calls in one block, and the last value without its closing tag.
+    text = (
+        "<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</parameter>\n"
+        "</function>\n<function=write_file>\n<parameter=path>\nb.py\n</parameter>"
+        "\n<parameter=content>\nx = 1\n</function>\n</tool_call>"
+    )
+    first, second = parse_text_tool_calls(text, TOOLS)
+    assert first.arguments == {"path": "a.py"}
+    assert second.arguments == {"path": "b.py", "content": "x = 1"}
+    assert first.parse_error is None and second.parse_error is None
+
+
+def test_a_call_split_inside_a_value_runs_nothing() -> None:
+    # A value holding "</parameter></function><function=" can be read as two
+    # calls. The second has text but no parameters, which shows the split was
+    # wrong; the first, then, may be cut short, so neither runs.
+    content = "x\n</parameter>\n</function>\n<function=read_file>\nz"
+    text = xml_call("write_file", path="notes.md", content=content)
+    calls = parse_text_tool_calls(text, TOOLS)
+    assert calls and all(c.arguments == {} for c in calls)
+    assert all(c.parse_error == UNCLEAR_XML for c in calls)
+
+
+def test_calls_after_a_split_inside_a_value_run_nothing() -> None:
+    # Found in review: calls read from the rest of the value came back
+    # without an error and would have run.
+    content = (
+        "x\n</parameter>\n</function>\n<function=read_file>\nz\n</function>\n"
+        "<function=bash>\n<parameter=command>\nrm x\n</parameter>\n</function>\n"
+        "<function=read_file>\n<parameter=path>\nq"
+    )
+    text = xml_call("write_file", path="notes.md", content=content)
+    calls = parse_text_tool_calls(text, TOOLS)
+    assert [c.name for c in calls] == ["write_file", "read_file", "bash", "read_file"]
+    assert all(c.arguments == {} and c.parse_error == UNCLEAR_XML for c in calls)
+
+
+def test_a_value_holding_a_parameter_of_its_own_call_is_unclear() -> None:
+    # Hearth's own tests hold "</parameter>\n<parameter=content>": read as a
+    # second content, it replaced the first, and the file was written with
+    # only its tail (found in review).
+    content = (
+        'TEXT = """\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\n'
+        'x = 1\n"""\nEND = 1'
+    )
+    text = xml_call("write_file", path="notes.md", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
+def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
+    # Found in review: read as a separate offset, which write_file ignores,
+    # the content ended at the first </parameter>.
+    content = "x = 1\n</parameter>\n<parameter=offset>\n20\ny = 2"
+    text = xml_call("write_file", path="t.py", content=content)
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
+WRITE_A = (
+    "<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n"
+    "<parameter=content>\nx = 1\n</parameter>\n</function>"
+)
+
+
+def test_text_after_a_call_without_its_closing_block_tag_is_not_content() -> None:
+    # Found in review: the reply left out </tool_call>, and the prose after
+    # the call was written into the file. Which tag ends the call is not
+    # known, so it does not run.
+    (call,) = parse_text_tool_calls(WRITE_A + "\nI wrote the file.", TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
+def test_a_new_block_after_a_call_without_its_closing_tag_is_a_new_call() -> None:
+    # Found in review: the next call was written into the first one's file.
+    text = (
+        WRITE_A + "\n<tool_call>\n<function=read_file>\n<parameter=path>\nb.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    first, second = parse_text_tool_calls(text, TOOLS)
+    assert (first.name, first.arguments) == (
+        "write_file",
+        {"path": "a.py", "content": "x = 1"},
+    )
+    assert (second.name, second.arguments) == ("read_file", {"path": "b.py"})
+    assert first.parse_error is None and second.parse_error is None
+
+
+def test_text_before_the_first_parameter_is_unclear() -> None:
+    text = (
+        "<tool_call>\n<function=write_file>\nstray\n<parameter=path>\na.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
+
+
+def test_a_value_holding_a_closing_tag_cut_off_is_still_cut_off() -> None:
+    # The last value has no closing tag of its own: the one in it is content.
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>"
+        "\n<parameter=content>\nsays </parameter> and </function> then"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
+    assert call.cut_off and call.parse_error == CUT_OFF
 
 
 def test_xml_parameters_of_other_types_are_still_read_as_json() -> None:
