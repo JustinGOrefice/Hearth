@@ -309,9 +309,79 @@ def test_server_info_endpoints() -> None:
     ],
 )
 def test_parse_arguments(raw, expected, has_error) -> None:
-    arguments, error = parse_arguments(raw)
+    arguments, error, note = parse_arguments(raw)
     assert arguments == expected
     assert (error is not None) == has_error
+    assert note == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "note"),
+    [
+        # The two slips gpt-oss made in the benchmark (#115).
+        (
+            '{"path":"newsdesk/feeds/parse.py","offset":380,"limit":50"}',
+            {"path": "newsdesk/feeds/parse.py", "offset": 380, "limit": 50},
+            'the " after 50',
+        ),
+        ('{"path":"notes.txt",}', {"path": "notes.txt"}, "the comma before }"),
+        ('{"a": [1, 2,\n], "b": true"}', {"a": [1, 2], "b": True}, None),
+        ('{"a": -1.5e3", "b": null"}', {"a": -1500.0, "b": None}, None),
+    ],
+)
+def test_parse_arguments_puts_right_a_slip(raw, expected, note) -> None:
+    arguments, error, told = parse_arguments(raw)
+    assert arguments == expected and error is None
+    assert told.startswith("(The arguments were not valid JSON; read them without ")
+    if note:
+        assert note in told
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # Inside a string, nothing is a slip: the comma and quote are content.
+        '{"content": "a,}", "x": 1,}x',
+        '{"content": "limit: 50"}"}',
+        # A quote after a number that is not before , } or ].
+        '{"a": 5"b": 1}',
+        # A quote after a string, or with a space after the number.
+        '{"a": "5"", "b": 1}',
+        '{"a": 5 ", "b": 1}',
+        # Cut off: dropping characters cannot finish it.
+        '{"path": "a.txt", "content": "half,',
+        '{"path": "a.txt",',
+    ],
+)
+def test_parse_arguments_leaves_unclear_json_an_error(raw) -> None:
+    arguments, error, note = parse_arguments(raw)
+    assert arguments == {} and error and note == ""
+    assert error.startswith("arguments are not valid JSON")
+
+
+def test_a_repair_leaves_strings_as_they_were() -> None:
+    raw = '{"content": "x,]\\"y\\"50\\",}", "n": 2,}'
+    arguments, error, note = parse_arguments(raw)
+    assert error is None and note
+    assert arguments == {"content": 'x,]"y"50",}', "n": 2}
+
+
+def test_a_text_call_with_a_slip_runs_with_a_note() -> None:
+    text = (
+        '<tool_call>{"name": "read_file", "arguments": {"path": "a.txt",}}</tool_call>'
+    )
+    (call,) = parse_text_tool_calls(text)
+    assert call.name == "read_file" and call.arguments == {"path": "a.txt"}
+    assert call.parse_error is None and "the comma before }" in call.note
+    assert json.loads(call.raw_arguments) == {"path": "a.txt"}
+
+
+def test_a_text_call_cut_off_at_the_limit_is_not_repaired() -> None:
+    # The reply stopped before </tool_call>: the call may not be whole, so
+    # its slip is not put right and it is not run.
+    text = '<tool_call>{"name": "read_file", "arguments": {"path": "a.txt",}}'
+    (call,) = parse_text_tool_calls(text, cut_short=True)
+    assert call.cut_off and call.arguments == {} and call.note == ""
 
 
 def test_a_text_call_with_list_arguments_is_told_to_the_model() -> None:
@@ -1071,6 +1141,17 @@ def test_harmony_tool_call_as_gpt_oss_wrote_it() -> None:
     assert thinking == "We need to inspect config file. Let's list files."
     assert answer == ""
     assert (call.name, call.arguments) == ("glob", {"path": "", "pattern": "*"})
+
+
+def test_harmony_tool_call_with_a_slip_runs_with_a_note() -> None:
+    text = (
+        "<|start|>assistant<|channel|>commentary to=functions.read_file json"
+        '<|message|>{"path": "a.py", "limit": 50"}<|call|>'
+    )
+    _, _, (call,) = parse_harmony(text)
+    assert call.arguments == {"path": "a.py", "limit": 50}
+    assert call.parse_error is None and 'the " after 50' in call.note
+    assert json.loads(call.raw_arguments) == call.arguments
 
 
 def test_harmony_recipient_before_channel_and_call_end() -> None:

@@ -56,9 +56,12 @@ Ollama also reads the tool calls itself, and when a model writes one that is
 not valid JSON it ends the request with `error parsing tool call` instead of
 returning the call. In the first benchmark run below, that ended 4 of 66 tasks.
 Hearth now gives such a call back to the model as one that did not parse, with
-the reason, as it does on Lemonade. The error does not name the tool, so the
-call goes to the one tool whose parameters include every key in its text
-(`command` is `bash`); when no tool fits, the error stands. `hearth serve`
+the reason, as it does on Lemonade, unless it is a slip with one reading (a
+trailing comma, a stray quote after a number: see
+[Keeping steps few and short](Keeping-Steps-Short)), which is put right and
+run. The error does not name the tool, so the call goes to the one tool
+whose parameters include every key in its text (`command` is `bash`); when no
+tool fits, the error stands. `hearth serve`
 passes the error on to the editor for its own model, as a guessed call could
 be run there; `hearth-agent` asks again like the terminal.
 
