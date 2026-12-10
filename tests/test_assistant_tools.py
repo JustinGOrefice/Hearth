@@ -766,6 +766,81 @@ def test_edit_errors(ctx: ToolContext) -> None:
         edit.run({"path": "a", "old_text": "xyz", "new_text": "xyz"}, ctx)
 
 
+def test_edit_reads_a_name_with_a_space_after_an_underscore(
+    ctx: ToolContext,
+) -> None:
+    # Qwen3.5 writes PAGE_ SIZE for PAGE_SIZE, in old_text and new_text, and
+    # types it again however often it is shown the line (#181).
+    edit = EditFileTool()
+    path = ctx.cwd / "articles.py"
+    path.write_text("PAGE_SIZE = 50  # articles on each page\nLIMIT = 10\n")
+    out = edit.run(
+        {
+            "path": "articles.py",
+            "old_text": "PAGE_ SIZE = 50  # articles on each page",
+            "new_text": "PAGE_ SIZE = 25  # articles on each page",
+        },
+        ctx,
+    )
+    assert out.endswith("(1 replacement; read PAGE_ SIZE as PAGE_SIZE)")
+    assert path.read_text() == "PAGE_SIZE = 25  # articles on each page\nLIMIT = 10\n"
+    # A name with several such spaces, in a file with Windows line endings.
+    path.write_bytes(b"A = 1\r\nPERISHABLE_RESTOCK_AT = 10\r\n")
+    out = edit.run(
+        {
+            "path": "articles.py",
+            "old_text": "A = 1\nPERISHABLE_ RESTOCK_ AT = 10",
+            "new_text": "A = 1\nPERISHABLE_ RESTOCK_ AT = 5",
+        },
+        ctx,
+    )
+    assert out.endswith(
+        "(1 replacement; read PERISHABLE_ RESTOCK_ AT as PERISHABLE_RESTOCK_AT)"
+    )
+    assert path.read_bytes() == b"A = 1\r\nPERISHABLE_RESTOCK_AT = 5\r\n"
+    # With the indentation wrong too: both are put right.
+    path.write_text("def page():\n    PAGE_SIZE = 50\n    return PAGE_SIZE\n")
+    out = edit.run(
+        {
+            "path": "articles.py",
+            "old_text": "        PAGE_ SIZE = 50\n        return PAGE_ SIZE",
+            "new_text": "        PAGE_ SIZE = 25\n        return PAGE_ SIZE",
+        },
+        ctx,
+    )
+    assert out.endswith(
+        "(1 replacement, matched ignoring indentation: the file has 4 spaces "
+        "where old_text has 8 spaces, and new_text was re-indented to match; "
+        "read PAGE_ SIZE as PAGE_SIZE)"
+    )
+    assert path.read_text() == "def page():\n    PAGE_SIZE = 25\n    return PAGE_SIZE\n"
+    # A space the file has is matched as written, and kept in new_text.
+    path.write_text("note = 'snake_ case'\n")
+    out = edit.run(
+        {
+            "path": "articles.py",
+            "old_text": "note = 'snake_ case'",
+            "new_text": "note = 'snake_ case!'",
+        },
+        ctx,
+    )
+    assert out.endswith("(1 replacement)")
+    assert path.read_text() == "note = 'snake_ case!'\n"
+    # Not found either way: the hint is for what the model sent.
+    path.write_text("PAGE_SIZE = 50\n")
+    with pytest.raises(ToolError) as caught:
+        edit.run(
+            {"path": "articles.py", "old_text": "PAGES_ SIZE = 50", "new_text": "x"},
+            ctx,
+        )
+    assert str(caught.value) == (
+        "old_text was not found. The closest line is:\n"
+        "1  PAGE_SIZE = 50\n"
+        "Copy old_text from the file exactly."
+    )
+    assert path.read_text() == "PAGE_SIZE = 50\n"
+
+
 def test_edit_names_the_line_a_made_up_name_was_meant_to_be(
     ctx: ToolContext,
 ) -> None:

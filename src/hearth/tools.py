@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import httpx
 
@@ -1141,37 +1141,25 @@ class EditFileTool(Tool):
             raise ToolError("old_text is empty; use write_file to create a file")
         with path.open(encoding="utf-8", newline="") as handle:
             text = handle.read()
-        if "\r\n" in text:
-            # The model writes \n; match and keep the file's Windows line endings.
-            crlf_old = _to_crlf(old)
-            if crlf_old in text:
-                old, new = crlf_old, _to_crlf(new)
-        count = text.count(old)
-        loose = ""
-        reindent: Callable[[re.Match[str]], str | None] | None = None
-        if count == 0:
-            # Small models miscount blank lines (PEP 8 puts two between
-            # functions), so try again ignoring them, and trailing spaces.
-            pattern = _loose_pattern(old)
-            count = len(pattern.findall(text)) if pattern else 0
-            loose = ", matched ignoring blank lines"
-        if count == 0:
-            # They also misjudge indentation: Qwen3.5 sends a line that is 4
-            # spaces deep 4 spaces deeper, and every line after it (#73).
-            # Allow the same shift on every line, and shift new_text too.
-            pattern = _indent_pattern(old)
-            matches = list(pattern.finditer(text)) if pattern else []
-            if matches:
-                reindent, loose = _reindenter(old, new, matches)
-            else:
-                # Or a def line right and its body 4 spaces too deep: each
-                # depth in old_text stands for one depth in the file.
-                pattern, matches = _level_matches(old, text)
-                if matches:
-                    reindent, loose = _level_reindenter(old, new, matches)
-            count = len(matches)
-            if count == 0:
+        found = _find_edit(old, new, text)
+        if not found.times:
+            # Qwen3.5 writes a space after an underscore in a name, PAGE_ SIZE
+            # for PAGE_SIZE, in old_text and new_text alike, and types it
+            # again however the file is shown to it (#181). Read as one name,
+            # in both.
+            joined = _UNDERSCORE_SPACE.sub("", old)
+            if joined != old:
+                retry = _find_edit(joined, _UNDERSCORE_SPACE.sub("", new), text)
+                if retry.times:
+                    spaced = list(dict.fromkeys(_SPACED_NAME.findall(old)))
+                    read = ", ".join(
+                        f"{name} as {_UNDERSCORE_SPACE.sub('', name)}"
+                        for name in spaced
+                    )
+                    found = retry._replace(loose=f"{retry.loose}; read {read}")
+            if not found.times:
                 raise _not_found(old, text)
+        old, new, count, loose, pattern, reindent = found
         if old == new:
             # Checked after the search: when old_text is not in the file,
             # that is the more useful thing to say.
@@ -1184,8 +1172,7 @@ class EditFileTool(Tool):
                 f"old_text appears {count} times; add surrounding lines to make it "
                 "unique, or set replace_all"
             )
-        if loose:
-            assert pattern is not None
+        if pattern is not None:
             crlf = "\r\n" in text
 
             def fill(match: re.Match[str]) -> str:
@@ -1317,6 +1304,58 @@ def _whole_text(path: Path) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+class _Found(NamedTuple):
+    """Where edit_file's old_text is in a file, and what replaces it."""
+
+    old: str
+    new: str
+    times: int
+    # Empty for an exact match; otherwise how it matched, for the result,
+    # and the pattern that found it.
+    loose: str = ""
+    pattern: re.Pattern[str] | None = None
+    reindent: Callable[[re.Match[str]], str | None] | None = None
+
+
+def _find_edit(old: str, new: str, text: str) -> _Found:
+    """Find old in text: as written, then ignoring blank lines, then indentation."""
+    if "\r\n" in text:
+        # The model writes \n; match and keep the file's Windows line endings.
+        crlf_old = _to_crlf(old)
+        if crlf_old in text:
+            old, new = crlf_old, _to_crlf(new)
+    count = text.count(old)
+    if count:
+        return _Found(old, new, count)
+    # Small models miscount blank lines (PEP 8 puts two between functions),
+    # so try again ignoring them, and trailing spaces.
+    pattern = _loose_pattern(old)
+    count = len(pattern.findall(text)) if pattern else 0
+    if count:
+        return _Found(old, new, count, ", matched ignoring blank lines", pattern)
+    # They also misjudge indentation: Qwen3.5 sends a line that is 4 spaces
+    # deep 4 spaces deeper, and every line after it (#73). Allow the same
+    # shift on every line, and shift new_text too.
+    pattern = _indent_pattern(old)
+    matches = list(pattern.finditer(text)) if pattern else []
+    if matches:
+        reindent, loose = _reindenter(old, new, matches)
+        return _Found(old, new, len(matches), loose, pattern, reindent)
+    # Or a def line right and its body 4 spaces too deep: each depth in
+    # old_text stands for one depth in the file.
+    level, matches = _level_matches(old, text)
+    if matches:
+        by_depth, loose = _level_reindenter(old, new, matches)
+        return _Found(old, new, len(matches), loose, level, by_depth)
+    return _Found(old, new, 0)
+
+
+# A space after an underscore inside a name, as in PAGE_ SIZE (#181), and a
+# name written with such spaces.
+_UNDERSCORE_SPACE = re.compile(r"(?<=\w_) (?=\w)")
+_SPACED_NAME = re.compile(r"\w*_(?: \w*_)* \w+")
 
 
 # How alike, from 0 to 1, a line of the file must be to one of old_text's to
