@@ -4,7 +4,7 @@ import ast
 import json
 import tempfile
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -23,6 +23,7 @@ from hearth.bench.run import (
     DEFAULT_MAX_STEPS,
     READ_SOURCE,
     REPLY_KEEP,
+    BenchUI,
     TaskResult,
     format_failures,
     format_grid,
@@ -589,6 +590,53 @@ def test_failures_hide_the_random_scratch_folder_name() -> None:
     assert failure["arguments"] == '{"path": "<scratch>/helpers.py"}'
     assert failure["error"].startswith("Error: no such file: <scratch>/helpers.py. ")
     assert "working directory is .;" in failure["error"]
+
+
+@pytest.mark.parametrize(
+    ("work", "arguments", "error"),
+    [
+        # Windows: backslashes, doubled inside the JSON arguments (#101).
+        (PureWindowsPath(r"C:\Users\me\Temp\hearth-bench-fix-bug-x1y2\work"),
+         r'{"path": "C:\\Users\\me\\Temp\\hearth-bench-fix-bug-x1y2\\work\\calc.py"}',
+         r"Error: no such file: C:\Users\me\Temp\hearth-bench-fix-bug-x1y2\work\calc.py"),
+        # A model may write the same path with forward slashes.
+        (PureWindowsPath(r"C:\Users\me\Temp\hearth-bench-fix-bug-x1y2\work"),
+         '{"path": "C:/Users/me/Temp/hearth-bench-fix-bug-x1y2/work/calc.py"}',
+         "Error: no such file: C:/Users/me/Temp/hearth-bench-fix-bug-x1y2/work/calc.py"),
+        # A letter outside ASCII, which json.dumps writes as \u00e9 in the
+        # arguments, and the model as it is.
+        (PureWindowsPath(r"C:\Users\José\Temp\hearth-bench-fix-bug-x1y2\work"),
+         r'{"path": "C:\\Users\\Jos\u00e9\\Temp\\hearth-bench-fix-bug-x1y2\\work\\calc.py"}',
+         r"Error: no such file: C:\Users\José\Temp\hearth-bench-fix-bug-x1y2\work\calc.py"),
+        (PureWindowsPath(r"C:\Users\José\Temp\hearth-bench-fix-bug-x1y2\work"),
+         r'{"path": "C:\\Users\\José\\Temp\\hearth-bench-fix-bug-x1y2\\work\\calc.py"}',
+         r"Error: no such file: C:\Users\José\Temp\hearth-bench-fix-bug-x1y2\work\calc.py"),
+        (PurePosixPath("/tmp/hearth-bench-fix-bug-x1y2/work"),
+         '{"path": "/tmp/hearth-bench-fix-bug-x1y2/work/calc.py"}',
+         "Error: no such file: /tmp/hearth-bench-fix-bug-x1y2/work/calc.py"),
+    ],
+)  # fmt: skip
+def test_failures_read_the_same_whatever_the_folder_is_called(
+    work: PurePath, arguments: str, error: str
+) -> None:
+    ui = BenchUI(folder=work)
+    call = ToolCall(id="1", name="read_file", arguments={}, raw_arguments=arguments)
+    ui.tool_failed(call, "tool-error", error)
+    [failure] = ui.failures
+    assert failure["arguments"] == '{"path": "calc.py"}'
+    assert failure["error"] == "Error: no such file: calc.py"
+
+    # Beside the folder, and the folder itself.
+    beside = arguments.replace("work", "home").replace("calc.py", "notes.md")
+    ui.tool_failed(call, "tool-error", error.rsplit("calc.py", 1)[0][:-1])
+    ui.tool_failed(
+        ToolCall(id="2", name="read_file", arguments={}, raw_arguments=beside),
+        "tool-error",
+        "",
+    )
+    assert ui.failures[1]["error"] == "Error: no such file: ."
+    assert ui.failures[2]["arguments"].startswith('{"path": "<scratch>')
+    assert "hearth-bench" not in ui.failures[2]["arguments"]
 
 
 def test_a_made_up_path_to_a_real_file_is_not_a_failure() -> None:
