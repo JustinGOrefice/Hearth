@@ -99,6 +99,10 @@ class TaskResult:
     read_source: str = ""
 
 
+# How an edit_file result says its old_text matched, when not as written.
+_LOOSE_EDIT = re.compile(r"replacements?(?:, matched ignoring |; )(.*)\)$")
+
+
 class BenchUI(AgentUI):
     """Records failed tool calls and loose edits; with verbose, prints each
     call as it happens.
@@ -124,9 +128,12 @@ class BenchUI(AgentUI):
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
         if ok and tool == "edit_file":
             for line in result.splitlines():
-                if line.startswith("Edited ") and ", matched ignoring " in line:
-                    loose = line.split(", matched ignoring ", 1)[1].removesuffix(")")
-                    self.loose_edits.append(self._clean(loose))
+                # "(1 replacement, matched ignoring blank lines)", and names
+                # read without a space after an underscore: "; read PAGE_ SIZE
+                # as PAGE_SIZE" (#181).
+                loose = _LOOSE_EDIT.search(line) if line.startswith("Edited ") else None
+                if loose:
+                    self.loose_edits.append(self._clean(loose[1]))
         if not ok and self.verbose:
             print(f"        ✗ {(result.splitlines() or [''])[0][:100]}", flush=True)
 
