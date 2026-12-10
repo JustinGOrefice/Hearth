@@ -23,6 +23,7 @@ from hearth.serve import (
     ProxyServer,
     Sessions,
     Transcript,
+    _code,
     agent_turns,
     chat_arguments,
     conversation_key,
@@ -768,11 +769,10 @@ def test_the_agent_only_reads_unless_the_mode_is_auto(serve, tmp_path: Path) -> 
         settings=agent_settings(tmp_path, permission_mode="auto"),
         cwd=tmp_path,
     )
+    # A long path, as the temporary folder's is on Windows, is cut short.
+    created = _code(f"Created {tmp_path.resolve() / 'new.txt'} (1 lines)", 110)
     assert said(ask_agent(client)) == (
-        "> ● **write_file** `new.txt`  \n"
-        f"> ⎿ `Created {tmp_path.resolve() / 'new.txt'} (1 lines)`  \n"
-        "\n"
-        "Done."
+        f"> ● **write_file** `new.txt`  \n> ⎿ {created}  \n\nDone."
     )
     assert (tmp_path / "new.txt").read_text() == "made by the agent"
 

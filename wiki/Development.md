@@ -21,7 +21,11 @@ uv sync --dev
 ```
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
-coverage minimum on pull requests and pushes to `main`.
+coverage minimum on pull requests and pushes to `main`. That job, `quality`,
+runs on Linux. A second one, `Tests on Windows`, runs the tests there as
+well, with Git Bash as the `bash` the tools find. In a test, write a path a
+tool prints with `os.sep`, since `glob` and `grep` print `pkg\b.py` on
+Windows, and give `write_text` an `encoding` for text outside ASCII.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
 and leaves inline comments on problems it finds, or approves the pull request

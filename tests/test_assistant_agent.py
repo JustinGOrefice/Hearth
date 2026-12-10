@@ -566,7 +566,8 @@ def test_a_call_that_cannot_be_read_or_repaired_is_still_answered(
     agent.run("go")
     unknown, null_byte = tool_results(agent)
     assert unknown.startswith("Error: there is no tool named 'read_function'.")
-    assert null_byte.startswith("Error: ValueError")
+    # Windows takes a path with a null byte for a file that is not there.
+    assert null_byte.startswith(("Error: ValueError", "Error: no such file"))
 
 
 def test_a_wrong_path_with_several_matches_is_not_guessed(
@@ -580,7 +581,8 @@ def test_a_wrong_path_with_several_matches_is_not_guessed(
     )
     agent = make_agent(model, settings, tmp_path)
     agent.run("read x.py")
-    assert tool_results(agent)[0].endswith("Files with that name: a/x.py, b/x.py")
+    names = f"{Path('a', 'x.py')}, {Path('b', 'x.py')}"  # a\x.py on Windows
+    assert tool_results(agent)[0].endswith(f"Files with that name: {names}")
     assert ("failed", "read_file", "tool-error") in agent.ui.events
 
 
@@ -1335,7 +1337,10 @@ def test_reading_a_file_again_replaces_the_out_of_date_copy(
     )
     agent = make_agent(model, settings, tmp_path)
     agent.run("go")
-    assert agent.messages[2]["content"].startswith("Error: IsADirectoryError")
+    # Windows refuses to open a folder with PermissionError.
+    assert agent.messages[2]["content"].startswith(
+        ("Error: IsADirectoryError", "Error: PermissionError")
+    )
     assert ("failed", "write_file", "crash") in agent.ui.events
 
 

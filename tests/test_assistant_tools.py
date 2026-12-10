@@ -1,6 +1,7 @@
 """Tests for the assistant's tools and permission policy."""
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1271,7 +1272,7 @@ def test_replace_in_files_renames_a_name_in_every_file(ctx: ToolContext) -> None
         "Replaced fetch_user with get_user in 4 places in 3 files:",
         "api.py: 2",
         "users.py: 1",
-        "pkg/jobs.py: 1",
+        native("pkg/jobs.py: 1"),
     ]
     assert (ctx.cwd / "api.py").read_text() == (
         "from users import get_user\n\n\ndef show(user_id):\n"
@@ -1413,7 +1414,7 @@ def test_replace_in_files_refuses_a_value_that_stands_in_several_places(
 def test_replace_in_files_tells_a_value_from_a_name(
     ctx: ToolContext, old: str, is_name: bool
 ) -> None:
-    (ctx.cwd / "a.txt").write_text(f"a {old} b\nc {old} d\n")
+    (ctx.cwd / "a.txt").write_text(f"a {old} b\nc {old} d\n", encoding="utf-8")
     if is_name:
         assert replace(ctx, old, "new_name")[1] == "a.txt: 2"
     else:
@@ -1509,6 +1510,11 @@ def test_missing_absolute_path_points_back_to_the_working_directory(
     with pytest.raises(ToolError) as inside:
         ReadFileTool().run({"path": str(ctx.cwd / "nope.py")}, ctx)
     assert "working directory" not in str(inside.value)  # a plain miss
+
+
+def native(text: str) -> str:
+    """A result's paths as the tools write them here: with \\ on Windows."""
+    return text.replace("/", os.sep)
 
 
 def make_tree(root: Path, *names: str) -> None:
@@ -1653,7 +1659,8 @@ def test_the_search_for_a_file_gives_up_in_a_huge_project(
 
 def test_missing_file_error_lists_files_with_that_name(ctx: ToolContext) -> None:
     make_tree(ctx.cwd, "a/x.py", "b/x.py")
-    with pytest.raises(ToolError, match=r"Files with that name: a/x\.py, b/x\.py$"):
+    names = re.escape(native("a/x.py, b/x.py"))
+    with pytest.raises(ToolError, match=f"Files with that name: {names}$"):
         ReadFileTool().run({"path": "x.py"}, ctx)
     with pytest.raises(ToolError, match=r"no such folder: \S+/x\.py$"):
         GlobTool().run({"pattern": "*", "path": "x.py"}, ctx)
@@ -1665,11 +1672,11 @@ def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("")
     glob = GlobTool()
     *found, count = glob.run({"pattern": "**/*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
     assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt\n(1 file)"
     *found, count = glob.run({"pattern": "*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
     assert glob.run({"pattern": "*.rs"}, ctx) == "No files matched."
     with pytest.raises(ToolError):
@@ -1707,7 +1714,7 @@ def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("TODO\n")
     grep = GrepTool()
     out = grep.run({"pattern": "TODO", "include": "*.{py,md}"}, ctx)
-    assert sorted(out.splitlines()) == ["a.py:1: TODO", "docs/b.md:1: TODO"]
+    assert sorted(out.splitlines()) == ["a.py:1: TODO", native("docs/b.md:1: TODO")]
     nothing = {"pattern": "TODO", "include": "*.{rs,go}"}
     assert grep.run(nothing, ctx).startswith("No matches in 0 files.")
 
@@ -1800,7 +1807,7 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
         line.split(":")[0]
         for line in GrepTool().run({"pattern": "x|feed"}, ctx).splitlines()
     ]
-    assert files[:2] == ["z.py", "src/sources.py"]
+    assert files[:2] == ["z.py", native("src/sources.py")]
     # Hidden folders are still found, by grep and by name.
     assert (
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
@@ -1871,8 +1878,11 @@ def test_glob_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         lines = glob.run({"pattern": pattern}, ctx).splitlines()
         return sorted(lines if lines == [NO_FILES] else lines[:-1])
 
-    assert found("**/*.{json,toml,ini}") == ["a.json", "conf/b.toml"]
-    assert found("{conf,src}/*.{toml,y{a,}ml}") == ["conf/b.toml", "conf/c.yml"]
+    assert found("**/*.{json,toml,ini}") == ["a.json", native("conf/b.toml")]
+    assert found("{conf,src}/*.{toml,y{a,}ml}") == [
+        native("conf/b.toml"),
+        native("conf/c.yml"),
+    ]
     assert found("*.{rs,go}") == ["No files matched."]
     # Braces without a comma are not a choice.
     assert found("*.{py}") == ["No files matched."]
@@ -1887,7 +1897,7 @@ def test_glob_double_star_in_the_middle_matches_zero_folders(ctx: ToolContext) -
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
         (ctx.cwd / name).write_text("")
     *out, count = GlobTool().run({"pattern": "src/**/*.py"}, ctx).splitlines()
-    assert sorted(out) == ["src/a.py", "src/pkg/b.py"]
+    assert sorted(out) == [native("src/a.py"), native("src/pkg/b.py")]
     assert count == "(2 files)"
 
 
@@ -2529,7 +2539,7 @@ def test_glob_ends_with_a_count_and_grep_does_not(ctx: ToolContext) -> None:
     )
     # A count after grep's lines made gpt-oss worse at counting calls: it
     # took the count as the answer and then subtracted from it (#116).
-    assert GrepTool().run({"pattern": "def test_"}, ctx) == (
+    assert GrepTool().run({"pattern": "def test_"}, ctx) == native(
         "tests/test_a.py:1: def test_one(): ...\ntests/test_a.py:2: def test_two(): ..."
     )
     # Nothing found says so as before, with no count.
