@@ -18,6 +18,7 @@ from hearth.tools import (
     BashLauncher,
     BashTool,
     EditFileTool,
+    ForgetTool,
     GlobTool,
     GrepTool,
     ReadFileTool,
@@ -1995,6 +1996,153 @@ def test_remember_appends_to_memory(ctx: ToolContext) -> None:
         tool.run({"fact": "  "}, ctx)
 
 
+FACTS = [
+    "- Name is Sam (2026-01-02)",
+    "- I use npm (2026-03-04)",
+    "- Likes npm scripts (2026-03-05)",
+]
+
+
+@pytest.fixture
+def facts(ctx: ToolContext) -> ToolContext:
+    """The tools' context, with three facts remembered."""
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_text("".join(f"{fact}\n" for fact in FACTS), "utf-8")
+    return ctx
+
+
+def remembered(ctx: ToolContext) -> list[str]:
+    return ctx.memory_path.read_text(encoding="utf-8").splitlines()
+
+
+def test_forget_removes_the_one_fact_that_matches(facts: ToolContext) -> None:
+    # Whatever its case and spacing, with or without the dash and the date.
+    out = ForgetTool().run({"fact": "i  USE npm"}, facts)
+    assert out == "Forgot: I use npm (2026-03-04)"
+    assert remembered(facts) == [FACTS[0], FACTS[2]]
+    out = ForgetTool().run({"fact": "- Name is Sam (2026-01-02)"}, facts)
+    assert out == "Forgot: Name is Sam (2026-01-02)"
+    assert remembered(facts) == [FACTS[2]]
+
+
+def test_forget_removes_nothing_when_several_facts_match(facts: ToolContext) -> None:
+    with pytest.raises(ToolError) as error:
+        ForgetTool().run({"fact": "npm"}, facts)
+    assert str(error.value) == (
+        "2 remembered facts match npm:\n"
+        "- I use npm (2026-03-04)\n"
+        "- Likes npm scripts (2026-03-05)\n"
+        "Call forget with the text of the one you mean."
+    )
+    assert remembered(facts) == FACTS
+
+
+def test_forget_removes_every_copy_of_a_fact_remembered_twice(
+    facts: ToolContext,
+) -> None:
+    # More of the text would not tell the copies apart.
+    RememberTool().run({"fact": "Works at Acme"}, facts)
+    with facts.memory_path.open("a", encoding="utf-8") as handle:
+        handle.write("- works at  ACME (2026-06-07)\n")
+    out = ForgetTool().run({"fact": "works at acme"}, facts)
+    assert out.splitlines()[0].startswith("Forgot: Works at Acme (")
+    assert out.splitlines()[1] == "Forgot: works at  ACME (2026-06-07)"
+    assert remembered(facts) == FACTS
+
+
+def test_forget_names_the_closest_facts_when_none_matches(facts: ToolContext) -> None:
+    with pytest.raises(ToolError) as error:
+        ForgetTool().run({"fact": "I use npn"}, facts)
+    assert str(error.value) == (
+        "no remembered fact matches I use npn. The closest:\n"
+        "- I use npm (2026-03-04)\n"
+        "Call forget with the text of the one you mean."
+    )
+    # Better no fact than one that is not alike: the model may forget it.
+    with pytest.raises(ToolError, match="^no remembered fact matches the weather$"):
+        ForgetTool().run({"fact": "the weather"}, facts)
+    with pytest.raises(ToolError, match="^fact is empty$"):
+        ForgetTool().run({"fact": " "}, facts)
+    assert remembered(facts) == FACTS
+
+    facts.memory_path.unlink()
+    with pytest.raises(ToolError, match="nothing is remembered"):
+        ForgetTool().run({"fact": "I use npm"}, facts)
+
+
+def test_remember_replaces_the_fact_it_corrects(facts: ToolContext) -> None:
+    # Without replaces, "I use npm" stayed beside "I use pnpm", and the model
+    # had to guess on every step which of the two held (#164).
+    out = RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, facts)
+    assert out == "Remembered: I use pnpm\nForgot: I use npm (2026-03-04)"
+    lines = remembered(facts)
+    assert lines[:2] == [FACTS[0], FACTS[2]]
+    assert lines[2].startswith("- I use pnpm (") and len(lines) == 3
+
+
+def test_remember_saves_the_fact_when_replaces_is_not_one_fact(
+    facts: ToolContext,
+) -> None:
+    out = RememberTool().run({"fact": "I use pnpm", "replaces": "npm"}, facts)
+    assert out == (
+        "Remembered: I use pnpm\n"
+        "Nothing was replaced: 2 remembered facts match npm:\n"
+        "- I use npm (2026-03-04)\n"
+        "- Likes npm scripts (2026-03-05)\n"
+        "Call forget with the text of the one you mean."
+    )
+    out = RememberTool().run({"fact": "Editor is Helix", "replaces": "Uses Vim"}, facts)
+    assert out == (
+        "Remembered: Editor is Helix\n"
+        "Nothing was replaced: no remembered fact matches Uses Vim"
+    )
+    lines = remembered(facts)
+    assert lines[:3] == FACTS and len(lines) == 5
+
+
+def test_remember_does_not_save_a_fact_twice(facts: ToolContext) -> None:
+    # Small models save the same preference again in a later session, and
+    # each copy pushes an older fact out of the prompt.
+    out = RememberTool().run({"fact": "i use  NPM"}, facts)
+    assert out == "Already remembered: I use npm (2026-03-04)"
+    # A fact does not replace itself, or it would be lost.
+    out = RememberTool().run({"fact": "I use npm", "replaces": "I use npm"}, facts)
+    assert out == (
+        "Already remembered: I use npm (2026-03-04)\n"
+        "Nothing was replaced: no other remembered fact matches I use npm"
+    )
+    # Already saved, it still takes the place of the fact it corrects.
+    out = RememberTool().run({"fact": "I use npm", "replaces": "npm scripts"}, facts)
+    assert out == (
+        "Already remembered: I use npm (2026-03-04)\n"
+        "Forgot: Likes npm scripts (2026-03-05)"
+    )
+    assert remembered(facts) == FACTS[:2]
+
+
+def test_memory_tools_leave_a_file_that_is_not_utf8_as_it_is(ctx: ToolContext) -> None:
+    # Saved by hand in Windows' own encoding: written back as it was read,
+    # the é would be lost.
+    data = "- café\n- I use npm\n".encode("cp1252")
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_bytes(data)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        ForgetTool().run({"fact": "I use npm"}, ctx)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, ctx)
+    assert ctx.memory_path.read_bytes() == data
+
+
+@pytest.mark.usefixtures("ansi_code_page")
+def test_memory_tools_write_and_read_utf8(ctx: ToolContext) -> None:
+    # On Windows a file opened without an encoding is cp1252 (#91).
+    RememberTool().run({"fact": "Name is Álvaro"}, ctx)
+    RememberTool().run({"fact": "Lives in Köln"}, ctx)
+    out = ForgetTool().run({"fact": "álvaro"}, ctx)
+    assert out.startswith("Forgot: Name is Álvaro (")
+    assert ctx.memory_path.read_bytes().startswith("- Lives in Köln (".encode())
+
+
 def test_truncate_keeps_head_and_tail() -> None:
     assert truncate("short", 10) == "short"
     out = truncate("a" * 50 + "b" * 50, 30)
@@ -2006,7 +2154,7 @@ def test_schemas_and_missing_args() -> None:
     tools = default_tools()
     assert set(tools) == {
         "bash", "read_file", "write_file", "edit_file", "replace_in_files", "glob",
-        "grep", "web_fetch", "todo_write", "remember",
+        "grep", "web_fetch", "todo_write", "remember", "forget",
     }  # fmt: skip
     for tool in tools.values():
         schema = tool.schema()["function"]
@@ -2034,7 +2182,7 @@ def answers(*replies: str):
 
 
 def test_ask_mode_reads_freely_and_asks_for_writes_and_memory() -> None:
-    confirm, asked = answers("y", "n", "n")
+    confirm, asked = answers("y", "n", "n", "n")
     policy = PermissionPolicy("ask", confirm)
     assert policy.check(ReadFileTool(), {"path": "x"}).allowed
     assert policy.check(BashTool(), {"command": "ls"}).allowed
@@ -2042,9 +2190,11 @@ def test_ask_mode_reads_freely_and_asks_for_writes_and_memory() -> None:
     denied = policy.check(WriteFileTool(), {"path": "x", "content": ""})
     assert not denied.allowed and "declined" in denied.reason
     # Memory goes into every later system prompt, so text the model read (a web
-    # page) must not be able to save to it without the user saying yes.
+    # page) must not be able to save to it, or take a fact out of it, without
+    # the user saying yes.
     assert not policy.check(RememberTool(), {"fact": "x"}).allowed
-    assert asked == ["write_file", "write_file", "remember"]
+    assert not policy.check(ForgetTool(), {"fact": "x"}).allowed
+    assert asked == ["write_file", "write_file", "remember", "forget"]
 
 
 def test_always_covers_a_program_and_its_subcommand() -> None:
@@ -2182,6 +2332,7 @@ def test_readonly_and_auto_modes() -> None:
     assert readonly.check(GrepTool(), {"pattern": "x"}).allowed
     assert not readonly.check(BashTool(), {"command": "make"}).allowed
     assert not readonly.check(RememberTool(), {"fact": "x"}).allowed
+    assert not readonly.check(ForgetTool(), {"fact": "x"}).allowed
 
     auto = PermissionPolicy("auto")
     assert auto.check(BashTool(), {"command": "make"}).allowed

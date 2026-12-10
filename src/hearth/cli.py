@@ -6,6 +6,9 @@ import argparse
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import traceback
 from collections.abc import Sequence
@@ -14,7 +17,7 @@ from typing import Any, TextIO
 
 import httpx
 
-from . import __version__
+from . import __version__, memory
 from .agent import Agent, AgentUI, context_length
 from .config import (
     BACKENDS,
@@ -41,6 +44,8 @@ Commands:
   /mode MODE       permissions: ask, auto or readonly
   /todos           show the current checklist
   /memory          show what the assistant remembers about you
+  /memory edit     open those facts in your editor
+  /forget N        remove fact N, as /memory numbers them
   /reset           start a new conversation
   /exit            quit (Ctrl-D works too)
 Ctrl-C stops the current reply."""
@@ -581,18 +586,115 @@ def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) 
             ui.error(str(exc))
     elif command == "todos":
         ui.info(format_todos(agent.ctx.todos))
+    elif command == "memory" and arg == "edit":
+        edit_memory(agent.settings.memory_path, ui)
     elif command == "memory":
-        path = agent.settings.memory_path
-        # As UTF-8, which remember writes: the system's own encoding is
-        # another on Windows, where a fact with an Á ended the session (#91).
-        ui.info(
-            path.read_text(encoding="utf-8", errors="replace")
-            if path.exists()
-            else f"Nothing remembered yet ({path})."
-        )
+        show_memory(agent.settings.memory_path, ui)
+    elif command == "forget":
+        forget_fact(arg, agent.settings.memory_path, ui)
     else:
         ui.error(f"Unknown command /{command}. Type /help.")
     return True
+
+
+def show_memory(path: Path, ui: TerminalUI) -> None:
+    """/memory: the facts, numbered for /forget, and the file they are in.
+
+    The file is read as UTF-8, which remember writes. The system's own
+    encoding is another on Windows, where a fact with an Á ended the
+    session (#91).
+    """
+    facts = memory.read_facts(path)
+    if not facts:
+        ui.info(f"Nothing remembered yet ({path}).")
+        return
+    width = len(str(len(facts)))
+    listed = [f"  {n:>{width}}. {memory.shown(f)}" for n, f in enumerate(facts, 1)]
+    ui.info(
+        "\n".join([f"Remembered in {path}:", *listed])
+        + "\n/forget N removes fact N, and /memory edit opens the file in your editor."
+    )
+    if note := past_limit_note(path):
+        ui.warn(f"{note} Make room with /forget N or /memory edit.")
+
+
+def past_limit_note(path: Path) -> str | None:
+    """What to say when the oldest facts no longer fit in the system prompt.
+
+    Only the newest MEMORY_LIMIT characters go in. The oldest facts, which
+    may be the most lasting ones (a name, an editor), used to drop out
+    without a word (#164).
+    """
+    _, left_out = memory.for_prompt(path)
+    if not left_out:
+        return None
+    oldest = "fact 1" if left_out == 1 else f"facts 1 to {left_out}"
+    return (
+        f"{path.name} is past {memory.MEMORY_LIMIT:,} characters, so the model no "
+        f"longer sees {oldest}, the oldest."
+    )
+
+
+def forget_fact(arg: str, path: Path, ui: TerminalUI) -> None:
+    """/forget N: remove the fact that /memory numbers N."""
+    facts = memory.read_facts(path)
+    if not facts:
+        ui.info(f"Nothing remembered yet ({path}).")
+        return
+    if not arg.isdecimal() or not 1 <= int(arg) <= len(facts):
+        ui.error(
+            f"Give the number of a fact, 1 to {len(facts)}, as /memory lists "
+            "them: /forget 1"
+        )
+        return
+    try:
+        [gone] = memory.remove(path, [int(arg) - 1])
+    except memory.NotUtf8 as exc:
+        ui.error(str(exc))
+    except OSError as exc:
+        ui.error(f"Could not write {path}: {exc.strerror or exc}")
+    else:
+        ui.info(f"Forgot: {memory.shown(gone)}")
+
+
+def editor_command(windows: bool = os.name == "nt") -> list[str] | None:
+    """The user's editor as a command: $VISUAL, $EDITOR, or one that is there."""
+    for name in ("VISUAL", "EDITOR"):
+        value = os.environ.get(name, "").strip()
+        if not value:
+            continue
+        # A program's path may hold spaces: C:\Program Files\...\notepad++.exe.
+        if shutil.which(value):
+            return [value]
+        try:  # with options, as in `code --wait`
+            words = shlex.split(value, posix=not windows)
+        except ValueError:
+            return [value]
+        return [word.strip('"') for word in words] if windows else words
+    if windows:
+        return ["notepad"]
+    return next(([name] for name in ("nano", "vi") if shutil.which(name)), None)
+
+
+def edit_memory(path: Path, ui: TerminalUI) -> None:
+    """/memory edit: open the file in the user's editor, and wait for it."""
+    command = editor_command()
+    if command is None:
+        ui.error(f"No editor was found. Set EDITOR to yours, or open {path} yourself.")
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()  # Notepad asks whether to create a file that is not there
+        subprocess.run([*command, str(path)], check=False)
+    except OSError as exc:
+        ui.error(f"Could not open {path} with {command[0]}: {exc.strerror or exc}")
+        return
+    except KeyboardInterrupt:
+        ui.info("")
+    count = len(memory.read_facts(path))
+    ui.info(f"{path.name} holds {count} fact{'' if count == 1 else 's'}.")
+    if note := past_limit_note(path):
+        ui.warn(f"{note} Make room with /forget N or /memory edit.")
 
 
 def _setup_readline(history: Path) -> None:
@@ -665,6 +767,8 @@ def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
     )
     if note := small_window_note(agent):
         ui.info(note)
+    if note := past_limit_note(agent.settings.memory_path):
+        ui.info(f"Note: {note} /memory lists them.")
     prompt = ui.style.bold("\n› ")
     while True:
         try:

@@ -31,6 +31,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 
 import httpx
 
+from . import memory
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
@@ -2249,17 +2250,103 @@ class RememberTool(Tool):
         "Save a lasting fact about the user or their preferences, to recall in "
         "future sessions. Only for things worth knowing next time."
     )
-    parameters = _obj(["fact"], fact=_str("The fact, in one sentence"))
+    parameters = _obj(
+        ["fact"],
+        fact=_str("The fact, in one sentence"),
+        replaces=_str("An old fact that this one corrects"),
+    )
     default_kind = "memory"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        """Add the fact, and take out the one it corrects.
+
+        Without replaces, a correction could only be added beside the fact it
+        corrected ("I use npm", then "I use pnpm"), and the model had to guess
+        on every step which of the two held (#164). The new fact is saved
+        whether or not the old one is found: the result says which.
+        """
         fact = " ".join(str(args["fact"]).split())
         if not fact:
             raise ToolError("fact is empty")
-        ctx.memory_path.parent.mkdir(parents=True, exist_ok=True)
-        with ctx.memory_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"- {fact} ({datetime.now():%Y-%m-%d})\n")
-        return f"Remembered: {fact}"
+        facts = memory.read_facts(ctx.memory_path)
+        # Small models save the same preference again in a later session, and
+        # each copy pushes an older fact out of the prompt.
+        already = memory.known(facts, fact)
+        replaces = " ".join(str(args.get("replaces") or "").split())
+        # A fact does not replace itself: saved already, it would be lost.
+        found = [i for i in memory.find(facts, replaces) if i not in already]
+        gone: list[str] = []
+        if found and memory.same(facts, found):
+            gone = _forget(ctx.memory_path, found)
+        if already:
+            result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
+        else:
+            memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
+            result = [f"Remembered: {fact}"]
+        result += [f"Forgot: {memory.shown(old)}" for old in gone]
+        if replaces and not gone:
+            which = _which_fact(facts, found, replaces, apart_from=already)
+            result.append(f"Nothing was replaced: {which}")
+        return "\n".join(result)
+
+
+class ForgetTool(Tool):
+    name = "forget"
+    description = "Remove a remembered fact that is wrong or no longer true."
+    parameters = _obj(["fact"], fact=_str("Text of the fact to remove"))
+    default_kind = "memory"
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        text = " ".join(str(args["fact"]).split())
+        if not text:
+            raise ToolError("fact is empty")
+        facts = memory.read_facts(ctx.memory_path)
+        if not facts:
+            raise ToolError("nothing is remembered, so there is nothing to forget")
+        found = memory.find(facts, text)
+        if not found or not memory.same(facts, found):
+            raise ToolError(_which_fact(facts, found, text))
+        gone = _forget(ctx.memory_path, found)
+        return "\n".join(f"Forgot: {memory.shown(old)}" for old in gone)
+
+
+def _forget(path: Path, numbers: list[int]) -> list[str]:
+    try:
+        return memory.remove(path, numbers)
+    except memory.NotUtf8 as exc:
+        raise ToolError(str(exc)) from exc
+    except OSError as exc:
+        raise ToolError(f"could not write {path}: {exc.strerror or exc}") from exc
+
+
+def _list_facts(facts: list[str], numbers: list[int], most: int = 10) -> str:
+    listed = [f"- {memory.shown(facts[i])}" for i in numbers[:most]]
+    if len(numbers) > most:
+        listed.append(f"... and {len(numbers) - most} more")
+    return "\n".join(listed)
+
+
+def _which_fact(
+    facts: list[str], found: list[int], text: str, apart_from: Sequence[int] = ()
+) -> str:
+    """Why text names no one fact, with the facts it may mean.
+
+    found: the facts that hold the text, when they are several. When none
+    does, the facts most like it are listed, if any is like it at all.
+    apart_from: facts that were not looked at, and are not offered.
+    """
+    if found:
+        head = f"{len(found)} remembered facts match {text}"
+    else:
+        head = f"no {'other ' if apart_from else ''}remembered fact matches {text}"
+        found = [i for i in memory.closest(facts, text) if i not in apart_from]
+        if not found:
+            return head
+        head += ". The closest"
+    return (
+        f"{head}:\n{_list_facts(facts, found)}\n"
+        "Call forget with the text of the one you mean."
+    )
 
 
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
@@ -2273,6 +2360,7 @@ DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     WebFetchTool,
     TodoTool,
     RememberTool,
+    ForgetTool,
 )
 
 

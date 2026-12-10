@@ -265,12 +265,180 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
     assert run("/mode yolo") and "Unknown permission mode" in output(ui)
     assert run("/todos") and "(no todos)" in output(ui)
     assert run("/memory") and "Nothing remembered yet" in output(ui)
+    assert run("/forget 1") and output(ui).count("Nothing remembered yet") == 2
     settings.memory_path.parent.mkdir(parents=True)
     settings.memory_path.write_text("- likes tea\n")
     assert run("/memory") and "likes tea" in output(ui)
     assert run("/reset") and "new conversation" in output(ui)
     assert run("/bogus") and "Unknown command /bogus" in output(ui)
     assert not run("/exit")
+
+
+FACTS = [
+    "- Name is Sam (2026-01-02)",
+    "- I use npm (2026-03-04)",
+    "- Likes tea (2026-03-05)",
+]
+
+
+def test_memory_command_numbers_the_facts_and_forget_removes_one(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    path = settings.memory_path
+    path.parent.mkdir(parents=True)
+    path.write_text("\n".join(FACTS) + "\n", encoding="utf-8")
+
+    def run(line: str) -> str:
+        before = len(output(ui))
+        assert cli.handle_command(line, agent, client, ui)
+        return output(ui)[before:]
+
+    assert run("/memory") == (
+        f"Remembered in {path}:\n"
+        "  1. Name is Sam (2026-01-02)\n"
+        "  2. I use npm (2026-03-04)\n"
+        "  3. Likes tea (2026-03-05)\n"
+        "/forget N removes fact N, and /memory edit opens the file in your editor.\n"
+    )
+    assert run("/forget 2") == "Forgot: I use npm (2026-03-04)\n"
+    assert path.read_text(encoding="utf-8").splitlines() == [FACTS[0], FACTS[2]]
+    # The numbers are /memory's own, so they move up.
+    assert "  2. Likes tea (2026-03-05)\n" in run("/memory")
+
+    for wrong in ("/forget", "/forget 3", "/forget 0", "/forget tea", "/forget -1"):
+        assert run(wrong) == (
+            "Give the number of a fact, 1 to 2, as /memory lists them: /forget 1\n"
+        )
+    assert path.read_text(encoding="utf-8").splitlines() == [FACTS[0], FACTS[2]]
+
+    # A file saved in another encoding is left as it is.
+    data = "- caf\u00e9\n".encode("cp1252")
+    path.write_bytes(data)
+    assert "is not saved as UTF-8" in run("/forget 1")
+    assert path.read_bytes() == data
+
+
+def long_memory(path: Path) -> list[str]:
+    """Forty facts, of which the model sees the newest: a file past the limit."""
+    facts = [
+        f"- Fact {n} " + "is about something " * 6 + "(2026-01-02)"
+        for n in range(1, 41)
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(facts) + "\n", encoding="utf-8")
+    return facts
+
+
+def test_memory_command_says_which_facts_the_model_no_longer_sees(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # Only the newest 3,000 characters reach the prompt, and the oldest
+    # facts used to drop out of it without a word (#164).
+    agent, client = make_agent(settings, tmp_path, ui)
+    facts = long_memory(settings.memory_path)
+    shown, left_out = cli.memory.for_prompt(settings.memory_path)
+    assert shown.splitlines()[1:] == facts[left_out:] and 0 < left_out < 40
+
+    assert cli.handle_command("/memory", agent, client, ui)
+    text = output(ui)
+    assert "  1. Fact 1 is about" in text and " 40. Fact 40 is about" in text
+    assert text.endswith(
+        f"memory.md is past 3,000 characters, so the model no longer sees facts 1 "
+        f"to {left_out}, the oldest. Make room with /forget N or /memory edit.\n"
+    )
+
+    # With one fact left out, and with none.
+    while cli.memory.for_prompt(settings.memory_path)[1] > 1:
+        cli.memory.remove(settings.memory_path, [1])
+    assert cli.past_limit_note(settings.memory_path) == (
+        "memory.md is past 3,000 characters, so the model no longer sees fact 1, "
+        "the oldest."
+    )
+    cli.memory.remove(settings.memory_path, [0])
+    assert cli.past_limit_note(settings.memory_path) is None
+
+
+def test_repl_says_once_when_facts_are_past_the_limit(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    long_memory(settings.memory_path)
+    lines = iter(["/help", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    text = output(ui)
+    assert text.count("Note: memory.md is past 3,000 characters") == 1
+    assert "the oldest. /memory lists them.\n" in text
+
+
+def test_memory_edit_opens_the_file_in_the_editor(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    path = settings.memory_path
+    ran: list[list[str]] = []
+
+    def editor(command: list[str], **kwargs: Any) -> None:
+        ran.append(command)
+        # The editor finds the file there, and the user adds two facts.
+        assert Path(command[-1]).read_text(encoding="utf-8") == ""
+        Path(command[-1]).write_text("- Name is Sam\n\n- Likes tea\n", "utf-8")
+
+    monkeypatch.setattr(cli.subprocess, "run", editor)
+    monkeypatch.setenv("EDITOR", "code --wait")
+    monkeypatch.delenv("VISUAL", raising=False)
+    assert cli.handle_command("/memory edit", agent, client, ui)
+    assert ran == [["code", "--wait", str(path)]]
+    assert output(ui) == "memory.md holds 2 facts.\n"
+
+    # An editor that cannot be started is said, and does not end the session.
+    def missing(command: list[str], **kwargs: Any) -> None:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(cli.subprocess, "run", missing)
+    assert cli.handle_command("/memory edit", agent, client, ui)
+    assert output(ui).endswith(
+        f"Could not open {path} with code: No such file or directory\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("windows", "visual", "editor", "found", "command"),
+    [
+        (False, "", "vim", ["vim"], ["vim"]),
+        (False, "code --wait", "vim", [], ["code", "--wait"]),  # VISUAL first
+        (False, "", "'/opt/my editor/ed' -n", [], ["/opt/my editor/ed", "-n"]),
+        (False, "", "", ["nano", "vi"], ["nano"]),
+        (False, "", "", ["vi"], ["vi"]),
+        (False, "", "", [], None),
+        (True, "", "", [], ["notepad"]),
+        # A path with spaces, as it is and in quotes with an option.
+        (True, "", r"C:\Program Files\Notepad++\notepad++.exe",
+         [r"C:\Program Files\Notepad++\notepad++.exe"],
+         [r"C:\Program Files\Notepad++\notepad++.exe"]),
+        (True, "", r'"C:\Program Files\Notepad++\notepad++.exe" -multiInst', [],
+         [r"C:\Program Files\Notepad++\notepad++.exe", "-multiInst"]),
+    ],
+)  # fmt: skip
+def test_editor_command(
+    monkeypatch: pytest.MonkeyPatch,
+    windows: bool,
+    visual: str,
+    editor: str,
+    found: list[str],
+    command: list[str] | None,
+) -> None:
+    monkeypatch.setenv("VISUAL", visual)
+    monkeypatch.setenv("EDITOR", editor)
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: name if name in found else None
+    )
+    assert cli.editor_command(windows) == command
 
 
 @pytest.mark.usefixtures("ansi_code_page")
@@ -288,7 +456,7 @@ def test_memory_command_reads_the_file_as_utf8(
     # encoding, are shown as \ufffd and do not end the session either.
     settings.memory_path.write_bytes("- caf\u00e9\n".encode("cp1252"))
     assert cli.handle_command("/memory", agent, client, ui)
-    assert "- caf\ufffd" in output(ui)
+    assert "1. caf\ufffd" in output(ui)
 
 
 def test_models_command_reports_errors(

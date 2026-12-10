@@ -1,0 +1,150 @@
+"""What Hearth remembers about the user: one fact a line in ~/.hearth/memory.md.
+
+The `remember` tool adds a line, `- fact (2026-12-09)`, and the newest lines
+go into every system prompt. The file is the user's to edit, so a line may
+have neither the dash nor the date, and blank lines are left where they are.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from pathlib import Path
+
+# Characters of the file that reach the system prompt.
+MEMORY_LIMIT = 3000
+OMITTED = "[... older entries omitted]"
+
+# A fact's own text, without the dash before it and the date after it.
+_FACT = re.compile(r"^\s*(?:[-*]\s+)?(.*?)(?:\s*\(\d{4}-\d{2}-\d{2}\))?\s*$")
+# How alike a fact must be to text that matches none, to be offered for it.
+_CLOSE = 0.6
+
+
+class NotUtf8(ValueError):
+    """The file was saved in another encoding, so it cannot be rewritten."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(
+            f"{path} is not saved as UTF-8, so Hearth has left it as it is. Open "
+            "it in an editor and save it as UTF-8."
+        )
+
+
+def _lines(path: Path, strict: bool = False) -> list[str]:
+    """The file's lines with their line endings; none when there is no file.
+
+    strict: for a file that will be written back. Bytes that are not UTF-8
+    would come back as U+FFFD and be saved so, losing what the user wrote.
+    """
+    try:
+        with path.open(
+            encoding="utf-8", errors="strict" if strict else "replace", newline=""
+        ) as handle:
+            return handle.read().splitlines(keepends=True)
+    except UnicodeDecodeError as exc:
+        raise NotUtf8(path) from exc
+    except OSError:
+        return []
+
+
+def read_facts(path: Path) -> list[str]:
+    """The remembered facts, oldest first: each line of the file that is not blank."""
+    return [line.strip() for line in _lines(path) if line.strip()]
+
+
+def text_of(fact: str) -> str:
+    """A fact without its dash and date: `Uses pnpm` for `- Uses pnpm (2026-12-09)`."""
+    found = _FACT.match(fact)
+    return found[1] if found and found[1] else fact.strip()
+
+
+def shown(fact: str) -> str:
+    """A fact as a list shows it: without the dash, with the date."""
+    return re.sub(r"^\s*[-*]\s+", "", fact).strip()
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def find(facts: list[str], text: str) -> list[int]:
+    """Which facts contain text, whatever its case and spacing."""
+    wanted = _plain(text)
+    if not wanted:
+        return []
+    return [i for i, fact in enumerate(facts) if wanted in _plain(fact)]
+
+
+def same(facts: list[str], found: list[int]) -> bool:
+    """Whether the facts found all say one thing, dates aside.
+
+    One fact does, and so does a fact that was remembered twice: its copies
+    cannot be told apart by giving more of the text, so they go together.
+    """
+    return len({_plain(text_of(facts[i])) for i in found}) == 1
+
+
+def closest(facts: list[str], text: str) -> list[int]:
+    """Up to three facts that text may have meant, the most alike first."""
+    wanted = _plain(text_of(text))
+    scored = [
+        (difflib.SequenceMatcher(None, wanted, _plain(text_of(fact))).ratio(), i)
+        for i, fact in enumerate(facts)
+    ]
+    return [i for score, i in sorted(scored, reverse=True)[:3] if score >= _CLOSE]
+
+
+def known(facts: list[str], fact: str) -> list[int]:
+    """Which facts already say exactly this, dates aside."""
+    wanted = _plain(text_of(fact))
+    return [i for i, old in enumerate(facts) if _plain(text_of(old)) == wanted]
+
+
+def add(path: Path, fact: str, date: str) -> None:
+    """Append a fact as its own line, after whatever the file holds."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = _lines(path)
+    # A file edited by hand may end without a line break.
+    start = "\n" if lines and not lines[-1].endswith(("\n", "\r")) else ""
+    with path.open("a", encoding="utf-8", newline="") as handle:
+        handle.write(f"{start}- {fact} ({date})\n")
+
+
+def remove(path: Path, numbers: list[int]) -> list[str]:
+    """Take facts out of the file by their place in read_facts; return them.
+
+    Every other line stays as it is, blank lines and line endings too.
+    Raises NotUtf8 for a file that cannot be read back as it was written.
+    """
+    lines = _lines(path, strict=True)
+    places = [i for i, line in enumerate(lines) if line.strip()]
+    gone = {places[n] for n in numbers}
+    removed = [lines[i].strip() for i in sorted(gone)]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.writelines(line for i, line in enumerate(lines) if i not in gone)
+    return removed
+
+
+def for_prompt(path: Path, limit: int = MEMORY_LIMIT) -> tuple[str, int]:
+    """The facts for the system prompt, and how many older ones were left out.
+
+    A file within the limit goes in whole. Past it, the newest facts that fit
+    go in, each of them whole: cutting at a character count left the first
+    line of the prompt's list as the tail end of a fact.
+    """
+    lines = _lines(path)
+    text = "".join(lines).replace("\r\n", "\n").strip()
+    if len(text) <= limit:
+        return text, 0
+    facts = [line.strip() for line in lines if line.strip()]
+    kept: list[str] = []
+    size = 0
+    for fact in reversed(facts):
+        if size + len(fact) + 1 > limit:
+            break
+        kept.append(fact)
+        size += len(fact) + 1
+    if not kept:  # one fact longer than the limit: its end, as before
+        kept = [facts[-1][-limit:].lstrip()]
+    return "\n".join([OMITTED, *reversed(kept)]), len(facts) - len(kept)

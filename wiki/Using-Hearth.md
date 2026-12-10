@@ -10,7 +10,9 @@ window's title.
 | `/model NAME` | switch model (NPU models end in `-NPU`) |
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/todos` | show the current checklist |
-| `/memory` | show what it remembers about you |
+| `/memory` | list what it remembers about you, numbered |
+| `/memory edit` | open those facts in your editor |
+| `/forget N` | remove fact N, as `/memory` numbers them |
 | `/reset` | start a new conversation |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
@@ -68,5 +70,26 @@ system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time.
 
 **Memory.** Facts saved with the `remember` tool live in
-`~/.hearth/memory.md` and load in every session. Edit or delete the file
-freely.
+`~/.hearth/memory.md`, one to a line, and load in every session. Saving one
+asks first in `ask` mode, and so does removing one.
+
+- **Correcting a fact.** Say what has changed ("I've moved from npm to pnpm").
+  The model saves the new fact with `remember` and names the old one as the
+  fact it `replaces`, which is removed in the same call. For a fact that is
+  simply no longer true, it uses `forget`. Both find the old fact by its text,
+  whatever the case and spacing. When the text fits several facts, none is
+  removed and the model is shown them, to say which it means; when it fits
+  none, it is shown the closest. A fact that is already saved is not saved
+  again.
+- **Doing it yourself.** `/memory` numbers the facts and names the file,
+  `/forget 3` removes fact 3, and `/memory edit` opens the file in your
+  editor: `$VISUAL` or `$EDITOR` if set, otherwise Notepad on Windows and
+  `nano` or `vi` elsewhere. You can also edit or delete the file freely.
+  Lines you write by hand need no dash or date, and blank lines stay where
+  they are. Keep the file as UTF-8: Hearth will not rewrite one saved in
+  another encoding.
+- **How much the model sees.** Only the newest 3,000 characters go into the
+  system prompt, as whole facts. Once the file is longer than that, the
+  oldest facts no longer reach the model: Hearth says so when it starts, and
+  `/memory` says which facts they are. Remove what is out of date to make
+  room.

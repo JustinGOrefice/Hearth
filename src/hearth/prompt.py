@@ -6,11 +6,11 @@ import platform
 from datetime import datetime
 from pathlib import Path
 
+from . import memory
 from .config import is_wsl
 
 PROJECT_FILES = ("HEARTH.md", "AGENTS.md", "CLAUDE.md")
 PROJECT_LIMIT = 4000
-MEMORY_LIMIT = 3000
 
 IDENTITY = """\
 You are Hearth, a personal assistant for a software engineer. You run \
@@ -36,7 +36,8 @@ your turn, so make it the result: what you found or changed.
 - If a tool fails, read the error and try a different approach; do not repeat \
 the same call.
 - When the user tells you a lasting preference or fact about themselves, save \
-it with remember.
+it with remember. When they correct one you remembered, give the old fact as \
+remember's replaces. When one is no longer true, remove it with forget.
 - Be brief. Answer in plain text or simple Markdown. Say plainly when you do \
 not know something or when a step failed."""
 
@@ -80,8 +81,9 @@ def build_system_prompt(
     if project := read_project_instructions(cwd):
         name, text = project
         sections.append(f"Project instructions from {name}:\n{text}")
-    if memory := read_limited(memory_path, MEMORY_LIMIT, keep_end=True):
-        sections.append(f"What you remember about the user:\n{memory}")
+    remembered, _ = memory.for_prompt(memory_path)
+    if remembered:
+        sections.append(f"What you remember about the user:\n{remembered}")
     return "\n\n".join(sections)
 
 
@@ -92,14 +94,12 @@ def read_project_instructions(cwd: Path) -> tuple[str, str] | None:
     return None
 
 
-def read_limited(path: Path, limit: int, keep_end: bool = False) -> str:
-    """Read a file, cut to limit characters (keeping the end for newest-last files)."""
+def read_limited(path: Path, limit: int) -> str:
+    """Read a file, cut to its first limit characters."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
     if len(text) <= limit:
         return text
-    if keep_end:
-        return "[... older entries omitted]\n" + text[-limit:].lstrip()
     return text[:limit].rstrip() + "\n[... truncated]"
