@@ -1320,6 +1320,7 @@ class ReplaceInFilesTool(Tool):
     default_kind = "write"
     path_kind = "file or folder"
     files_listed = 20
+    lines_listed = 10
 
     def summary(self, args: dict[str, Any]) -> str:
         return f"{args.get('old', '')} -> {args.get('new', '')}"
@@ -1338,6 +1339,7 @@ class ReplaceInFilesTool(Tool):
         changed: list[str] = []
         places = searched = in_longer = in_hidden = 0
         failed: list[str] = []
+        hits: list[tuple[Path, Path, str, int]] = []  # file, its name, text, places
         for file in [root] if root.is_file() else _walk_files(root):
             text = _whole_text(file)
             if text is None:
@@ -1351,6 +1353,12 @@ class ReplaceInFilesTool(Tool):
             if any(part.startswith(".") for part in name.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
                 continue
+            hits.append((file, name, text, found))
+        # Nothing is written before every file is read: a value in several
+        # places is refused whole, not after the first file has changed.
+        if sum(found for *_, found in hits) > 1 and not _holds_a_name(old):
+            raise self._not_a_name(old, word, hits)
+        for file, name, text, found in hits:
             try:
                 with file.open("w", encoding="utf-8", newline="") as handle:
                     handle.write(word.sub(lambda _: new, text))
@@ -1380,9 +1388,54 @@ class ReplaceInFilesTool(Tool):
             changed = [*changed[: self.files_listed], f"... and {more} more files"]
         return "\n".join([head, *changed, *left])
 
+    def _not_a_name(
+        self, old: str, word: re.Pattern[str], hits: list[tuple[Path, Path, str, int]]
+    ) -> ToolError:
+        """Refuse a value that stands in several places, and list their lines.
+
+        Asked to change `PERISHABLE_RESTOCK_AT = 10` to 5, Qwen3.5 sent old
+        "10" and new "5": `FROZEN_RESTOCK_AT = 10` fifteen lines up became 5
+        as well, and the model reported that as done (#179). A name means the
+        same thing wherever it stands, and a value does not, so the model is
+        shown each line, as grep shows it, to pick from with edit_file.
+        """
+        lines: list[str] = []
+        for _, name, text, _ in hits:
+            for match in word.finditer(text):
+                number = text.count("\n", 0, match.start()) + 1
+                start = text.rfind("\n", 0, match.start()) + 1
+                end = text.find("\n", match.start())
+                line = text[start : len(text) if end < 0 else end].strip()
+                entry = f"{name}:{number}: {line[:120]}"
+                if entry not in lines[-1:]:  # twice in one line is one line
+                    lines.append(entry)
+        places = sum(found for *_, found in hits)
+        more = len(lines) - self.lines_listed
+        if more > 0:
+            lines = [*lines[: self.lines_listed], f"... and {more} more lines"]
+        return ToolError(
+            f"{old} is not a name: it is in {places} places, and replace_in_files "
+            "would change them all.\n" + "\n".join(lines) + "\n"
+            "Change each line you mean with edit_file."
+        )
+
 
 def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+# A word that can be a name: it starts with a letter or an underscore, and
+# not in the middle of a longer word, so not the `px` of 5px or the `e` of 1e9.
+_NAME = re.compile(r"(?<!\w)[^\W\d]\w*")
+# Words that are values in one language or another, whatever their case.
+_VALUE_WORDS = frozenset(
+    {"true", "false", "none", "null", "nil", "yes", "no", "on", "off"}
+)
+
+
+def _holds_a_name(text: str) -> bool:
+    """Whether text has a name in it: not only a value such as 10, "5" or True."""
+    return any(word.lower() not in _VALUE_WORDS for word in _NAME.findall(text))
 
 
 def _whole_word(text: str) -> re.Pattern[str]:

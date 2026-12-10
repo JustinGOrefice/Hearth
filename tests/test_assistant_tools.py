@@ -1334,23 +1334,106 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
 def test_replace_in_files_takes_one_file_and_text_that_is_not_a_name(
     ctx: ToolContext,
 ) -> None:
-    (ctx.cwd / "a.py").write_text("port = 8080\nurl = 'x:8080/y'\nn = 18080\n")
+    (ctx.cwd / "a.py").write_text("url = 'x:8080/y'\nn = 18080\n")
     (ctx.cwd / "b.py").write_text("port = 8080\nusers.get(1)\nsuperusers.get(2)\n")
 
+    # A value that stands in one place is that place's, so it is changed.
     assert replace(ctx, "8080", "9090", "a.py") == [
-        "Replaced 8080 with 9090 in 2 places in 1 file:",
-        "a.py: 2",
+        "Replaced 8080 with 9090 in 1 place in 1 file:",
+        "a.py: 1",
         "Left alone: 1 place where 8080 is part of a longer word. "
         "Use grep to see them.",
     ]
-    assert (ctx.cwd / "a.py").read_text() == (
-        "port = 9090\nurl = 'x:9090/y'\nn = 18080\n"
-    )
+    assert (ctx.cwd / "a.py").read_text() == "url = 'x:9090/y'\nn = 18080\n"
     # Text that ends in punctuation is matched as a whole word where it has one.
     assert replace(ctx, "users.get(", "users.find(")[1] == "b.py: 1"
     assert (ctx.cwd / "b.py").read_text() == (
         "port = 8080\nusers.find(1)\nsuperusers.get(2)\n"
     )
+
+
+def test_replace_in_files_refuses_a_value_that_stands_in_several_places(
+    ctx: ToolContext,
+) -> None:
+    # #179: asked to change PERISHABLE_RESTOCK_AT = 10 to 5, Qwen3.5 sent old
+    # "10" and new "5", and FROZEN_RESTOCK_AT became 5 as well.
+    text = (
+        "FROZEN_RESTOCK_AT = 10\nBATCH = 110\n\nPERISHABLE_RESTOCK_AT = 10  # was 10\n"
+    )
+    (ctx.cwd / "inventory.py").write_text(text)
+    (ctx.cwd / "notes.md").write_text("Restock at 10.\n")
+
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "10", "5", "inventory.py")
+    assert str(error.value) == (
+        "10 is not a name: it is in 3 places, and replace_in_files would "
+        "change them all.\n"
+        "inventory.py:1: FROZEN_RESTOCK_AT = 10\n"
+        "inventory.py:4: PERISHABLE_RESTOCK_AT = 10  # was 10\n"
+        "Change each line you mean with edit_file."
+    )
+    # Over a folder, each file's lines are named, and none is changed: not
+    # even the files read before the last place was found.
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "10", "5")
+    assert str(error.value).splitlines()[:4] == [
+        "10 is not a name: it is in 4 places, and replace_in_files would "
+        "change them all.",
+        "inventory.py:1: FROZEN_RESTOCK_AT = 10",
+        "inventory.py:4: PERISHABLE_RESTOCK_AT = 10  # was 10",
+        "notes.md:1: Restock at 10.",
+    ]
+    assert (ctx.cwd / "inventory.py").read_text() == text
+    assert (ctx.cwd / "notes.md").read_text() == "Restock at 10.\n"
+
+    # With its name, the line is one place, as in the run that passed.
+    assert replace(ctx, "FROZEN_RESTOCK_AT = 10", "FROZEN_RESTOCK_AT = 5") == [
+        "Replaced FROZEN_RESTOCK_AT = 10 with FROZEN_RESTOCK_AT = 5 in 1 place "
+        "in 1 file:",
+        "inventory.py: 1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "is_name"),
+    [
+        # Values: numbers, with a sign, a unit or quotes, and the words for
+        # true, false and nothing.
+        ("10", False), ("-1", False), ("3.14", False), ("0x1F", False), ("1e9", False),
+        ("5px", False), ("50%", False), ('"5"', False), ("'10'", False),
+        ("True", False), ("false", False), ("None", False), ("null", False),
+        ('"yes"', False), ("==", False), ("1.4.2", False),
+        # Names, alone or with something else.
+        ("fetch_user", True), ("_private", True), ("x", True), ("RESTOCK_AT = 10", True),
+        ("users.get(", True), (".btn-primary", True), ("$total", True),
+        ("--verbose", True), ('"user_id"', True), ("is_true", True), ("caf\u00e9", True),
+    ],
+)  # fmt: skip
+def test_replace_in_files_tells_a_value_from_a_name(
+    ctx: ToolContext, old: str, is_name: bool
+) -> None:
+    (ctx.cwd / "a.txt").write_text(f"a {old} b\nc {old} d\n")
+    if is_name:
+        assert replace(ctx, old, "new_name")[1] == "a.txt: 2"
+    else:
+        with pytest.raises(ToolError, match="is not a name: it is in 2 places"):
+            replace(ctx, old, "0")
+        assert (ctx.cwd / "a.txt").read_text() == f"a {old} b\nc {old} d\n"
+
+
+def test_replace_in_files_lists_only_the_first_lines_of_a_value(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.txt").write_text("x = 0\n" * 14 + "y = 0 + 0\n")
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "0", "1")
+    lines = str(error.value).splitlines()
+    assert lines[0].startswith("0 is not a name: it is in 16 places")
+    assert lines[1:] == [
+        *[f"a.txt:{n}: x = 0" for n in range(1, 11)],
+        "... and 5 more lines",  # the line with two places is one line
+        "Change each line you mean with edit_file.",
+    ]
 
 
 def test_replace_in_files_lists_only_the_first_files(ctx: ToolContext) -> None:
