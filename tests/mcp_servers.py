@@ -29,6 +29,7 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import Context
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel
 
 
@@ -67,6 +68,12 @@ def make_server(
     def fail(why: str) -> str:
         """Fail with the reason given."""
         raise ValueError(why)
+
+    @server.tool()
+    def comment() -> str:
+        """Comment on an issue that is closed: an error with the code the SDK
+        also gives a dropped connection."""
+        raise MCPError(-32000, "Cannot comment: the issue is closed")
 
     @server.tool()
     def die() -> str:

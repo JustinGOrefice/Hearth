@@ -95,6 +95,17 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(home: Path) -
             bridge.call_tool("t", "add", {"a": 1, "b": 1})
 
 
+def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(
+    home: Path,
+) -> None:
+    with bridge_for(stdio(), home=home) as bridge:
+        with pytest.raises(ToolError, match="the issue is closed"):
+            bridge.call_tool("t", "comment", {})
+        assert bridge.servers["t"].status == "running"
+        assert bridge.take_notices() == []
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
 def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
     missing = parse_server("gone", {"command": "no-such-program-hearth"}, {})
     silent = parse_server(
@@ -402,7 +413,7 @@ def test_mcp_login_and_logout_commands(
         assert cli.main(["mcp", "login", "mail"]) == 0
     text = out.getvalue()
     assert "Sign in to mail in your browser" in text and "/authorize?" in text
-    assert "Signed in to mail: 9 tools. Tokens are kept in" in text
+    assert "Signed in to mail: 10 tools. Tokens are kept in" in text
     assert cli.main(["mcp", "logout", "mail"]) == 0
     assert "Signed out of mail" in out.getvalue()
     assert not (settings.home / "mcp-auth" / "mail.json").exists()
@@ -421,7 +432,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert cli.doctor_mcp(settings, ui) == 1
     text = ui.out.getvalue()  # type: ignore[attr-defined]
     assert "Extras: mcp installed" in text
-    assert "MCP server t: running, 9 tools offered, about" in text
+    assert "MCP server t: running, 10 tools offered, about" in text
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
     assert "t_unlock: always asks" in text and "destructiveHint=True" in text
     assert "MCP server gone: cannot run" in text

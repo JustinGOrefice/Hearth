@@ -353,7 +353,7 @@ class McpBridge:
         try:
             result = await client.call_tool(tool, args)
         except MCPError as exc:
-            if "closed" in str(exc).lower():
+            if await self._died(client, exc):
                 # The server died: say so once, and drop its tools.
                 state.status = "failed"
                 state.error = "it stopped"
@@ -371,6 +371,27 @@ class McpBridge:
             bool(result.is_error),
             self.output_limit,
         )
+
+    @staticmethod
+    async def _died(client: Client, exc: MCPError) -> bool:
+        """Whether an error means the connection is gone, not that a tool failed.
+
+        The SDK reports a dropped connection as CONNECTION_CLOSED (-32000), but
+        a running server may answer with that code and any message too ("the
+        issue is closed"). So a second request decides: a server that answers
+        it in any way is alive.
+        """
+        if exc.code != mcp_types.CONNECTION_CLOSED:
+            return False
+        try:
+            # Not ping, which 2026-07-28 removed: a request every server has.
+            await asyncio.wait_for(client.list_tools(cache_mode="refresh"), 5.0)
+        except MCPError as again:
+            # An answer of any kind, an error too, is a live server.
+            return again.code == mcp_types.CONNECTION_CLOSED
+        except Exception:  # noqa: BLE001 - no answer: the connection is gone
+            return True
+        return False
 
     async def _stop_all(self) -> None:
         tasks = []
