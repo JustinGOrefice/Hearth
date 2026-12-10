@@ -1,5 +1,8 @@
 Type a request in plain language. Tool calls show as `● tool summary`, with a
-one-line result underneath.
+one-line result underneath. A character the terminal would act on instead of
+showing, such as an escape sequence in a command's output, a file or a reply,
+is written as an escape like `\x1b`, so it cannot clear the screen or set the
+window's title.
 
 | Command | What it does |
 |---|---|
@@ -7,9 +10,50 @@ one-line result underneath.
 | `/model NAME` | switch model (NPU models end in `-NPU`) |
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/todos` | show the current checklist |
-| `/memory` | show what it remembers about you |
+| `/memory` | list what it remembers about you, numbered |
+| `/memory edit` | open those facts in your editor |
+| `/forget N` | remove fact N, as `/memory` numbers them |
 | `/reset` | start a new conversation |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
+
+**Messages of several lines.** Enter sends a message. To give one more lines:
+
+- **A block.** A line that is only `"""` opens a block, and the next such
+  line sends it, with the lines between as you wrote them.
+- **A backslash.** A typed line that ends in `\` goes on in the next line.
+- **A paste.** Lines pasted together are one message, kept as pasted. That
+  was tried on Linux, which WSL is too, with both of Python's line editors
+  (GNU readline and libedit) and with none. It was not tried on macOS, where
+  it should work the same way. On Windows outside WSL it does not: each
+  pasted line is still a turn of its own there, so open a block with `"""`
+  first, then paste.
+
+A block or a paste that begins with `/`, such as a path, is a message:
+commands are one line on their own. Code pasted into a block keeps its
+docstrings: an indented `"""` does not end the block, and neither does one
+with more of the paste after it (on Windows outside WSL, where a paste cannot
+be told from typing, that one does). Ctrl-C drops a message that is not sent
+yet. Lines piped to `hearth` are still a turn each.
+
+**One request, with input piped in.** `hearth -p "request"` answers one
+request and exits. Text piped to it goes with the request:
+
+```bash
+cat error.log | hearth -p "why did this fail?"
+git diff | hearth -p "write a commit message for this"
+```
+
+The model gets the text in a fenced block, then the request, so that the
+request is the last thing it reads. Of more than 12,000 characters (twice
+`HEARTH_TOOL_OUTPUT_CHARS`), the middle is left out, and Hearth says so. The
+text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+
+- **Permissions.** With the input piped in, nobody can answer a permission
+  prompt, so in `ask` mode whatever would ask is refused. `--mode auto` or
+  `--mode readonly` settles it beforehand.
+- **In scripts.** With `-p`, Hearth reads standard input to its end unless
+  it is a terminal. Where a script or a scheduler leaves it open and sends
+  nothing, add `< /dev/null`, or Hearth waits.
 
 **Permissions.** In `ask` mode (the default), reads run freely. That includes a
 `bash` command whose programs only read (such as `ls`, `grep`, `find` or
@@ -28,10 +72,12 @@ pipes, redirects or nests others, one with an option before its subcommand
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
 everything; `readonly` refuses all changes. Commands such as `rm -rf /`,
-`mkfs` or `dd` onto a disk are always blocked (a command that only reads, such
-as `grep mkfs notes.txt`, or `dd` onto `/dev/null`, is not), but that list is a
-last-resort safety net, not a sandbox: use `auto` only in folders you can
-afford to lose.
+`mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are always
+blocked, with the device quoted or not (a command that only reads, such as
+`grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
+terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
+last-resort safety net, not a sandbox:
+use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
 whichever `bash` comes first on the PATH. When that is Git Bash, commands run
@@ -64,5 +110,26 @@ system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time.
 
 **Memory.** Facts saved with the `remember` tool live in
-`~/.hearth/memory.md` and load in every session. Edit or delete the file
-freely.
+`~/.hearth/memory.md`, one to a line, and load in every session. Saving one
+asks first in `ask` mode, and so does removing one.
+
+- **Correcting a fact.** Say what has changed ("I've moved from npm to pnpm").
+  The model saves the new fact with `remember` and names the old one as the
+  fact it `replaces`, which is removed in the same call. For a fact that is
+  simply no longer true, it uses `forget`. Both find the old fact by its text,
+  whatever the case and spacing. When the text fits several facts, none is
+  removed and the model is shown them, to say which it means; when it fits
+  none, it is shown the closest. A fact that is already saved is not saved
+  again.
+- **Doing it yourself.** `/memory` numbers the facts and names the file,
+  `/forget 3` removes fact 3, and `/memory edit` opens the file in your
+  editor: `$VISUAL` or `$EDITOR` if set, otherwise Notepad on Windows and
+  `nano` or `vi` elsewhere. You can also edit or delete the file freely.
+  Lines you write by hand need no dash or date, and blank lines stay where
+  they are. Keep the file as UTF-8: Hearth will not rewrite one saved in
+  another encoding.
+- **How much the model sees.** Only the newest 3,000 characters go into the
+  system prompt, as whole facts. Once the file is longer than that, the
+  oldest facts no longer reach the model: Hearth says so when it starts, and
+  `/memory` says which facts they are. Remove what is out of date to make
+  room.

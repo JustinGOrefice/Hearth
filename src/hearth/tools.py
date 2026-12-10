@@ -31,6 +31,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 
 import httpx
 
+from . import memory
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
@@ -40,6 +41,13 @@ SKIP_DIRS = {
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "htmlcov",
 }  # fmt: skip
 
+# Where a device's name ends in a command: at the end, at white space, at a
+# character with which the shell ends a word, or at one that closes what the
+# command is written inside, as in `sh -c 'ls 2>/dev/null'`, a `...`
+# substitution, awk's `{print > "/dev/stderr"}` or a list in JSON or Python.
+# Anything else carries the name on, and /dev/null2 is another device.
+_NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
+
 # Never run these, whatever the permission mode.
 BLOCKED_COMMANDS = [
     # rm of /, ~ or $HOME, with any options (-rf, --recursive, --no-preserve-root).
@@ -48,10 +56,26 @@ BLOCKED_COMMANDS = [
     ),
     # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
     # only throw the data away or print it (#80).
-    re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)(?=$|[\s;|&)]))"),
+    re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)" + _NAME_ENDS + ")"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
-    re.compile(r">\s*/dev/sd[a-z]"),
+    # Output sent to a device (`>`, `>>`, `&>`, `>|`, `>&`), except to one that
+    # cannot hold a disk's data: it throws the text away, prints it, or sends
+    # it to a terminal, a serial port, shared memory, the network or, in Git
+    # Bash, the Windows clipboard (#156).
+    # Under /dev/shm and bash's /dev/tcp and /dev/udp any path will do, unless
+    # it has a `..`, which could lead back out to a disk.
+    re.compile(
+        r">[|&]?\s*/dev/(?!(null|zero|full|u?random|std(in|out|err)|console|tty\w*"
+        r"|clipboard"
+        r"|(fd|pts)/\d+|(shm|tcp|udp)/(?![^\s;|&()<>]*\.\.)[^\s;|&()<>]*)"
+        + _NAME_ENDS
+        + ")"
+    ),
 ]
+# Quoting, which bash takes off before the command runs: quote marks, the `$`
+# of $'...' and $"...", backslashes, and a backslash with the line break it
+# joins two lines over.
+_QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
 # mkfs formats a disk, so it is never run either. A command that only reads,
 # such as `grep mkfs notes.txt` or `ls /sbin/mkfs*`, cannot run it, so a
 # mention of it there is let through (#80).
@@ -567,6 +591,79 @@ def _starts_an_argument(command: str, at: int) -> bool:
         return False
 
 
+# A heredoc's opening: `<<EOF`, `<<-EOF`, `<< 'EOF'`, `<<"EOF"` or `<<\EOF`.
+_HEREDOC = re.compile(
+    r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;|&<>()'\"]+))"
+)
+# A here-string and its word, when the word has no quotes: `<<< README.`.
+_HERE_STRING = re.compile(r"<<<[ \t]*[^\s;|&()'\"]*")
+
+
+def _without_text(command: str) -> str:
+    """The command with its comments and heredoc text blanked out.
+
+    A word there is text, not an argument: `See the README.` in a heredoc was
+    completed to README.md and written to the file so, and a `# comment` got
+    the same (#157). Each character of such text becomes a space, so places
+    in the result are places in the command. Line breaks stay.
+    """
+    out = list(command)
+    waiting: list[tuple[str, bool]] = []  # heredocs opened on this line
+    quote = ""
+    at, end = 0, len(command)
+
+    def blank(start: int, stop: int) -> None:
+        for i in range(start, stop):
+            if out[i] not in "\r\n":
+                out[i] = " "
+
+    while at < end:
+        char = command[at]
+        if char == "\n" and waiting:  # quoted or not, the texts start here
+            for word, tabs in waiting:
+                stop = _heredoc_end(command, at + 1, word, tabs)
+                blank(at + 1, stop)
+                at = min(stop, end - 1)
+            waiting = []
+        elif quote:
+            if char == "\\" and quote == '"':
+                at += 1
+            elif char == quote:
+                quote = ""
+        elif char == "\\":
+            at += 1
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (at == 0 or command[at - 1] in " \t\n;&|("):
+            stop = command.find("\n", at)
+            stop = end if stop < 0 else stop
+            blank(at, stop)
+            at = stop - 1
+        elif here_string := _HERE_STRING.match(command, at):
+            blank(at + 3, here_string.end())
+            at += 2  # a quoted word is read on from here
+        elif heredoc := _HEREDOC.match(command, at):
+            waiting.append(
+                (heredoc[2] or heredoc[3] or heredoc[4] or "", bool(heredoc[1]))
+            )
+            at = heredoc.end() - 1
+        at += 1
+    return "".join(out)
+
+
+def _heredoc_end(command: str, start: int, word: str, tabs: bool) -> int:
+    """Where a heredoc's text ends: after its closing line, or with the command."""
+    at = start
+    while at < len(command):
+        stop = command.find("\n", at)
+        stop = len(command) if stop < 0 else stop
+        line = command[at:stop].rstrip("\r")
+        if (line.lstrip("\t") if tabs else line) == word:
+            return stop
+        at = stop + 1
+    return len(command)
+
+
 class BashTool(Tool):
     name = "bash"
     description = (
@@ -627,13 +724,18 @@ class BashTool(Tool):
         if not isinstance(command, str):
             return args, ""
         done: list[str] = []
+        # What comes before a name is read without comments and heredoc text,
+        # so that a quote mark or a `cd` there says nothing about the name.
+        code = _without_text(command)
 
         def complete(match: re.Match[str]) -> str:
-            if not _starts_an_argument(command, match.start()):
+            if code[match.start() : match.end()] != match[0]:
+                return match[0]  # a word of a comment or a heredoc's text (#157)
+            if not _starts_an_argument(code, match.start()):
                 return match[0]  # a word in a quoted message, not a name (#79)
-            if _CHANGES_FOLDER.search(command, 0, match.start()):
+            if _CHANGES_FOLDER.search(code, 0, match.start()):
                 return match[0]  # not known which folder the name is in
-            if _SEARCH_PROGRAM.search(command, 0, match.start()):
+            if _SEARCH_PROGRAM.search(code, 0, match.start()):
                 return match[0]  # may be the pattern, not a file
             quote, word = match[1], match[2]
             folder, slash, name = word.rpartition("/")
@@ -670,8 +772,17 @@ class BashTool(Tool):
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
-        if any(p.search(command) for p in BLOCKED_COMMANDS) or (
-            _FORMATS_DISK.search(command) and not is_read_only_command(command)
+        # The command is read twice: as written, and with its quoting taken
+        # off. The patterns expect a path as bash sees it, so `of="/dev/sda"`,
+        # `> '/dev/sda'` and `of=/dev/"sda"` got past them, and in auto mode
+        # nothing else stood in the way (#156). Taking the quoting off is plain
+        # text removal, so unlike parsing the command it cannot fail.
+        bare = _QUOTING.sub("", command)
+        if any(
+            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
+        ) or (
+            (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"
         return None
@@ -1220,6 +1331,7 @@ class ReplaceInFilesTool(Tool):
     default_kind = "write"
     path_kind = "file or folder"
     files_listed = 20
+    lines_listed = 10
 
     def summary(self, args: dict[str, Any]) -> str:
         return f"{args.get('old', '')} -> {args.get('new', '')}"
@@ -1238,6 +1350,7 @@ class ReplaceInFilesTool(Tool):
         changed: list[str] = []
         places = searched = in_longer = in_hidden = 0
         failed: list[str] = []
+        hits: list[tuple[Path, Path, str, int]] = []  # file, its name, text, places
         for file in [root] if root.is_file() else _walk_files(root):
             text = _whole_text(file)
             if text is None:
@@ -1251,6 +1364,12 @@ class ReplaceInFilesTool(Tool):
             if any(part.startswith(".") for part in name.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
                 continue
+            hits.append((file, name, text, found))
+        # Nothing is written before every file is read: a value in several
+        # places is refused whole, not after the first file has changed.
+        if sum(found for *_, found in hits) > 1 and not _holds_a_name(old):
+            raise self._not_a_name(old, word, hits)
+        for file, name, text, found in hits:
             try:
                 with file.open("w", encoding="utf-8", newline="") as handle:
                     handle.write(word.sub(lambda _: new, text))
@@ -1280,9 +1399,54 @@ class ReplaceInFilesTool(Tool):
             changed = [*changed[: self.files_listed], f"... and {more} more files"]
         return "\n".join([head, *changed, *left])
 
+    def _not_a_name(
+        self, old: str, word: re.Pattern[str], hits: list[tuple[Path, Path, str, int]]
+    ) -> ToolError:
+        """Refuse a value that stands in several places, and list their lines.
+
+        Asked to change `PERISHABLE_RESTOCK_AT = 10` to 5, Qwen3.5 sent old
+        "10" and new "5": `FROZEN_RESTOCK_AT = 10` fifteen lines up became 5
+        as well, and the model reported that as done (#179). A name means the
+        same thing wherever it stands, and a value does not, so the model is
+        shown each line, as grep shows it, to pick from with edit_file.
+        """
+        lines: list[str] = []
+        for _, name, text, _ in hits:
+            for match in word.finditer(text):
+                number = text.count("\n", 0, match.start()) + 1
+                start = text.rfind("\n", 0, match.start()) + 1
+                end = text.find("\n", match.start())
+                line = text[start : len(text) if end < 0 else end].strip()
+                entry = f"{name}:{number}: {line[:120]}"
+                if entry not in lines[-1:]:  # twice in one line is one line
+                    lines.append(entry)
+        places = sum(found for *_, found in hits)
+        more = len(lines) - self.lines_listed
+        if more > 0:
+            lines = [*lines[: self.lines_listed], f"... and {more} more lines"]
+        return ToolError(
+            f"{old} is not a name: it is in {places} places, and replace_in_files "
+            "would change them all.\n" + "\n".join(lines) + "\n"
+            "Change each line you mean with edit_file."
+        )
+
 
 def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+# A word that can be a name: it starts with a letter or an underscore, and
+# not in the middle of a longer word, so not the `px` of 5px or the `e` of 1e9.
+_NAME = re.compile(r"(?<!\w)[^\W\d]\w*")
+# Words that are values in one language or another, whatever their case.
+_VALUE_WORDS = frozenset(
+    {"true", "false", "none", "null", "nil", "yes", "no", "on", "off"}
+)
+
+
+def _holds_a_name(text: str) -> bool:
+    """Whether text has a name in it: not only a value such as 10, "5" or True."""
+    return any(word.lower() not in _VALUE_WORDS for word in _NAME.findall(text))
 
 
 def _whole_word(text: str) -> re.Pattern[str]:
@@ -2096,17 +2260,103 @@ class RememberTool(Tool):
         "Save a lasting fact about the user or their preferences, to recall in "
         "future sessions. Only for things worth knowing next time."
     )
-    parameters = _obj(["fact"], fact=_str("The fact, in one sentence"))
+    parameters = _obj(
+        ["fact"],
+        fact=_str("The fact, in one sentence"),
+        replaces=_str("An old fact that this one corrects"),
+    )
     default_kind = "memory"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        """Add the fact, and take out the one it corrects.
+
+        Without replaces, a correction could only be added beside the fact it
+        corrected ("I use npm", then "I use pnpm"), and the model had to guess
+        on every step which of the two held (#164). The new fact is saved
+        whether or not the old one is found: the result says which.
+        """
         fact = " ".join(str(args["fact"]).split())
         if not fact:
             raise ToolError("fact is empty")
-        ctx.memory_path.parent.mkdir(parents=True, exist_ok=True)
-        with ctx.memory_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"- {fact} ({datetime.now():%Y-%m-%d})\n")
-        return f"Remembered: {fact}"
+        facts = memory.read_facts(ctx.memory_path)
+        # Small models save the same preference again in a later session, and
+        # each copy pushes an older fact out of the prompt.
+        already = memory.known(facts, fact)
+        replaces = " ".join(str(args.get("replaces") or "").split())
+        # A fact does not replace itself: saved already, it would be lost.
+        found = [i for i in memory.find(facts, replaces) if i not in already]
+        gone: list[str] = []
+        if found and memory.same(facts, found):
+            gone = _forget(ctx.memory_path, found)
+        if already:
+            result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
+        else:
+            memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
+            result = [f"Remembered: {fact}"]
+        result += [f"Forgot: {memory.shown(old)}" for old in gone]
+        if replaces and not gone:
+            which = _which_fact(facts, found, replaces, apart_from=already)
+            result.append(f"Nothing was replaced: {which}")
+        return "\n".join(result)
+
+
+class ForgetTool(Tool):
+    name = "forget"
+    description = "Remove a remembered fact that is wrong or no longer true."
+    parameters = _obj(["fact"], fact=_str("Text of the fact to remove"))
+    default_kind = "memory"
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        text = " ".join(str(args["fact"]).split())
+        if not text:
+            raise ToolError("fact is empty")
+        facts = memory.read_facts(ctx.memory_path)
+        if not facts:
+            raise ToolError("nothing is remembered, so there is nothing to forget")
+        found = memory.find(facts, text)
+        if not found or not memory.same(facts, found):
+            raise ToolError(_which_fact(facts, found, text))
+        gone = _forget(ctx.memory_path, found)
+        return "\n".join(f"Forgot: {memory.shown(old)}" for old in gone)
+
+
+def _forget(path: Path, numbers: list[int]) -> list[str]:
+    try:
+        return memory.remove(path, numbers)
+    except memory.NotUtf8 as exc:
+        raise ToolError(str(exc)) from exc
+    except OSError as exc:
+        raise ToolError(f"could not write {path}: {exc.strerror or exc}") from exc
+
+
+def _list_facts(facts: list[str], numbers: list[int], most: int = 10) -> str:
+    listed = [f"- {memory.shown(facts[i])}" for i in numbers[:most]]
+    if len(numbers) > most:
+        listed.append(f"... and {len(numbers) - most} more")
+    return "\n".join(listed)
+
+
+def _which_fact(
+    facts: list[str], found: list[int], text: str, apart_from: Sequence[int] = ()
+) -> str:
+    """Why text names no one fact, with the facts it may mean.
+
+    found: the facts that hold the text, when they are several. When none
+    does, the facts most like it are listed, if any is like it at all.
+    apart_from: facts that were not looked at, and are not offered.
+    """
+    if found:
+        head = f"{len(found)} remembered facts match {text}"
+    else:
+        head = f"no {'other ' if apart_from else ''}remembered fact matches {text}"
+        found = [i for i in memory.closest(facts, text) if i not in apart_from]
+        if not found:
+            return head
+        head += ". The closest"
+    return (
+        f"{head}:\n{_list_facts(facts, found)}\n"
+        "Call forget with the text of the one you mean."
+    )
 
 
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
@@ -2120,6 +2370,7 @@ DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     WebFetchTool,
     TodoTool,
     RememberTool,
+    ForgetTool,
 )
 
 

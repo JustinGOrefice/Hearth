@@ -566,7 +566,8 @@ def test_a_call_that_cannot_be_read_or_repaired_is_still_answered(
     agent.run("go")
     unknown, null_byte = tool_results(agent)
     assert unknown.startswith("Error: there is no tool named 'read_function'.")
-    assert null_byte.startswith("Error: ValueError")
+    # Windows takes a path with a null byte for a file that is not there.
+    assert null_byte.startswith(("Error: ValueError", "Error: no such file"))
 
 
 def test_a_wrong_path_with_several_matches_is_not_guessed(
@@ -580,7 +581,8 @@ def test_a_wrong_path_with_several_matches_is_not_guessed(
     )
     agent = make_agent(model, settings, tmp_path)
     agent.run("read x.py")
-    assert tool_results(agent)[0].endswith("Files with that name: a/x.py, b/x.py")
+    names = f"{Path('a', 'x.py')}, {Path('b', 'x.py')}"  # a\x.py on Windows
+    assert tool_results(agent)[0].endswith(f"Files with that name: {names}")
     assert ("failed", "read_file", "tool-error") in agent.ui.events
 
 
@@ -1335,7 +1337,10 @@ def test_reading_a_file_again_replaces_the_out_of_date_copy(
     )
     agent = make_agent(model, settings, tmp_path)
     agent.run("go")
-    assert agent.messages[2]["content"].startswith("Error: IsADirectoryError")
+    # Windows refuses to open a folder with PermissionError.
+    assert agent.messages[2]["content"].startswith(
+        ("Error: IsADirectoryError", "Error: PermissionError")
+    )
     assert ("failed", "write_file", "crash") in agent.ui.events
 
 
@@ -1837,6 +1842,78 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
     assert "- Name is Sam" in prompt
 
 
+def test_system_prompt_keeps_the_newest_whole_facts(tmp_path: Path) -> None:
+    # Past 3,000 characters the file was cut at a character count, so the
+    # list of facts began with the tail end of one (#164).
+    memory = tmp_path / "memory.md"
+    facts = [
+        f"- Fact {n} " + "is about something " * 6 + "(2026-01-02)"
+        for n in range(1, 41)
+    ]
+    memory.write_text("\n".join(facts) + "\n", encoding="utf-8")
+
+    prompt = build_system_prompt(tmp_path, memory, "M-NPU", datetime(2026, 1, 2))
+    remembered = prompt.split("What you remember about the user:\n")[1].splitlines()
+
+    assert remembered[0] == "[... older entries omitted]"
+    assert remembered[1:] == facts[-len(remembered[1:]) :]
+    assert 10 < len(remembered[1:]) < 40
+    assert len("\n".join(remembered[1:])) <= 3000
+
+
+def test_system_prompt_says_how_to_correct_and_forget_a_fact(tmp_path: Path) -> None:
+    prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", datetime(2026, 1, 2))
+    assert "give the old fact as remember's replaces" in prompt
+    assert "remove it with forget" in prompt
+
+
+def test_the_model_corrects_and_forgets_what_it_remembered(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # "I use npm" stayed beside "I use pnpm", and both reached the prompt on
+    # every step (#164).
+    settings.memory_path.parent.mkdir(parents=True)
+    settings.memory_path.write_text(
+        "- I use npm (2026-03-04)\n- Name is Sam (2026-01-02)\n", encoding="utf-8"
+    )
+    model = FakeModel(
+        Completion(
+            "", tool_calls=[call("remember", fact="I use pnpm", replaces="I use npm")]
+        ),
+        Completion("", tool_calls=[call("forget", fact="name is sam")]),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("I've moved to pnpm. And forget my name.") == "Done."
+
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results == [
+        "Remembered: I use pnpm\nForgot: I use npm (2026-03-04)",
+        "Forgot: Name is Sam (2026-01-02)",
+    ]
+
+    # Each step's system prompt holds the facts as they then stand.
+    def remembered(step: int) -> list[str]:
+        prompt = model.requests[step][0]["content"]
+        return prompt.split("What you remember about the user:\n")[1].splitlines()
+
+    assert remembered(0) == ["- I use npm (2026-03-04)", "- Name is Sam (2026-01-02)"]
+    assert remembered(1)[0] == "- Name is Sam (2026-01-02)"
+    assert remembered(1)[1].startswith("- I use pnpm (") and len(remembered(1)) == 2
+    assert remembered(2)[0].startswith("- I use pnpm (") and len(remembered(2)) == 1
+
+    # In ask mode both ask first, and a no leaves the file as it is.
+    before = settings.memory_path.read_text(encoding="utf-8")
+    model = FakeModel(
+        Completion("", tool_calls=[call("forget", fact="pnpm")]), Completion("Kept.")
+    )
+    agent = make_agent(model, settings, tmp_path, mode="ask")
+    agent.policy.confirm = lambda tool, args: "n"
+    assert agent.run("forget what I use") == "Kept."
+    assert settings.memory_path.read_text(encoding="utf-8") == before
+
+
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
     # A backend that reuses a repeated prompt prefix loses it all when the
     # system prompt changes, so it must not change from minute to minute.
@@ -1895,7 +1972,6 @@ def test_read_limited(tmp_path: Path) -> None:
     path.write_text("abcdefghij")
     assert read_limited(path, 100) == "abcdefghij"
     assert read_limited(path, 4).startswith("abcd\n[... truncated]")
-    assert read_limited(path, 4, keep_end=True).endswith("ghij")
     assert read_limited(tmp_path / "missing", 4) == ""
 
 

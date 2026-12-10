@@ -27,7 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 from ..agent import Agent, AgentUI, ChatModel, context_length
@@ -112,10 +112,10 @@ class BenchUI(AgentUI):
     mistake reads the same in every run.
     """
 
-    def __init__(self, verbose: bool = False, folder: Path | None = None) -> None:
+    def __init__(self, verbose: bool = False, folder: PurePath | None = None) -> None:
         self.verbose = verbose
-        self.folder = str(folder) if folder else None
-        self.scratch = str(folder.parent) if folder else None
+        self.folder = _spellings(folder) if folder else []
+        self.scratch = _spellings(folder.parent) if folder else []
         self.failures: list[dict[str, str]] = []
         self.loose_edits: list[str] = []
         self.tools: list[str] = []
@@ -149,10 +149,30 @@ class BenchUI(AgentUI):
         )
 
     def _clean(self, text: str) -> str:
-        if self.folder and self.scratch:
-            text = text.replace(self.folder + "/", "").replace(self.folder, ".")
-            text = text.replace(self.scratch, "<scratch>")
+        for folder, separator in self.folder:
+            text = text.replace(folder + separator, "").replace(folder, ".")
+        for scratch, _ in self.scratch:
+            text = text.replace(scratch, "<scratch>")
         return text[:FAILURE_KEEP]
+
+
+def _spellings(folder: PurePath) -> list[tuple[str, str]]:
+    """The ways a call or its error can write a folder, each with its separator.
+
+    One spelling is not enough on Windows (#101). A call's arguments are
+    recorded as JSON, where each backslash of C:\\Users\\... is doubled, and
+    a model may as well write the path with forward slashes. Hearth's own
+    dump of the arguments also writes a letter outside ASCII as \\uXXXX. On
+    Linux and macOS these mostly come to the same text, which is listed once.
+    """
+    own = "\\" if isinstance(folder, PureWindowsPath) else "/"
+    found: dict[str, str] = {}
+    for text, separator in ((str(folder), own), (folder.as_posix(), "/")):
+        for ascii_only in (True, False):
+            in_json = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+            found.setdefault(in_json, json.dumps(separator)[1:-1])
+        found.setdefault(text, separator)
+    return list(found.items())
 
 
 def source_pattern(checkout: Path | None, home: Path) -> re.Pattern[str]:
@@ -252,7 +272,11 @@ def run_task(
     tool_output_chars: int | None = None,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
-    root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-"))
+    # In full, as tools give paths: the temporary folder can have a second
+    # name, a link on macOS (/var for /private/var) or a short name on
+    # Windows (RUNNER~1 for runneradmin), and under that one BenchUI did not
+    # find it in what it records (#101).
+    root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-")).resolve()
     work = root / "work"
     work.mkdir()
     task.write(work)

@@ -1,6 +1,7 @@
 """Tests for the assistant's tools and permission policy."""
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from hearth.tools import (
     BashLauncher,
     BashTool,
     EditFileTool,
+    ForgetTool,
     GlobTool,
     GrepTool,
     ReadFileTool,
@@ -96,6 +98,26 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ("git grep -n inventory.", None),
         ('find . -name "*.py" | xargs grep -l inventory.', None),
         (f"grep -c x notes.md; {SED} inventory.", f"grep -c x notes.md; {SED} inventory.py"),
+        # A heredoc's text and a comment are not arguments either (#157).
+        ("cat > out.txt <<EOF\nSee the inventory.\nEOF", None),
+        ("ls  # then read the inventory.", None),
+        ("cat <<EOF\nSee the inventory.", None),  # never closed
+        ("cat <<< inventory.", None),
+        # A name before them, between them or after them still is.
+        ("cat inventory. > out.txt <<EOF\nSee the inventory.\nEOF",
+         "cat inventory.py > out.txt <<EOF\nSee the inventory.\nEOF"),
+        ("cat inventory.  # the inventory.", "cat inventory.py  # the inventory."),
+        ("cat > out.txt <<EOF\nIt's the inventory.\nEOF\ncat inventory.",
+         "cat > out.txt <<EOF\nIt's the inventory.\nEOF\ncat inventory.py"),
+        ("cat <<-'END' <<X\n\tSee inventory.\n\tEND\ninventory.\nX\ncat inventory.",
+         "cat <<-'END' <<X\n\tSee inventory.\n\tEND\ninventory.\nX\ncat inventory.py"),
+        # What a comment says tells nothing about the command after it.
+        (f"# Lower the threshold in inventory.\n{SED} inventory.",
+         f"# Lower the threshold in inventory.\n{SED} inventory.py"),
+        (f"# don't cd anywhere, or grep\n{SED} inventory.",
+         f"# don't cd anywhere, or grep\n{SED} inventory.py"),
+        # Not comments: a # inside a word, or in quotes.
+        (f"echo $# a#b '# c' && {SED} inventory.", f"echo $# a#b '# c' && {SED} inventory.py"),
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(
@@ -491,7 +513,29 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "rg --pre mkfs.ext4 x", "grep mkfs notes.txt > /dev/sda",
      # dd onto any device but /dev/null, /dev/zero or /dev/stdout (#80).
      "sudo dd if=disk.iso of=/dev/sdb bs=4M", "dd if=/dev/zero of=/dev/nvme0n1",
-     "dd if=/dev/zero of=/dev/null of=/dev/sda", "dd if=/dev/zero of=/dev/null2"],
+     "dd if=/dev/zero of=/dev/null of=/dev/sda", "dd if=/dev/zero of=/dev/null2",
+     # Quoting the device, or part of it, must not get a command through (#156).
+     'dd if=/dev/zero of="/dev/sda" bs=1M', "dd if=/dev/zero of='/dev/sda'",
+     'dd if=/dev/zero of="/dev/nvme0n1"', 'dd if=/dev/zero of=/dev/"sda"',
+     "dd if=/dev/zero of=\\/dev/sda", "dd if=/dev/zero of=$'/dev/sda'",
+     'dd if=/dev/zero of="/dev/null2"', 'dd if=/dev/zero of="/dev/null"x',
+     "dd if=/dev/zero \\\n  of=/dev/sda", 'mk"fs".ext4 /dev/sda1', 'rm "-rf" /',
+     # Output sent to a device, by any kind of redirect (#156).
+     "echo x >/dev/sda", 'echo x > "/dev/sda"', "echo x > '/dev/sda'",
+     "echo x > /dev/nvme0n1", "cat disk.img >> /dev/mmcblk0", "cat disk.img >| /dev/vda",
+     "cat disk.img &> /dev/hda", "cat disk.img >& /dev/sdb1", "echo x 1<>/dev/sda",
+     "echo x > /dev/mapper/root", "echo x > /dev/shm/../sda", "echo x > /dev/null2",
+     "echo x > /dev/clipboard2", "echo x > /dev/clipboard/../sda",
+     # Written inside another command, a disk is still a disk (#156).
+     "sh -c 'cat x > /dev/sda'", 'bash -c "echo x >/dev/sda"', "echo `cat x >/dev/sda`",
+     "sh -c 'cat x > /dev/null2'", "sh -c 'echo x > /dev/shm/../sda'",
+     "awk '{print > \"/dev/sda\"}' f", 'bash -c "dd if=x of=/dev/sda"',
+     'dd if=x "of=/dev/sda"', 'dd if=x of=/dev/null"2"',
+     "python -c 'subprocess.run(\"ls > /dev/sda\", shell=True)'",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"make > /dev/sda\", \"ls\"]}\nEOF",
+     # A quote mark that ends an allowed name does not let more of one through.
+     'echo x > /dev/null"2"', 'echo x > "/dev/null"2', 'echo x > /dev/tty"/../sda"',
+     "echo x > /dev/null'/../sda'", "echo x > /dev/null$x"],
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
@@ -502,10 +546,57 @@ def test_bash_blocks_catastrophic_commands(command: str) -> None:
     ["grep mkfs notes.txt", "grep -rn mkfs src | head", "ls /sbin/mkfs*",
      "which mkfs.ext4", "git log --grep mkfs",
      "dd if=/dev/zero of=/dev/null count=1", "dd if=/dev/sda of=/dev/null bs=1M count=1",
-     "dd if=/dev/urandom of=/dev/stdout count=1 | od -x", "dd if=x of=/dev/zero"],
+     "dd if=/dev/urandom of=/dev/stdout count=1 | od -x", "dd if=x of=/dev/zero",
+     # Quoted, they are as harmless (#156).
+     'dd if=/dev/zero of="/dev/null" count=1', "dd if=x of='/dev/zero'",
+     'dd if=/dev/urandom of="/dev/stdout" count=1 | od -x', 'grep "mkfs" notes.txt'],
 )  # fmt: skip
 def test_bash_allows_harmless_mentions_of_mkfs_and_dd(command: str) -> None:
     # Reading about mkfs, or dd that throws its data away, harms nothing (#80).
+    assert BashTool().blocked_reason({"command": command}) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["ls 2>/dev/null", "ls > /dev/null 2>&1", "ls &>/dev/null", "ls >>/dev/null",
+     'ls 2> "/dev/null"', "(echo x > /dev/null)", "echo x >/dev/null;ls",
+     "echo oops > /dev/stderr", "echo oops >/dev/stdout", "echo hi > /dev/tty",
+     "echo AT > /dev/ttyUSB0", "echo x > /dev/fd/3", "echo x > /dev/pts/2",
+     "echo x > /dev/shm/scratch.txt", "exec 3<>/dev/tcp/localhost/8080",
+     "echo ping > /dev/udp/127.0.0.1/53",
+     # Git Bash's name for the Windows clipboard.
+     "git diff > /dev/clipboard", 'cat notes.txt >"/dev/clipboard"',
+     # Not a redirect onto a device at all.
+     "ls -l /dev/sda > out.txt", "echo x > dev/sda", "cat /dev/sda1 | head -c 16",
+     'echo "a > b"', 'rm -rf "$HOME"/build'],
+)  # fmt: skip
+def test_bash_allows_output_sent_where_no_disk_is(command: str) -> None:
+    # The redirect rule covers every device but these, which only throw the
+    # text away, print it or send it somewhere (#156).
+    assert BashTool().blocked_reason({"command": command}) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["sh -c 'ls 2>/dev/null'", 'bash -c "ls 2>/dev/null"', 'ssh host "cmd 2>/dev/null"',
+     "find . -exec sh -c 'x 2>/dev/null' \\;", "xargs -I{} sh -c 'test -f {} 2>/dev/null'",
+     "timeout 5 sh -c 'cmd >/dev/null 2>&1'", "sh -c 'echo x > /dev/shm/a.txt'",
+     # Backticks, alone and inside quotes.
+     "echo `cmd 2>/dev/null`", "x=`git rev-parse HEAD 2>/dev/null`; echo $x",
+     '[ -n "`which uv 2>/dev/null`" ] && echo yes',
+     # Another language's code, in an argument or in a file being written.
+     "awk '{print > \"/dev/stderr\"}' f", "perl -e 'open(F, \">/dev/null\"); print F 1'",
+     "python -c \"import os; os.system('ls 2>/dev/null')\"",
+     "python -c 'import subprocess; subprocess.run(\"ls > /dev/null\", shell=True)'",
+     "cat > run.json <<'EOF'\n{\"cmd\": \"make > /dev/null\"}\nEOF",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"make > /dev/null\", \"ls\"]}\nEOF",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"ls\", \"make > /dev/null\"]}\nEOF",
+     # dd, the same.
+     'bash -c "dd if=x of=/dev/null"', 'dd if=x "of=/dev/null"'],
+)  # fmt: skip
+def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> None:
+    # The device's name ends where the command it is written in does: a closing
+    # quote mark, backtick, brace, bracket or comma is no part of it (#156).
     assert BashTool().blocked_reason({"command": command}) is None
 
 
@@ -1218,7 +1309,7 @@ def test_replace_in_files_renames_a_name_in_every_file(ctx: ToolContext) -> None
         "Replaced fetch_user with get_user in 4 places in 3 files:",
         "api.py: 2",
         "users.py: 1",
-        "pkg/jobs.py: 1",
+        native("pkg/jobs.py: 1"),
     ]
     assert (ctx.cwd / "api.py").read_text() == (
         "from users import get_user\n\n\ndef show(user_id):\n"
@@ -1282,23 +1373,106 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
 def test_replace_in_files_takes_one_file_and_text_that_is_not_a_name(
     ctx: ToolContext,
 ) -> None:
-    (ctx.cwd / "a.py").write_text("port = 8080\nurl = 'x:8080/y'\nn = 18080\n")
+    (ctx.cwd / "a.py").write_text("url = 'x:8080/y'\nn = 18080\n")
     (ctx.cwd / "b.py").write_text("port = 8080\nusers.get(1)\nsuperusers.get(2)\n")
 
+    # A value that stands in one place is that place's, so it is changed.
     assert replace(ctx, "8080", "9090", "a.py") == [
-        "Replaced 8080 with 9090 in 2 places in 1 file:",
-        "a.py: 2",
+        "Replaced 8080 with 9090 in 1 place in 1 file:",
+        "a.py: 1",
         "Left alone: 1 place where 8080 is part of a longer word. "
         "Use grep to see them.",
     ]
-    assert (ctx.cwd / "a.py").read_text() == (
-        "port = 9090\nurl = 'x:9090/y'\nn = 18080\n"
-    )
+    assert (ctx.cwd / "a.py").read_text() == "url = 'x:9090/y'\nn = 18080\n"
     # Text that ends in punctuation is matched as a whole word where it has one.
     assert replace(ctx, "users.get(", "users.find(")[1] == "b.py: 1"
     assert (ctx.cwd / "b.py").read_text() == (
         "port = 8080\nusers.find(1)\nsuperusers.get(2)\n"
     )
+
+
+def test_replace_in_files_refuses_a_value_that_stands_in_several_places(
+    ctx: ToolContext,
+) -> None:
+    # #179: asked to change PERISHABLE_RESTOCK_AT = 10 to 5, Qwen3.5 sent old
+    # "10" and new "5", and FROZEN_RESTOCK_AT became 5 as well.
+    text = (
+        "FROZEN_RESTOCK_AT = 10\nBATCH = 110\n\nPERISHABLE_RESTOCK_AT = 10  # was 10\n"
+    )
+    (ctx.cwd / "inventory.py").write_text(text)
+    (ctx.cwd / "notes.md").write_text("Restock at 10.\n")
+
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "10", "5", "inventory.py")
+    assert str(error.value) == (
+        "10 is not a name: it is in 3 places, and replace_in_files would "
+        "change them all.\n"
+        "inventory.py:1: FROZEN_RESTOCK_AT = 10\n"
+        "inventory.py:4: PERISHABLE_RESTOCK_AT = 10  # was 10\n"
+        "Change each line you mean with edit_file."
+    )
+    # Over a folder, each file's lines are named, and none is changed: not
+    # even the files read before the last place was found.
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "10", "5")
+    assert str(error.value).splitlines()[:4] == [
+        "10 is not a name: it is in 4 places, and replace_in_files would "
+        "change them all.",
+        "inventory.py:1: FROZEN_RESTOCK_AT = 10",
+        "inventory.py:4: PERISHABLE_RESTOCK_AT = 10  # was 10",
+        "notes.md:1: Restock at 10.",
+    ]
+    assert (ctx.cwd / "inventory.py").read_text() == text
+    assert (ctx.cwd / "notes.md").read_text() == "Restock at 10.\n"
+
+    # With its name, the line is one place, as in the run that passed.
+    assert replace(ctx, "FROZEN_RESTOCK_AT = 10", "FROZEN_RESTOCK_AT = 5") == [
+        "Replaced FROZEN_RESTOCK_AT = 10 with FROZEN_RESTOCK_AT = 5 in 1 place "
+        "in 1 file:",
+        "inventory.py: 1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "is_name"),
+    [
+        # Values: numbers, with a sign, a unit or quotes, and the words for
+        # true, false and nothing.
+        ("10", False), ("-1", False), ("3.14", False), ("0x1F", False), ("1e9", False),
+        ("5px", False), ("50%", False), ('"5"', False), ("'10'", False),
+        ("True", False), ("false", False), ("None", False), ("null", False),
+        ('"yes"', False), ("==", False), ("1.4.2", False),
+        # Names, alone or with something else.
+        ("fetch_user", True), ("_private", True), ("x", True), ("RESTOCK_AT = 10", True),
+        ("users.get(", True), (".btn-primary", True), ("$total", True),
+        ("--verbose", True), ('"user_id"', True), ("is_true", True), ("caf\u00e9", True),
+    ],
+)  # fmt: skip
+def test_replace_in_files_tells_a_value_from_a_name(
+    ctx: ToolContext, old: str, is_name: bool
+) -> None:
+    (ctx.cwd / "a.txt").write_text(f"a {old} b\nc {old} d\n", encoding="utf-8")
+    if is_name:
+        assert replace(ctx, old, "new_name")[1] == "a.txt: 2"
+    else:
+        with pytest.raises(ToolError, match="is not a name: it is in 2 places"):
+            replace(ctx, old, "0")
+        assert (ctx.cwd / "a.txt").read_text() == f"a {old} b\nc {old} d\n"
+
+
+def test_replace_in_files_lists_only_the_first_lines_of_a_value(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.txt").write_text("x = 0\n" * 14 + "y = 0 + 0\n")
+    with pytest.raises(ToolError) as error:
+        replace(ctx, "0", "1")
+    lines = str(error.value).splitlines()
+    assert lines[0].startswith("0 is not a name: it is in 16 places")
+    assert lines[1:] == [
+        *[f"a.txt:{n}: x = 0" for n in range(1, 11)],
+        "... and 5 more lines",  # the line with two places is one line
+        "Change each line you mean with edit_file.",
+    ]
 
 
 def test_replace_in_files_lists_only_the_first_files(ctx: ToolContext) -> None:
@@ -1373,6 +1547,11 @@ def test_missing_absolute_path_points_back_to_the_working_directory(
     with pytest.raises(ToolError) as inside:
         ReadFileTool().run({"path": str(ctx.cwd / "nope.py")}, ctx)
     assert "working directory" not in str(inside.value)  # a plain miss
+
+
+def native(text: str) -> str:
+    """A result's paths as the tools write them here: with \\ on Windows."""
+    return text.replace("/", os.sep)
 
 
 def make_tree(root: Path, *names: str) -> None:
@@ -1517,9 +1696,10 @@ def test_the_search_for_a_file_gives_up_in_a_huge_project(
 
 def test_missing_file_error_lists_files_with_that_name(ctx: ToolContext) -> None:
     make_tree(ctx.cwd, "a/x.py", "b/x.py")
-    with pytest.raises(ToolError, match=r"Files with that name: a/x\.py, b/x\.py$"):
+    names = re.escape(native("a/x.py, b/x.py"))
+    with pytest.raises(ToolError, match=f"Files with that name: {names}$"):
         ReadFileTool().run({"path": "x.py"}, ctx)
-    with pytest.raises(ToolError, match=r"no such folder: \S+/x\.py$"):
+    with pytest.raises(ToolError, match=r"no such folder: \S+[/\\]x\.py$"):
         GlobTool().run({"pattern": "*", "path": "x.py"}, ctx)
 
 
@@ -1529,11 +1709,11 @@ def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("")
     glob = GlobTool()
     *found, count = glob.run({"pattern": "**/*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
-    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt\n(1 file)"
+    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == native("pkg/c.txt\n(1 file)")
     *found, count = glob.run({"pattern": "*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", "pkg/b.py"]
+    assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
     assert glob.run({"pattern": "*.rs"}, ctx) == "No files matched."
     with pytest.raises(ToolError):
@@ -1571,7 +1751,7 @@ def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("TODO\n")
     grep = GrepTool()
     out = grep.run({"pattern": "TODO", "include": "*.{py,md}"}, ctx)
-    assert sorted(out.splitlines()) == ["a.py:1: TODO", "docs/b.md:1: TODO"]
+    assert sorted(out.splitlines()) == ["a.py:1: TODO", native("docs/b.md:1: TODO")]
     nothing = {"pattern": "TODO", "include": "*.{rs,go}"}
     assert grep.run(nothing, ctx).startswith("No matches in 0 files.")
 
@@ -1664,13 +1844,15 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
         line.split(":")[0]
         for line in GrepTool().run({"pattern": "x|feed"}, ctx).splitlines()
     ]
-    assert files[:2] == ["z.py", "src/sources.py"]
+    assert files[:2] == ["z.py", native("src/sources.py")]
     # Hidden folders are still found, by grep and by name.
     assert (
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
         == "ci.yml:1: x = 1"
     )
-    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
+    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == native(
+        ".github/ci.yml\n(1 file)"
+    )
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
 
 
@@ -1735,8 +1917,11 @@ def test_glob_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         lines = glob.run({"pattern": pattern}, ctx).splitlines()
         return sorted(lines if lines == [NO_FILES] else lines[:-1])
 
-    assert found("**/*.{json,toml,ini}") == ["a.json", "conf/b.toml"]
-    assert found("{conf,src}/*.{toml,y{a,}ml}") == ["conf/b.toml", "conf/c.yml"]
+    assert found("**/*.{json,toml,ini}") == ["a.json", native("conf/b.toml")]
+    assert found("{conf,src}/*.{toml,y{a,}ml}") == [
+        native("conf/b.toml"),
+        native("conf/c.yml"),
+    ]
     assert found("*.{rs,go}") == ["No files matched."]
     # Braces without a comma are not a choice.
     assert found("*.{py}") == ["No files matched."]
@@ -1751,7 +1936,7 @@ def test_glob_double_star_in_the_middle_matches_zero_folders(ctx: ToolContext) -
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
         (ctx.cwd / name).write_text("")
     *out, count = GlobTool().run({"pattern": "src/**/*.py"}, ctx).splitlines()
-    assert sorted(out) == ["src/a.py", "src/pkg/b.py"]
+    assert sorted(out) == [native("src/a.py"), native("src/pkg/b.py")]
     assert count == "(2 files)"
 
 
@@ -1860,6 +2045,153 @@ def test_remember_appends_to_memory(ctx: ToolContext) -> None:
         tool.run({"fact": "  "}, ctx)
 
 
+FACTS = [
+    "- Name is Sam (2026-01-02)",
+    "- I use npm (2026-03-04)",
+    "- Likes npm scripts (2026-03-05)",
+]
+
+
+@pytest.fixture
+def facts(ctx: ToolContext) -> ToolContext:
+    """The tools' context, with three facts remembered."""
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_text("".join(f"{fact}\n" for fact in FACTS), "utf-8")
+    return ctx
+
+
+def remembered(ctx: ToolContext) -> list[str]:
+    return ctx.memory_path.read_text(encoding="utf-8").splitlines()
+
+
+def test_forget_removes_the_one_fact_that_matches(facts: ToolContext) -> None:
+    # Whatever its case and spacing, with or without the dash and the date.
+    out = ForgetTool().run({"fact": "i  USE npm"}, facts)
+    assert out == "Forgot: I use npm (2026-03-04)"
+    assert remembered(facts) == [FACTS[0], FACTS[2]]
+    out = ForgetTool().run({"fact": "- Name is Sam (2026-01-02)"}, facts)
+    assert out == "Forgot: Name is Sam (2026-01-02)"
+    assert remembered(facts) == [FACTS[2]]
+
+
+def test_forget_removes_nothing_when_several_facts_match(facts: ToolContext) -> None:
+    with pytest.raises(ToolError) as error:
+        ForgetTool().run({"fact": "npm"}, facts)
+    assert str(error.value) == (
+        "2 remembered facts match npm:\n"
+        "- I use npm (2026-03-04)\n"
+        "- Likes npm scripts (2026-03-05)\n"
+        "Call forget with the text of the one you mean."
+    )
+    assert remembered(facts) == FACTS
+
+
+def test_forget_removes_every_copy_of_a_fact_remembered_twice(
+    facts: ToolContext,
+) -> None:
+    # More of the text would not tell the copies apart.
+    RememberTool().run({"fact": "Works at Acme"}, facts)
+    with facts.memory_path.open("a", encoding="utf-8") as handle:
+        handle.write("- works at  ACME (2026-06-07)\n")
+    out = ForgetTool().run({"fact": "works at acme"}, facts)
+    assert out.splitlines()[0].startswith("Forgot: Works at Acme (")
+    assert out.splitlines()[1] == "Forgot: works at  ACME (2026-06-07)"
+    assert remembered(facts) == FACTS
+
+
+def test_forget_names_the_closest_facts_when_none_matches(facts: ToolContext) -> None:
+    with pytest.raises(ToolError) as error:
+        ForgetTool().run({"fact": "I use npn"}, facts)
+    assert str(error.value) == (
+        "no remembered fact matches I use npn. The closest:\n"
+        "- I use npm (2026-03-04)\n"
+        "Call forget with the text of the one you mean."
+    )
+    # Better no fact than one that is not alike: the model may forget it.
+    with pytest.raises(ToolError, match="^no remembered fact matches the weather$"):
+        ForgetTool().run({"fact": "the weather"}, facts)
+    with pytest.raises(ToolError, match="^fact is empty$"):
+        ForgetTool().run({"fact": " "}, facts)
+    assert remembered(facts) == FACTS
+
+    facts.memory_path.unlink()
+    with pytest.raises(ToolError, match="nothing is remembered"):
+        ForgetTool().run({"fact": "I use npm"}, facts)
+
+
+def test_remember_replaces_the_fact_it_corrects(facts: ToolContext) -> None:
+    # Without replaces, "I use npm" stayed beside "I use pnpm", and the model
+    # had to guess on every step which of the two held (#164).
+    out = RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, facts)
+    assert out == "Remembered: I use pnpm\nForgot: I use npm (2026-03-04)"
+    lines = remembered(facts)
+    assert lines[:2] == [FACTS[0], FACTS[2]]
+    assert lines[2].startswith("- I use pnpm (") and len(lines) == 3
+
+
+def test_remember_saves_the_fact_when_replaces_is_not_one_fact(
+    facts: ToolContext,
+) -> None:
+    out = RememberTool().run({"fact": "I use pnpm", "replaces": "npm"}, facts)
+    assert out == (
+        "Remembered: I use pnpm\n"
+        "Nothing was replaced: 2 remembered facts match npm:\n"
+        "- I use npm (2026-03-04)\n"
+        "- Likes npm scripts (2026-03-05)\n"
+        "Call forget with the text of the one you mean."
+    )
+    out = RememberTool().run({"fact": "Editor is Helix", "replaces": "Uses Vim"}, facts)
+    assert out == (
+        "Remembered: Editor is Helix\n"
+        "Nothing was replaced: no remembered fact matches Uses Vim"
+    )
+    lines = remembered(facts)
+    assert lines[:3] == FACTS and len(lines) == 5
+
+
+def test_remember_does_not_save_a_fact_twice(facts: ToolContext) -> None:
+    # Small models save the same preference again in a later session, and
+    # each copy pushes an older fact out of the prompt.
+    out = RememberTool().run({"fact": "i use  NPM"}, facts)
+    assert out == "Already remembered: I use npm (2026-03-04)"
+    # A fact does not replace itself, or it would be lost.
+    out = RememberTool().run({"fact": "I use npm", "replaces": "I use npm"}, facts)
+    assert out == (
+        "Already remembered: I use npm (2026-03-04)\n"
+        "Nothing was replaced: no other remembered fact matches I use npm"
+    )
+    # Already saved, it still takes the place of the fact it corrects.
+    out = RememberTool().run({"fact": "I use npm", "replaces": "npm scripts"}, facts)
+    assert out == (
+        "Already remembered: I use npm (2026-03-04)\n"
+        "Forgot: Likes npm scripts (2026-03-05)"
+    )
+    assert remembered(facts) == FACTS[:2]
+
+
+def test_memory_tools_leave_a_file_that_is_not_utf8_as_it_is(ctx: ToolContext) -> None:
+    # Saved by hand in Windows' own encoding: written back as it was read,
+    # the é would be lost.
+    data = "- café\n- I use npm\n".encode("cp1252")
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_bytes(data)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        ForgetTool().run({"fact": "I use npm"}, ctx)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, ctx)
+    assert ctx.memory_path.read_bytes() == data
+
+
+@pytest.mark.usefixtures("ansi_code_page")
+def test_memory_tools_write_and_read_utf8(ctx: ToolContext) -> None:
+    # On Windows a file opened without an encoding is cp1252 (#91).
+    RememberTool().run({"fact": "Name is Álvaro"}, ctx)
+    RememberTool().run({"fact": "Lives in Köln"}, ctx)
+    out = ForgetTool().run({"fact": "álvaro"}, ctx)
+    assert out.startswith("Forgot: Name is Álvaro (")
+    assert ctx.memory_path.read_bytes().startswith("- Lives in Köln (".encode())
+
+
 def test_truncate_keeps_head_and_tail() -> None:
     assert truncate("short", 10) == "short"
     out = truncate("a" * 50 + "b" * 50, 30)
@@ -1871,7 +2203,7 @@ def test_schemas_and_missing_args() -> None:
     tools = default_tools()
     assert set(tools) == {
         "bash", "read_file", "write_file", "edit_file", "replace_in_files", "glob",
-        "grep", "web_fetch", "todo_write", "remember",
+        "grep", "web_fetch", "todo_write", "remember", "forget",
     }  # fmt: skip
     for tool in tools.values():
         schema = tool.schema()["function"]
@@ -1899,7 +2231,7 @@ def answers(*replies: str):
 
 
 def test_ask_mode_reads_freely_and_asks_for_writes_and_memory() -> None:
-    confirm, asked = answers("y", "n", "n")
+    confirm, asked = answers("y", "n", "n", "n")
     policy = PermissionPolicy("ask", confirm)
     assert policy.check(ReadFileTool(), {"path": "x"}).allowed
     assert policy.check(BashTool(), {"command": "ls"}).allowed
@@ -1907,9 +2239,11 @@ def test_ask_mode_reads_freely_and_asks_for_writes_and_memory() -> None:
     denied = policy.check(WriteFileTool(), {"path": "x", "content": ""})
     assert not denied.allowed and "declined" in denied.reason
     # Memory goes into every later system prompt, so text the model read (a web
-    # page) must not be able to save to it without the user saying yes.
+    # page) must not be able to save to it, or take a fact out of it, without
+    # the user saying yes.
     assert not policy.check(RememberTool(), {"fact": "x"}).allowed
-    assert asked == ["write_file", "write_file", "remember"]
+    assert not policy.check(ForgetTool(), {"fact": "x"}).allowed
+    assert asked == ["write_file", "write_file", "remember", "forget"]
 
 
 def test_always_covers_a_program_and_its_subcommand() -> None:
@@ -2047,11 +2381,16 @@ def test_readonly_and_auto_modes() -> None:
     assert readonly.check(GrepTool(), {"pattern": "x"}).allowed
     assert not readonly.check(BashTool(), {"command": "make"}).allowed
     assert not readonly.check(RememberTool(), {"fact": "x"}).allowed
+    assert not readonly.check(ForgetTool(), {"fact": "x"}).allowed
 
     auto = PermissionPolicy("auto")
     assert auto.check(BashTool(), {"command": "make"}).allowed
     blocked = auto.check(BashTool(), {"command": "rm -rf /"})
     assert not blocked.allowed and blocked.reason.startswith("Blocked")
+    # In auto mode the blocklist is the only check, so a quoted device must
+    # not get past it (#156).
+    quoted = auto.check(BashTool(), {"command": 'dd if=/dev/zero of="/dev/sda"'})
+    assert not quoted.allowed and quoted.reason.startswith("Blocked")
 
 
 def test_no_confirm_callback_refuses_and_bad_mode_rejected() -> None:
@@ -2239,7 +2578,7 @@ def test_glob_ends_with_a_count_and_grep_does_not(ctx: ToolContext) -> None:
     )
     # A count after grep's lines made gpt-oss worse at counting calls: it
     # took the count as the answer and then subtracted from it (#116).
-    assert GrepTool().run({"pattern": "def test_"}, ctx) == (
+    assert GrepTool().run({"pattern": "def test_"}, ctx) == native(
         "tests/test_a.py:1: def test_one(): ...\ntests/test_a.py:2: def test_two(): ..."
     )
     # Nothing found says so as before, with no count.
