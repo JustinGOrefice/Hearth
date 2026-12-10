@@ -1141,6 +1141,10 @@ class EditFileTool(Tool):
             raise ToolError("old_text is empty; use write_file to create a file")
         with path.open(encoding="utf-8", newline="") as handle:
             text = handle.read()
+        # The space can be in new_text only, with the name right in old_text,
+        # and the edit would put PAGE_ SIZE in the file (#183). Done before
+        # the search, as the re-indenting matches take new_text as it is.
+        new, respaced = _join_names_in(old, new)
         found = _find_edit(old, new, text)
         if not found.times:
             # Qwen3.5 writes a space after an underscore in a name, PAGE_ SIZE
@@ -1160,6 +1164,8 @@ class EditFileTool(Tool):
             if not found.times:
                 raise _not_found(old, text)
         old, new, count, loose, pattern, reindent = found
+        if respaced:
+            loose += f"; read {respaced} in new_text"
         if old == new:
             # Checked after the search: when old_text is not in the file,
             # that is the more useful thing to say.
@@ -1356,6 +1362,24 @@ def _find_edit(old: str, new: str, text: str) -> _Found:
 # name written with such spaces.
 _UNDERSCORE_SPACE = re.compile(r"(?<=\w_) (?=\w)")
 _SPACED_NAME = re.compile(r"\w*_(?: \w*_)* \w+")
+
+
+def _join_names_in(old: str, new: str) -> tuple[str, str]:
+    """new with a name like PAGE_ SIZE read as PAGE_SIZE where old has PAGE_SIZE.
+
+    The same name with and without the space can only be the slip (#183). A
+    name old_text has with the space, or not at all, is left as it is. Also
+    returns what was read so, for the result: "PAGE_ SIZE as PAGE_SIZE".
+    """
+    read = []
+    for name in dict.fromkeys(_SPACED_NAME.findall(new)):
+        joined = _UNDERSCORE_SPACE.sub("", name)
+        if name in old or not re.search(rf"(?<!\w){re.escape(joined)}(?!\w)", old):
+            continue
+        # joined is word characters only, so it has no \ to read as a group.
+        new = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", joined, new)
+        read.append(f"{name} as {joined}")
+    return new, ", ".join(read)
 
 
 # How alike, from 0 to 1, a line of the file must be to one of old_text's to

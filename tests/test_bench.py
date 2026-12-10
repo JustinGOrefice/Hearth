@@ -631,10 +631,20 @@ def test_run_task_records_edits_that_matched_only_loosely() -> None:
     ]
 
 
-def test_run_task_records_names_read_without_a_space_after_an_underscore() -> None:
+@pytest.mark.parametrize(
+    ("old", "read"),
+    [
+        # In both (#181), and in new_text only (#183).
+        ("PERISHABLE_ RESTOCK_ AT = 10", "PERISHABLE_RESTOCK_AT"),
+        ("PERISHABLE_RESTOCK_AT = 10", "PERISHABLE_RESTOCK_AT in new_text"),
+    ],
+)
+def test_run_task_records_names_read_without_a_space_after_an_underscore(
+    old: str, read: str
+) -> None:
     args = {
         "path": "inventory.py",
-        "old_text": "PERISHABLE_ RESTOCK_ AT = 10",
+        "old_text": old,
         "new_text": "PERISHABLE_ RESTOCK_ AT = 5",
     }
     model = ScriptedModel(
@@ -643,9 +653,7 @@ def test_run_task_records_names_read_without_a_space_after_an_underscore() -> No
     )
     result = run_task(model, "m", BY_NAME["long-file-edit"])
     assert result.passed and result.failures == []
-    assert result.loose_edits == [
-        "read PERISHABLE_ RESTOCK_ AT as PERISHABLE_RESTOCK_AT"
-    ]
+    assert result.loose_edits == [f"read PERISHABLE_ RESTOCK_ AT as {read}"]
 
 
 def test_run_task_records_each_steps_timing() -> None:
