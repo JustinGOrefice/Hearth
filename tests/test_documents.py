@@ -430,3 +430,34 @@ def test_a_deck_that_lists_a_slide_too_often_is_refused(
     )
     with pytest.raises(ToolError, match="presentation's text is over"):
         read(ctx, "loop.pptx")
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_a_pdf_with_too_much_text_is_refused(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 500)
+    (ctx.cwd / "long.pdf").write_bytes(make_pdf([["x" * 60] * 5] * 10))
+    with pytest.raises(ToolError, match="PDF's text is over"):
+        read(ctx, "long.pdf")
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_a_pdf_that_reads_too_slowly_is_stopped(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents, "_PDF_SECONDS", -1)
+    (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
+    with pytest.raises(ToolError, match="took over"):
+        read(ctx, "lease.pdf")
+
+
+@pytest.mark.skipif(not HAS_PDFTOTEXT, reason="pdftotext is not on the PATH")
+def test_pdftotext_output_past_the_limit_is_refused(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_pypdf(monkeypatch)
+    monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 10)
+    (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
+    with pytest.raises(ToolError, match="PDF's text is over"):
+        read(ctx, "lease.pdf")

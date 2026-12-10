@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import time
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path, PurePosixPath
@@ -27,7 +28,7 @@ _MAX_PART_BYTES = 64 * 1024 * 1024
 # A workbook's text, which padding cells into their columns can make far
 # larger than the XML it came from.
 _MAX_TEXT_CHARS = 64 * 1024 * 1024
-_PDFTOTEXT_TIMEOUT = 60
+_PDF_SECONDS = 60
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -115,7 +116,22 @@ def _pypdf_pages(path: Path) -> list[str] | None:
         reader = PdfReader(path)
         if reader.is_encrypted and not reader.decrypt(""):
             raise DocumentError(f"{path} is a PDF locked with a password")
-        return [page.extract_text() or "" for page in reader.pages]
+        # Many pages can share one small, compressed stream of text, so a
+        # small file can take hours and gigabytes: stop at a size or a time.
+        pages = []
+        left = _MAX_TEXT_CHARS
+        deadline = time.monotonic() + _PDF_SECONDS
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            left -= len(text)
+            if left < 0:
+                raise DocumentError(f"{path}: the PDF's text is over 64 MB")
+            if time.monotonic() > deadline:
+                raise DocumentError(
+                    f"{path}: reading the PDF's text took over {_PDF_SECONDS}s"
+                )
+            pages.append(text)
+        return pages
     except DocumentError:
         raise
     except DependencyError as error:
@@ -132,13 +148,15 @@ def _pdftotext_pages(path: Path) -> list[str] | None:
         done = subprocess.run(
             [program, "-enc", "UTF-8", "-layout", str(path), "-"],
             capture_output=True,
-            timeout=_PDFTOTEXT_TIMEOUT,
+            timeout=_PDF_SECONDS,
         )
     except subprocess.TimeoutExpired as error:
-        raise DocumentError(f"pdftotext took over {_PDFTOTEXT_TIMEOUT}s") from error
+        raise DocumentError(f"pdftotext took over {_PDF_SECONDS}s") from error
     if done.returncode != 0:
         message = done.stderr.decode("utf-8", errors="replace").strip()
         raise DocumentError(f"{path} could not be read as a PDF ({message})")
+    if len(done.stdout) > _MAX_TEXT_CHARS:
+        raise DocumentError(f"{path}: the PDF's text is over 64 MB")
     # pdftotext ends each page with a form feed.
     pages = done.stdout.decode("utf-8", errors="replace").split("\f")
     if pages and not pages[-1].strip():
