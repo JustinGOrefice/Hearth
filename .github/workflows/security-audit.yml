@@ -12,9 +12,11 @@ on:
 permissions:
   contents: read
 
+# The job names below are the required checks in .github/rulesets/protect-main.json.
+# Rename a job there too, or pull requests will wait forever for the old name.
 jobs:
   dependency-audit:
-    name: Audit locked Python dependencies
+    name: Audit dependencies
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -31,8 +33,32 @@ jobs:
       - name: Audit locked dependencies
         run: uvx --from pip-audit pip-audit --no-deps --disable-pip --requirement /tmp/requirements.txt
 
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The gitleaks CLI, pinned to the pre-commit hook's version and checksum-verified.
+      # (gitleaks-action needs a license for organization repositories; the CLI needs nothing.)
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          tarball="gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${tarball}"
+          echo "${SHA256}  ${tarball}" | sha256sum --check
+          tar -xzf "${tarball}" gitleaks
+
+      - name: Scan every commit
+        run: ./gitleaks git --redact --verbose .
+
   dependency-review:
-    name: Review pull request dependencies
+    name: Review dependencies
     # Dependency review on a private repo needs GitHub Code Security (paid).
     if: >-
       github.event_name == 'pull_request' &&
