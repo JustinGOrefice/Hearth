@@ -5,7 +5,7 @@ model on a Ryzen AI NPU through Lemonade Server, or on a GPU through Ollama.
 
 - Code is in `src/hearth`: `cli.py` (terminal), `agent.py` (agent loop),
   `llm.py` (Lemonade and Ollama clients), `serve.py` (`hearth serve`), `tools.py`,
-  `permissions.py`, `prompt.py`, `memory.py` and `config.py`. The benchmark is in
+  `permissions.py`, `prompt.py`, `memory.py`, `sessions.py` (saved conversations) and `config.py`. The benchmark is in
   `src/hearth/bench`. Tests are in `tests`.
 - Use `uv` for everything: `uv run pytest -q`, `uv run ruff check .`,
   `uv run ruff format .` and `uv run mypy`.
