@@ -31,7 +31,7 @@ from typing import Any, ClassVar, Literal
 
 import httpx
 
-from .llm import alias_note, rename_aliases
+from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
 
@@ -1012,9 +1012,6 @@ class ReadFileTool(Tool):
     max_bytes = 5 * 1024 * 1024
     path_kind = "file"
     shows_state = True
-    # A range of lines by its first and last line, as gpt-oss asks for it in
-    # its own open_file: {"path": ..., "line_start": 380, "line_end": 410}.
-    LINE_RANGES = (("line_start", "line_end"), ("start_line", "end_line"))
 
     def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         args, renamed = super().adapt(args)
@@ -1027,7 +1024,7 @@ class ReadFileTool(Tool):
         Left as they are when offset or limit is also given, or when a line
         number is not a whole number: the call then fails as before.
         """
-        for first_key, last_key in self.LINE_RANGES:
+        for first_key, last_key in LINE_RANGES:
             if first_key not in args and last_key not in args:
                 continue
             if "offset" in args or "limit" in args:

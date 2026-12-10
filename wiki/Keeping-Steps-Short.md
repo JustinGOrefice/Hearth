@@ -12,8 +12,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
   gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which
-  `read_file` reads as `offset` and `limit` (from `read_file` itself too), and
-  the model is told how to ask next time. A namespace before the name is left
+  `read_file` reads as `offset` and `limit` (from `read_file` itself too, and
+  so are Qwen3.5's `offset_start` and `offset_end`), and the model is told how
+  to ask next time. A namespace before the name is left
   out, so gpt-oss's `container.write_file` runs `write_file`, and
   `repo_browser.open_file` runs `read_file`. Its `container.exec` runs `bash`,
   which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions
@@ -168,6 +169,16 @@ Less text in the conversation means less to read on every step:
   second time the model is pointed to the first. Results under 500 characters
   are left alone, because a note in place of a result can confuse a small
   model and removing a short one saves nothing.
+- When the pages of one file read during a request come to more than 8,000
+  characters, the older pages are replaced by a note giving their line
+  numbers, oldest first. Two whole pages of a 646-line file, 12,000
+  characters, made Qwen3.5 forget the change it was asked for: it wrote the
+  change out in its answer, guessing at lines it had not read, and changed
+  nothing (#58). With the first page replaced it searched for the line
+  instead: `long-file-edit` passed 9 of 10 runs against 7 of 10 without,
+  alternating, and the runs it rescued took 90 to 170 s. Short pages are
+  left alone. Replacing a short second page made the model lose its place
+  instead.
 - When you send a new request, long tool results from before the previous
   request are dropped; the answers they led to stay.
 - History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading
