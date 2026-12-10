@@ -16,6 +16,45 @@ window's title.
 | `/reset` | start a new conversation |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
+**Messages of several lines.** Enter sends a message. To give one more lines:
+
+- **A block.** A line that is only `"""` opens a block, and the next such
+  line sends it, with the lines between as you wrote them.
+- **A backslash.** A typed line that ends in `\` goes on in the next line.
+- **A paste.** Lines pasted together are one message, kept as pasted. That
+  was tried on Linux, which WSL is too, with both of Python's line editors
+  (GNU readline and libedit) and with none. It was not tried on macOS, where
+  it should work the same way. On Windows outside WSL it does not: each
+  pasted line is still a turn of its own there, so open a block with `"""`
+  first, then paste.
+
+A block or a paste that begins with `/`, such as a path, is a message:
+commands are one line on their own. Code pasted into a block keeps its
+docstrings: an indented `"""` does not end the block, and neither does one
+with more of the paste after it (on Windows outside WSL, where a paste cannot
+be told from typing, that one does). Ctrl-C drops a message that is not sent
+yet. Lines piped to `hearth` are still a turn each.
+
+**One request, with input piped in.** `hearth -p "request"` answers one
+request and exits. Text piped to it goes with the request:
+
+```bash
+cat error.log | hearth -p "why did this fail?"
+git diff | hearth -p "write a commit message for this"
+```
+
+The model gets the text in a fenced block, then the request, so that the
+request is the last thing it reads. Of more than 12,000 characters (twice
+`HEARTH_TOOL_OUTPUT_CHARS`), the middle is left out, and Hearth says so. The
+text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+
+- **Permissions.** With the input piped in, nobody can answer a permission
+  prompt, so in `ask` mode whatever would ask is refused. `--mode auto` or
+  `--mode readonly` settles it beforehand.
+- **In scripts.** With `-p`, Hearth reads standard input to its end unless
+  it is a terminal. Where a script or a scheduler leaves it open and sends
+  nothing, add `< /dev/null`, or Hearth waits.
+
 **Permissions.** In `ask` mode (the default), reads run freely. That includes a
 `bash` command whose programs only read (such as `ls`, `grep`, `find` or
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,

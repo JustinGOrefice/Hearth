@@ -2,10 +2,11 @@
 
 import io
 import json
+import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import httpx
 import pytest
@@ -36,12 +37,14 @@ def fake_lemonade(
     loads: list[dict[str, Any]] | None = None,
     window: int | None = None,
     load_error: str | None = None,
+    asked: list[str] | None = None,
 ) -> httpx.MockTransport:
     """A Lemonade that loads models with the window asked for.
 
     loaded maps the models already loaded to their windows, and loads collects
     the load requests. With window set, every load gets that window whatever
-    was asked, as when Lemonade ignores ctx_size.
+    was asked, as when Lemonade ignores ctx_size. asked collects the last
+    message of each chat request.
     """
     loaded = {} if loaded is None else loaded
 
@@ -75,6 +78,8 @@ def fake_lemonade(
             name = path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={"context_length": loaded.get(name, 32768)})
         if path.endswith("/chat/completions"):
+            if asked is not None:
+                asked.append(json.loads(request.content)["messages"][-1]["content"])
             chunk = {"choices": [{"index": 0, "delta": {"content": reply}}]}
             body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
             return httpx.Response(200, content=body.encode())
@@ -810,3 +815,404 @@ def test_output_is_utf8_when_redirected(monkeypatch: pytest.MonkeyPatch) -> None
     print("✗", file=sys.stderr, flush=True)
     assert out.getvalue().endswith("● read_file ⎿ ✗\n".encode())
     assert err.getvalue() == "✗\n".encode()
+
+
+# Messages of several lines (#162)
+
+
+class Keyboard:
+    """What input() gives at a terminal: typed lines, and pastes.
+
+    A str is a line typed on its own. A list is lines pasted together: once
+    the first has been read, the others are waiting already.
+    """
+
+    def __init__(self, *arrivals: str | list[str]) -> None:
+        self.arrivals = [[a] if isinstance(a, str) else list(a) for a in arrivals]
+        self.prompts: list[str] = []
+
+    def input(self, prompt: str = "") -> str:
+        self.prompts.append(prompt)
+        while self.arrivals and not self.arrivals[0]:
+            self.arrivals.pop(0)
+        if not self.arrivals:
+            raise EOFError
+        return self.arrivals[0].pop(0)
+
+    def waiting(self) -> bool:
+        return bool(self.arrivals and self.arrivals[0])
+
+
+def at_keyboard(
+    monkeypatch: pytest.MonkeyPatch, *arrivals: str | list[str]
+) -> Keyboard:
+    keyboard = Keyboard(*arrivals)
+    monkeypatch.setattr("builtins.input", keyboard.input)
+    monkeypatch.setattr(cli, "lines_waiting", keyboard.waiting)
+    return keyboard
+
+
+@pytest.mark.parametrize(
+    ("arrivals", "message", "as_typed"),
+    [
+        (["hello"], "hello", True),
+        (["/help"], "/help", True),
+        # A block runs from a line that is only """ to the next one.
+        (['"""', "first", "", "third", '"""', "next"], "first\n\nthird", False),
+        ([' """ ', "first", '""" '], "first", False),
+        (['"""', '"""'], "", False),
+        (['"""', "ends in a backslash \\", "a/path\\", '"""'], None, False),
+        # A line that ends in a backslash goes on in the next.
+        (["one \\", "two", "next"], "one \ntwo", False),
+        (["one\\", "two\\", "three"], "one\ntwo\nthree", False),
+        (["one\\", ""], "one\n", False),
+        # The input ends inside a message: what there is of it is the message.
+        (['"""', "first", "second"], "first\nsecond", False),
+        (['"""'], "", False),
+        (["one\\", "two\\"], "one\ntwo", False),
+        (["one\\"], "one", True),
+    ],
+)
+def test_read_message_takes_blocks_and_continued_lines(
+    monkeypatch: pytest.MonkeyPatch,
+    arrivals: list[str],
+    message: str | None,
+    as_typed: bool,
+) -> None:
+    at_keyboard(monkeypatch, *arrivals)
+    if message is None:  # a block keeps its lines as they are
+        message = "\n".join(arrivals[1:-1])
+    assert cli.read_message("> ") == (message, as_typed)
+
+
+def test_read_message_raises_eof_when_no_message_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    at_keyboard(monkeypatch)
+    with pytest.raises(EOFError):
+        cli.read_message("> ")
+
+
+@pytest.mark.parametrize(
+    ("arrivals", "message"),
+    [
+        # Lines pasted together are one message, and so are not five turns.
+        ([["one", "two", "three", "four", "five"]], "one\ntwo\nthree\nfour\nfive"),
+        ([["one", "two"], "next"], "one\ntwo"),
+        # A pasted command keeps the backslashes that continue its lines.
+        (
+            [["curl -X POST \\", "  -H 'a: b' \\", "  https://x"]],
+            "curl -X POST \\\n  -H 'a: b' \\\n  https://x",
+        ),
+        # A paste whose last line ends in a backslash goes on as a typed one does.
+        ([["one", "two\\"], "three"], "one\ntwo\nthree"),
+        # Pasted code may hold a docstring: only a """ that nothing follows
+        # closes the block.
+        (
+            ['"""', ["x = 1", '"""', "Doc.", '"""', "y = 2"], '"""'],
+            'x = 1\n"""\nDoc.\n"""\ny = 2',
+        ),
+        (['"""', ["x = 1", '"""']], "x = 1"),
+        # An indented """ is never the end of a block, typed or pasted.
+        (
+            ['"""', "def f():", '    """', "    Doc.", '    """', '"""'],
+            'def f():\n    """\n    Doc.\n    """',
+        ),
+    ],
+)
+def test_read_message_takes_a_paste_as_one_message(
+    monkeypatch: pytest.MonkeyPatch, arrivals: list[str | list[str]], message: str
+) -> None:
+    at_keyboard(monkeypatch, *arrivals)
+    assert cli.read_message("> ") == (message, False)
+
+
+def test_read_message_prompts_for_the_lines_after_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keyboard = at_keyboard(monkeypatch, '"""', "first", '"""')
+    cli.read_message("> ", "… ")
+    assert keyboard.prompts == ["> ", "… ", "… "]
+
+    keyboard = at_keyboard(monkeypatch, "one\\", "two")
+    cli.read_message("> ", "… ")
+    assert keyboard.prompts == ["> ", "… "]
+
+    # Pasted lines are shown as they were pasted, with nothing before them.
+    keyboard = at_keyboard(monkeypatch, ["one", "two", "three"])
+    cli.read_message("> ", "… ")
+    assert keyboard.prompts == ["> ", "", ""]
+
+
+def test_read_message_takes_its_own_check_for_waiting_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines = iter(["one", "two", "three"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    answers = iter([True, False])
+    assert cli.read_message("> ", waiting=lambda: next(answers)) == ("one\ntwo", False)
+
+
+def users(agent: Agent) -> list[str]:
+    return [m["content"] for m in agent.messages if m["role"] == "user"]
+
+
+def test_repl_sends_a_block_and_a_continued_line_as_one_message_each(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    at_keyboard(
+        monkeypatch,
+        '"""',
+        "Here is the error:",
+        "",
+        "  File x.py, line 3",
+        '"""',
+        "and then \\",
+        "this",
+        "/exit",
+    )
+    assert cli.repl(agent, client, ui) == 0
+    assert users(agent) == [
+        "Here is the error:\n\n  File x.py, line 3",
+        "and then \nthis",
+    ]
+
+
+def test_repl_takes_a_block_or_a_paste_that_starts_with_a_slash_as_a_message(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    at_keyboard(
+        monkeypatch,
+        ['"""', "/etc/hosts", "is this file right?", '"""'],
+        ["/help me read this", "127.0.0.1 localhost"],
+        ['"""', "/exit", '"""'],
+        "/help",
+        "/exit",
+        "not reached",
+    )
+    assert cli.repl(agent, client, ui) == 0
+    assert users(agent) == [
+        "/etc/hosts\nis this file right?",
+        "/help me read this\n127.0.0.1 localhost",
+        "/exit",
+    ]
+    text = output(ui)
+    assert "Unknown command" not in text
+    assert text.count("Commands:") == 1  # the /help typed on its own
+
+
+def test_repl_sends_nothing_for_an_empty_block(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    at_keyboard(monkeypatch, '"""', "  ", '"""', "/exit")
+    assert cli.repl(agent, client, ui) == 0
+    assert users(agent) == []
+
+
+def test_repl_sends_an_unclosed_block_when_the_input_ends(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    at_keyboard(monkeypatch, '"""', "first", "second")
+    assert cli.repl(agent, client, ui) == 0
+    assert users(agent) == ["first\nsecond"]
+    assert "Hello from the NPU" in output(ui)
+
+
+def test_repl_drops_a_block_that_ctrl_c_stops(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    lines = iter(['"""', "first", KeyboardInterrupt(), "hello", "/exit"])
+
+    def read(prompt: str = "") -> str:
+        line = next(lines)
+        if isinstance(line, BaseException):
+            raise line
+        return line
+
+    monkeypatch.setattr("builtins.input", read)
+    monkeypatch.setattr(cli, "lines_waiting", lambda: False)
+    assert cli.repl(agent, client, ui) == 0
+    assert users(agent) == ["hello"]
+
+
+def test_help_says_how_to_write_several_lines(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    assert cli.handle_command("/help", agent, client, ui)
+    text = output(ui)
+    assert "end a line with \\ to go on in the next" in text
+    assert 'between two lines of """' in text
+
+
+def test_lines_waiting_is_false_when_input_is_no_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Piped lines stay a line to a turn: `printf '/help\n/exit\n' | hearth`.
+    monkeypatch.setattr(sys, "stdin", io.StringIO("one\ntwo\n"))
+    assert cli.lines_waiting() is False
+    monkeypatch.setattr(sys, "stdin", None)  # as under pythonw on Windows
+    assert cli.lines_waiting() is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a pseudo-terminal")
+def test_lines_waiting_sees_a_line_that_is_there_already(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pty
+
+    keys, terminal = pty.openpty()
+    try:
+        with os.fdopen(terminal) as stdin:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            assert cli.lines_waiting() is False
+            os.write(keys, b"pasted\n")
+            assert cli.lines_waiting() is True
+            # Not tried on Windows, so not relied on there.
+            assert cli.lines_waiting(windows=True) is False
+        assert cli.lines_waiting() is False  # closed
+    finally:
+        os.close(keys)
+
+
+# Input piped to -p (#162)
+
+
+def as_stdin(data: bytes, encoding: str = "cp1252") -> io.TextIOWrapper:
+    """Standard input holding these bytes, with Windows' encoding by default."""
+    return io.TextIOWrapper(io.BytesIO(data), encoding=encoding)
+
+
+class Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class Unreadable(io.StringIO):
+    def read(self, size: int | None = -1) -> str:
+        raise OSError("reading from stdin while output is captured")
+
+
+@pytest.mark.parametrize(
+    ("stream", "text"),
+    [
+        (None, ""),
+        (Terminal("typed, not piped\n"), ""),
+        (Unreadable(), ""),
+        (as_stdin(b""), ""),
+        (as_stdin(b"\n  error: no such file\n\n"), "error: no such file"),
+        # UTF-8 whatever the system's encoding is, with or without a mark.
+        (as_stdin("café ● 日本".encode()), "café ● 日本"),
+        (as_stdin(b"\xef\xbb\xbfcaf\xc3\xa9\r\n"), "café"),
+        # Windows PowerShell's > writes UTF-16 with a byte order mark.
+        (as_stdin("café\r\nline 2\r\n".encode("utf-16")), "café\r\nline 2"),
+        (as_stdin(b"\xfe\xff" + "café".encode("utf-16-be")), "café"),
+        # Bytes that are no text are shown as such, not a reason to stop.
+        (as_stdin(b"ok \xff\xfa end"), "ok �� end"),
+        # A stand-in with no bytes under it gives its text.
+        (io.StringIO("plain text\n"), "plain text"),
+    ],
+)
+def test_piped_input(stream: TextIO | None, text: str) -> None:
+    assert cli.piped_input(stream) == text
+
+
+def test_with_piped_input_puts_the_request_after_the_text() -> None:
+    assert cli.with_piped_input("why did this fail?", "") == "why did this fail?"
+    assert cli.with_piped_input("why did this fail?", "line 1\nline 2") == (
+        "Input piped in with the request:\n"
+        "```\nline 1\nline 2\n```\n\n"
+        "why did this fail?"
+    )
+
+
+def test_with_piped_input_fences_text_that_holds_a_fence() -> None:
+    piped = "# Notes\n```python\nprint(1)\n```\nand ````four````"
+    prompt = cli.with_piped_input("summarize", piped)
+    assert prompt == (
+        f"Input piped in with the request:\n`````\n{piped}\n`````\n\nsummarize"
+    )
+
+
+def test_main_one_shot_adds_piped_input_to_the_prompt(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    asked: list[str] = []
+    lemonade = fake_lemonade(asked=asked)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    log = "Traceback (most recent call last):\n  café.py, line 3\nKeyError: 'x'\n"
+    monkeypatch.setattr(sys, "stdin", as_stdin(log.encode()))
+    assert cli.main(["-p", "why did this fail?", "--cwd", str(tmp_path)]) == 0
+    assert asked == [
+        "Input piped in with the request:\n"
+        f"```\n{log.strip()}\n```\n\n"
+        "why did this fail?"
+    ]
+    out = capsys.readouterr().out
+    assert "Hello from the NPU" in out
+    assert "piped input" not in out
+
+
+def test_main_one_shot_cuts_long_piped_input_and_says_so(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    asked: list[str] = []
+    lemonade = fake_lemonade(asked=asked)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    log = "start of the log\n" + "x" * 20_000 + "\nthe error is at the end"
+    monkeypatch.setattr(sys, "stdin", as_stdin(log.encode()))
+    assert cli.main(["-p", "why did this fail?", "--cwd", str(tmp_path)]) == 0
+    [prompt] = asked
+    assert prompt.startswith(
+        "Input piped in with the request:\n```\nstart of the log\n"
+    )
+    assert prompt.endswith("\nthe error is at the end\n```\n\nwhy did this fail?")
+    assert f"[{len(log) - 12_000} characters omitted]" in prompt
+    assert len(prompt) < 12_200
+    assert (
+        f"(The piped input is {len(log):,} characters long. The model gets 12,000 "
+        "of them, from its start and its end.)"
+    ) in capsys.readouterr().out
+
+
+def test_main_one_shot_without_piped_input_sends_the_prompt_alone(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    asked: list[str] = []
+    lemonade = fake_lemonade(asked=asked)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    monkeypatch.setattr(sys, "stdin", Terminal("y\n"))
+    assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
+    assert asked == ["hi"]

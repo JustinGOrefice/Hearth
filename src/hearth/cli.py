@@ -6,12 +6,13 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -34,7 +35,7 @@ from .config import (
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
-from .tools import Tool, format_todos
+from .tools import Tool, format_todos, truncate
 
 HELP = """\
 Commands:
@@ -48,7 +49,14 @@ Commands:
   /forget N        remove fact N, as /memory numbers them
   /reset           start a new conversation
   /exit            quit (Ctrl-D works too)
-Ctrl-C stops the current reply."""
+Ctrl-C stops the current reply.
+Several lines in one message: end a line with \\ to go on in the next, or
+write the lines between two lines of \"\"\"."""
+
+# A line that is only this opens a message of several lines, and closes it.
+BLOCK = '"""'
+# Seconds to wait for more of a paste after one of its lines has arrived.
+PASTE_WAIT = 0.05
 
 WSL_HINT = """\
 If Lemonade runs on Windows: WSL2 cannot reach Windows' localhost by default.
@@ -225,7 +233,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="serve: offer the model, and Hearth's agent, to editors as an "
         "OpenAI-compatible server",
     )
-    parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        help="answer one prompt and exit; text piped in is added to the prompt",
+    )
     parser.add_argument("-m", "--model", help="model name, as the server lists it")
     parser.add_argument(
         "--backend",
@@ -713,6 +725,107 @@ def _setup_readline(history: Path) -> None:
     atexit.register(readline.write_history_file, history)
 
 
+def lines_waiting(windows: bool = os.name == "nt") -> bool:
+    """Whether more input is there already: lines pasted together, not typed.
+
+    A paste of five lines arrived as five lines, each sent as a turn of its
+    own, and a permission prompt in the first turn took the second line for
+    its answer (#162). Nobody types a line within PASTE_WAIT of the one
+    before, so a line that is there by then came in the same paste.
+
+    Tried on Linux with GNU readline, with libedit and with no line editor.
+    Not on Windows, where select does not take the console and no other
+    check has been tried: there a paste is still read a line at a time.
+    Input that is piped in is left as it is, a line to a turn.
+    """
+    if windows:
+        return False
+    try:
+        if not sys.stdin.isatty():
+            return False
+        return bool(select.select([sys.stdin], [], [], PASTE_WAIT)[0])
+    except (OSError, ValueError, AttributeError):  # closed, or not a real file
+        return False
+
+
+def read_message(
+    prompt: str, more: str = "", waiting: Callable[[], bool] | None = None
+) -> tuple[str, bool]:
+    """Read one message, and say whether it was one line as typed.
+
+    Each line used to be a turn, so a message could not have a second line
+    (#162). Three ways to give it one:
+
+    - A line that is only `\"\"\"` opens a block, which runs to the next such
+      line. Pasted code may hold a docstring, so an indented `\"\"\"`, or one
+      with more of a paste waiting behind it, is part of the text.
+    - Lines that are waiting when a line arrives were pasted with it, and
+      are kept as they are.
+    - A typed line that ends in a backslash goes on in the next line.
+
+    more: the prompt for the lines after the first. waiting: lines_waiting,
+    or a stand-in for it. Raises EOFError when the input ends before a
+    message starts. When it ends inside one, what there is of it is the
+    message.
+    """
+    waiting = waiting or lines_waiting
+    first = input(prompt)
+    block = first.strip() == BLOCK
+    lines = [] if block else [first]
+    try:
+        while True:
+            if block:
+                line = input(more)
+                if line.rstrip() == BLOCK and not waiting():
+                    break
+                lines.append(line)
+            elif waiting():
+                lines.append(input(""))
+            elif lines[-1].endswith("\\"):
+                lines[-1] = lines[-1][:-1]
+                lines.append(input(more))
+            else:
+                break
+    except EOFError:
+        pass
+    return "\n".join(lines), len(lines) == 1 and not block
+
+
+def piped_input(stream: TextIO | None) -> str:
+    """What was piped to `hearth -p`, or "" when standard input is a terminal.
+
+    `cat error.log | hearth -p "why did this fail?"` passed no log: -p never
+    read standard input (#162). The bytes are read as UTF-8 whatever the
+    system's own encoding, or as UTF-16 when they start with its byte order
+    mark, as a file written by Windows PowerShell does.
+    """
+    try:
+        if stream is None or stream.isatty():
+            return ""
+        raw = getattr(stream, "buffer", None)
+        if raw is None:
+            return str(stream.read()).strip()
+        data = raw.read()
+    except (OSError, ValueError):  # closed, or a test runner's stand-in
+        return ""
+    wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")
+    return data.decode("utf-16" if wide else "utf-8-sig", errors="replace").strip()
+
+
+def with_piped_input(prompt: str, piped: str) -> str:
+    """The prompt for the model, after the text that was piped in with it.
+
+    The request comes last. After the first 12,000 characters of a file,
+    Qwen3.5-4B forgot the request that came before them, and was back on the
+    topic when the request was repeated after them (#58).
+    """
+    if not piped:
+        return prompt
+    ticks = max((len(run) for run in re.findall(r"`+", piped)), default=0)
+    fence = "`" * max(3, ticks + 1)
+    return f"Input piped in with the request:\n{fence}\n{piped}\n{fence}\n\n{prompt}"
+
+
 def run_turn(
     agent: Agent, text: str, ui: TerminalUI, *, goes_on: bool = True
 ) -> str | None:
@@ -770,18 +883,22 @@ def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
     if note := past_limit_note(agent.settings.memory_path):
         ui.info(f"Note: {note} /memory lists them.")
     prompt = ui.style.bold("\n› ")
+    more = ui.style.dim("… ")
     while True:
         try:
-            line = input(prompt).strip()
+            line, as_typed = read_message(prompt, more)
         except EOFError:
             ui.info("")
             return 0
         except KeyboardInterrupt:
             ui.info("")
             continue
+        line = line.strip()
         if not line:
             continue
-        if line.startswith("/"):
+        # A command is one line on its own: a block or a paste that begins
+        # with a slash, such as a path, is a message.
+        if as_typed and line.startswith("/"):
             if not handle_command(line, agent, client, ui):
                 return 0
             continue
@@ -830,7 +947,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             context_tokens=load_or_warn(client, settings, ui),
         )
         if args.prompt:
-            reply = run_turn(agent, args.prompt, ui, goes_on=False)
+            piped = piped_input(sys.stdin)
+            limit = settings.tool_output_chars * 2
+            if len(piped) > limit:
+                ui.info(
+                    f"(The piped input is {len(piped):,} characters long. The model "
+                    f"gets {limit:,} of them, from its start and its end.)"
+                )
+            prompt = with_piped_input(args.prompt, truncate(piped, limit))
+            reply = run_turn(agent, prompt, ui, goes_on=False)
             return 0 if reply is not None else 1
         return repl(agent, client, ui)
 
