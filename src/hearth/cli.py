@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import traceback
 from collections.abc import Sequence
@@ -103,11 +104,11 @@ class TerminalUI(AgentUI):
             if not chunk:
                 return
             self._streaming = True
-        self._write(chunk)
+        self._write(_plain(chunk))
 
     def reasoning(self, chunk: str) -> None:
         self._thinking = True
-        self._write(self.style.dim(chunk))
+        self._write(self.style.dim(_plain(chunk)))
 
     def end_message(self) -> None:
         if self._streaming or self._thinking:
@@ -121,8 +122,13 @@ class TerminalUI(AgentUI):
         self._write(self.style.cyan(f"● {tool}") + self.style.dim(f" {summary}") + "\n")
 
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
-        lines = result.strip().splitlines() or [""]
-        preview = lines[0][:110]
+        # The result is a command's output, a file or a web page, so its
+        # first line can hold anything: an escape sequence in it cleared the
+        # screen or set the window's title (#158). Lines end at \n alone, so
+        # that a \r inside one is shown too. A tab is shown as a terminal
+        # shows it; the cut comes first, so a huge line costs nothing.
+        lines = result.strip().replace("\r\n", "\n").split("\n")
+        preview = _visible(lines[0][:110].expandtabs())[:110]
         more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
         mark = self.style.dim("  ⎿ ") if ok else self.style.red("  ✗ ")
         self._write(mark + self.style.dim(preview + more) + "\n")
@@ -145,14 +151,17 @@ class TerminalUI(AgentUI):
     def notice(self, text: str) -> None:
         self.info(text)
 
+    # These three also show text that is not Hearth's own: a todo or a
+    # remembered fact the model wrote, a model's name or an error as the
+    # server gave it, and `hearth serve`'s log of what a client asked for.
     def info(self, text: str) -> None:
-        self._write(self.style.dim(text) + "\n")
+        self._write(self.style.dim(_plain(text)) + "\n")
 
     def warn(self, text: str) -> None:
-        self._write(self.style.yellow(text) + "\n")
+        self._write(self.style.yellow(_plain(text)) + "\n")
 
     def error(self, text: str) -> None:
-        self._write(self.style.red(text) + "\n")
+        self._write(self.style.red(_plain(text)) + "\n")
 
 
 def _visible(text: str) -> str:
@@ -168,6 +177,27 @@ def _visible(text: str) -> str:
     if text.isprintable():
         return text
     return "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in text)
+
+
+# Control characters: C0 but for tab and newline, DEL, and C1, where \x9b
+# starts an escape sequence as \x1b[ does.
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _plain(text: str) -> str:
+    """Text of several lines with its control characters written as escapes.
+
+    For a reply, a notice or a log line, which the terminal must show without
+    acting on: an escape sequence in it could clear the screen, set the
+    window's title or, in some terminals, write to the clipboard (#158).
+    Newlines and tabs stay, and so does everything `_visible` escapes beyond
+    control characters: a reply may well hold a no-break space, or an emoji
+    joined by zero-width characters. A line break written \\r\\n is kept
+    as one.
+    """
+    if not _CONTROLS.search(text):
+        return text
+    return _CONTROLS.sub(lambda m: repr(m[0])[1:-1], text.replace("\r\n", "\n"))
 
 
 def _describe_args(args: dict[str, Any]) -> str:

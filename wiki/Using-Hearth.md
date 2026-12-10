@@ -1,5 +1,8 @@
 Type a request in plain language. Tool calls show as `● tool summary`, with a
-one-line result underneath.
+one-line result underneath. A character the terminal would act on instead of
+showing, such as an escape sequence in a command's output, a file or a reply,
+is written as an escape like `\x1b`, so it cannot clear the screen or set the
+window's title.
 
 | Command | What it does |
 |---|---|

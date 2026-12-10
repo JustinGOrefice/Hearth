@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,11 @@ def ui() -> cli.TerminalUI:
 def output(ui: cli.TerminalUI) -> str:
     assert isinstance(ui.out, io.StringIO)
     return ui.out.getvalue()
+
+
+# What a terminal acts on instead of showing: every control character but a
+# newline and a tab.
+CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 @pytest.fixture
@@ -505,6 +511,57 @@ def test_tool_start_shows_control_characters(ui: cli.TerminalUI) -> None:
     text = output(ui)
     assert "\r" not in text and "\x1b" not in text
     assert "● bash rm -rf ~/work # \\rls\\x1b[1A\n" in text
+
+
+@pytest.mark.parametrize(
+    ("first_line", "shown"),
+    [
+        ("\x1b[2Jcleared", "\\x1b[2Jcleared"),
+        ("\x1b]0;title\x07 done", "\\x1b]0;title\\x07 done"),
+        ("rm -rf ~/work\rls", "rm -rf ~/work\\rls"),
+        ("\x9b2Jcleared", "\\x9b2Jcleared"),
+        ("4.0K\tnotes.md", "4.0K    notes.md"),  # a tab, as a terminal shows it
+        ("one\r", "one"),  # a line that ends \r\n
+    ],
+)
+def test_tool_end_shows_control_characters(
+    ui: cli.TerminalUI, first_line: str, shown: str
+) -> None:
+    # The preview is the first line of a command's output, a file or a web
+    # page: the terminal must show what it holds, not act on it (#158).
+    ui.tool_end("bash", first_line + "\nmore", ok=True)
+    text = output(ui)
+    assert not CONTROLS.search(text)
+    assert f"⎿ {shown} (+1 lines)\n" in text
+
+
+def test_tool_end_cuts_a_long_first_line_before_and_after_escaping(
+    ui: cli.TerminalUI,
+) -> None:
+    ui.tool_end("bash", "\x1b" * 500, ok=False)
+    assert output(ui) == "  ✗ " + ("\\x1b" * 28)[:110] + "\n"
+
+
+def test_replies_and_notices_show_control_characters(ui: cli.TerminalUI) -> None:
+    # A reply, a todo, a server's error or `hearth serve`'s log line can hold
+    # an escape sequence as a tool's result can (#158). What a reply may well
+    # hold stays: tabs, a no-break space, an emoji joined by zero-width joiners.
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    ui.reasoning("hmm\x1b[2J")
+    ui.text(f"Done\x1b]52;c;aGk=\x07:\r\n\ta\xa0b {family}")
+    ui.end_message()
+    ui.info("[ ] a todo\x1b[1A\nand its second line")
+    ui.warn("a warning\x9b2J")
+    ui.error("the server said \x1b[31mno\r")
+    text = output(ui)
+    assert not CONTROLS.search(text)
+    assert text == (
+        "hmm\\x1b[2J\n"
+        f"Done\\x1b]52;c;aGk=\\x07:\n\ta\xa0b {family}\n"
+        "[ ] a todo\\x1b[1A\nand its second line\n"
+        "a warning\\x9b2J\n"
+        "the server said \\x1b[31mno\\r\n"
+    )
 
 
 def test_confirm_prompt(ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch) -> None:
