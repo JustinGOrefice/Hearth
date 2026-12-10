@@ -16,7 +16,7 @@ from hearth.agent import Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
-from hearth.tools import BashTool, WriteFileTool
+from hearth.tools import BashTool, WebSearchTool, WriteFileTool, search_backend
 
 MODELS = {
     "data": [
@@ -826,6 +826,21 @@ def test_confirm_prompt(ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr("builtins.input", eof)
     assert ui.confirm(BashTool(), {"command": "x"}) == "n"
+
+
+def test_confirm_prompt_says_where_a_search_query_goes(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    backend = search_backend("localhost:8888")
+    assert backend is not None
+    assert ui.confirm(WebSearchTool(backend), {"query": "hearth"}) == "n"
+    shown = output(ui)
+    assert shown.startswith("\nAllow web_search?\n") and '"hearth"' in shown
+    assert shown.endswith(
+        "\n  The query goes to SearXNG at localhost:8888, which passes it on to "
+        "search engines such as Google and Bing.\n"
+    )
 
 
 def test_confirm_prompt_shows_control_characters(

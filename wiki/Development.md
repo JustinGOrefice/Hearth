@@ -6,12 +6,12 @@ src/hearth/
 ├── agent.py         # agent loop, context trimming, nudges
 ├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
-├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
+├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
 ├── config.py        # settings and server discovery
-└── bench/           # hearth-bench: tasks, the newsdesk project, the runner
+└── bench/           # hearth-bench: tasks, the newsdesk project, a made-up web, the runner
 ```
 
 ## Tests and checks

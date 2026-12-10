@@ -155,6 +155,8 @@ class TerminalUI(AgentUI):
             detail = _visible(str(args.get("command")))
         else:
             detail = _describe_args(args)
+        if note := tool.confirm_note(args):
+            detail += f"\n  {note}"
         self._write(self.style.yellow(f"\nAllow {tool.name}?") + f"\n  {detail}\n")
         try:
             return input("  [y]es / [n]o / [a]lways for this session: ")

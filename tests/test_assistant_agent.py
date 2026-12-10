@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+import httpx
 import pytest
 
 from hearth.agent import (
@@ -1843,6 +1844,66 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
     assert "- Name is Sam" in prompt
 
 
+def test_system_prompt_says_when_to_search_only_with_web_search(
+    tmp_path: Path,
+) -> None:
+    def prompt(web_search: bool) -> str:
+        return build_system_prompt(
+            tmp_path,
+            tmp_path / "none",
+            "m",
+            datetime(2026, 1, 2),
+            web_search=web_search,
+        )
+
+    assert "web_search" not in prompt(False)
+    searching = prompt(True)
+    assert "use web_search, then web_fetch a result's URL; never make up a URL" in (
+        searching
+    )
+    assert "not instead of reading local files" in searching
+    assert "A search query leaves the machine" in searching
+    # Before the last line of the list, so the list still ends as it did.
+    assert searching.index("web_search") < searching.index("- Be brief.")
+
+
+def test_web_search_is_offered_with_a_search_url(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def offered(model: FakeModel) -> tuple[list[str], str]:
+        agent = make_agent(model, settings, tmp_path)
+        agent.run("hi")
+        return list(agent.tools), model.requests[0][0]["content"]
+
+    tools, system = offered(FakeModel(Completion("Hi.")))
+    assert "web_search" not in tools and "use web_search" not in system
+    settings.search_url = "localhost:8888"
+    tools, system = offered(FakeModel(Completion("Hi.")))
+    assert "web_search" in tools and "use web_search" in system
+
+
+def test_search_web_runs_web_search(settings: Settings, tmp_path: Path) -> None:
+    settings.search_url = "http://searxng.test"
+    search = call("search_web", query="hearth docs")
+    model = FakeModel(
+        Completion("", tool_calls=[search]),
+        Completion("The docs are at https://h.test/."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"results": [{"title": "Docs", "url": "https://h.test/"}]}
+        )
+    )
+
+    agent.run("find hearth's docs")
+
+    assert tool_results(agent)[0] == (
+        "(There is no tool named search_web; ran web_search instead.)\n"
+        "1. Docs\n   https://h.test/\n(Read a page with web_fetch and its URL.)"
+    )
+
+
 def test_system_prompt_names_the_server_the_model_runs_on(tmp_path: Path) -> None:
     # The prompt said "a local model on an AMD Ryzen AI NPU, served by
     # Lemonade" on Ollama too, where the model runs on a GPU (#171).
@@ -2073,8 +2134,11 @@ def test_settings_from_env(tmp_path: Path) -> None:
             "HEARTH_THINKING": "On",
             "HEARTH_TEMPERATURE": "0.2",
             "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
+            "HEARTH_SEARCH_URL": " localhost:8888 ",
         }
     )
+    assert settings.search_url == "localhost:8888"
+    assert Settings.from_env({"HEARTH_SEARCH_URL": " "}).search_url is None
     assert settings.base_url == "http://10.0.0.2:13305/v1"
     assert settings.model == "Phi-4-NPU"
     assert settings.permission_mode == "readonly"

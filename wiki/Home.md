@@ -1,5 +1,5 @@
 A personal assistant on your own computer. It chats in the terminal, works
-with your files, runs commands, fetches web pages, keeps a checklist and
+with your files, runs commands, fetches and searches web pages, keeps a checklist and
 remembers your preferences. The model runs on your machine: on an AMD Ryzen AI
 NPU served by [Lemonade Server](https://lemonade-server.ai), or on a GPU served
 by [Ollama](https://ollama.com).
@@ -11,6 +11,8 @@ through its tools, and in `ask` mode, the default, it asks before either of
 these:
 
 - `web_fetch` sends the URL it fetches.
+- `web_search`, offered only with `HEARTH_SEARCH_URL` set, sends the query to
+  your SearXNG, which passes it on to search engines.
 - `bash` runs the commands you allow, and a command can reach the network
   (`curl`, `git push`, `pip install`).
 
