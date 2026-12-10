@@ -1171,9 +1171,7 @@ class EditFileTool(Tool):
                     reindent, loose = _level_reindenter(old, new, matches)
             count = len(matches)
             if count == 0:
-                raise ToolError(
-                    "old_text was not found; read the file and copy it exactly"
-                )
+                raise _not_found(old, text)
         if old == new:
             # Checked after the search: when old_text is not in the file,
             # that is the more useful thing to say.
@@ -1319,6 +1317,54 @@ def _whole_text(path: Path) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+# How alike, from 0 to 1, a line of the file must be to one of old_text's to
+# be offered in its place. In #178's inventory.py, the made-up names scored
+# 0.94 to 0.99 against the line meant, and other sections' lines (SPICES_ for
+# PERISHABLES_) at most 0.87.
+_CLOSE_LINE = 0.9
+
+
+def _not_found(old: str, text: str) -> ToolError:
+    """old_text is not in the file: name the lines it was probably meant to be.
+
+    Qwen3.5 edits a line it has not read yet under a name it made up from the
+    file's other sections (PERISHABLES_RESTOCK_AT for PERISHABLE_RESTOCK_AT),
+    and then searches for that name again and again (#178). For each line of
+    old_text that is not in the file, the file's lines that differ from it by
+    a letter or two are named, as read_file numbers them. A line with more
+    than three such lines gets none: better nothing than the wrong one.
+    """
+    lines = text.splitlines()
+    present = {line.strip() for line in lines}
+    wanted = [s for s in (line.strip() for line in old.splitlines()) if s]
+    missing = [s for s in wanted if s not in present]
+    numbers: set[int] = set()
+    matcher = difflib.SequenceMatcher(autojunk=False)
+    for line in missing[:5]:
+        matcher.set_seq2(line)
+        close = []
+        for number, candidate in enumerate(lines, start=1):
+            matcher.set_seq1(candidate.strip())
+            if (
+                matcher.real_quick_ratio() >= _CLOSE_LINE
+                and matcher.quick_ratio() >= _CLOSE_LINE
+                and matcher.ratio() >= _CLOSE_LINE
+            ):
+                close.append(number)
+        if len(close) <= 3:
+            numbers.update(close)
+    message = "old_text was not found; read the file and copy it exactly"
+    if not numbers:
+        return ToolError(message)
+    width = len(str(max(numbers)))
+    shown = "\n".join(f"{n:>{width}}  {lines[n - 1]}" for n in sorted(numbers))
+    closest = "line is" if len(numbers) == 1 else "lines are"
+    return ToolError(
+        f"old_text was not found. The closest {closest}:\n{shown}\n"
+        "Copy old_text from the file exactly."
+    )
 
 
 def _loose_pattern(old: str) -> re.Pattern[str] | None:
