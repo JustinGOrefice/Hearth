@@ -1,4 +1,5 @@
-"""Terminal interface: an interactive chat, one prompt with -p, or `serve`."""
+"""Terminal interface: an interactive chat, one prompt with -p, `serve`, or
+`reminders`."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -18,7 +20,7 @@ from typing import Any, TextIO
 
 import httpx
 
-from . import __version__, memory
+from . import __version__, memory, notify, reminders
 from .agent import Agent, AgentUI, context_length
 from .config import (
     BACKENDS,
@@ -35,7 +37,7 @@ from .config import (
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
-from .tools import Tool, format_todos, truncate
+from .tools import Tool, format_todos, list_reminders, truncate
 
 HELP = """\
 Commands:
@@ -47,6 +49,8 @@ Commands:
   /memory          show what the assistant remembers about you
   /memory edit     open those facts in your editor
   /forget N        remove fact N, as /memory numbers them
+  /reminders       list the reminders that are set
+  /reminders cancel N  remove reminder N
   /reset           start a new conversation
   /exit            quit (Ctrl-D works too)
 Ctrl-C stops the current reply.
@@ -229,9 +233,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["serve"],
+        choices=["serve", "reminders"],
         help="serve: offer the model, and Hearth's agent, to editors as an "
-        "OpenAI-compatible server",
+        "OpenAI-compatible server. reminders: list the reminders that are set; "
+        "with --watch, show each as a desktop notification when it is due",
     )
     parser.add_argument(
         "-p",
@@ -253,6 +258,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
     parser.add_argument(
         "--doctor", action="store_true", help="check the setup and exit"
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="with reminders: keep running, and show each reminder as a desktop "
+        "notification when it is due",
     )
     parser.add_argument(
         "--host", default=SERVE_HOST, help="with serve: address to listen on"
@@ -375,6 +386,7 @@ def connect(
 def doctor(
     settings: Settings, ui: TerminalUI, transport: httpx.BaseTransport | None = None
 ) -> int:
+    ui.info(watcher_status(settings))
     try:
         client = connect(settings, transport)
     except ServerError as exc:
@@ -604,9 +616,101 @@ def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) 
         show_memory(agent.settings.memory_path, ui)
     elif command == "forget":
         forget_fact(arg, agent.settings.memory_path, ui)
+    elif command == "reminders":
+        reminders_command(arg, agent.settings.reminders_path, ui)
     else:
         ui.error(f"Unknown command /{command}. Type /help.")
     return True
+
+
+def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
+    """/reminders lists them; /reminders cancel N removes reminder N."""
+    word, _, number = arg.partition(" ")
+    try:
+        if not arg:
+            found = reminders.pending(path)
+            ui.info(list_reminders(found, reminders.now()))
+            if found:
+                ui.info("/reminders cancel N removes reminder N.")
+        elif word == "cancel" and number.strip().lstrip("#").isdigit():
+            gone = reminders.cancel(path, int(number.strip().lstrip("#")))
+            if gone is None:
+                ui.error(
+                    f"There is no reminder {number.strip()}. /reminders lists them."
+                )
+            else:
+                ui.info(f"Cancelled reminder {gone.id}: {gone.text}")
+        else:
+            ui.error("Type /reminders to list them, or /reminders cancel N.")
+    except reminders.ReminderFileError as exc:
+        ui.error(str(exc))
+
+
+def show_due(path: Path, ui: TerminalUI) -> None:
+    """Show the reminders that have come due, and take them out of the file:
+    at startup, those that came due while Hearth was closed (or the watcher
+    was not running), and after each turn, those that came due during it."""
+    at = reminders.now()
+    try:
+        due = reminders.take_due(path, at)
+    except reminders.ReminderFileError as exc:
+        ui.error(f"Reminders: {exc}")
+        return
+    for reminder in due:
+        ui.warn(f"Reminder: {reminders.announcement(reminder, at)}")
+
+
+def watcher_status(settings: Settings) -> str:
+    """One line for --doctor: whether `hearth reminders --watch` is running."""
+    at = reminders.now()
+    if reminders.watcher_running(settings.home, at):
+        return "Reminder watcher: running"
+    try:
+        waiting = len(reminders.pending(settings.reminders_path))
+    except reminders.ReminderFileError:
+        waiting = 0
+    line = "Reminder watcher: not running, so reminders show only in a session"
+    if waiting:
+        line += f" ({waiting} set)"
+    return line + ". `hearth reminders --watch` starts it; the wiki says how at login."
+
+
+def watch_reminders(
+    settings: Settings,
+    ui: TerminalUI,
+    *,
+    show: Callable[[str], str | None] = notify.notify,
+    sleep: Callable[[float], None] = time.sleep,
+    rounds: int | None = None,
+) -> int:
+    """`hearth reminders --watch`: sleep until a reminder is due, then show it
+    as a desktop notification. No model is involved. rounds: for the tests."""
+    path, home = settings.reminders_path, settings.home
+    ui.info(f"Watching {path} for reminders. Ctrl-C stops.")
+    done = 0
+    try:
+        while rounds is None or done < rounds:
+            done += 1
+            wait = reminders.WATCH_SLEEP
+            try:
+                at = reminders.now()
+                reminders.beat(home, at)
+                for reminder in reminders.take_due(path, at):
+                    text = reminders.announcement(reminder, at)
+                    ui.info(f"[{at:%H:%M}] {text}")
+                    if (why := show(text)) is not None:
+                        ui.warn(f"Could not show a notification: {why}")
+                if upcoming := reminders.pending(path):
+                    ahead = (upcoming[0].due - reminders.now()).total_seconds()
+                    wait = min(wait, max(ahead, 0.5))
+            except (reminders.ReminderFileError, OSError) as exc:
+                ui.error(str(exc))
+            sleep(wait)
+    except KeyboardInterrupt:
+        ui.info("")
+    finally:
+        reminders.stop_beating(home)
+    return 0
 
 
 def show_memory(path: Path, ui: TerminalUI) -> None:
@@ -889,6 +993,7 @@ def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
         ui.info(note)
     if note := past_limit_note(agent.settings.memory_path):
         ui.info(f"Note: {note} /memory lists them.")
+    show_due(agent.settings.reminders_path, ui)
     prompt = ui.style.bold("\n› ")
     more = ui.style.dim("… ")
     while True:
@@ -910,6 +1015,7 @@ def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
                 return 0
             continue
         run_turn(agent, line, ui)
+        show_due(agent.settings.reminders_path, ui)
         stats = agent.last_stats
         if stats.completion_tokens:
             ui.info(
@@ -930,6 +1036,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.doctor:
         return doctor(settings, ui)
+    if args.command == "reminders":
+        if args.watch:
+            return watch_reminders(settings, ui)
+        try:
+            ui.info(list_reminders(reminders.pending(settings.reminders_path),
+                                   reminders.now()))  # fmt: skip
+        except reminders.ReminderFileError as exc:
+            ui.error(str(exc))
+            return 1
+        return 0
     if args.command == "serve":
         return serve(settings, ui, args.host, args.port, cwd=args.cwd)
     # Stop on a working folder that is not there, as serve does: started

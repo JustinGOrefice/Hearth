@@ -394,6 +394,7 @@ class Agent:
         self.ctx = ToolContext(
             cwd=self.cwd.resolve(),
             memory_path=self.settings.memory_path,
+            reminders_path=self.settings.reminders_path,
             output_limit=self.settings.tool_output_chars,
         )
 
