@@ -272,7 +272,11 @@ def run_task(
     tool_output_chars: int | None = None,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
-    root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-"))
+    # In full, as tools give paths: the temporary folder can have a second
+    # name, a link on macOS (/var for /private/var) or a short name on
+    # Windows (RUNNER~1 for runneradmin), and under that one BenchUI did not
+    # find it in what it records (#101).
+    root = Path(tempfile.mkdtemp(prefix=f"hearth-bench-{task.name}-")).resolve()
     work = root / "work"
     work.mkdir()
     task.write(work)

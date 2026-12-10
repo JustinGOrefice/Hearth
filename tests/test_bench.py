@@ -587,8 +587,29 @@ class BesideTheFolder(ScriptedModel):
 def test_failures_hide_the_random_scratch_folder_name() -> None:
     result = run_task(BesideTheFolder("helpers.py"), "m", BY_NAME["fix-bug"])
     [failure] = result.failures
-    assert failure["arguments"] == '{"path": "<scratch>/helpers.py"}'
-    assert failure["error"].startswith("Error: no such file: <scratch>/helpers.py. ")
+    beside = str(Path("<scratch>", "helpers.py"))  # with a backslash on Windows
+    assert failure["arguments"] == json.dumps({"path": beside})
+    assert failure["error"].startswith(f"Error: no such file: {beside}. ")
+    assert "working directory is .;" in failure["error"]
+
+
+def test_failures_hide_a_scratch_folder_that_has_a_second_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The temporary folder is a link on macOS, and has a short name on Windows
+    # when the user's name is long. Tools give paths in full, so the folder
+    # was not found in them and every run recorded its own random path (#101).
+    (tmp_path / "private").mkdir()
+    try:
+        (tmp_path / "var").symlink_to(tmp_path / "private", target_is_directory=True)
+    except OSError:
+        pytest.skip("needs symbolic links")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "var"))
+    result = run_task(BesideTheFolder("helpers.py"), "m", BY_NAME["fix-bug"])
+    [failure] = result.failures
+    beside = str(Path("<scratch>", "helpers.py"))
+    assert failure["arguments"] == json.dumps({"path": beside})
+    assert failure["error"].startswith(f"Error: no such file: {beside}. ")
     assert "working directory is .;" in failure["error"]
 
 
