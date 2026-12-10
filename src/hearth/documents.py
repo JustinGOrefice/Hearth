@@ -24,6 +24,9 @@ MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 # Each XML part read from a zip, so a small zip that unpacks to gigabytes
 # fails instead of filling memory.
 _MAX_PART_BYTES = 64 * 1024 * 1024
+# A workbook's text, which padding cells into their columns can make far
+# larger than the XML it came from.
+_MAX_TEXT_CHARS = 64 * 1024 * 1024
 _PDFTOTEXT_TIMEOUT = 60
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -238,11 +241,12 @@ def _xlsx_text(path: Path) -> str:
         targets = _targets(archive, workbook)
         shared = _shared_strings(archive)
         sheets = []
+        left = [_MAX_TEXT_CHARS]
         for sheet in _xml(archive, workbook).iter(f"{_S}sheet"):
             target = targets.get(sheet.get(f"{_R}id", ""))
             if target is None or target not in archive.namelist():
                 continue
-            rows = _sheet_rows(_xml(archive, target), shared)
+            rows = _sheet_rows(_xml(archive, target), shared, left)
             sheets.append((sheet.get("name", ""), "\n".join(rows)))
     return _marked("sheet", sheets)
 
@@ -264,8 +268,13 @@ def _column(letters: str) -> int:
     return number - 1
 
 
-def _sheet_rows(sheet: ElementTree.Element, shared: list[str]) -> list[str]:
-    """Each row's cells, tab-separated, with a cell's place kept across gaps."""
+def _sheet_rows(
+    sheet: ElementTree.Element, shared: list[str], left: list[int]
+) -> list[str]:
+    """Each row's cells, tab-separated, with a cell's place kept across gaps.
+
+    left holds the characters the workbook's text may still take.
+    """
     rows = []
     for row in sheet.iter(f"{_S}row"):
         cells: dict[int, str] = {}
@@ -277,6 +286,9 @@ def _sheet_rows(sheet: ElementTree.Element, shared: list[str]) -> list[str]:
             if value := _cell_value(cell, shared):
                 cells[at] = value
         if cells:
+            left[0] -= sum(map(len, cells.values())) + max(cells) + 1
+            if left[0] < 0:
+                raise DocumentError("the workbook's text is over 64 MB")
             rows.append("\t".join(cells.get(i, "") for i in range(max(cells) + 1)))
     return rows
 

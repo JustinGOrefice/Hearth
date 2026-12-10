@@ -359,3 +359,27 @@ def test_a_table_in_a_table_is_read_once(ctx: ToolContext) -> None:
     assert documents.document_text(ctx.cwd / "nested.docx") == (
         "outer inner1 inner2\tB"
     )
+
+
+def test_a_workbook_padded_too_far_is_refused(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 100_000)
+    rows = "".join(
+        f'<row r="{n}"><c r="XFD{n}" t="b"><v>1</v></c></row>' for n in range(1, 11)
+    )
+    write_zip(
+        ctx.cwd / "wide.xlsx",
+        {
+            "xl/workbook.xml": (
+                f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets>'
+                '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": rels({"rId1": "worksheets/sheet1.xml"}),
+            "xl/worksheets/sheet1.xml": (
+                f'<worksheet xmlns="{S}"><sheetData>{rows}</sheetData></worksheet>'
+            ),
+        },
+    )
+    with pytest.raises(ToolError, match="text is over 64 MB"):
+        read(ctx, "wide.xlsx")
