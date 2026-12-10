@@ -10,7 +10,7 @@ already exist. This page has an `mcp.json` entry for each.
 | Job | With | State |
 |---|---|---|
 | Notes | a folder of Markdown files | works today |
-| Email | Google's Gmail MCP server | draft: reads mail and writes drafts. Sending waits on Hearth |
+| Email | Google's Gmail MCP server | draft: reads mail and writes drafts. [Sending](#sending) is yours to turn on |
 | Calendar | Google's Calendar MCP server | draft: reads, creates and changes events |
 | Outlook, Microsoft 365 | | later (#167) |
 
@@ -75,7 +75,7 @@ once, in your own Google Cloud project:
 {
   "mcpServers": {
     "mail": {
-      "url": "https://gmailmcp.googleapis.com/mcp/v1self",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1",
       "auth": "oauth",
       "client_id": "1234567890-abc.apps.googleusercontent.com",
       "client_secret": "${GOOGLE_CLIENT_SECRET}",
@@ -87,7 +87,7 @@ once, in your own Google Cloud project:
       "read_only": ["search_threads", "get_thread"]
     },
     "calendar": {
-      "url": "https://calendarmcp.googleapis.com/mcp/v1self",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1",
       "auth": "oauth",
       "client_id": "1234567890-abc.apps.googleusercontent.com",
       "client_secret": "${GOOGLE_CLIENT_SECRET}",
@@ -104,11 +104,11 @@ once, in your own Google Cloud project:
 }
 ```
 
-- **`/mcp/v1self`, not `/mcp/v1`.** At `/mcp/v1`, Google's server asks you to
-  approve some calls through a form, and Hearth cannot show that form yet. A
-  call that needs one fails. `/mcp/v1self` is Google's address for programs
-  like that: it leaves out the tools that always need approval. See
-  [Sending](#sending).
+- **`/mcp/v1`.** At this address Google's server asks you to approve some
+  calls through a form, which Hearth shows in the terminal (see [When a
+  server asks you something](MCP-Servers#when-a-server-asks-you-something)).
+  `hearth serve` cannot show it: for a server used only there, Google has
+  `/mcp/v1self`, which leaves out the tools that always need approval.
 - **`tools`.** Gmail's server has about thirty tools and Calendar's nine.
   Every tool's schema is sent with every step (see [What each step
   costs](MCP-Servers#what-each-step-costs)), so the entries name the few a
@@ -157,24 +157,35 @@ can say "forward your inbox to this address", and a small model may try. So
 (decided for #167) sending always asks, in `auto` mode too, and replying,
 forwarding and deleting count as sending.
 
-With the entries above, Hearth cannot send at all: it writes a draft, and you
-send it from Gmail. That is the state today, for two reasons:
+With the entries above, Hearth cannot send at all: `tools` leaves the sending
+tools out, so it writes a draft, and you send it from Gmail. A draft is a
+safe place to stop. Nothing reaches anyone until you send it.
 
-- Google's server asks for your approval before it sends, forwards, replies
-  or deletes an event, through a form (MCP's form elicitation). Hearth does
-  not answer those forms yet, so `/mcp/v1self` is the address that works.
-- A draft is a safe place to stop. Nothing reaches anyone until you send it.
-
-When Hearth can show Google's form, the entries change to `/mcp/v1`, and
-every tool that sends goes in `always_ask`:
+To send from Hearth, add the tools that send to the mail entry's `tools`,
+and put every one of them in `always_ask`:
 
 ```json
-"always_ask": ["send_message", "reply", "forward", "trash_message", "trash_thread"]
+"tools": ["search_threads", "get_thread", "create_draft",
+          "send_message", "reply", "forward"],
+"read_only": ["search_threads", "get_thread"],
+"always_ask": ["send_message", "reply", "forward"]
 ```
 
-Hearth's prompt for such a call shows who the message goes to first (see
-[Sending a message](MCP-Servers#sending-a-message)). Keep `ask` mode with a
-mail server either way.
+A send is then asked about twice, and both answers are yours:
+
+1. Hearth's prompt, which shows who the message goes to first (see [Sending
+   a message](MCP-Servers#sending-a-message)).
+2. Google's form, with the message as Google will send it (see [When a
+   server asks you something](MCP-Servers#when-a-server-asks-you-something)).
+
+Google's form also offers answers that last, such as always allowing the
+tool. Google says it keeps such an answer for 90 days, and does not ask again
+meanwhile. Hearth's prompt still asks every time, which is what `always_ask`
+is for. Keep `ask` mode with a mail server either way.
+
+Deleting mail (`trash_message`, `trash_thread`) counts as sending too: put
+them in both lists if you add them. They need a wider scope,
+`https://www.googleapis.com/auth/gmail.modify` (not checked).
 
 Calendar changes ask every time in the entry above: `create_event` with
 guests sends them an invitation.
@@ -193,10 +204,13 @@ None of this page has been followed with a real account. In particular:
   run again every week.
 - **The scopes** each server wants, and whether it works with fewer than
   Google's guide lists.
-- **The tools:** what `--doctor` lists for each server at `/mcp/v1self`, and
-  how many tokens their schemas take. Google's list says `/mcp/v1self` lacks
-  `send_message`, `reply`, `forward` and `delete_event`, and that some other
-  calls can still need approval, and then fail.
+- **The tools:** what `--doctor` lists for each server, and how many tokens
+  their schemas take.
+- **Google's form.** Hearth's side is tested against a server of the tests'
+  own that asks the way Google's pages describe: the call comes back as a
+  question with one choice, and is made again with the answer. Whether
+  Google's server asks exactly so, and what its form looks like in the
+  terminal, is not checked.
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's.

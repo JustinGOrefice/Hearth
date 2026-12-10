@@ -10,6 +10,7 @@ import copy
 import json
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .tools import Kind, Tool, ToolContext, ToolError, truncate
@@ -217,3 +218,116 @@ def _field(block: Any, name: str) -> Any:
     if isinstance(block, dict):
         return block.get(name)
     return getattr(block, name, None)
+
+
+# -- questions a server asks the user -----------------------------------------------
+
+
+class FormError(ValueError):
+    """A server's question is not one Hearth can show: the reason, in a few words."""
+
+
+@dataclass(frozen=True)
+class Choice:
+    value: str  # what the server gets back
+    label: str  # what the user reads
+
+
+@dataclass(frozen=True)
+class FormField:
+    name: str
+    label: str
+    # choice (one of `choices`), choices (any number of them), yes_no, text,
+    # number or integer.
+    kind: str
+    required: bool = False
+    choices: tuple[Choice, ...] = ()
+    description: str = ""
+    default: Any = None
+
+
+@dataclass(frozen=True)
+class Form:
+    """What a server asks the user in the middle of a call (MCP's form
+    elicitation): Google's mail server asks this way before it sends."""
+
+    server: str
+    tool: str
+    message: str
+    fields: tuple[FormField, ...]
+
+
+# What the user answered, by field name. None: they declined.
+FormAnswer = dict[str, Any] | None
+
+_FIELD_KINDS = {"string": "text", "number": "number", "integer": "integer"}
+
+
+def parse_form(server: str, tool: str, message: str, schema: Any) -> Form:
+    """A form from the schema a server sent with its question.
+
+    The protocol allows a flat object of strings, numbers, booleans and
+    choices, and nothing nested. Anything else raises FormError, and the
+    question is declined rather than half shown.
+    """
+    if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+        raise FormError("its form has no fields")
+    required = schema.get("required")
+    required = set(required) if isinstance(required, list) else set()
+    fields = tuple(
+        _form_field(str(name), spec, str(name) in required)
+        for name, spec in schema["properties"].items()
+    )
+    if not fields:
+        raise FormError("its form has no fields")
+    return Form(server, tool, str(message), fields)
+
+
+def _form_field(name: str, spec: Any, required: bool) -> FormField:
+    if not isinstance(spec, dict):
+        raise FormError(f"the field {name} is not described")
+    common: dict[str, Any] = {
+        "name": name,
+        "label": str(spec.get("title") or name),
+        "required": required,
+        "description": str(spec.get("description") or ""),
+        "default": spec.get("default"),
+    }
+    kind = spec.get("type")
+    if kind == "array":
+        items = spec.get("items")
+        choices = _choices(items if isinstance(items, dict) else {})
+        if not choices:
+            raise FormError(f"the field {name} is a list without choices")
+        return FormField(kind="choices", choices=choices, **common)
+    if choices := _choices(spec):
+        return FormField(kind="choice", choices=choices, **common)
+    if kind == "boolean":
+        return FormField(kind="yes_no", **common)
+    if kind in _FIELD_KINDS:
+        return FormField(kind=_FIELD_KINDS[kind], **common)
+    raise FormError(f"the field {name} is of a kind Hearth does not show")
+
+
+def _choices(spec: dict[str, Any]) -> tuple[Choice, ...]:
+    """The choices of a field, however the server wrote them: `enum`, with
+    the labels beside it in `enumNames`, or `oneOf` (`anyOf` in a list) of
+    {const, title}."""
+    values = spec.get("enum")
+    if isinstance(values, list) and values:
+        names = spec.get("enumNames")
+        if not isinstance(names, list) or len(names) != len(values):
+            names = values
+        return tuple(
+            Choice(str(v), str(n or v)) for v, n in zip(values, names, strict=True)
+        )
+    for key in ("oneOf", "anyOf"):
+        options = spec.get(key)
+        if isinstance(options, list) and options:
+            if not all(isinstance(o, dict) and "const" in o for o in options):
+                return ()
+            return tuple(
+                Choice(str(o["const"]), str(o.get("title") or o["const"]))
+                for o in options
+            )
+    return ()

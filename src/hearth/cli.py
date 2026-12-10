@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import select
@@ -50,7 +51,7 @@ from .mcp_config import (
     load_config,
     start_servers,
 )
-from .mcp_tools import McpTool
+from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
 from .tools import Tool, default_tools, format_todos, list_reminders, truncate
@@ -200,6 +201,83 @@ class TerminalUI(AgentUI):
         except EOFError:
             return "n"
 
+    def ask_form(self, form: Form) -> FormAnswer:
+        """Put an MCP server's question to the user: the answers by field,
+        or None if they said no.
+
+        The message and the labels are the server's text, so they are shown
+        with control characters escaped, under a line of Hearth's own that
+        says who is asking. An empty line takes a field's default, skips a
+        field that is not required, and otherwise declines.
+        """
+        self.end_message()
+        self._write(
+            self.style.yellow(
+                f"\nThe MCP server {_visible(form.server)} asks, before it "
+                f"runs {_visible(form.tool)}:"
+            )
+            + "\n"
+        )
+        message = _plain(form.message.strip())
+        if len(message) > _FORM_MESSAGE_LIMIT:
+            message = message[:_FORM_MESSAGE_LIMIT] + "\n(the rest is cut)"
+        if message:
+            self._write("  " + message.replace("\n", "\n  ") + "\n")
+        answers: dict[str, Any] = {}
+        try:
+            for field in form.fields:
+                answer = self._ask_field(field)
+                if answer is _DECLINED:
+                    return None
+                if answer is not _SKIPPED:
+                    answers[field.name] = answer
+            # Picking one of the server's own choices is the answer. Anything
+            # typed, or left as it was, is confirmed before it goes.
+            only = form.fields[0] if len(form.fields) == 1 else None
+            if only is None or only.kind != "choice" or not only.required:
+                sure = input(f"  Send this to {_visible(form.server)}? [y]es / [n]o: ")
+                if sure.strip().lower() not in {"y", "yes"}:
+                    return None
+        except EOFError:
+            return None
+        return answers
+
+    def _ask_field(self, field: FormField) -> Any:
+        label = _visible(field.label)
+        if field.description:
+            label += f" ({_visible(field.description)})"
+        if field.default is not None:
+            blank = f"Enter for {_visible(_shown_default(field))}"
+        elif field.required:
+            blank = "Enter to decline"
+        else:
+            blank = "Enter to skip"
+        if field.choices:
+            self._write(f"  {label}\n")
+            for number, choice in enumerate(field.choices, 1):
+                self._write(f"    {number}. {_visible(choice.label)}\n")
+            many = field.kind == "choices"
+            prompt = (
+                f"  Numbers, with commas between them ({blank}): "
+                if many
+                else f"  Number ({blank}): "
+            )
+        elif field.kind == "yes_no":
+            prompt = f"  {label} [y]es / [n]o ({blank}): "
+        else:
+            prompt = f"  {label} ({blank}): "
+        for _ in range(_FORM_TRIES):
+            typed = input(prompt).strip()
+            if not typed:
+                if field.default is not None:
+                    return field.default
+                return _DECLINED if field.required else _SKIPPED
+            answer = _field_answer(field, typed)
+            if answer is not None:
+                return answer
+            self._write("  " + self.style.dim(_FORM_HINTS[field.kind]) + "\n")
+        return _DECLINED
+
     def notice(self, text: str) -> None:
         self.info(text)
 
@@ -214,6 +292,75 @@ class TerminalUI(AgentUI):
 
     def error(self, text: str) -> None:
         self._write(self.style.red(_plain(text)) + "\n")
+
+
+# A server's message with its question is cut past this many characters.
+_FORM_MESSAGE_LIMIT = 6000
+# How many answers that do not fit a field are taken before it is a no.
+_FORM_TRIES = 3
+_DECLINED: Any = object()
+_SKIPPED: Any = object()
+_FORM_HINTS = {
+    "choice": "Type the number of one of the choices.",
+    "choices": "Type the numbers of the choices, such as 1, 3.",
+    "yes_no": "Type y or n.",
+    "number": "Type a number.",
+    "integer": "Type a whole number.",
+    "text": "Type an answer.",
+}
+
+
+def _field_answer(field: FormField, typed: str) -> Any:
+    """What the user typed, as the value the server gets. None if it does
+    not fit the field."""
+    if field.kind == "choice":
+        picked = _picked(field, [typed])
+        return picked[0] if picked else None
+    if field.kind == "choices":
+        return _picked(field, typed.split(","))
+    if field.kind == "yes_no":
+        answer = typed.lower()
+        if answer in {"y", "yes"}:
+            return True
+        return False if answer in {"n", "no"} else None
+    if field.kind == "text":
+        return typed
+    try:
+        number = int(typed) if field.kind == "integer" else float(typed)
+    except ValueError:
+        return None
+    # "nan" and "inf" are floats to Python, and nothing JSON can carry.
+    return number if math.isfinite(number) else None
+
+
+def _picked(field: FormField, numbers: list[str]) -> list[str] | None:
+    """The values of the choices typed by number, or None if one is not there."""
+    values: list[str] = []
+    for number in numbers:
+        number = number.strip()
+        if not number.isascii() or not number.isdigit():
+            return None
+        if not 1 <= int(number) <= len(field.choices):
+            return None
+        values.append(field.choices[int(number) - 1].value)
+    return values
+
+
+def _shown_default(field: FormField) -> str:
+    """A field's default as the user would type it."""
+    default = field.default
+    if field.kind == "yes_no":
+        return "yes" if default else "no"
+    values = default if isinstance(default, list) else [default]
+    if field.choices:
+        numbers = [
+            str(number)
+            for number, choice in enumerate(field.choices, 1)
+            if choice.value in values
+        ]
+        if numbers:
+            return ", ".join(numbers)
+    return str(default)
 
 
 def _visible(text: str) -> str:
@@ -662,11 +809,14 @@ def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
 SCHEMA_WARNING = 2000
 
 
-def open_mcp(settings: Settings, ui: TerminalUI) -> McpSource | None:
+def open_mcp(
+    settings: Settings, ui: TerminalUI, *, can_ask: bool = False
+) -> McpSource | None:
     """Start the MCP servers in mcp.json, if any, and count their schemas.
 
     A bad entry, a server that does not start or a missing extra is a
-    warning, and Hearth starts without it.
+    warning, and Hearth starts without it. can_ask: whether a user is there
+    to answer a question a server has in the middle of a call.
     """
     config = load_config(settings.mcp_config_path)
     if not config.servers and not config.errors:
@@ -677,6 +827,7 @@ def open_mcp(settings: Settings, ui: TerminalUI) -> McpSource | None:
         debug_log=settings.debug_log,
         output_limit=settings.tool_output_chars,
         say=ui.info,
+        ask=ui.ask_form if can_ask else None,
     )
     for notice in notices:
         ui.warn(notice)
@@ -1666,7 +1817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ui.error(str(exc))
         return 1
     # Before the model loads: their tools' schemas count towards its window.
-    bridge = open_mcp(settings, ui)
+    bridge = open_mcp(settings, ui, can_ask=True)
     with client, contextlib.ExitStack() as stack:
         stack.callback(close_mcp, bridge)
         policy = PermissionPolicy(mode=settings.permission_mode, confirm=ui.confirm)
