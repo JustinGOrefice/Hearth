@@ -37,3 +37,28 @@ jobs:
 
       - name: Test with coverage
         run: uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80
+
+  # Windows is where most people run Hearth, and much of the code is for it:
+  # the WSL launcher, CRLF, the ANSI code page, backslash paths (#95). A job
+  # of its own, so that the required check above keeps its name.
+  windows:
+    name: Tests on Windows
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install Python
+        run: uv python install 3.13
+
+      - name: Install project and development dependencies
+        run: uv sync --locked --dev
+
+      - name: Say which bash the tests will find
+        run: Get-Command bash -All | Format-Table Source
+
+      - name: Test
+        run: uv run pytest
