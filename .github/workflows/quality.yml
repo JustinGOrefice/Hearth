@@ -10,8 +10,13 @@ on:
 permissions:
   contents: read
 
+# The job names below are required checks: "Lint, types, tests" in
+# .github/rulesets/protect-main.json, which is the same file in every repository, and
+# "Tests on Windows" in .github/rulesets/repository-checks.json, which is Hearth's own.
+# Rename a job there too, or pull requests will wait forever for the old name.
 jobs:
   quality:
+    name: Lint, types, tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -40,7 +45,7 @@ jobs:
 
   # Windows is where most people run Hearth, and much of the code is for it:
   # the WSL launcher, CRLF, the ANSI code page, backslash paths (#95). A job
-  # of its own, so that the required check above keeps its name.
+  # of its own, so that the check above is the same one every repository has.
   windows:
     name: Tests on Windows
     runs-on: windows-latest
