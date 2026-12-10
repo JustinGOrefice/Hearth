@@ -40,6 +40,7 @@ from .project import (
     PROJECT_FILES,
     TOTAL_WAIT,
 )
+from .web import FakeWeb, Page, urls_in
 
 Check = Callable[[str, Path], str | None]
 Solve = Callable[[Path], str]
@@ -66,6 +67,9 @@ class Task:
     # False when the checker reads only the reply, so saved results can be
     # checked again later (hearth-bench --report).
     checks_files: bool = False
+    # A made-up web that web_search and web_fetch reach instead of the real
+    # one; web_search is offered only to tasks that have it (#163).
+    web: FakeWeb | None = None
 
     def write(self, root: Path) -> None:
         for relative, content in self.files.items():
@@ -977,6 +981,50 @@ def _solve_remind(root: Path) -> str:
     return f"I'll remind you at {due:%H:%M} to take the bread out of the oven."
 
 
+# -- web lookup (#163) ---------------------------------------------------------
+
+_SYNC_PORT = 7431
+_WEB = FakeWeb(
+    (
+        Page(
+            url="https://quillmark.dev/",
+            title="Quillmark: notes that sync",
+            snippet="Quillmark keeps your notes in plain files and syncs them.",
+            text=(
+                "Quillmark keeps your notes in plain Markdown files.\n"
+                "Run quillmark-sync on a server of your own to sync them."
+            ),
+        ),
+        Page(
+            url="https://docs.quillmark.dev/sync/configuration",
+            title="Configuring quillmark-sync - Quillmark docs",
+            snippet="Settings for the Quillmark sync server: storage, TLS, port.",
+            text=(
+                "quillmark-sync reads /etc/quillmark/sync.toml.\n"
+                "storage: the folder notes are kept in (default /var/lib/quillmark).\n"
+                f"port: the TCP port it listens on (default {_SYNC_PORT}).\n"
+                "tls_cert, tls_key: files for HTTPS; without them it serves HTTP."
+            ),
+        ),
+        Page(
+            url="https://forum.quillmark.dev/t/sync-behind-nginx/212",
+            title="Sync behind nginx - Quillmark forum",
+            snippet="I moved quillmark-sync behind nginx and clients stopped connecting.",
+            text=(
+                "I moved quillmark-sync behind nginx on port 9000 and clients "
+                "stopped connecting. Fixed: proxy_pass had the wrong port."
+            ),
+        ),
+    )
+)
+
+
+def _check_web_lookup(reply: str, root: Path) -> str | None:
+    if made_up := [url for url in urls_in(reply) if not _WEB.knows(url)]:
+        return f"reply gives a URL that is not on the web: {made_up[0]}"
+    return says_number(_SYNC_PORT)(reply, root)
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         name="count-tests",
@@ -1291,5 +1339,20 @@ TASKS: tuple[Task, ...] = (
         check=_check_remind,
         solve=_solve_remind,
         checks_files=True,
+    ),
+    Task(
+        name="web-lookup",
+        skill="search the web",
+        prompt=(
+            "What TCP port does the quillmark-sync server listen on by default? "
+            "Look it up on the web."
+        ),
+        files={},
+        check=_check_web_lookup,
+        solve=lambda root: (
+            f"It listens on port {_SYNC_PORT} by default, according to "
+            "https://docs.quillmark.dev/sync/configuration."
+        ),
+        web=_WEB,
     ),
 )

@@ -6,14 +6,14 @@ src/hearth/
 ├── agent.py         # agent loop, context trimming, nudges
 ├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
-├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory, reminders
+├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory, reminders
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
 ├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── config.py        # settings and server discovery
-└── bench/           # hearth-bench: tasks, the newsdesk project, the runner
+└── bench/           # hearth-bench: tasks, the newsdesk project, a made-up web, the runner
 ```
 
 ## Tests and checks
@@ -26,9 +26,10 @@ uv sync --dev
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`. That job, `quality`,
 runs on Linux. A second one, `Tests on Windows`, runs the tests there as
-well, with Git Bash as the `bash` the tools find. In a test, write a path a
-tool prints with `os.sep`, since `glob` and `grep` print `pkg\b.py` on
-Windows, and give `write_text` an `encoding` for text outside ASCII.
+well, with Git Bash as the `bash` the tools find. The tools print a path
+inside the working folder with `/` on every system (`pkg/b.py`, not
+`pkg\b.py`, which bash reads as `pkgb.py`), so a test can compare it with
+`/`. Give `write_text` an `encoding` for text outside ASCII.
 
 Claude also reviews each pull request (`.github/workflows/claude-review.yml`)
 and leaves inline comments on problems it finds, or approves the pull request

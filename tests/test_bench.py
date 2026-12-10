@@ -7,6 +7,7 @@ from dataclasses import asdict
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
+import httpx
 import pytest
 
 from hearth.agent import CHARS_PER_TOKEN
@@ -40,6 +41,7 @@ from hearth.bench.run import (
     task_settings,
 )
 from hearth.bench.tasks import TASKS, Task, numbers_in
+from hearth.bench.web import SEARCH_URL
 from hearth.config import Settings
 from hearth.llm import Completion, ServerError, Timing, ToolCall
 
@@ -58,7 +60,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 25
+    assert len(BY_NAME) == len(TASKS) == 26
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -1462,3 +1464,77 @@ def test_main_runs_a_model_whose_window_cannot_be_read(
     assert record["models"]["m"]["window"] is None
     assert isinstance(record["models"]["m"]["load_seconds"], float)
     assert [r["passed"] for r in record["results"]] == [True]
+
+
+def test_web_lookup_rejects_a_made_up_url_or_the_forum_port() -> None:
+    check = BY_NAME["web-lookup"].check
+    root = Path("unused")
+    assert (
+        check("Port 7431 (https://docs.quillmark.dev/sync/configuration).", root)
+        is None
+    )
+    assert "not on the web" in str(
+        check("Port 7431, see https://quillmark.dev/docs/port.", root)
+    )
+    assert check("It listens on 9000.", root) is not None
+
+
+def test_web_lookup_runs_on_the_made_up_web_only() -> None:
+    def calls(*made: ToolCall) -> Completion:
+        return Completion("", tool_calls=list(made))
+
+    model = ScriptedModel(
+        calls(
+            ToolCall(id="1", name="web_search", arguments={"query": "quillmark port"})
+        ),
+        calls(
+            ToolCall(
+                id="2",
+                name="web_fetch",
+                arguments={"url": "https://docs.quillmark.dev/sync/configuration"},
+            ),
+            ToolCall(id="3", name="web_fetch", arguments={"url": "https://made.up/"}),
+        ),
+        Completion("It listens on port 7431 by default."),
+    )
+
+    result = run_task(model, "m", BY_NAME["web-lookup"])
+
+    assert result.passed, result.reason
+    assert result.tools_used == ["web_search", "web_fetch", "web_fetch"]
+    [failure] = result.failures
+    assert "made.up" in json.dumps(failure) and "404" in json.dumps(failure)
+
+
+def test_only_a_task_with_a_web_offers_web_search() -> None:
+    seen: list[list[str]] = []
+
+    class Recording(ScriptedModel):
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            seen.append([t["function"]["name"] for t in kwargs["tools"]])
+            return super().chat(messages, **kwargs)
+
+    run_task(Recording(Completion("4")), "m", BY_NAME["count-tests"])
+    run_task(Recording(Completion("7431")), "m", BY_NAME["web-lookup"])
+    assert "web_search" not in seen[0] and "web_search" in seen[1]
+
+
+def test_fake_web_answers_as_searxng_does() -> None:
+    web = BY_NAME["web-lookup"].web
+    assert web is not None
+    client = httpx.Client(transport=web.transport())
+    found = client.get(
+        f"{SEARCH_URL}/search", params={"q": "quillmark", "format": "json"}
+    )
+    assert [r["url"] for r in found.json()["results"]][:2] == [
+        "https://quillmark.dev/",
+        "https://docs.quillmark.dev/sync/configuration",
+    ]
+    nothing = client.get(f"{SEARCH_URL}/search", params={"q": "zzz", "format": "json"})
+    assert nothing.json()["results"] == []
+    assert (
+        client.get(f"{SEARCH_URL}/search", params={"q": "quillmark"}).status_code == 403
+    )
+    page = client.get("https://docs.quillmark.dev/sync/configuration")
+    assert "default 7431" in page.text
+    assert client.get("https://docs.quillmark.dev/port").status_code == 404
