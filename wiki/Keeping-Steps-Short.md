@@ -35,7 +35,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   permission, and the model is told. A name cut short in a `bash` command
   (`sed ... inventory.`) gets the rest of the one file it can be. A word
   inside a quoted message, as in `git commit -m "Update the README. Fix
-  typos"`, is left as written.
+  typos"`, is left as written, and so is one in a heredoc's text or after a
+  `#` that starts a comment.
 - **True or false as a string.** The model sends `"ignore_case": "False"`,
   which as text used to count as true: `grep` ignored case, and `edit_file`
   with `"replace_all": "false"` replaced every match. A boolean argument given

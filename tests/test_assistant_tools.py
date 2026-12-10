@@ -96,6 +96,26 @@ SED = "sed -i 's/RESTOCK_AT = 10/RESTOCK_AT = 5/'"
         ("git grep -n inventory.", None),
         ('find . -name "*.py" | xargs grep -l inventory.', None),
         (f"grep -c x notes.md; {SED} inventory.", f"grep -c x notes.md; {SED} inventory.py"),
+        # A heredoc's text and a comment are not arguments either (#157).
+        ("cat > out.txt <<EOF\nSee the inventory.\nEOF", None),
+        ("ls  # then read the inventory.", None),
+        ("cat <<EOF\nSee the inventory.", None),  # never closed
+        ("cat <<< inventory.", None),
+        # A name before them, between them or after them still is.
+        ("cat inventory. > out.txt <<EOF\nSee the inventory.\nEOF",
+         "cat inventory.py > out.txt <<EOF\nSee the inventory.\nEOF"),
+        ("cat inventory.  # the inventory.", "cat inventory.py  # the inventory."),
+        ("cat > out.txt <<EOF\nIt's the inventory.\nEOF\ncat inventory.",
+         "cat > out.txt <<EOF\nIt's the inventory.\nEOF\ncat inventory.py"),
+        ("cat <<-'END' <<X\n\tSee inventory.\n\tEND\ninventory.\nX\ncat inventory.",
+         "cat <<-'END' <<X\n\tSee inventory.\n\tEND\ninventory.\nX\ncat inventory.py"),
+        # What a comment says tells nothing about the command after it.
+        (f"# Lower the threshold in inventory.\n{SED} inventory.",
+         f"# Lower the threshold in inventory.\n{SED} inventory.py"),
+        (f"# don't cd anywhere, or grep\n{SED} inventory.",
+         f"# don't cd anywhere, or grep\n{SED} inventory.py"),
+        # Not comments: a # inside a word, or in quotes.
+        (f"echo $# a#b '# c' && {SED} inventory.", f"echo $# a#b '# c' && {SED} inventory.py"),
     ],
 )  # fmt: skip
 def test_bash_completes_a_name_cut_at_the_dot(

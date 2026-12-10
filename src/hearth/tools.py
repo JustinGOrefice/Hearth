@@ -580,6 +580,79 @@ def _starts_an_argument(command: str, at: int) -> bool:
         return False
 
 
+# A heredoc's opening: `<<EOF`, `<<-EOF`, `<< 'EOF'`, `<<"EOF"` or `<<\EOF`.
+_HEREDOC = re.compile(
+    r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;|&<>()'\"]+))"
+)
+# A here-string and its word, when the word has no quotes: `<<< README.`.
+_HERE_STRING = re.compile(r"<<<[ \t]*[^\s;|&()'\"]*")
+
+
+def _without_text(command: str) -> str:
+    """The command with its comments and heredoc text blanked out.
+
+    A word there is text, not an argument: `See the README.` in a heredoc was
+    completed to README.md and written to the file so, and a `# comment` got
+    the same (#157). Each character of such text becomes a space, so places
+    in the result are places in the command. Line breaks stay.
+    """
+    out = list(command)
+    waiting: list[tuple[str, bool]] = []  # heredocs opened on this line
+    quote = ""
+    at, end = 0, len(command)
+
+    def blank(start: int, stop: int) -> None:
+        for i in range(start, stop):
+            if out[i] not in "\r\n":
+                out[i] = " "
+
+    while at < end:
+        char = command[at]
+        if char == "\n" and waiting:  # quoted or not, the texts start here
+            for word, tabs in waiting:
+                stop = _heredoc_end(command, at + 1, word, tabs)
+                blank(at + 1, stop)
+                at = min(stop, end - 1)
+            waiting = []
+        elif quote:
+            if char == "\\" and quote == '"':
+                at += 1
+            elif char == quote:
+                quote = ""
+        elif char == "\\":
+            at += 1
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (at == 0 or command[at - 1] in " \t\n;&|("):
+            stop = command.find("\n", at)
+            stop = end if stop < 0 else stop
+            blank(at, stop)
+            at = stop - 1
+        elif here_string := _HERE_STRING.match(command, at):
+            blank(at + 3, here_string.end())
+            at += 2  # a quoted word is read on from here
+        elif heredoc := _HEREDOC.match(command, at):
+            waiting.append(
+                (heredoc[2] or heredoc[3] or heredoc[4] or "", bool(heredoc[1]))
+            )
+            at = heredoc.end() - 1
+        at += 1
+    return "".join(out)
+
+
+def _heredoc_end(command: str, start: int, word: str, tabs: bool) -> int:
+    """Where a heredoc's text ends: after its closing line, or with the command."""
+    at = start
+    while at < len(command):
+        stop = command.find("\n", at)
+        stop = len(command) if stop < 0 else stop
+        line = command[at:stop].rstrip("\r")
+        if (line.lstrip("\t") if tabs else line) == word:
+            return stop
+        at = stop + 1
+    return len(command)
+
+
 class BashTool(Tool):
     name = "bash"
     description = (
@@ -640,13 +713,18 @@ class BashTool(Tool):
         if not isinstance(command, str):
             return args, ""
         done: list[str] = []
+        # What comes before a name is read without comments and heredoc text,
+        # so that a quote mark or a `cd` there says nothing about the name.
+        code = _without_text(command)
 
         def complete(match: re.Match[str]) -> str:
-            if not _starts_an_argument(command, match.start()):
+            if code[match.start() : match.end()] != match[0]:
+                return match[0]  # a word of a comment or a heredoc's text (#157)
+            if not _starts_an_argument(code, match.start()):
                 return match[0]  # a word in a quoted message, not a name (#79)
-            if _CHANGES_FOLDER.search(command, 0, match.start()):
+            if _CHANGES_FOLDER.search(code, 0, match.start()):
                 return match[0]  # not known which folder the name is in
-            if _SEARCH_PROGRAM.search(command, 0, match.start()):
+            if _SEARCH_PROGRAM.search(code, 0, match.start()):
                 return match[0]  # may be the pattern, not a file
             quote, word = match[1], match[2]
             folder, slash, name = word.rpartition("/")
