@@ -164,6 +164,8 @@ class TerminalUI(AgentUI):
             detail = _visible(str(args.get("command")))
         else:
             detail = _describe_args(args)
+        if note := tool.confirm_note(args):
+            detail += f"\n  {note}"
         what = tool.name
         if isinstance(tool, McpTool):
             # The server's tool name is the server's text: shown escaped too.
@@ -570,7 +572,7 @@ def open_mcp(settings: Settings, ui: TerminalUI) -> McpSource | None:
         return None
     for notice in bridge.take_notices():
         ui.warn(notice)
-    own = default_tools()
+    own = default_tools(settings.search_url)
     theirs = bridge.list_tools(own)
     settings.schema_tokens = schema_tokens([*own.values(), *theirs.values()])
     added = schema_tokens(theirs.values()) if theirs else 0
@@ -685,7 +687,7 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
     ui.info(f"Extras: mcp {'installed' if extra_installed() else 'not installed'}")
     path = settings.mcp_config_path
     config = load_config(path)
-    own = schema_tokens(default_tools().values())
+    own = schema_tokens(default_tools(settings.search_url).values())
     if not config.servers and not config.errors:
         ui.info(f"MCP servers: none in {path}")
         ui.info(f"Tool schemas: about {own:,} tokens, all Hearth's own")
@@ -705,7 +707,7 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
 
     with McpBridge(config, settings.home, debug_log=settings.debug_log) as bridge:
         bridge.start()
-        tools = bridge.list_tools(default_tools())
+        tools = bridge.list_tools(default_tools(settings.search_url))
         for name, state in bridge.servers.items():
             if state.status != "running":
                 ui.error(f"MCP server {name}: {state.error}")

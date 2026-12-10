@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import httpx
+
 # Best of the NPU models on hearth-bench (2026-12-05): 27 of 30 runs passed,
 # against 25 for gpt-oss-20b-NPU and 18 for Qwen3-4B-Instruct-2507-NPU.
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
@@ -63,6 +65,8 @@ class Settings:
     keep_alive: str | int | None = "30m"
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
+    # A SearXNG instance for web_search (#163). None: the tool is not offered.
+    search_url: str | None = None
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
     # Estimated tokens of every tool schema sent with each request: None for
     # Hearth's own tools only. Set when MCP servers add theirs.
@@ -75,7 +79,7 @@ class Settings:
         from .agent import schema_tokens
         from .tools import default_tools
 
-        return schema_tokens(default_tools().values())
+        return schema_tokens(default_tools(self.search_url).values())
 
     @property
     def context_window(self) -> int:
@@ -125,6 +129,8 @@ class Settings:
             settings.context_budget_set = True
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
+        if search_url := env.get("HEARTH_SEARCH_URL", "").strip():
+            settings.search_url = parse_search_url(search_url)
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
             settings.keep_alive = parse_keep_alive(keep_alive)
         return settings
@@ -190,6 +196,32 @@ def parse_keep_alive(value: str) -> str | int | None:
         f"HEARTH_KEEP_ALIVE={value!r}: give a duration such as 30m or 2h, a number "
         "of seconds, -1 to keep the model loaded while Ollama runs, or default "
         "for Ollama's own 5 minutes"
+    )
+
+
+def normalize_search_url(url: str) -> str:
+    """HEARTH_SEARCH_URL: `host:port`, a URL, or one that ends in /search."""
+    url = url.strip().rstrip("/")
+    if "://" not in url:
+        url = f"http://{url}"
+    return url.removesuffix("/search")
+
+
+def parse_search_url(value: str) -> str:
+    """HEARTH_SEARCH_URL, refused at start-up when it cannot be a URL, so a
+    typo is not first seen as every web_search failing."""
+    url = normalize_search_url(value)
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        parsed, reason = None, str(exc)
+    if parsed is not None and parsed.scheme in ("http", "https") and parsed.host:
+        return value.strip()
+    if parsed is not None:
+        reason = "it needs an http or https URL with a host"
+    raise ValueError(
+        f"HEARTH_SEARCH_URL={value!r}: {reason}. Give your SearXNG's address, "
+        "such as localhost:8888"
     )
 
 

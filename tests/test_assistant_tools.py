@@ -16,6 +16,7 @@ import pytest
 from hearth.permissions import PermissionPolicy
 from hearth.tools import (
     NO_FILES,
+    NO_RESULTS,
     BashLauncher,
     BashTool,
     EditFileTool,
@@ -29,6 +30,7 @@ from hearth.tools import (
     ToolContext,
     ToolError,
     WebFetchTool,
+    WebSearchTool,
     WriteFileTool,
     _expand_braces,
     _walk_files,
@@ -40,7 +42,9 @@ from hearth.tools import (
     find_test_files,
     html_to_text,
     is_read_only_command,
+    normalize_search_url,
     python_hint,
+    search_backend,
     suggest_tool,
     tool_for_verb,
     truncate,
@@ -1309,7 +1313,7 @@ def test_replace_in_files_renames_a_name_in_every_file(ctx: ToolContext) -> None
         "Replaced fetch_user with get_user in 4 places in 3 files:",
         "api.py: 2",
         "users.py: 1",
-        native("pkg/jobs.py: 1"),
+        "pkg/jobs.py: 1",
     ]
     assert (ctx.cwd / "api.py").read_text() == (
         "from users import get_user\n\n\ndef show(user_id):\n"
@@ -1549,11 +1553,6 @@ def test_missing_absolute_path_points_back_to_the_working_directory(
     assert "working directory" not in str(inside.value)  # a plain miss
 
 
-def native(text: str) -> str:
-    """A result's paths as the tools write them here: with \\ on Windows."""
-    return text.replace("/", os.sep)
-
-
 def make_tree(root: Path, *names: str) -> None:
     for name in names:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1696,7 +1695,7 @@ def test_the_search_for_a_file_gives_up_in_a_huge_project(
 
 def test_missing_file_error_lists_files_with_that_name(ctx: ToolContext) -> None:
     make_tree(ctx.cwd, "a/x.py", "b/x.py")
-    names = re.escape(native("a/x.py, b/x.py"))
+    names = re.escape("a/x.py, b/x.py")
     with pytest.raises(ToolError, match=f"Files with that name: {names}$"):
         ReadFileTool().run({"path": "x.py"}, ctx)
     with pytest.raises(ToolError, match=r"no such folder: \S+[/\\]x\.py$"):
@@ -1709,11 +1708,11 @@ def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("")
     glob = GlobTool()
     *found, count = glob.run({"pattern": "**/*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", native("pkg/b.py")]
+    assert sorted(found) == ["a.py", "pkg/b.py"]
     assert count == "(2 files)"
-    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == native("pkg/c.txt\n(1 file)")
+    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt\n(1 file)"
     *found, count = glob.run({"pattern": "*.py"}, ctx).splitlines()
-    assert sorted(found) == ["a.py", native("pkg/b.py")]
+    assert sorted(found) == ["a.py", "pkg/b.py"]
     assert count == "(2 files)"
     assert glob.run({"pattern": "*.rs"}, ctx) == "No files matched."
     with pytest.raises(ToolError):
@@ -1751,7 +1750,7 @@ def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         (ctx.cwd / name).write_text("TODO\n")
     grep = GrepTool()
     out = grep.run({"pattern": "TODO", "include": "*.{py,md}"}, ctx)
-    assert sorted(out.splitlines()) == ["a.py:1: TODO", native("docs/b.md:1: TODO")]
+    assert sorted(out.splitlines()) == ["a.py:1: TODO", "docs/b.md:1: TODO"]
     nothing = {"pattern": "TODO", "include": "*.{rs,go}"}
     assert grep.run(nothing, ctx).startswith("No matches in 0 files.")
 
@@ -1844,15 +1843,13 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
         line.split(":")[0]
         for line in GrepTool().run({"pattern": "x|feed"}, ctx).splitlines()
     ]
-    assert files[:2] == ["z.py", native("src/sources.py")]
+    assert files[:2] == ["z.py", "src/sources.py"]
     # Hidden folders are still found, by grep and by name.
     assert (
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
         == "ci.yml:1: x = 1"
     )
-    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == native(
-        ".github/ci.yml\n(1 file)"
-    )
+    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
 
 
@@ -1917,10 +1914,10 @@ def test_glob_reads_braces_as_a_choice(ctx: ToolContext) -> None:
         lines = glob.run({"pattern": pattern}, ctx).splitlines()
         return sorted(lines if lines == [NO_FILES] else lines[:-1])
 
-    assert found("**/*.{json,toml,ini}") == ["a.json", native("conf/b.toml")]
+    assert found("**/*.{json,toml,ini}") == ["a.json", "conf/b.toml"]
     assert found("{conf,src}/*.{toml,y{a,}ml}") == [
-        native("conf/b.toml"),
-        native("conf/c.yml"),
+        "conf/b.toml",
+        "conf/c.yml",
     ]
     assert found("*.{rs,go}") == ["No files matched."]
     # Braces without a comma are not a choice.
@@ -1936,7 +1933,7 @@ def test_glob_double_star_in_the_middle_matches_zero_folders(ctx: ToolContext) -
         (ctx.cwd / name).parent.mkdir(parents=True, exist_ok=True)
         (ctx.cwd / name).write_text("")
     *out, count = GlobTool().run({"pattern": "src/**/*.py"}, ctx).splitlines()
-    assert sorted(out) == [native("src/a.py"), native("src/pkg/b.py")]
+    assert sorted(out) == ["src/a.py", "src/pkg/b.py"]
     assert count == "(2 files)"
 
 
@@ -2578,8 +2575,155 @@ def test_glob_ends_with_a_count_and_grep_does_not(ctx: ToolContext) -> None:
     )
     # A count after grep's lines made gpt-oss worse at counting calls: it
     # took the count as the answer and then subtracted from it (#116).
-    assert GrepTool().run({"pattern": "def test_"}, ctx) == native(
-        "tests/test_a.py:1: def test_one(): ...\ntests/test_a.py:2: def test_two(): ..."
+    assert (
+        GrepTool().run({"pattern": "def test_"}, ctx)
+        == "tests/test_a.py:1: def test_one(): ...\ntests/test_a.py:2: def test_two(): ..."
     )
     # Nothing found says so as before, with no count.
     assert GlobTool().run({"pattern": "*.rs"}, ctx) == NO_FILES
+
+
+# -- web_search (#163) ---------------------------------------------------------
+
+SEARXNG = "http://localhost:8888"
+
+
+def searxng(
+    results: list[dict[str, Any]] | None = None,
+    status: int = 200,
+    seen: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    """A SearXNG instance: 403 to a search without format=json, as it does
+    when JSON is not among its formats."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        if status != 200:
+            return httpx.Response(status, text="error")
+        if request.url.params.get("format") != "json":
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, json={"results": results or []})
+
+    return httpx.MockTransport(handler)
+
+
+def web_search() -> WebSearchTool:
+    backend = search_backend(SEARXNG)
+    assert backend is not None
+    return WebSearchTool(backend)
+
+
+def test_web_search_lists_numbered_results_for_web_fetch(ctx: ToolContext) -> None:
+    results = [
+        {"title": f"Page {n}", "url": f"https://site.test/{n}", "content": f"About {n}"}
+        for n in range(1, 13)
+    ]
+    # The same page twice, and one that is not a web page, are left out.
+    results.insert(1, {"title": "Again", "url": "https://site.test/1", "content": ""})
+    results.insert(2, {"title": "Ftp", "url": "ftp://site.test/x", "content": ""})
+    results[0]["content"] = "A long\nsnippet " + "word " * 100
+    seen: list[httpx.Request] = []
+    ctx.http_transport = searxng(results, seen=seen)
+
+    out = web_search().run({"query": "  hearth\n assistant "}, ctx)
+
+    [request] = seen
+    assert request.url.path == "/search"
+    assert dict(request.url.params) == {"q": "hearth assistant", "format": "json"}
+    lines = out.splitlines()
+    assert lines[:3] == ["1. Page 1", "   https://site.test/1", lines[2]]
+    assert lines[2].startswith("   A long snippet word") and lines[2].endswith("\u2026")
+    assert len(lines[2]) <= 3 + 160
+    assert lines[3:6] == ["2. Page 2", "   https://site.test/2", "   About 2"]
+    assert "8. Page 8" in lines and "9. Page 9" not in out
+    assert lines[-1] == "(Read a page with web_fetch and its URL.)"
+    assert len(out) < 6000
+
+
+def test_web_search_says_when_nothing_was_found(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng([])
+    tool = web_search()
+    out = tool.run({"query": "zzqx"}, ctx)
+    assert out.startswith(NO_RESULTS) and '"zzqx"' in out
+    assert tool.found_nothing({"query": "zzqx"}, out)
+    with pytest.raises(ToolError, match="give a query"):
+        tool.run({"query": "  "}, ctx)
+
+
+def test_web_search_reports_a_server_error(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng(status=500)
+    with pytest.raises(ToolError, match="returned HTTP 500"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_explains_searxng_with_json_turned_off(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng(status=403)
+    with pytest.raises(ToolError, match=r"HTTP 403\). Tell the user to add json"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_reports_an_unreachable_or_odd_server(ctx: ToolContext) -> None:
+    def refused(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    ctx.http_transport = httpx.MockTransport(refused)
+    with pytest.raises(ToolError, match="could not search: refused"):
+        web_search().run({"query": "x"}, ctx)
+    ctx.http_transport = httpx.MockTransport(lambda r: httpx.Response(200, text="<>"))
+    with pytest.raises(ToolError, match="did not answer with JSON"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_with_a_bad_url_names_the_setting(ctx: ToolContext) -> None:
+    # A typo in the port is not an httpx.HTTPError, and crashed the call.
+    backend = search_backend("localhost:888x")
+    assert backend is not None
+    tool = WebSearchTool(backend)
+    assert "SearXNG at http://localhost:888x," in tool.confirm_note({"query": "x"})
+    with pytest.raises(ToolError, match="HEARTH_SEARCH_URL is not a usable URL"):
+        tool.run({"query": "x"}, ctx)
+
+
+def test_web_search_is_offered_only_with_a_backend() -> None:
+    assert "web_search" not in default_tools()
+    assert "web_search" not in default_tools("")
+    names = list(default_tools("localhost:8888"))
+    assert names.index("web_search") == names.index("web_fetch") + 1
+    assert normalize_search_url("localhost:8888") == SEARXNG
+    assert normalize_search_url(f"{SEARXNG}/search/") == SEARXNG
+    assert normalize_search_url("https://s.test/searx/") == "https://s.test/searx"
+
+
+def test_web_search_asks_first_and_says_where_the_query_goes() -> None:
+    tool = web_search()
+    assert tool.kind({"query": "x"}) == "network"
+    assert not PermissionPolicy("ask").check(tool, {"query": "x"}).allowed
+    assert not PermissionPolicy("readonly").check(tool, {"query": "x"}).allowed
+    assert tool.confirm_note({"query": "x"}) == (
+        "The query goes to SearXNG at localhost:8888, which passes it on to "
+        "search engines such as Google and Bing."
+    )
+    assert WebFetchTool().confirm_note({"url": "x"}) == ""
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("search_web", "web_search"),
+        ("search_internet", "web_search"),
+        ("websearch", "web_search"),
+        ("google", "web_search"),
+        ("google_search", "web_search"),
+        ("search_code", "grep"),
+        ("search_files", "grep"),
+        ("search", "grep"),
+    ],
+)
+def test_made_up_web_search_names(name: str, expected: str | None) -> None:
+    assert tool_for_verb(name, default_tools(SEARXNG)) == expected
+
+
+def test_a_web_search_name_is_not_grep_without_web_search() -> None:
+    assert tool_for_verb("search_web", default_tools()) is None
+    assert tool_for_verb("search_code", default_tools()) == "grep"

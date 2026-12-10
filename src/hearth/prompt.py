@@ -42,6 +42,14 @@ remember's replaces. When one is no longer true, remove it with forget.
 - Be brief. Answer in plain text or simple Markdown. Say plainly when you do \
 not know something or when a step failed."""
 
+# Only with web_search offered (#163). Small models make up a URL when asked
+# to find a page, and web_fetch then fails on it.
+SEARCH_LINE = """\
+- To find a web page, use web_search, then web_fetch a result's URL; never \
+make up a URL. Search for what is not on this computer, not instead of \
+reading local files. A search query leaves the machine, so keep private \
+details out of it."""
+
 
 def build_system_prompt(
     cwd: Path,
@@ -51,6 +59,7 @@ def build_system_prompt(
     pythons: tuple[str, ...] | None = None,
     server: str | None = None,
     mcp_servers: Sequence[str] = (),
+    web_search: bool = False,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -59,6 +68,8 @@ def build_system_prompt(
 
     mcp_servers: the MCP servers whose tools the model has (#159). Each is a
     program the user chose to connect, and can reach beyond the machine.
+    web_search: whether the tool is offered, so the model is told when to use
+    it, and that its query leaves the machine (#163).
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -92,7 +103,10 @@ def build_system_prompt(
         # Without Python, an example that needs it would fail every time.
         else "awk 'BEGIN { print 19.99 + 7.25 + 42.5 }'"
     )
-    sections = [IDENTITY.replace("{arithmetic}", arithmetic), environment]
+    identity = IDENTITY.replace("{arithmetic}", arithmetic)
+    if web_search:
+        identity = identity.replace("\n- Be brief.", f"\n{SEARCH_LINE}\n- Be brief.")
+    sections = [identity, environment]
     if project := read_project_instructions(cwd):
         name, text = project
         sections.append(f"Project instructions from {name}:\n{text}")

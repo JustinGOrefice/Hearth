@@ -1,4 +1,4 @@
-`hearth-bench` runs the assistant on twenty-five tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on twenty-six tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -47,6 +47,13 @@ both, what was read early is needed again at the end:
   be wrong.
 - `long-compare`: which fields an old Atom importer kept that the new parser
   no longer reads. Each file has one function per field, in a different order.
+
+After those comes `web-lookup`, the only task with `web_search`. It asks the default
+port of a server that does not exist, so the answer is only on a page found
+by searching. Search and pages come from a made-up web inside the benchmark
+(`bench/web.py`), which answers as SearXNG does and gives 404 for any other
+URL; nothing leaves the machine. A reply that gives a URL not on that web
+fails, as does the port from a forum post beside the right page.
 
 The last, `mcp-notes`, gives the assistant the tools of a fake MCP server
 for notes (`search_notes`, `read_note`, `add_note`, offered as `notes_...`):
