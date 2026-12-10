@@ -55,7 +55,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 24
+    assert len(BY_NAME) == len(TASKS) == 25
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -1458,3 +1458,19 @@ def test_main_runs_a_model_whose_window_cannot_be_read(
     assert record["models"]["m"]["window"] is None
     assert isinstance(record["models"]["m"]["load_seconds"], float)
     assert [r["passed"] for r in record["results"]] == [True]
+
+
+def test_pdf_page_two_has_its_answer_on_page_two_only(tmp_path: Path) -> None:
+    from hearth.documents import document_text
+
+    root = prepared(BY_NAME["pdf-page-two"], tmp_path)
+    pages = document_text(root / "docs" / "lease.pdf").split("--- page ")
+    assert [("60 days" in page) for page in pages[1:]] == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["30 days, after you move out.", "5 days.", "You need to give notice."],
+)
+def test_pdf_page_two_rejects_the_other_days(reply: str) -> None:
+    assert BY_NAME["pdf-page-two"].check(reply, Path()) is not None

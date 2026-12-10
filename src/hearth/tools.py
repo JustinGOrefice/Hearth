@@ -32,6 +32,13 @@ from typing import Any, ClassVar, Literal, NamedTuple
 import httpx
 
 from . import memory
+from .documents import FORMATS as DOCUMENT_FORMATS
+from .documents import (
+    MAX_DOCUMENT_BYTES,
+    DocumentError,
+    document_text,
+    is_document,
+)
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
@@ -1112,7 +1119,8 @@ def _is_read_only_program(words: list[str]) -> bool:
 class ReadFileTool(Tool):
     name = "read_file"
     description = (
-        "Read a text file. Lines are numbered. Use offset/limit for big files."
+        "Read a text, PDF, Word, Excel or PowerPoint file. Lines are numbered. "
+        "Use offset/limit for big files."
     )
     parameters = _obj(
         ["path"],
@@ -1162,16 +1170,31 @@ class ReadFileTool(Tool):
             return adapted, note
         return args, ""
 
+    def _lines(self, path: Path) -> list[str]:
+        size = path.stat().st_size
+        if is_document(path):
+            # Read as text, then numbered and cut like any other file (#165).
+            if size > MAX_DOCUMENT_BYTES:
+                raise ToolError(f"{path} is larger than 50 MB")
+            try:
+                return document_text(path).splitlines()
+            except DocumentError as error:
+                raise ToolError(str(error)) from error
+        if size > self.max_bytes:
+            raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
+        raw = path.read_bytes()
+        if b"\0" in raw[:4096]:
+            raise ToolError(
+                f"{path} looks like a binary file. read_file reads text files "
+                f"and {DOCUMENT_FORMATS} files"
+            )
+        return raw.decode("utf-8", errors="replace").splitlines()
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
         if not path.is_file():
             raise ctx.missing("file", path)
-        if path.stat().st_size > self.max_bytes:
-            raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
-        raw = path.read_bytes()
-        if b"\0" in raw[:4096]:
-            raise ToolError(f"{path} looks like a binary file")
-        lines = raw.decode("utf-8", errors="replace").splitlines()
+        lines = self._lines(path)
         offset = max(int(args.get("offset") or 1), 1)
         limit = max(int(args.get("limit") or 400), 1)
         chosen = lines[offset - 1 : offset - 1 + limit]

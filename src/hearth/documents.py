@@ -1,0 +1,313 @@
+"""The text of PDF, Word, Excel and PowerPoint files, for read_file.
+
+Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) are zip files of XML,
+read here with the standard library. A PDF needs pypdf (the `documents`
+extra) or poppler's `pdftotext`, whichever is there, pypdf first.
+
+Pages, sheets and slides are marked with a line such as `--- page 2 ---`, so
+the model can say where something is and read a range of lines.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import zipfile
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
+
+# A document's text can be much smaller than the file: a PDF of scans or a
+# deck of pictures. The text is cut to read_file's limits afterwards.
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
+# Each XML part read from a zip, so a small zip that unpacks to gigabytes
+# fails instead of filling memory.
+_MAX_PART_BYTES = 64 * 1024 * 1024
+_PDFTOTEXT_TIMEOUT = 60
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+PDF_INSTALL_HINT = (
+    "reading a PDF needs pypdf or pdftotext. In Hearth's folder, run "
+    "`uv sync --extra documents` to add pypdf, or install poppler "
+    "(poppler-utils on Linux, `brew install poppler` on macOS), which has "
+    "pdftotext"
+)
+NO_TEXT = "no text found: this PDF may be scanned images"
+
+
+class DocumentError(Exception):
+    """A document could not be read, with a reason the model can act on."""
+
+
+def is_document(path: Path) -> bool:
+    return path.suffix.lower() in _READERS
+
+
+def document_text(path: Path) -> str:
+    """The text of a .pdf, .docx, .xlsx or .pptx file, with its parts marked."""
+    reader = _READERS[path.suffix.lower()]
+    try:
+        return reader(path)
+    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as error:
+        kind = path.suffix.lower()
+        raise DocumentError(
+            f"{path} could not be read as a {kind} file ({error})"
+        ) from error
+
+
+def _marked(kind: str, parts: Iterable[tuple[str, str]]) -> str:
+    sections = []
+    for name, text in parts:
+        sections.append(f"--- {kind} {name} ---")
+        if text.strip():
+            sections.append(text.rstrip())
+    return "\n".join(sections)
+
+
+# -- PDF -----------------------------------------------------------------------
+
+
+def _pdf_text(path: Path) -> str:
+    pages = _pypdf_pages(path)
+    if pages is None:
+        pages = _pdftotext_pages(path)
+    if pages is None:
+        raise DocumentError(f"{path}: {PDF_INSTALL_HINT}")
+    if not any(page.strip() for page in pages):
+        raise DocumentError(f"{path}: {NO_TEXT}")
+    return _marked("page", [(str(n), page) for n, page in enumerate(pages, 1)])
+
+
+def _pypdf_pages(path: Path) -> list[str] | None:
+    try:
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+    except ImportError:
+        return None
+    try:
+        reader = PdfReader(path)
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise DocumentError(f"{path} is a PDF locked with a password")
+        return [page.extract_text() or "" for page in reader.pages]
+    except DocumentError:
+        raise
+    except (PdfReadError, ValueError, KeyError, OSError) as error:
+        raise DocumentError(f"{path} could not be read as a PDF ({error})") from error
+
+
+def _pdftotext_pages(path: Path) -> list[str] | None:
+    program = shutil.which("pdftotext")
+    if program is None:
+        return None
+    try:
+        done = subprocess.run(
+            [program, "-enc", "UTF-8", "-layout", str(path), "-"],
+            capture_output=True,
+            timeout=_PDFTOTEXT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DocumentError(f"pdftotext took over {_PDFTOTEXT_TIMEOUT}s") from error
+    if done.returncode != 0:
+        message = done.stderr.decode("utf-8", errors="replace").strip()
+        raise DocumentError(f"{path} could not be read as a PDF ({message})")
+    # pdftotext ends each page with a form feed.
+    pages = done.stdout.decode("utf-8", errors="replace").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    return pages
+
+
+# -- zip files of XML ----------------------------------------------------------
+
+
+def _xml(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:
+    with archive.open(name) as part:
+        data = part.read(_MAX_PART_BYTES + 1)
+    if len(data) > _MAX_PART_BYTES:
+        raise DocumentError(f"{name} in the file unpacks to over 64 MB")
+    return ElementTree.fromstring(data)
+
+
+def _targets(archive: zipfile.ZipFile, part: str) -> dict[str, str]:
+    """A part's relationships: id to the path of the part it points to."""
+    folder = PurePosixPath(part).parent
+    rels = folder / "_rels" / f"{PurePosixPath(part).name}.rels"
+    if str(rels) not in archive.namelist():
+        return {}
+    targets = {}
+    for rel in _xml(archive, str(rels)).iter(f"{_REL}Relationship"):
+        target = rel.get("Target", "")
+        if target.startswith("/"):
+            resolved = target.lstrip("/")
+        else:
+            resolved = _normalize(folder / target)
+        targets[rel.get("Id", "")] = resolved
+    return targets
+
+
+def _normalize(path: PurePosixPath) -> str:
+    parts: list[str] = []
+    for piece in path.parts:
+        if piece == "..":
+            if parts:
+                parts.pop()
+        elif piece != ".":
+            parts.append(piece)
+    return "/".join(parts)
+
+
+# -- Word ----------------------------------------------------------------------
+
+
+def _docx_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        body = _xml(archive, "word/document.xml").find(f"{_W}body")
+    if body is None:
+        return ""
+    return "\n".join(_word_blocks(body))
+
+
+def _word_blocks(parent: ElementTree.Element) -> Iterator[str]:
+    """Paragraphs as lines, and a table's rows as tab-separated cells."""
+    for child in parent:
+        if child.tag == f"{_W}p":
+            yield _word_paragraph(child)
+        elif child.tag == f"{_W}tbl":
+            for row in child.iter(f"{_W}tr"):
+                cells = [
+                    " ".join(_word_paragraph(p) for p in cell.iter(f"{_W}p")).strip()
+                    for cell in row.findall(f"{_W}tc")
+                ]
+                yield "\t".join(cells)
+        elif child.tag == f"{_W}sdt":
+            content = child.find(f"{_W}sdtContent")
+            if content is not None:
+                yield from _word_blocks(content)
+
+
+def _word_paragraph(paragraph: ElementTree.Element) -> str:
+    pieces = []
+    for node in paragraph.iter():
+        if node.tag == f"{_W}t":
+            pieces.append(node.text or "")
+        elif node.tag == f"{_W}tab":
+            pieces.append("\t")
+        elif node.tag in (f"{_W}br", f"{_W}cr"):
+            pieces.append("\n")
+    return "".join(pieces)
+
+
+# -- Excel ---------------------------------------------------------------------
+
+
+_CELL_REF = re.compile(r"([A-Z]+)(\d+)")
+
+
+def _xlsx_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        workbook = "xl/workbook.xml"
+        targets = _targets(archive, workbook)
+        shared = _shared_strings(archive)
+        sheets = []
+        for sheet in _xml(archive, workbook).iter(f"{_S}sheet"):
+            target = targets.get(sheet.get(f"{_R}id", ""))
+            if target is None or target not in archive.namelist():
+                continue
+            rows = _sheet_rows(_xml(archive, target), shared)
+            sheets.append((sheet.get("name", ""), "\n".join(rows)))
+    return _marked("sheet", sheets)
+
+
+def _shared_strings(archive: zipfile.ZipFile) -> list[str]:
+    name = "xl/sharedStrings.xml"
+    if name not in archive.namelist():
+        return []
+    return [
+        "".join(t.text or "" for t in item.iter(f"{_S}t"))
+        for item in _xml(archive, name).iter(f"{_S}si")
+    ]
+
+
+def _column(letters: str) -> int:
+    number = 0
+    for letter in letters:
+        number = number * 26 + ord(letter) - ord("A") + 1
+    return number - 1
+
+
+def _sheet_rows(sheet: ElementTree.Element, shared: list[str]) -> list[str]:
+    """Each row's cells, tab-separated, with a cell's place kept across gaps."""
+    rows = []
+    for row in sheet.iter(f"{_S}row"):
+        cells: dict[int, str] = {}
+        for cell in row.findall(f"{_S}c"):
+            match = _CELL_REF.match(cell.get("r", ""))
+            at = _column(match.group(1)) if match else len(cells)
+            if value := _cell_value(cell, shared):
+                cells[at] = value
+        if cells:
+            rows.append("\t".join(cells.get(i, "") for i in range(max(cells) + 1)))
+    return rows
+
+
+def _cell_value(cell: ElementTree.Element, shared: list[str]) -> str:
+    kind = cell.get("t", "n")
+    if kind == "inlineStr":
+        return "".join(t.text or "" for t in cell.iter(f"{_S}t"))
+    value = cell.findtext(f"{_S}v") or ""
+    if kind == "s":
+        try:
+            return shared[int(value)]
+        except (ValueError, IndexError):
+            return ""
+    if kind == "b":
+        return "TRUE" if value == "1" else "FALSE"
+    return value
+
+
+# -- PowerPoint ----------------------------------------------------------------
+
+
+def _pptx_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        presentation = "ppt/presentation.xml"
+        targets = _targets(archive, presentation)
+        slides = []
+        ids = _xml(archive, presentation).iter(f"{_P}sldId")
+        for number, slide in enumerate(ids, 1):
+            target = targets.get(slide.get(f"{_R}id", ""))
+            if target is None or target not in archive.namelist():
+                continue
+            paragraphs = [
+                _slide_paragraph(p) for p in _xml(archive, target).iter(f"{_A}p")
+            ]
+            text = "\n".join(p for p in paragraphs if p.strip())
+            slides.append((str(number), text))
+    return _marked("slide", slides)
+
+
+def _slide_paragraph(paragraph: ElementTree.Element) -> str:
+    pieces = []
+    for node in paragraph.iter():
+        if node.tag == f"{_A}t":
+            pieces.append(node.text or "")
+        elif node.tag == f"{_A}br":
+            pieces.append("\n")
+    return "".join(pieces)
+
+
+_READERS: dict[str, Callable[[Path], str]] = {
+    ".pdf": _pdf_text,
+    ".docx": _docx_text,
+    ".xlsx": _xlsx_text,
+    ".pptx": _pptx_text,
+}
+
+FORMATS = ", ".join(_READERS)
