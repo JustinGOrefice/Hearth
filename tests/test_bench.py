@@ -1304,6 +1304,60 @@ def test_main_runs_the_tasks_with_the_servers_budget_if_given_none(
     assert json.loads(out.read_text())["settings"]["context_budget"] == 32000
 
 
+@pytest.mark.parametrize("replaced", [True, False])
+def test_main_replaces_a_files_older_pages_only_where_the_server_does(
+    replaced: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A task runs as Hearth does on that server: not replaced on Ollama (#203).
+    out = tmp_path / "results.json"
+    seen: list[bool] = []
+    real_run_task = run_task
+
+    def spy(*args: Any, **kwargs: Any) -> TaskResult:
+        seen.append(kwargs["replace_older_pages"])
+        return real_run_task(*args, **kwargs)
+
+    class Loading(Server):
+        def load(self, model: str, window: int) -> None:
+            pass
+
+    def connect(settings: Settings) -> Server:
+        settings.replace_older_pages = replaced  # as connect() does
+        return Loading(Completion("OK"), Completion("There are 4 test files."))
+
+    monkeypatch.setattr("hearth.bench.run.connect", connect)
+    monkeypatch.setattr("hearth.bench.run.run_task", spy)
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+
+    assert seen == [replaced]
+    assert json.loads(out.read_text())["settings"]["replace_older_pages"] is replaced
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_run_task_replaces_a_files_older_pages_only_when_told_to(
+    replaced: bool,
+) -> None:
+    requests: list[list[dict[str, Any]]] = []
+
+    class Recording(ScriptedModel):
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            requests.append([dict(m) for m in messages])
+            return super().chat(messages, **kwargs)
+
+    def read(call_id: str, offset: int) -> Completion:
+        args = {"path": "inventory.py", "offset": offset}
+        return Completion(
+            "", tool_calls=[ToolCall(id=call_id, name="read_file", arguments=args)]
+        )
+
+    model = Recording(read("1", 1), read("2", 180), Completion("Done."))
+    run_task(model, "m", BY_NAME["long-file-edit"], replace_older_pages=replaced)
+
+    first, second = (m["content"] for m in requests[-1] if m["role"] == "tool")
+    assert first.startswith("[lines 1-" if replaced else "  1  ")
+    assert second.startswith("180  ")
+
+
 @pytest.mark.parametrize(
     ("option", "value"),
     [("--context-budget", "0"), ("--context-budget", "-4000"),

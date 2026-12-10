@@ -42,6 +42,11 @@ class Settings:
     permission_mode: str = "ask"
     max_steps: int = 25
     tool_output_chars: int = 6000
+    # Whether a file's older pages are replaced by a note as the model reads
+    # on in it (#58). It keeps Qwen3.5 on the NPU to the request, and it took
+    # from bonsai-2:27b on a GPU the pages it was reading a long file for
+    # (#203), so the server found decides: connect() turns it off on Ollama.
+    replace_older_pages: bool = True
     # Most tokens of conversation to send, however large the model's window.
     # The NPU reads all of it again on every step at about 400 tokens a second,
     # so this is a limit on waiting: 16,000 is at most about 40 seconds.

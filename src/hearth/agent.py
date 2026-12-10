@@ -43,8 +43,9 @@ DROPPED_OUTPUT = (
 SUPERSEDED = "[removed: this same call was made again later; see its result there]"
 # A line of read_file's output: its number, then two spaces.
 _NUMBERED_LINE = re.compile(r"^ *(\d+)  ", re.MULTILINE)
-# The most characters of one file's pages kept whole in one turn. Past about
-# 8,000 characters of results, Qwen3.5 lost the request (#60, #174).
+# The most characters of one file's pages kept whole in one turn, where older
+# pages are replaced at all (Settings.replace_older_pages). Past about 8,000
+# characters of results, Qwen3.5 lost the request (#60, #174).
 PAGES_KEPT = 8000
 
 
@@ -730,7 +731,7 @@ class Agent:
         else:
             self._unfound.clear()
         result = "\n".join([*notes, self._settle(tool, args, result, message)])
-        if tool.name == "read_file":
+        if tool.name == "read_file" and self.settings.replace_older_pages:
             self._drop_older_pages(str(args["path"]), result, message)
         self.ui.tool_end(tool.name, result, ok=True)
         return result
@@ -750,6 +751,12 @@ class Agent:
         A short page is left alone: replacing a 1,800-character page after the
         first made the model search for a misspelt name until it ran out of
         steps, where it had found the line and passed.
+
+        Only where Settings.replace_older_pages says so, which is not on
+        Ollama: two whole pages are already over PAGES_KEPT, so a model that
+        needs a long file whole only ever has its newest page. bonsai-2:27b,
+        which read reports.py through and answered from it, read it again and
+        again instead until it was stopped (#203).
         """
         numbers = _NUMBERED_LINE.findall(result)
         if not numbers:

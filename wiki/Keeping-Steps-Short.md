@@ -207,16 +207,19 @@ Less text in the conversation means less to read on every step:
   second time the model is pointed to the first. Results under 500 characters
   are left alone, because a note in place of a result can confuse a small
   model and removing a short one saves nothing.
-- When the pages of one file read during a request come to more than 8,000
-  characters, the older pages are replaced by a note giving their line
-  numbers, oldest first. Two whole pages of a 646-line file, 12,000
+- On the NPU, when the pages of one file read during a request come to more
+  than 8,000 characters, the older pages are replaced by a note giving their
+  line numbers, oldest first. Two whole pages of a 646-line file, 12,000
   characters, made Qwen3.5 forget the change it was asked for: it wrote the
   change out in its answer, guessing at lines it had not read, and changed
   nothing (#58). With the first page replaced it searched for the line
   instead: `long-file-edit` passed 9 of 10 runs against 7 of 10 without,
   alternating, and the runs it rescued took 90 to 170 s. Short pages are
   left alone. Replacing a short second page made the model lose its place
-  instead.
+  instead. On Ollama every page stays: two whole pages are already more than
+  8,000 characters, so a model never had more than the newest page of a long
+  file, and one that reads a file through to answer from it could not
+  ([Running on a GPU](Running-on-a-GPU#how-much-conversation-to-send), #203).
 - When you send a new request, long tool results from before the previous
   request are dropped; the answers they led to stay.
 - History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading

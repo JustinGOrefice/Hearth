@@ -1,6 +1,7 @@
 """Tests for the agent loop, system prompt and settings."""
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -47,6 +48,7 @@ from hearth.agent import (
     writes_files,
     written_command,
 )
+from hearth.bench.longer import ATOM_PY, LEGACY_ATOM_PY, LONG_PROJECT_FILES
 from hearth.config import (
     Settings,
     candidate_base_urls,
@@ -58,6 +60,7 @@ from hearth.llm import (
     LOOPED_CALL,
     REPETITION,
     Completion,
+    LemonadeClient,
     OllamaClient,
     ServerError,
     Timing,
@@ -357,6 +360,104 @@ def test_a_page_read_for_an_earlier_request_is_kept(
     first, second = tool_results(agent)
     assert first.startswith("  1  value_000")
     assert second.startswith("101  value_100")
+
+
+def test_earlier_pages_are_kept_where_older_pages_are_not_replaced(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # As on Ollama (#203). The same two reads as in the first test above.
+    settings.tool_output_chars = 5000
+    settings.replace_older_pages = False
+    long_file(tmp_path / "big.py")
+    agent = make_agent(
+        reads({"path": "big.py"}, {"path": "big.py", "offset": 101}),
+        settings,
+        tmp_path,
+    )
+    agent.run("list every value")
+
+    first, second = tool_results(agent)
+    assert first.startswith("  1  value_000")
+    assert second.startswith("101  value_100")
+
+
+class ReadsThrough:
+    """A model that reads each file to its end, a page a step, then answers."""
+
+    def __init__(self, *paths: str) -> None:
+        self.todo = list(paths)
+        self.path, self.offset = self.todo.pop(0), 1
+        self.requests: list[list[dict[str, Any]]] = []
+
+    def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+        self.requests.append([dict(m) for m in messages])
+        last = messages[-1]
+        if last["role"] == "tool":
+            more = re.search(r"read again with offset (\d+)\)$", last["content"])
+            if more:
+                self.offset = int(more.group(1))
+            elif self.todo:
+                self.path, self.offset = self.todo.pop(0), 1
+            else:
+                return Completion("Done.")
+        step = len(self.requests)
+        args = {"path": self.path, "offset": self.offset}
+        return Completion("", tool_calls=[call("read_file", f"r{step}", **args)])
+
+
+def lines_in_view(request: list[dict[str, Any]]) -> int:
+    """How many numbered lines of read_file output a request holds."""
+    results = [m["content"] for m in request if m["role"] == "tool"]
+    return sum(len(re.findall(r"^ *\d+  ", text, re.MULTILINE)) for text in results)
+
+
+def write_atom_files(folder: Path) -> int:
+    """Put long-compare's two files in folder; how many lines they have."""
+    total = 0
+    for path in (ATOM_PY, LEGACY_ATOM_PY):
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_text(LONG_PROJECT_FILES[path])
+        total += len(LONG_PROJECT_FILES[path].splitlines())
+    return total
+
+
+def test_on_ollama_two_long_files_read_through_are_both_still_in_view(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # long-compare asks which fields legacy_atom.py reads that atom.py does
+    # not: both files, whole. bonsai-2:27b read them through in 12 calls and
+    # answered. With older pages replaced it had one page of each at the
+    # end, and read them again until it was stopped after 25 steps (#203).
+    total = write_atom_files(tmp_path)
+    settings.max_steps = 25  # Hearth's own: the files take 12 reads
+    assert OllamaClient.default_context_budget is not None
+    settings.context_budget = OllamaClient.default_context_budget
+    settings.replace_older_pages = OllamaClient.replaces_older_pages
+    model = ReadsThrough(ATOM_PY, LEGACY_ATOM_PY)
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = settings.context_window
+
+    assert agent.run("Which fields does the old importer keep?") == "Done."
+    assert agent.last_stats.trimmed == 0
+    assert lines_in_view(model.requests[-1]) == total
+
+
+def test_on_the_npu_only_the_newest_page_of_each_long_file_stays_in_view(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # What #58 asks for on the NPU, and what failed long-compare on Ollama:
+    # two whole pages are over the 8,000 characters, so no second page stays.
+    total = write_atom_files(tmp_path)
+    settings.max_steps = 25  # Hearth's own: the files take 12 reads
+    assert settings.replace_older_pages == LemonadeClient.replaces_older_pages
+    model = ReadsThrough(ATOM_PY, LEGACY_ATOM_PY)
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("Which fields does the old importer keep?") == "Done."
+    results = [m["content"] for m in model.requests[-1] if m["role"] == "tool"]
+    assert results[0].startswith("[lines 1-")
+    assert results[0].endswith(" of atom.py, read above; not shown again]")
+    assert lines_in_view(model.requests[-1]) < total / 3
 
 
 def test_a_made_up_tool_name_runs_the_tool_it_plainly_meant(
