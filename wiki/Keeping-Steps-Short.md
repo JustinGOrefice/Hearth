@@ -126,6 +126,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the 6 runs that wrote the space each made the edit at once and passed,
   mostly in 8 or 9 steps; before, 4 of 7 such runs got through, in 12 to 20
   steps, and one wrote `PAGE_ SIZE = 25` into the file.
+  The model also copies `old_text` right and writes the space in `new_text`
+  only. That edit matches, and used to put `PAGE_ SIZE = 25` in the file,
+  which the model read back and called done (#183). Now a name in `new_text`
+  that `old_text` has without the space is read without it, and the result
+  says `read PAGE_ SIZE as PAGE_SIZE in new_text`. A name `old_text` lacks,
+  or has with the space too, is left as written. In 10 `project-page-size`
+  runs a side, it fired in 3, which all passed, and the task went from 7 of
+  10 to 10 of 10. Each of the 3 failures was an edit that went through with
+  `PAGE_SIZE` not 25, as this one does.
 - **Edits with the wrong indentation.** When the first line of an edit
   belongs 4 spaces deep, the model often sends it, and every line after it,
   4 spaces deeper. How `read_file` shows the line makes no difference: with a
