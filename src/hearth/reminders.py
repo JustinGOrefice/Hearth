@@ -191,6 +191,8 @@ def _normal(text: str) -> str:
 def _iso(text: str, zone: tzinfo | None) -> datetime | None:
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt ]\d{1,2}:\d{2}\S*", text):
         return None
+    # fromisoformat takes only a two-digit hour; 9:00 here is 09:00.
+    text = re.sub(r"([Tt ])(\d):", r"\g<1>0\2:", text)
     try:
         found = datetime.fromisoformat(text)
     except ValueError as exc:
