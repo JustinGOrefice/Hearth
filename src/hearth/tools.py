@@ -41,6 +41,13 @@ SKIP_DIRS = {
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "htmlcov",
 }  # fmt: skip
 
+# Where a device's name ends in a command: at the end, at white space, at a
+# character with which the shell ends a word, or at one that closes what the
+# command is written inside, as in `sh -c 'ls 2>/dev/null'`, a `...`
+# substitution, awk's `{print > "/dev/stderr"}` or a list in JSON or Python.
+# Anything else carries the name on, and /dev/null2 is another device.
+_NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
+
 # Never run these, whatever the permission mode.
 BLOCKED_COMMANDS = [
     # rm of /, ~ or $HOME, with any options (-rf, --recursive, --no-preserve-root).
@@ -49,7 +56,7 @@ BLOCKED_COMMANDS = [
     ),
     # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
     # only throw the data away or print it (#80).
-    re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)(?=$|[\s;|&)]))"),
+    re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)" + _NAME_ENDS + ")"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     # Output sent to a device (`>`, `>>`, `&>`, `>|`, `>&`), except to one that
     # cannot hold a disk's data: it throws the text away, prints it, or sends
@@ -61,7 +68,8 @@ BLOCKED_COMMANDS = [
         r">[|&]?\s*/dev/(?!(null|zero|full|u?random|std(in|out|err)|console|tty\w*"
         r"|clipboard"
         r"|(fd|pts)/\d+|(shm|tcp|udp)/(?![^\s;|&()<>]*\.\.)[^\s;|&()<>]*)"
-        r"(?=$|[\s;|&()<>]))"
+        + _NAME_ENDS
+        + ")"
     ),
 ]
 # Quoting, which bash takes off before the command runs: quote marks, the `$`

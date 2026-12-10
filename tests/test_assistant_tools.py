@@ -525,7 +525,17 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "echo x > /dev/nvme0n1", "cat disk.img >> /dev/mmcblk0", "cat disk.img >| /dev/vda",
      "cat disk.img &> /dev/hda", "cat disk.img >& /dev/sdb1", "echo x 1<>/dev/sda",
      "echo x > /dev/mapper/root", "echo x > /dev/shm/../sda", "echo x > /dev/null2",
-     "echo x > /dev/clipboard2", "echo x > /dev/clipboard/../sda"],
+     "echo x > /dev/clipboard2", "echo x > /dev/clipboard/../sda",
+     # Written inside another command, a disk is still a disk (#156).
+     "sh -c 'cat x > /dev/sda'", 'bash -c "echo x >/dev/sda"', "echo `cat x >/dev/sda`",
+     "sh -c 'cat x > /dev/null2'", "sh -c 'echo x > /dev/shm/../sda'",
+     "awk '{print > \"/dev/sda\"}' f", 'bash -c "dd if=x of=/dev/sda"',
+     'dd if=x "of=/dev/sda"', 'dd if=x of=/dev/null"2"',
+     "python -c 'subprocess.run(\"ls > /dev/sda\", shell=True)'",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"make > /dev/sda\", \"ls\"]}\nEOF",
+     # A quote mark that ends an allowed name does not let more of one through.
+     'echo x > /dev/null"2"', 'echo x > "/dev/null"2', 'echo x > /dev/tty"/../sda"',
+     "echo x > /dev/null'/../sda'", "echo x > /dev/null$x"],
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
@@ -563,6 +573,30 @@ def test_bash_allows_harmless_mentions_of_mkfs_and_dd(command: str) -> None:
 def test_bash_allows_output_sent_where_no_disk_is(command: str) -> None:
     # The redirect rule covers every device but these, which only throw the
     # text away, print it or send it somewhere (#156).
+    assert BashTool().blocked_reason({"command": command}) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["sh -c 'ls 2>/dev/null'", 'bash -c "ls 2>/dev/null"', 'ssh host "cmd 2>/dev/null"',
+     "find . -exec sh -c 'x 2>/dev/null' \\;", "xargs -I{} sh -c 'test -f {} 2>/dev/null'",
+     "timeout 5 sh -c 'cmd >/dev/null 2>&1'", "sh -c 'echo x > /dev/shm/a.txt'",
+     # Backticks, alone and inside quotes.
+     "echo `cmd 2>/dev/null`", "x=`git rev-parse HEAD 2>/dev/null`; echo $x",
+     '[ -n "`which uv 2>/dev/null`" ] && echo yes',
+     # Another language's code, in an argument or in a file being written.
+     "awk '{print > \"/dev/stderr\"}' f", "perl -e 'open(F, \">/dev/null\"); print F 1'",
+     "python -c \"import os; os.system('ls 2>/dev/null')\"",
+     "python -c 'import subprocess; subprocess.run(\"ls > /dev/null\", shell=True)'",
+     "cat > run.json <<'EOF'\n{\"cmd\": \"make > /dev/null\"}\nEOF",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"make > /dev/null\", \"ls\"]}\nEOF",
+     "cat > run.json <<'EOF'\n{\"cmds\": [\"ls\", \"make > /dev/null\"]}\nEOF",
+     # dd, the same.
+     'bash -c "dd if=x of=/dev/null"', 'dd if=x "of=/dev/null"'],
+)  # fmt: skip
+def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> None:
+    # The device's name ends where the command it is written in does: a closing
+    # quote mark, backtick, brace, bracket or comma is no part of it (#156).
     assert BashTool().blocked_reason({"command": command}) is None
 
 
