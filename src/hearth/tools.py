@@ -50,8 +50,21 @@ BLOCKED_COMMANDS = [
     # only throw the data away or print it (#80).
     re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)(?=$|[\s;|&)]))"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
-    re.compile(r">\s*/dev/sd[a-z]"),
+    # Output sent to a device (`>`, `>>`, `&>`, `>|`, `>&`), except to one that
+    # cannot hold a disk's data: it throws the text away, prints it, or sends
+    # it to a terminal, a serial port, shared memory or the network (#156).
+    # Under /dev/shm and bash's /dev/tcp and /dev/udp any path will do, unless
+    # it has a `..`, which could lead back out to a disk.
+    re.compile(
+        r">[|&]?\s*/dev/(?!(null|zero|full|u?random|std(in|out|err)|console|tty\w*"
+        r"|(fd|pts)/\d+|(shm|tcp|udp)/(?![^\s;|&()<>]*\.\.)[^\s;|&()<>]*)"
+        r"(?=$|[\s;|&()<>]))"
+    ),
 ]
+# Quoting, which bash takes off before the command runs: quote marks, the `$`
+# of $'...' and $"...", backslashes, and a backslash with the line break it
+# joins two lines over.
+_QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
 # mkfs formats a disk, so it is never run either. A command that only reads,
 # such as `grep mkfs notes.txt` or `ls /sbin/mkfs*`, cannot run it, so a
 # mention of it there is let through (#80).
@@ -670,8 +683,17 @@ class BashTool(Tool):
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
-        if any(p.search(command) for p in BLOCKED_COMMANDS) or (
-            _FORMATS_DISK.search(command) and not is_read_only_command(command)
+        # The command is read twice: as written, and with its quoting taken
+        # off. The patterns expect a path as bash sees it, so `of="/dev/sda"`,
+        # `> '/dev/sda'` and `of=/dev/"sda"` got past them, and in auto mode
+        # nothing else stood in the way (#156). Taking the quoting off is plain
+        # text removal, so unlike parsing the command it cannot fail.
+        bare = _QUOTING.sub("", command)
+        if any(
+            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
+        ) or (
+            (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"
         return None

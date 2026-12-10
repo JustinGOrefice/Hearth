@@ -491,7 +491,18 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "rg --pre mkfs.ext4 x", "grep mkfs notes.txt > /dev/sda",
      # dd onto any device but /dev/null, /dev/zero or /dev/stdout (#80).
      "sudo dd if=disk.iso of=/dev/sdb bs=4M", "dd if=/dev/zero of=/dev/nvme0n1",
-     "dd if=/dev/zero of=/dev/null of=/dev/sda", "dd if=/dev/zero of=/dev/null2"],
+     "dd if=/dev/zero of=/dev/null of=/dev/sda", "dd if=/dev/zero of=/dev/null2",
+     # Quoting the device, or part of it, must not get a command through (#156).
+     'dd if=/dev/zero of="/dev/sda" bs=1M', "dd if=/dev/zero of='/dev/sda'",
+     'dd if=/dev/zero of="/dev/nvme0n1"', 'dd if=/dev/zero of=/dev/"sda"',
+     "dd if=/dev/zero of=\\/dev/sda", "dd if=/dev/zero of=$'/dev/sda'",
+     'dd if=/dev/zero of="/dev/null2"', 'dd if=/dev/zero of="/dev/null"x',
+     "dd if=/dev/zero \\\n  of=/dev/sda", 'mk"fs".ext4 /dev/sda1', 'rm "-rf" /',
+     # Output sent to a device, by any kind of redirect (#156).
+     "echo x >/dev/sda", 'echo x > "/dev/sda"', "echo x > '/dev/sda'",
+     "echo x > /dev/nvme0n1", "cat disk.img >> /dev/mmcblk0", "cat disk.img >| /dev/vda",
+     "cat disk.img &> /dev/hda", "cat disk.img >& /dev/sdb1", "echo x 1<>/dev/sda",
+     "echo x > /dev/mapper/root", "echo x > /dev/shm/../sda", "echo x > /dev/null2"],
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
@@ -502,10 +513,31 @@ def test_bash_blocks_catastrophic_commands(command: str) -> None:
     ["grep mkfs notes.txt", "grep -rn mkfs src | head", "ls /sbin/mkfs*",
      "which mkfs.ext4", "git log --grep mkfs",
      "dd if=/dev/zero of=/dev/null count=1", "dd if=/dev/sda of=/dev/null bs=1M count=1",
-     "dd if=/dev/urandom of=/dev/stdout count=1 | od -x", "dd if=x of=/dev/zero"],
+     "dd if=/dev/urandom of=/dev/stdout count=1 | od -x", "dd if=x of=/dev/zero",
+     # Quoted, they are as harmless (#156).
+     'dd if=/dev/zero of="/dev/null" count=1', "dd if=x of='/dev/zero'",
+     'dd if=/dev/urandom of="/dev/stdout" count=1 | od -x', 'grep "mkfs" notes.txt'],
 )  # fmt: skip
 def test_bash_allows_harmless_mentions_of_mkfs_and_dd(command: str) -> None:
     # Reading about mkfs, or dd that throws its data away, harms nothing (#80).
+    assert BashTool().blocked_reason({"command": command}) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["ls 2>/dev/null", "ls > /dev/null 2>&1", "ls &>/dev/null", "ls >>/dev/null",
+     'ls 2> "/dev/null"', "(echo x > /dev/null)", "echo x >/dev/null;ls",
+     "echo oops > /dev/stderr", "echo oops >/dev/stdout", "echo hi > /dev/tty",
+     "echo AT > /dev/ttyUSB0", "echo x > /dev/fd/3", "echo x > /dev/pts/2",
+     "echo x > /dev/shm/scratch.txt", "exec 3<>/dev/tcp/localhost/8080",
+     "echo ping > /dev/udp/127.0.0.1/53",
+     # Not a redirect onto a device at all.
+     "ls -l /dev/sda > out.txt", "echo x > dev/sda", "cat /dev/sda1 | head -c 16",
+     'echo "a > b"', 'rm -rf "$HOME"/build'],
+)  # fmt: skip
+def test_bash_allows_output_sent_where_no_disk_is(command: str) -> None:
+    # The redirect rule covers every device but these, which only throw the
+    # text away, print it or send it somewhere (#156).
     assert BashTool().blocked_reason({"command": command}) is None
 
 
@@ -2052,6 +2084,10 @@ def test_readonly_and_auto_modes() -> None:
     assert auto.check(BashTool(), {"command": "make"}).allowed
     blocked = auto.check(BashTool(), {"command": "rm -rf /"})
     assert not blocked.allowed and blocked.reason.startswith("Blocked")
+    # In auto mode the blocklist is the only check, so a quoted device must
+    # not get past it (#156).
+    quoted = auto.check(BashTool(), {"command": 'dd if=/dev/zero of="/dev/sda"'})
+    assert not quoted.allowed and quoted.reason.startswith("Blocked")
 
 
 def test_no_confirm_callback_refuses_and_bad_mode_rejected() -> None:
