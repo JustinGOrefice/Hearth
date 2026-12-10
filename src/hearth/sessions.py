@@ -1,0 +1,212 @@
+"""Saved conversations, in ~/.hearth/sessions, for `hearth --continue` (#161).
+
+Each conversation is one JSON file, `<started>-<id>.json`, written again after
+every turn. Its messages are kept in OpenAI form, as the agent holds them, so a
+conversation can go on under another model or server. The files hold whatever
+the model read (file contents, command output, web pages), which can include
+keys, so only their owner can read them: 0600 in a folder that is 0700, as on
+Linux and macOS a private key is.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+# Saved conversations kept; older ones are deleted when a newer one is saved.
+KEEP = 100
+# Characters of the first request that make a conversation's title.
+TITLE_CHARS = 60
+VERSION = 1
+
+
+class BrokenSession(ValueError):
+    """A session file that cannot be read: half-written, edited, or not ours."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(
+            f"Could not read the saved conversation {path}: {reason}. "
+            "Delete the file if it is not needed."
+        )
+        self.path = path
+
+
+@dataclass
+class Session:
+    """One saved conversation.
+
+    cwd: the folder it started in, which `hearth --continue` looks for.
+    working: where the tools were working when it was saved, which a `cd` in
+    bash may have moved.
+    """
+
+    cwd: Path
+    working: Path | None = None
+    model: str = ""
+    backend: str = ""
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    todos: list[dict[str, str]] = field(default_factory=list)
+    started: datetime = field(default_factory=lambda: datetime.now().astimezone())
+    updated: datetime | None = None
+    id: str = field(default_factory=lambda: secrets.token_hex(3))
+    title: str = ""
+    # The file it was read from or is written to; set by save and load.
+    path: Path | None = None
+
+    @property
+    def file_name(self) -> str:
+        return f"{self.started:%Y%m%d-%H%M%S}-{self.id}.json"
+
+    def turns(self, is_turn_start: Callable[[dict[str, Any]], bool]) -> int:
+        return sum(1 for m in self.messages if is_turn_start(m))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "version": VERSION,
+            "id": self.id,
+            "title": self.title,
+            "started": self.started.isoformat(),
+            "updated": (self.updated or self.started).isoformat(),
+            "cwd": str(self.cwd),
+            "working": str(self.working or self.cwd),
+            "model": self.model,
+            "backend": self.backend,
+            "todos": self.todos,
+            "messages": self.messages,
+        }
+
+
+def title_of(text: str) -> str:
+    """A title from the first request: its first line, cut short."""
+    line = next((s.strip() for s in text.splitlines() if s.strip()), "")
+    if len(line) > TITLE_CHARS:
+        line = line[: TITLE_CHARS - 1].rstrip() + "…"
+    return line
+
+
+def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
+    """Write the session to its file in folder, then delete all but the newest keep.
+
+    The file is written whole to a temporary file beside it and renamed over
+    the old one, so a crash part way through leaves the last good copy.
+    """
+    _private_folder(folder)
+    session.updated = datetime.now().astimezone()
+    if not session.title:
+        first = next((m for m in session.messages if m.get("role") == "user"), None)
+        if first and isinstance(first.get("content"), str):
+            session.title = title_of(first["content"])
+    path = session.path or folder / session.file_name
+    data = json.dumps(session.to_json(), ensure_ascii=False, indent=1)
+    handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
+    try:
+        # mkstemp makes the file 0600 already.
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    session.path = path
+    prune(folder, keep, spare=path)
+    return path
+
+
+def _private_folder(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":  # mkdir's mode leaves a folder that was there as it was
+        folder.chmod(0o700)
+
+
+def files(folder: Path) -> list[Path]:
+    """The session files in folder, the last saved first."""
+    try:
+        found = [p for p in folder.glob("*.json") if p.is_file()]
+    except OSError:
+        return []
+
+    def saved(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(found, key=lambda p: (saved(p), p.name), reverse=True)
+
+
+def prune(folder: Path, keep: int = KEEP, spare: Path | None = None) -> None:
+    """Delete all but the newest keep session files, never spare."""
+    for path in [p for p in files(folder) if p != spare][max(keep - 1, 0) :]:
+        path.unlink(missing_ok=True)
+
+
+def load(path: Path) -> Session:
+    """Read a session file, or raise BrokenSession naming it."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise BrokenSession(path, exc.strerror or str(exc)) from exc
+    except UnicodeDecodeError as exc:
+        raise BrokenSession(path, "it is not UTF-8") from exc
+    except json.JSONDecodeError as exc:
+        raise BrokenSession(path, f"it is not whole JSON ({exc.msg})") from exc
+    try:
+        if not isinstance(data, dict):
+            raise TypeError("not an object")
+        messages = data["messages"]
+        todos = data.get("todos") or []
+        if not isinstance(messages, list) or not all(
+            isinstance(m, dict) and isinstance(m.get("role"), str) for m in messages
+        ):
+            raise TypeError("messages is not a list of messages")
+        if not isinstance(todos, list) or not all(
+            isinstance(t, dict) and isinstance(t.get("content"), str) for t in todos
+        ):
+            raise TypeError("todos is not a list of items")
+        started = datetime.fromisoformat(data["started"])
+        updated = datetime.fromisoformat(data.get("updated") or data["started"])
+        return Session(
+            cwd=Path(data["cwd"]),
+            working=Path(data.get("working") or data["cwd"]),
+            model=str(data.get("model", "")),
+            backend=str(data.get("backend", "")),
+            messages=messages,
+            todos=[
+                {"content": t["content"], "status": str(t.get("status", "pending"))}
+                for t in todos
+            ],
+            started=started,
+            updated=updated,
+            id=str(data.get("id", "")),
+            title=str(data.get("title", "")),
+            path=path,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        what = f"{exc.args[0]} is missing" if isinstance(exc, KeyError) else str(exc)
+        raise BrokenSession(path, f"it is not a Hearth conversation ({what})") from exc
+
+
+def recent(folder: Path) -> tuple[list[Session], list[BrokenSession]]:
+    """The saved sessions, the last saved first, and the files that are broken."""
+    found: list[Session] = []
+    broken: list[BrokenSession] = []
+    for path in files(folder):
+        try:
+            found.append(load(path))
+        except BrokenSession as exc:
+            broken.append(exc)
+    return found, broken
+
+
+def same_folder(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
