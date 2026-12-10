@@ -23,6 +23,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# PDFs for read_file (#165).
+documents = [
+    "pypdf[crypto]>=5",
+]
 # Tools from MCP servers (#159). `keyring` keeps OAuth tokens in the operating
 # system's keyring where there is one.
 mcp = [
@@ -31,7 +35,7 @@ mcp = [
 ]
 # Every optional extra. Later extras join this one; CI installs it.
 all = [
-    "hearth-assistant[mcp]",
+    "hearth-assistant[documents,mcp]",
 ]
 
 [dependency-groups]
@@ -41,6 +45,7 @@ dev = [
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
     "pre-commit>=3.5.0",
+    "pypdf>=5",
 ]
 
 [build-system]

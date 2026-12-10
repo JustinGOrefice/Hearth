@@ -1,0 +1,423 @@
+"""Tests for saved conversations and hearth --continue (#161)."""
+
+import io
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from hearth import cli, sessions
+from hearth.config import Settings
+from hearth.llm import LemonadeClient
+from tests.test_assistant_cli import fake_lemonade, make_agent, output
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="file modes are POSIX")
+
+
+@pytest.fixture
+def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    for name in ["HEARTH_BASE_URL", "LEMONADE_BASE_URL", "HEARTH_MODEL"]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("HEARTH_SAVE_SESSIONS", raising=False)
+    monkeypatch.setenv("HEARTH_HOME", str(tmp_path / "home"))
+    return Settings(
+        base_url="http://lemonade.test/v1", backend="lemonade", home=tmp_path / "home"
+    )
+
+
+@pytest.fixture
+def ui() -> cli.TerminalUI:
+    return cli.TerminalUI(out=io.StringIO(), color=False)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    folder = tmp_path / "project"
+    folder.mkdir()
+    return folder
+
+
+def lemonade(sent: list[list[dict[str, Any]]]) -> httpx.MockTransport:
+    """fake_lemonade that also keeps the whole conversation of each request."""
+    real = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            sent.append(json.loads(request.content)["messages"])
+        return real.handle_request(request)
+
+    return httpx.MockTransport(handler)
+
+
+def connect_to(
+    monkeypatch: pytest.MonkeyPatch, sent: list[list[dict[str, Any]]]
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade(sent)),
+    )
+
+
+def saved(settings: Settings) -> list[Path]:
+    return sessions.files(settings.sessions_path)
+
+
+def user_texts(messages: list[dict[str, Any]]) -> list[str]:
+    return [m["content"] for m in messages if m["role"] == "user"]
+
+
+def test_a_session_saves_and_loads_as_it_was(tmp_path: Path) -> None:
+    folder = tmp_path / "sessions"
+    messages = [
+        {"role": "user", "content": "Fix the failing test in café.py\nand more"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "x = 1"},
+        {"role": "assistant", "content": "Done."},
+    ]
+    todos = [{"content": "Fix it", "status": "in_progress"}]
+    session = sessions.Session(
+        cwd=tmp_path, model="m", backend="ollama", messages=messages, todos=todos
+    )
+    path = sessions.save(session, folder)
+    assert path.parent == folder and path.name.endswith(f"-{session.id}.json")
+    loaded = sessions.load(path)
+    assert loaded.messages == messages and loaded.todos == todos
+    assert (loaded.cwd, loaded.model, loaded.backend) == (tmp_path, "m", "ollama")
+    assert loaded.title == "Fix the failing test in café.py"
+    assert loaded.started == session.started and loaded.path == path
+    # Saving again writes the same file, leaving no temporary one behind.
+    loaded.messages.append({"role": "user", "content": "again"})
+    assert sessions.save(loaded, folder) == path
+    assert [p.name for p in folder.iterdir()] == [path.name]
+    assert len(sessions.load(path).messages) == 5
+
+
+def test_a_long_first_request_makes_a_short_title() -> None:
+    title = sessions.title_of("\n  " + "word " * 40)
+    assert len(title) == sessions.TITLE_CHARS and title.endswith("…")
+
+
+@posix_only
+def test_only_the_user_can_read_saved_sessions(tmp_path: Path) -> None:
+    folder = tmp_path / "sessions"
+    folder.mkdir(mode=0o755)
+    folder.chmod(0o755)
+    session = sessions.Session(
+        cwd=tmp_path, messages=[{"role": "user", "content": "hi"}]
+    )
+    path = sessions.save(session, folder)
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_only_the_newest_sessions_are_kept(tmp_path: Path) -> None:
+    folder = tmp_path / "sessions"
+    paths = []
+    for n in range(5):
+        session = sessions.Session(
+            cwd=tmp_path, messages=[{"role": "user", "content": f"request {n}"}]
+        )
+        paths.append(sessions.save(session, folder, keep=3))
+        os.utime(paths[-1], (n, n))  # saved in order, a second apart
+    assert set(sessions.files(folder)) == set(paths[2:])
+    # The one being saved stays, even when its file is the oldest.
+    oldest = sessions.load(paths[2])
+    sessions.save(oldest, folder, keep=1)
+    assert sessions.files(folder) == [paths[2]]
+
+
+def test_the_default_keeps_a_hundred(tmp_path: Path) -> None:
+    folder = tmp_path / "sessions"
+    for n in range(sessions.KEEP + 2):
+        session = sessions.Session(
+            cwd=tmp_path, messages=[{"role": "user", "content": "hi"}], id=f"{n:04}"
+        )
+        os.utime(sessions.save(session, folder), (n, n))
+    kept = sessions.files(folder)
+    assert len(kept) == sessions.KEEP == 100
+    assert kept[-1].name.endswith("-0002.json")
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ('{"messages": [{"role": "user", "con', "it is not whole JSON"),
+        ("[]", "it is not a Hearth conversation"),
+        ('{"cwd": "/x", "started": "2026-12-10T10:00:00"}', "messages is missing"),
+        (
+            '{"cwd": "/x", "started": "yesterday", "messages": []}',
+            "it is not a Hearth conversation",
+        ),
+        ('{"cwd": "/x", "started": "2026-12-10", "messages": [1]}', "messages is not"),
+    ],
+)
+def test_a_broken_session_file_is_named(
+    tmp_path: Path, content: str, reason: str
+) -> None:
+    path = tmp_path / "20261210-100000-abc.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(sessions.BrokenSession) as caught:
+        sessions.load(path)
+    assert str(path) in str(caught.value) and reason in str(caught.value)
+
+
+def test_hearth_save_sessions_reads_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings.from_env({}).save_sessions
+    assert not Settings.from_env({"HEARTH_SAVE_SESSIONS": "off"}).save_sessions
+    assert not Settings.from_env({"HEARTH_SAVE_SESSIONS": "0"}).save_sessions
+    assert Settings.from_env({"HEARTH_SAVE_SESSIONS": "on"}).save_sessions
+
+
+def test_a_conversation_survives_quitting_and_continues(
+    settings: Settings,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    lines = iter(["Fix the tests", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.main(["--cwd", str(project)]) == 0
+    [path] = saved(settings)
+    session = sessions.load(path)
+    assert session.title == "Fix the tests" and session.cwd == project.resolve()
+    assert user_texts(session.messages) == ["Fix the tests"]
+
+    # Give it a checklist, as the todo tool would have.
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["todos"] = [{"content": "Run pytest", "status": "pending"}]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    lines = iter(["/todos", "and now the docs", "/exit"])
+    capsys.readouterr()
+    assert cli.main(["-c", "--cwd", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "Resumed “Fix the tests”: 1 turn" in out
+    assert out.count("[ ] Run pytest") == 2  # on resuming, and for /todos
+    assert user_texts(sent[-1][1:]) == ["Fix the tests", "and now the docs"]
+    # The same file, now with both turns.
+    assert saved(settings) == [path]
+    assert len(user_texts(sessions.load(path).messages)) == 2
+
+
+def test_continue_picks_the_newest_in_this_folder(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = settings.sessions_path
+    for n, (cwd, text) in enumerate(
+        [(project, "older here"), (project, "newer here"), (tmp_path, "elsewhere")]
+    ):
+        session = sessions.Session(
+            cwd=cwd, messages=[{"role": "user", "content": text}]
+        )
+        os.utime(sessions.save(session, folder), (n, n))
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    assert cli.main(["-c", "-p", "go on", "--cwd", str(project)]) == 0
+    assert user_texts(sent[-1][1:]) == ["newer here", "go on"]
+    # -p with -c saves the turn to that conversation, and makes no new one.
+    assert len(saved(settings)) == 3
+    assert user_texts(sessions.load(saved(settings)[0]).messages)[-1] == "go on"
+
+
+def test_continue_with_nothing_saved_starts_a_new_one(
+    settings: Settings,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    assert cli.main(["-c", "-p", "hi", "--cwd", str(project)]) == 0
+    assert "No conversation is saved for" in capsys.readouterr().out
+    assert len(saved(settings)) == 1
+
+
+def test_a_plain_prompt_is_not_saved(
+    settings: Settings, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect_to(monkeypatch, [])
+    assert cli.main(["-p", "hi", "--cwd", str(project)]) == 0
+    assert saved(settings) == []
+    assert not settings.sessions_path.exists()
+
+
+def test_nothing_is_saved_with_saving_off(
+    settings: Settings, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEARTH_SAVE_SESSIONS", "off")
+    connect_to(monkeypatch, [])
+    lines = iter(["hello", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.main(["--cwd", str(project)]) == 0
+    assert cli.main(["-c", "-p", "hi", "--cwd", str(project)]) == 0
+    assert not settings.sessions_path.exists()
+
+
+def test_an_empty_conversation_is_not_saved(
+    settings: Settings, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect_to(monkeypatch, [])
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+    assert cli.main(["--cwd", str(project)]) == 0
+    assert saved(settings) == []
+
+
+def test_a_session_from_another_folder_moves_hearth_there(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    session = sessions.Session(
+        cwd=project, messages=[{"role": "user", "content": "there"}]
+    )
+    sessions.save(session, settings.sessions_path)
+    assert cli.handle_command("/resume 1", agent, client, ui, recorder)
+    assert agent.ctx.cwd == project.resolve()
+    assert f"That conversation was in {project.resolve()}" in output(ui)
+    assert recorder.session.path == session.path
+
+
+def test_a_session_whose_folder_is_gone_is_not_resumed(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    gone = tmp_path / "gone"
+    session = sessions.Session(cwd=gone, messages=[{"role": "user", "content": "x"}])
+    assert not cli.resume(agent, session, recorder, ui)
+    assert f"was in {gone}, which is no longer there" in output(ui)
+    assert agent.messages == [] and agent.ctx.cwd == tmp_path.resolve()
+
+
+def test_resuming_keeps_a_cd_made_in_the_conversation(
+    settings: Settings, tmp_path: Path, project: Path, ui: cli.TerminalUI
+) -> None:
+    agent, _ = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    session = sessions.Session(
+        cwd=tmp_path, working=project, messages=[{"role": "user", "content": "x"}]
+    )
+    assert cli.resume(agent, session, recorder, ui)
+    assert agent.ctx.cwd == project.resolve()
+
+
+def test_sessions_and_resume_commands(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+
+    def run(line: str) -> bool:
+        return cli.handle_command(line, agent, client, ui, recorder)
+
+    assert run("/sessions") and "No conversations are saved yet" in output(ui)
+    for n, text in enumerate(["first \x1b[2J", "second"]):
+        session = sessions.Session(
+            cwd=tmp_path,
+            model="Phi-4-NPU",
+            messages=[{"role": "user", "content": text}],
+            todos=[{"content": f"step {n}", "status": "done"}],
+        )
+        os.utime(sessions.save(session, settings.sessions_path), (n, n))
+    assert run("/sessions")
+    text = output(ui)
+    assert "1. " in text and "second  (1 turn)" in text
+    assert "2. " in text and "first \\x1b[2J" in text and "\x1b" not in text
+
+    answers = iter(["2"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert run("/resume")
+    assert agent.messages[0]["content"] == "first \x1b[2J"
+    assert agent.ctx.todos == [{"content": "step 0", "status": "done"}]
+    assert "[x] step 0" in output(ui)
+    assert "It was with Phi-4-NPU; it goes on with Qwen3.5-4B-NPU." in output(ui)
+
+    assert run("/resume 7") and "1 to 2" in output(ui)
+    assert run("/resume 1") and agent.messages[0]["content"] == "second"
+
+    # /reset saves to a new file from then on; the old one stays.
+    old = recorder.session.path
+    assert run("/reset") and agent.messages == [] and agent.ctx.todos == []
+    assert recorder.session.path is None and old is not None and old.exists()
+
+
+def test_a_broken_file_is_named_and_the_rest_are_listed(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    session = sessions.Session(
+        cwd=tmp_path, messages=[{"role": "user", "content": "ok"}]
+    )
+    sessions.save(session, settings.sessions_path)
+    broken = settings.sessions_path / "20261210-100000-bad.json"
+    broken.write_text('{"messages": [', encoding="utf-8")
+    assert cli.handle_command("/sessions", agent, client, ui, cli.Recorder(agent, ui))
+    text = " ".join(output(ui).split())
+    assert f"Could not read the saved conversation {broken}" in text
+    assert "1. " in text and " ok (1 turn)" in text
+
+
+def test_resume_flag_asks_which(
+    settings: Settings,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session = sessions.Session(
+        cwd=project, messages=[{"role": "user", "content": "earlier"}]
+    )
+    sessions.save(session, settings.sessions_path)
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    answers = iter(["1", "later", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert cli.main(["--resume"]) == 0
+    assert user_texts(sent[-1][1:]) == ["earlier", "later"]
+
+    # Enter picks none, and Hearth does not start.
+    connects: list[Settings] = []
+    monkeypatch.setattr(cli, "connect", connects.append)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert cli.main(["--resume"]) == 0 and connects == []
+    assert cli.main(["--resume", "-p", "hi"]) == 2
+    assert "-c with -p" in capsys.readouterr().out
+
+
+def test_a_failed_save_is_said_once(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    settings.home.mkdir(parents=True)
+    settings.sessions_path.write_text("a file where the folder goes")
+    agent, _ = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.messages.append({"role": "user", "content": "hi"})
+    recorder.save()
+    recorder.save()
+    assert output(ui).count("Could not save the conversation") == 1

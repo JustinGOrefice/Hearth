@@ -15,6 +15,8 @@ window's title.
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |
 | `/reset` | start a new conversation |
+| `/sessions` | list saved conversations, newest first |
+| `/resume [N]` | go back to a saved conversation: the one `/sessions` numbers N, or pick from the list |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
 **Messages of several lines.** Enter sends a message. To give one more lines:
@@ -35,6 +37,33 @@ docstrings: an indented `"""` does not end the block, and neither does one
 with more of the paste after it (on Windows outside WSL, where a paste cannot
 be told from typing, that one does). Ctrl-C drops a message that is not sent
 yet. Lines piped to `hearth` are still a turn each.
+
+**Picking a conversation up again.** Each conversation is saved after every
+turn, so quitting does not lose it:
+
+| Flag | What it does |
+|---|---|
+| `hearth -c` (`--continue`) | go on with the newest conversation started in this folder (or in `--cwd`) |
+| `hearth --resume` | list recent conversations (when, folder, title, turns) and ask which |
+| `hearth -c -p "request"` | one request in the newest conversation here, saved to it, for scripts |
+
+A resumed conversation has its checklist back (`/todos`), and goes on with the
+model you have now, which can be another one. Old turns are trimmed to the
+context budget as in any long conversation. One started in another folder
+moves Hearth to that folder, since its paths are relative to it, and says
+so; one whose folder is gone is not resumed. `/reset` starts a new
+conversation and keeps the old one saved.
+
+- **Where.** In `~/.hearth/sessions` (under `HEARTH_HOME`), a JSON file per
+  conversation. Only the newest 100 are kept.
+- **What they hold.** Everything the model saw: your requests, its replies,
+  and the files, command output and web pages it read, which can include a
+  key from a file it opened. On Linux and macOS only you can read them
+  (0600, in a folder that is 0700). Delete a file, or the folder, to forget a
+  conversation; a file Hearth cannot read is named, not loaded.
+- **Not saved.** A plain `hearth -p` without `-c`, so scripts do not push
+  out real conversations, `hearth serve` (the editor keeps its own), and
+  anything with `HEARTH_SAVE_SESSIONS=off`.
 
 **One request, with input piped in.** `hearth -p "request"` answers one
 request and exits. Text piped to it goes with the request:
@@ -107,6 +136,31 @@ stops after 60 seconds, then returns what it has with a line saying where it
 stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
 no longer hold the step up for ever.
+
+**PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
+PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text
+files. The text is numbered and cut like any other file's, so `offset` and `limit` read a range of it, and
+each page, sheet or slide starts with a line such as `--- page 2 ---`. Word
+tables and Excel cells are separated by tabs, sheet by sheet. These files can
+be up to 50 MB.
+
+- **Word, Excel and PowerPoint** need nothing extra.
+- **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.
+  Hearth uses pypdf when it is installed, otherwise `pdftotext` when it is on
+  the PATH. To add pypdf, run `uv sync --extra documents` in Hearth's folder;
+  that adds `cryptography` too, which pypdf needs for encrypted PDFs. An
+  encrypted PDF that pypdf cannot read goes to `pdftotext`, and one locked
+  with a password is refused.
+  `pdftotext` comes with poppler (`poppler-utils` on Linux,
+  `brew install poppler` on macOS). With neither, `read_file` says what to
+  install.
+- **Scanned PDFs** have no text to read: `read_file` says so ("no text
+  found: this PDF may be scanned images"). Hearth does not read text from
+  images.
+- **Not searched.** `glob` finds these files by name, but `grep` does not
+  look inside them.
+- Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
+  refused as binary.
 
 **Web search.** With `HEARTH_SEARCH_URL` set (see [Web search with
 SearXNG](Configuration#web-search-with-searxng)), the model has `web_search`:

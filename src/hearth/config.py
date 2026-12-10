@@ -65,6 +65,8 @@ class Settings:
     keep_alive: str | int | None = "30m"
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
+    # Whether interactive conversations are saved, for `hearth --continue`.
+    save_sessions: bool = True
     # A SearXNG instance for web_search (#163). None: the tool is not offered.
     search_url: str | None = None
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
@@ -99,6 +101,10 @@ class Settings:
     def history_path(self) -> Path:
         return self.home / "history"
 
+    @property
+    def sessions_path(self) -> Path:
+        return self.home / "sessions"
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
@@ -129,6 +135,8 @@ class Settings:
             settings.context_budget_set = True
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
+        if save := env.get("HEARTH_SAVE_SESSIONS"):
+            settings.save_sessions = save.strip().lower() not in OFF
         if search_url := env.get("HEARTH_SEARCH_URL", "").strip():
             settings.search_url = parse_search_url(search_url)
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):

@@ -19,8 +19,15 @@ from typing import Any, TextIO
 
 import httpx
 
-from . import __version__, memory
-from .agent import Agent, AgentUI, McpSource, context_length, schema_tokens
+from . import __version__, memory, sessions
+from .agent import (
+    Agent,
+    AgentUI,
+    McpSource,
+    context_length,
+    is_turn_start,
+    schema_tokens,
+)
 from .config import (
     BACKENDS,
     CONTEXT_MARGIN,
@@ -57,6 +64,8 @@ Commands:
   /memory edit     open those facts in your editor
   /forget N        remove fact N, as /memory numbers them
   /reset           start a new conversation
+  /sessions        list saved conversations
+  /resume [N]      go back to a saved conversation
   /exit            quit (Ctrl-D works too)
 Ctrl-C stops the current reply.
 Several lines in one message: end a line with \\ to go on in the next, or
@@ -274,6 +283,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--base-url",
         help="server URL, such as http://localhost:13305 (Lemonade) or "
         "http://localhost:11434 (Ollama)",
+    )
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_",
+        action="store_true",
+        help="go on with the newest conversation saved in this folder",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="list the saved conversations and go on with the one you pick",
     )
     parser.add_argument("--mode", choices=PERMISSION_MODES, help="permission mode")
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
@@ -684,7 +705,13 @@ def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) ->
 def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
     """The extras, and each MCP server: does it start, its tools and their
     cost in tokens, and where its tokens are kept. 1 if a server failed."""
-    ui.info(f"Extras: mcp {'installed' if extra_installed() else 'not installed'}")
+    import importlib.util
+
+    documents = importlib.util.find_spec("pypdf") is not None
+    ui.info(
+        f"Extras: mcp {'installed' if extra_installed() else 'not installed'}, "
+        f"documents {'installed' if documents else 'not installed'}"
+    )
     path = settings.mcp_config_path
     config = load_config(path)
     own = schema_tokens(default_tools(settings.search_url).values())
@@ -801,7 +828,175 @@ def serve(
     return 0
 
 
-def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) -> bool:
+# Saved conversations that /sessions, /resume and --resume list.
+SESSIONS_SHOWN = 20
+
+
+class Recorder:
+    """Saves the conversation after every turn, when saving is on (#161)."""
+
+    def __init__(self, agent: Agent, ui: TerminalUI, enabled: bool = True) -> None:
+        self.agent, self.ui, self.enabled = agent, ui, enabled
+        self._warned = False
+        self.start()
+
+    def start(self) -> None:
+        """Save to a new file from now on, as for a new conversation."""
+        self.session = sessions.Session(cwd=self.agent.ctx.cwd)
+
+    def save(self) -> None:
+        agent, session = self.agent, self.session
+        if not self.enabled or not agent.messages:
+            return
+        session.messages = agent.messages
+        session.todos = agent.ctx.todos
+        session.working = agent.ctx.cwd
+        session.model = agent.settings.model
+        session.backend = agent.settings.backend or ""
+        folder = agent.settings.sessions_path
+        try:
+            sessions.save(session, folder)
+        except OSError as exc:
+            if not self._warned:  # once: the next turn would fail the same way
+                self._warned = True
+                self.ui.warn(
+                    f"Could not save the conversation in {folder}: "
+                    f"{exc.strerror or exc}"
+                )
+
+
+def _when(session: sessions.Session) -> str:
+    return (session.updated or session.started).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _folder(path: Path) -> str:
+    home = Path.home()
+    shown = f"~{os.sep}{path.relative_to(home)}" if path.is_relative_to(home) else path
+    return _visible(str(shown))
+
+
+def _turns(session: sessions.Session) -> str:
+    turns = session.turns(is_turn_start)
+    return f"{turns} turn{'' if turns == 1 else 's'}"
+
+
+def saved_sessions(settings: Settings, ui: TerminalUI) -> list[sessions.Session]:
+    """The saved conversations, the last saved first; a broken file is named."""
+    found, broken = sessions.recent(settings.sessions_path)
+    for exc in broken:
+        ui.warn(str(exc))
+    return found
+
+
+def list_sessions(
+    settings: Settings, ui: TerminalUI, found: list[sessions.Session] | None = None
+) -> list[sessions.Session]:
+    """/sessions: the newest saved conversations, numbered for /resume."""
+    if found is None:
+        found = saved_sessions(settings, ui)
+    shown = found[:SESSIONS_SHOWN]
+    if not shown:
+        ui.info(f"No conversations are saved yet ({settings.sessions_path}).")
+    else:
+        width = len(str(len(shown)))
+        ui.info(
+            "\n".join(
+                f"  {n:>{width}}. {_when(s)}  {_folder(s.cwd)}  "
+                f"{_visible(s.title) or '(no title)'}  ({_turns(s)})"
+                for n, s in enumerate(shown, 1)
+            )
+        )
+    if not settings.save_sessions:
+        ui.info("HEARTH_SAVE_SESSIONS is off, so new conversations are not saved.")
+    return shown
+
+
+def choose_session(
+    settings: Settings, ui: TerminalUI, arg: str = ""
+) -> sessions.Session | None:
+    """--resume and /resume: list the saved conversations and ask which.
+
+    arg: the number already given, as in `/resume 2`.
+    """
+    found = saved_sessions(settings, ui)
+    shown = found[:SESSIONS_SHOWN] if arg else list_sessions(settings, ui, found)
+    if not shown:
+        if arg:
+            ui.info(f"No conversations are saved yet ({settings.sessions_path}).")
+        return None
+    if not arg:
+        try:
+            arg = input("Which one? Its number, or Enter for none: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.info("")
+            return None
+        if not arg:
+            return None
+    if not arg.isdecimal() or not 1 <= int(arg) <= len(shown):
+        ui.error(
+            f"Give the number of a conversation, 1 to {len(shown)}, as /sessions "
+            "lists them: /resume 1"
+        )
+        return None
+    return shown[int(arg) - 1]
+
+
+def newest_here(
+    settings: Settings, folder: Path, ui: TerminalUI
+) -> sessions.Session | None:
+    """--continue: the conversation saved last of those started in folder."""
+    found = saved_sessions(settings, ui)
+    return next((s for s in found if sessions.same_folder(s.cwd, folder)), None)
+
+
+def resume(
+    agent: Agent, session: sessions.Session, recorder: Recorder, ui: TerminalUI
+) -> bool:
+    """Go on with a saved conversation; False when it cannot be.
+
+    The paths in it are relative to the folder it was in, so Hearth works
+    there again: a conversation from another folder moves Hearth to that
+    folder, and one whose folder is gone is not resumed. Its messages go
+    through the same trimming as any others on the next turn, so a long one
+    fits the budget; the per-turn state starts fresh, as on every turn.
+    """
+    folder = next(
+        (f for f in (session.working, session.cwd) if f is not None and f.is_dir()),
+        None,
+    )
+    if folder is None:
+        ui.error(
+            f"That conversation was in {_visible(str(session.cwd))}, which is no "
+            "longer there, so it was not resumed."
+        )
+        return False
+    folder = folder.resolve()
+    if not sessions.same_folder(folder, agent.ctx.cwd):
+        ui.notice(
+            f"That conversation was in {_visible(str(folder))}, so Hearth works "
+            "there now."
+        )
+    agent.reset()
+    agent.messages.extend(session.messages)
+    agent.ctx.todos = list(session.todos)
+    agent.ctx.cwd = agent.cwd = folder
+    recorder.session = session
+    title = _visible(session.title) or "(no title)"
+    ui.info(f"Resumed “{title}”: {_turns(session)}, saved {_when(session)}.")
+    if session.model and session.model != agent.settings.model:
+        ui.info(f"It was with {session.model}; it goes on with {agent.settings.model}.")
+    if session.todos:
+        ui.info(format_todos(agent.ctx.todos))
+    return True
+
+
+def handle_command(
+    line: str,
+    agent: Agent,
+    client: ChatClient,
+    ui: TerminalUI,
+    recorder: Recorder | None = None,
+) -> bool:
     """Run a /command. Returns False when the user wants to quit."""
     command, _, arg = line[1:].partition(" ")
     arg = arg.strip()
@@ -811,7 +1006,16 @@ def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) 
         ui.info(HELP)
     elif command == "reset":
         agent.reset()
+        if recorder:
+            recorder.start()
         ui.info("Started a new conversation.")
+    elif command == "sessions":
+        list_sessions(agent.settings, ui)
+    elif command == "resume":
+        if recorder is None:
+            ui.error("Saved conversations cannot be resumed here.")
+        elif chosen := choose_session(agent.settings, ui, arg):
+            resume(agent, chosen, recorder, ui)
     elif command == "models":
         try:
             models = client.list_models()
@@ -1123,7 +1327,12 @@ def small_window_note(agent: Agent) -> str | None:
     )
 
 
-def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
+def repl(
+    agent: Agent,
+    client: ChatClient,
+    ui: TerminalUI,
+    recorder: Recorder | None = None,
+) -> int:
     _setup_readline(agent.settings.history_path)
     ui.info(
         f"Hearth {__version__} · {agent.settings.model} · {client.base_url}\n"
@@ -1150,10 +1359,12 @@ def repl(agent: Agent, client: ChatClient, ui: TerminalUI) -> int:
         # A command is one line on its own: a block or a paste that begins
         # with a slash, such as a path, is a message.
         if as_typed and line.startswith("/"):
-            if not handle_command(line, agent, client, ui):
+            if not handle_command(line, agent, client, ui, recorder):
                 return 0
             continue
         run_turn(agent, line, ui)
+        if recorder:
+            recorder.save()
         stats = agent.last_stats
         if stats.completion_tokens:
             ui.info(
@@ -1187,6 +1398,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cwd is not None and not args.cwd.is_dir():
         ui.error(f"{args.cwd} is not a folder.")
         return 1
+    if args.resume and (args.prompt or args.continue_):
+        ui.error(
+            "--resume asks which conversation to go on with. For a script, -c "
+            "with -p goes on with the newest one saved in this folder."
+        )
+        return 2
+    cwd = args.cwd or Path.cwd()
+    chosen: sessions.Session | None = None
+    if args.resume:
+        chosen = choose_session(settings, ui)
+        if chosen is None:
+            return 0
+    elif args.continue_:
+        chosen = newest_here(settings, cwd, ui)
+        if chosen is None:
+            ui.info(f"No conversation is saved for {cwd} yet, so this is a new one.")
     try:
         client = connect(settings)
     except ServerError as exc:
@@ -1201,11 +1428,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             client=client,
             settings=settings,
             policy=policy,
-            cwd=(args.cwd or Path.cwd()),
+            cwd=cwd,
             ui=ui,
             context_tokens=load_or_warn(client, settings, ui),
             mcp=bridge,
         )
+        # A plain -p is not saved: scripts would push real conversations
+        # out of the newest 100. With -c it goes on with one, and saves.
+        recorder = None
+        if not args.prompt or args.continue_:
+            recorder = Recorder(agent, ui, enabled=settings.save_sessions)
+        if chosen and recorder and not resume(agent, chosen, recorder, ui):
+            return 1
         if args.prompt:
             piped = piped_input(sys.stdin)
             limit = settings.tool_output_chars * 2
@@ -1216,8 +1450,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             prompt = with_piped_input(args.prompt, truncate(piped, limit))
             reply = run_turn(agent, prompt, ui, goes_on=False)
+            if recorder:
+                recorder.save()
             return 0 if reply is not None else 1
-        return repl(agent, client, ui)
+        return repl(agent, client, ui, recorder)
 
 
 if __name__ == "__main__":
