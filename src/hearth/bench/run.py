@@ -42,6 +42,7 @@ from ..config import (
 from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..permissions import PermissionPolicy
 from .tasks import TASKS, Task
+from .web import SEARCH_URL
 
 # Hearth's own step limit, so a pass is what a user would see: at 15, a run
 # could pass on its files and still end "Stopped after 15 steps" (#139).
@@ -287,6 +288,8 @@ def run_task(
         context_budget=context_budget,
         tool_output_chars=tool_output_chars,
     )
+    if task.web:
+        settings.search_url = SEARCH_URL
     ui = BenchUI(verbose, folder=work)
     agent = Agent(
         client=client,
@@ -296,6 +299,8 @@ def run_task(
         ui=ui,
         context_tokens=context_tokens,
     )
+    if task.web:
+        agent.ctx.http_transport = task.web.transport()
     result = TaskResult(model=model, task=task.name, skill=task.skill, run=run,
                         passed=False)  # fmt: skip
     try:

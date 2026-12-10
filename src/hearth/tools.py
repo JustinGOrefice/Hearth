@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 import httpx
 
 from . import memory
+from .config import normalize_search_url
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
@@ -280,6 +281,10 @@ class Tool(ABC):
         """True when this call was a search and its result says it found nothing."""
         return False
 
+    def confirm_note(self, args: dict[str, Any]) -> str:
+        """A line for the permission prompt: what this call sends, and where."""
+        return ""
+
     def check_args(self, args: dict[str, Any]) -> None:
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
@@ -374,7 +379,11 @@ _TOOL_BY_VERB = {
     **dict.fromkeys(["write", "create", "save"], "write_file"),
     **dict.fromkeys(["edit", "replace", "modify", "patch"], "edit_file"),
     **dict.fromkeys(["fetch", "browse", "http", "download"], "web_fetch"),
+    **dict.fromkeys(["google", "bing", "websearch", "duckduckgo"], "web_search"),
 }
+# What a made-up search_ name searches when it is not the local files (#163):
+# search_web and search_internet want web_search, search_code wants grep.
+_WEB_WORDS = frozenset({"web", "internet", "online", "google", "bing", "www"})
 
 
 def tool_for_verb(name: str, available: Iterable[str]) -> str | None:
@@ -393,6 +402,10 @@ def tool_for_verb(name: str, available: Iterable[str]) -> str | None:
     # todo_write (#175): a name that starts with "file" has its verb second.
     verb = words[1] if words[0] in ("file", "files") and len(words) > 1 else words[0]
     guess = _TOOL_BY_VERB.get(verb)
+    if guess == "grep" and _WEB_WORDS.intersection(words[1:]):
+        # Not grep, even without web_search: a query is not a pattern for
+        # the local files.
+        guess = "web_search"
     return guess if guess in available else None
 
 
@@ -2204,6 +2217,154 @@ class WebFetchTool(Tool):
         return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
 
 
+# What web_search sends a search backend, and what it shows the model of the
+# answer: the top results only, each in three short lines, so the whole list
+# stays well under tool_output_chars. The model then fetches the one it wants.
+_SEARCH_RESULTS = 8
+_SNIPPET_CHARS = 160
+_SEARCH_SECONDS = 30
+NO_RESULTS = "No results for "
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    title: str
+    url: str
+    snippet: str
+
+
+class SearchBackend(ABC):
+    """A service web_search sends its query to (#163).
+
+    The tool the model sees stays the same whichever backend answers, so
+    another one (a keyed API, say) can be added behind it.
+    """
+
+    @abstractmethod
+    def where(self) -> str:
+        """Where a query goes, for the permission prompt."""
+
+    @abstractmethod
+    def search(self, query: str, client: httpx.Client) -> list[SearchResult]:
+        """The results for query, best first. Raises ToolError on failure."""
+
+
+class SearxngBackend(SearchBackend):
+    """A SearXNG instance, through its JSON API (/search?q=...&format=json)."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def where(self) -> str:
+        try:
+            place = httpx.URL(self.url).netloc.decode()
+        except httpx.InvalidURL:
+            place = self.url
+        return (
+            f"SearXNG at {place}, which passes it on to search engines such as "
+            "Google and Bing"
+        )
+
+    def search(self, query: str, client: httpx.Client) -> list[SearchResult]:
+        response = client.get(
+            f"{self.url}/search",
+            params={"q": query, "format": "json"},
+            headers={"Accept": "application/json"},
+        )
+        if response.status_code == 403:
+            # What SearXNG answers when JSON is not among its formats.
+            raise ToolError(
+                f"SearXNG at {self.url} refused a JSON search (HTTP 403). Tell "
+                "the user to add json to search: formats: in its settings.yml "
+                "and restart it."
+            )
+        if response.status_code >= 400:
+            raise ToolError(
+                f"SearXNG at {self.url} returned HTTP {response.status_code}"
+            )
+        try:
+            found = response.json().get("results", [])
+        except (ValueError, AttributeError) as exc:
+            raise ToolError(f"SearXNG at {self.url} did not answer with JSON") from exc
+        results = []
+        for item in found if isinstance(found, list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+                continue
+            results.append(
+                SearchResult(
+                    title=str(item.get("title") or ""),
+                    url=item["url"],
+                    snippet=str(item.get("content") or ""),
+                )
+            )
+        return results
+
+
+def search_backend(url: str | None) -> SearchBackend | None:
+    """The backend for HEARTH_SEARCH_URL, or None when it is not set."""
+    return SearxngBackend(normalize_search_url(url)) if url else None
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+class WebSearchTool(Tool):
+    name = "web_search"
+    description = (
+        "Search the web for pages. Returns titles, URLs and snippets; read one "
+        "with web_fetch. The query leaves this computer."
+    )
+    parameters = _obj(["query"], query=_str("what to search for"))
+    default_kind = "network"
+
+    def __init__(self, backend: SearchBackend) -> None:
+        self.backend = backend
+
+    def confirm_note(self, args: dict[str, Any]) -> str:
+        return f"The query goes to {self.backend.where()}."
+
+    def found_nothing(self, args: dict[str, Any], result: str) -> bool:
+        return result.startswith(NO_RESULTS)
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        query = " ".join(str(args["query"]).split())
+        if not query:
+            raise ToolError("give a query to search for")
+        try:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=_SEARCH_SECONDS,
+                transport=ctx.http_transport,
+                headers={"User-Agent": "hearth-assistant/0.2"},
+            ) as client:
+                found = self.backend.search(query, client)
+        except httpx.InvalidURL as exc:
+            raise ToolError(
+                f"could not search: HEARTH_SEARCH_URL is not a usable URL ({exc})"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ToolError(f"could not search: {exc}") from exc
+        lines: list[str] = []
+        seen: set[str] = set()
+        for result in found:
+            if result.url in seen or not result.url.startswith(("http://", "https://")):
+                continue
+            seen.add(result.url)
+            number = len(seen)
+            lines.append(f"{number}. {_one_line(result.title, 100) or result.url}")
+            lines.append(f"   {result.url}")
+            if snippet := _one_line(result.snippet, _SNIPPET_CHARS):
+                lines.append(f"   {snippet}")
+            if number == _SEARCH_RESULTS:
+                break
+        if not lines:
+            return f"{NO_RESULTS}{json.dumps(query)}. Try other words."
+        lines.append("(Read a page with web_fetch and its URL.)")
+        return truncate("\n".join(lines), ctx.output_limit)
+
+
 # ---------------------------------------------------------------------------
 # Planning and memory
 # ---------------------------------------------------------------------------
@@ -2374,6 +2535,15 @@ DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
 )
 
 
-def default_tools() -> dict[str, Tool]:
-    tools = [factory() for factory in DEFAULT_TOOLS]
-    return {tool.name: tool for tool in tools}
+def default_tools(search_url: str | None = None) -> dict[str, Tool]:
+    """The tools to offer. web_search only with a search backend set (#163):
+    without one it would only fail, and its schema costs tokens on every step.
+    """
+    backend = search_backend(search_url)
+    tools: dict[str, Tool] = {}
+    for factory in DEFAULT_TOOLS:
+        tool = factory()
+        tools[tool.name] = tool
+        if tool.name == "web_fetch" and backend:
+            tools["web_search"] = WebSearchTool(backend)
+    return tools
