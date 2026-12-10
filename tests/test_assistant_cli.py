@@ -273,6 +273,24 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
     assert not run("/exit")
 
 
+@pytest.mark.usefixtures("ansi_code_page")
+def test_memory_command_reads_the_file_as_utf8(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # remember writes UTF-8. Read with Windows' default encoding, the second
+    # byte of the \u00c1 has no character, and the error ended the session (#91).
+    agent, client = make_agent(settings, tmp_path, ui)
+    settings.memory_path.parent.mkdir(parents=True)
+    settings.memory_path.write_text("- Name is \u00c1lvaro\n", encoding="utf-8")
+    assert cli.handle_command("/memory", agent, client, ui)
+    assert "Name is \u00c1lvaro" in output(ui)
+    # Bytes that are not UTF-8, from a file saved by hand in another
+    # encoding, are shown as \ufffd and do not end the session either.
+    settings.memory_path.write_bytes("- caf\u00e9\n".encode("cp1252"))
+    assert cli.handle_command("/memory", agent, client, ui)
+    assert "- caf\ufffd" in output(ui)
+
+
 def test_models_command_reports_errors(
     settings: Settings, tmp_path: Path, ui: cli.TerminalUI
 ) -> None:

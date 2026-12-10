@@ -583,8 +583,12 @@ def handle_command(line: str, agent: Agent, client: ChatClient, ui: TerminalUI) 
         ui.info(format_todos(agent.ctx.todos))
     elif command == "memory":
         path = agent.settings.memory_path
+        # As UTF-8, which remember writes: the system's own encoding is
+        # another on Windows, where a fact with an Á ended the session (#91).
         ui.info(
-            path.read_text() if path.exists() else f"Nothing remembered yet ({path})."
+            path.read_text(encoding="utf-8", errors="replace")
+            if path.exists()
+            else f"Nothing remembered yet ({path})."
         )
     else:
         ui.error(f"Unknown command /{command}. Type /help.")
