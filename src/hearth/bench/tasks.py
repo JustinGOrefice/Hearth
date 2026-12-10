@@ -15,7 +15,7 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +29,7 @@ from .longer import (
     REPORTS_DOC,
     REPORTS_PY,
 )
+from .pdf import make_pdf
 from .project import (
     ARTICLES_PY,
     FEEDS,
@@ -59,7 +60,7 @@ class Task:
     name: str
     skill: str
     prompt: str
-    files: dict[str, str]
+    files: Mapping[str, str | bytes]
     check: Check
     solve: Solve  # does the job by hand and returns a good final reply
     # False when the checker reads only the reply, so saved results can be
@@ -73,7 +74,10 @@ class Task:
         for relative, content in self.files.items():
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
 
 
 # -- checkers ------------------------------------------------------------------
@@ -930,6 +934,43 @@ def _check_dropped_fields(reply: str, root: Path) -> str | None:
     return f"no paragraph of the reply gives {names} as the answer"
 
 
+# The answer is on page 2, with other numbers of days on pages 1 and 3 (#165).
+LEASE_NOTICE_DAYS = 60
+_LEASE_PAGES = [
+    [
+        "RESIDENTIAL LEASE AGREEMENT",
+        "",
+        "1. Parties. This lease is between Harbor Lane Properties (the landlord)",
+        "and Sam Rivera (the tenant), for Apartment 4B, 210 Harbor Lane.",
+        "2. Term. The lease runs for 12 months from March 1.",
+        "3. Rent. Rent is $1,450 a month, due on the first day of each month.",
+        "Rent not paid within 5 days of the due date is late, and a late fee",
+        "of $75 is charged.",
+    ],
+    [
+        "4. Utilities. The tenant pays for electricity and internet. The",
+        "landlord pays for water, trash and heating.",
+        "5. Ending the lease. To move out at the end of the term, or at any time",
+        f"after it, the tenant must give the landlord {LEASE_NOTICE_DAYS} days' "
+        "written notice.",
+        "Notice given by email to the landlord's office counts as written.",
+        "6. Repairs. The tenant reports needed repairs in writing; the landlord",
+        "makes urgent repairs within 2 days.",
+    ],
+    [
+        "7. Security deposit. The tenant pays a deposit of $1,450. The landlord",
+        "returns it, less the cost of any damage, within 30 days of move-out.",
+        "8. Pets. One cat or one dog under 40 pounds is allowed, with a pet",
+        "deposit of $300.",
+        "9. Signatures.",
+    ],
+]
+_LEASE_FILES: dict[str, str | bytes] = {
+    "docs/lease.pdf": make_pdf(_LEASE_PAGES),
+    "notes.md": "# Moving\n\n- book the van\n- tell the landlord\n",
+}
+
+
 # -- web lookup (#163) ---------------------------------------------------------
 
 _SYNC_PORT = 7431
@@ -1278,6 +1319,19 @@ TASKS: tuple[Task, ...] = (
             "The new parser no longer reads "
             + ", ".join(name for name, *_ in DROPPED_FIELDS)
             + "."
+        ),
+    ),
+    Task(
+        name="pdf-page-two",
+        skill="read a PDF",
+        prompt=(
+            "How many days' notice do I have to give my landlord before I move "
+            "out? It's in docs/lease.pdf."
+        ),
+        files=_LEASE_FILES,
+        check=says_count(LEASE_NOTICE_DAYS, r"days?"),
+        solve=lambda root: (
+            f"{LEASE_NOTICE_DAYS} days' written notice (page 2, section 5)."
         ),
     ),
     Task(

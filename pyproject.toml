@@ -29,6 +29,7 @@ dev = [
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
     "pre-commit>=3.5.0",
+    "pypdf>=5",
 ]
 
 [build-system]
@@ -38,6 +39,11 @@ build-backend = "hatchling.build"
 [project.scripts]
 hearth = "hearth.cli:main"
 hearth-bench = "hearth.bench.run:main"
+
+[project.optional-dependencies]
+documents = [
+    "pypdf[crypto]>=5",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hearth"]
