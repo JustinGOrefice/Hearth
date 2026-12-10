@@ -42,7 +42,7 @@ hearth-bench = "hearth.bench.run:main"
 
 [project.optional-dependencies]
 documents = [
-    "pypdf>=5",
+    "pypdf[crypto]>=5",
 ]
 
 [tool.hatch.build.targets.wheel]

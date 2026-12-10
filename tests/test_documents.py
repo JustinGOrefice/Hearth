@@ -270,3 +270,50 @@ def test_a_broken_pdf_says_so(ctx: ToolContext) -> None:
     (ctx.cwd / "bad.pdf").write_bytes(b"%PDF-1.4\nnothing here")
     with pytest.raises(ToolError, match="could not be read as a PDF"):
         read(ctx, "bad.pdf")
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_a_pdf_locked_with_a_password_says_so(ctx: ToolContext) -> None:
+    from pypdf import PdfReader, PdfWriter
+
+    plain = ctx.cwd / "plain.pdf"
+    plain.write_bytes(make_pdf(PAGES))
+    writer = PdfWriter(clone_from=PdfReader(plain))
+    writer.encrypt(user_password="secret", algorithm="RC4-128")
+    with (ctx.cwd / "locked.pdf").open("wb") as handle:
+        writer.write(handle)
+    with pytest.raises(ToolError, match="locked with a password"):
+        read(ctx, "locked.pdf")
+
+
+def needs_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pypdf fails as it does on an AES PDF without cryptography installed."""
+    import pypdf
+    from pypdf.errors import DependencyError
+
+    def reader(path: Path) -> None:
+        raise DependencyError("cryptography>=3.1 is required for AES algorithm")
+
+    monkeypatch.setattr(pypdf, "PdfReader", reader)
+
+
+@pytest.mark.skipif(
+    not (HAS_PYPDF and HAS_PDFTOTEXT), reason="needs pypdf and pdftotext"
+)
+def test_an_aes_pdf_without_cryptography_goes_to_pdftotext(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    needs_crypto(monkeypatch)
+    (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
+    assert "5  Notice: 60 days." in read(ctx, "lease.pdf")
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_an_aes_pdf_with_no_way_to_read_it_says_what_to_install(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    needs_crypto(monkeypatch)
+    monkeypatch.setattr(documents.shutil, "which", lambda name: None)
+    (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
+    with pytest.raises(ToolError, match="encrypted.*cryptography.*uv sync"):
+        read(ctx, "lease.pdf")

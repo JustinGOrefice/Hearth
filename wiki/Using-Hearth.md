@@ -113,7 +113,10 @@ be up to 50 MB.
 - **Word, Excel and PowerPoint** need nothing extra.
 - **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.
   Hearth uses pypdf when it is installed, otherwise `pdftotext` when it is on
-  the PATH. To add pypdf, run `uv sync --extra documents` in Hearth's folder.
+  the PATH. To add pypdf, run `uv sync --extra documents` in Hearth's folder;
+  that adds `cryptography` too, which pypdf needs for encrypted PDFs. An
+  encrypted PDF that pypdf cannot read goes to `pdftotext`, and one locked
+  with a password is refused.
   `pdftotext` comes with poppler (`poppler-utils` on Linux,
   `brew install poppler` on macOS). With neither, `read_file` says what to
   install.

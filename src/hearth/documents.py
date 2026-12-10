@@ -39,6 +39,11 @@ PDF_INSTALL_HINT = (
     "(poppler-utils on Linux, `brew install poppler` on macOS), which has "
     "pdftotext"
 )
+CRYPTO_HINT = (
+    "this PDF is encrypted, and pypdf needs the cryptography package to read "
+    "it. In Hearth's folder, run `uv sync --extra documents` to add it, or "
+    "install poppler, which has pdftotext"
+)
 NO_TEXT = "no text found: this PDF may be scanned images"
 
 
@@ -75,9 +80,17 @@ def _marked(kind: str, parts: Iterable[tuple[str, str]]) -> str:
 
 
 def _pdf_text(path: Path) -> str:
-    pages = _pypdf_pages(path)
-    if pages is None:
+    try:
+        pages = _pypdf_pages(path)
+    except _NeedsCrypto as error:
+        # An AES-encrypted PDF, often with an empty password that only sets
+        # permissions: pypdf needs cryptography for it, pdftotext does not.
         pages = _pdftotext_pages(path)
+        if pages is None:
+            raise DocumentError(f"{path}: {CRYPTO_HINT} ({error})") from error
+    else:
+        if pages is None:
+            pages = _pdftotext_pages(path)
     if pages is None:
         raise DocumentError(f"{path}: {PDF_INSTALL_HINT}")
     if not any(page.strip() for page in pages):
@@ -85,10 +98,14 @@ def _pdf_text(path: Path) -> str:
     return _marked("page", [(str(n), page) for n, page in enumerate(pages, 1)])
 
 
+class _NeedsCrypto(Exception):
+    """pypdf needs the cryptography package to decrypt this PDF."""
+
+
 def _pypdf_pages(path: Path) -> list[str] | None:
     try:
         from pypdf import PdfReader
-        from pypdf.errors import PdfReadError
+        from pypdf.errors import DependencyError, PyPdfError
     except ImportError:
         return None
     try:
@@ -98,7 +115,9 @@ def _pypdf_pages(path: Path) -> list[str] | None:
         return [page.extract_text() or "" for page in reader.pages]
     except DocumentError:
         raise
-    except (PdfReadError, ValueError, KeyError, OSError) as error:
+    except DependencyError as error:
+        raise _NeedsCrypto(str(error)) from error
+    except (PyPdfError, ValueError, KeyError, OSError) as error:
         raise DocumentError(f"{path} could not be read as a PDF ({error})") from error
 
 
