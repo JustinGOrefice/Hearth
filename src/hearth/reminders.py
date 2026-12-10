@@ -29,7 +29,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -390,6 +390,8 @@ class Reminder:
     # The watcher took it but could not show it, and gave it back for the
     # next session to show.
     unshown: bool = False
+    # The entry as the file held it, with any keys this version does not know.
+    entry: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
     def read(cls, entry: Any) -> Reminder | None:
@@ -401,7 +403,7 @@ class Reminder:
                 due = due.astimezone()
             return cls(int(entry["id"]), str(entry["text"]), due,
                        str(entry.get("asked", "")),
-                       entry.get("unshown") is True)  # fmt: skip
+                       entry.get("unshown") is True, dict(entry))  # fmt: skip
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
 
@@ -568,12 +570,15 @@ def give_back(path: Path, reminder: Reminder) -> None:
     """Put back a reminder the watcher took but could not show, so that the
     next session shows it. The watcher does not take it again."""
 
+    # As the file held it, so that keys such as "set", and any this version
+    # does not know, are kept.
+    entry = reminder.entry or {
+        "id": reminder.id, "text": reminder.text,
+        "due": reminder.due.isoformat(timespec="seconds"), "asked": reminder.asked,
+    }  # fmt: skip
+
     def change(data: dict[str, Any]) -> None:
-        data["reminders"].append({
-            "id": reminder.id, "text": reminder.text,
-            "due": reminder.due.isoformat(timespec="seconds"),
-            "asked": reminder.asked, "unshown": True,
-        })  # fmt: skip
+        data["reminders"].append({**entry, "unshown": True})
 
     _change(path, change)
 

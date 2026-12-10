@@ -453,3 +453,19 @@ def test_notify_reports_why_it_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(notify.shutil, "which", which())
     assert notify.notify("tea") == "Hearth has no way to show a notification on linux"
+
+
+def test_a_reminder_given_back_keeps_every_key(tmp_path: Path) -> None:
+    path = tmp_path / "reminders.json"
+    entry = {"id": 4, "text": "standup", "due": "2026-12-10T09:00:00-05:00",
+             "asked": "at 9", "set": "2026-12-09T17:00:00-05:00",
+             "repeat": "weekdays"}  # fmt: skip
+    path.write_text(json.dumps({"version": 1, "next": 5, "reminders": [entry]}),
+                    encoding="utf-8")  # fmt: skip
+    [taken] = reminders.take_due(path, AT, watcher=True)
+    reminders.give_back(path, taken)
+    [back] = json.loads(path.read_text(encoding="utf-8"))["reminders"]
+    assert back == {**entry, "unshown": True}
+    # The watcher leaves it for a session; a session takes it.
+    assert reminders.take_due(path, AT, watcher=True) == []
+    assert [r.id for r in reminders.take_due(path, AT)] == [4]
