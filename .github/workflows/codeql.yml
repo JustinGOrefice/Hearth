@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze Python
+    # A fixed name: the "Protect main" ruleset requires this check.
+    name: Analyze code
     # Code scanning on a private repo needs GitHub Code Security (paid).
     if: github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
@@ -31,6 +32,7 @@ jobs:
         with:
           languages: python
           build-mode: none
+          queries: security-and-quality
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
