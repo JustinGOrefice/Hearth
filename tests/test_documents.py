@@ -383,3 +383,26 @@ def test_a_workbook_padded_too_far_is_refused(
     )
     with pytest.raises(ToolError, match="text is over 64 MB"):
         read(ctx, "wide.xlsx")
+
+
+def test_cells_without_a_reference_keep_their_columns(ctx: ToolContext) -> None:
+    sheet = (
+        f'<worksheet xmlns="{S}"><sheetData>'
+        '<row><c t="inlineStr"><is><t>Name</t></is></c>'
+        '<c t="inlineStr"><is><t>Age</t></is></c></row>'
+        "<row><c/><c><v>42</v></c></row>"
+        "</sheetData></worksheet>"
+    )
+    write_zip(
+        ctx.cwd / "plain.xlsx",
+        {
+            "xl/workbook.xml": (
+                f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets>'
+                '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": rels({"rId1": "worksheets/sheet1.xml"}),
+            "xl/worksheets/sheet1.xml": sheet,
+        },
+    )
+    text = documents.document_text(ctx.cwd / "plain.xlsx")
+    assert text.splitlines()[1:] == ["Name\tAge", "\t42"]

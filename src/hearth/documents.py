@@ -278,9 +278,11 @@ def _sheet_rows(
     rows = []
     for row in sheet.iter(f"{_S}row"):
         cells: dict[int, str] = {}
+        at = -1
         for cell in row.findall(f"{_S}c"):
+            # A cell without a reference is the one after the last, empty or not.
             match = _CELL_REF.match(cell.get("r", ""))
-            at = _column(match.group(1)) if match else len(cells)
+            at = _column(match.group(1)) if match else at + 1
             if at >= _EXCEL_COLUMNS:
                 continue  # not a real cell, and would be billions of tabs
             if value := _cell_value(cell, shared):
