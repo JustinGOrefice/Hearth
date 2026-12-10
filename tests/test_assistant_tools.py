@@ -1662,7 +1662,7 @@ def test_missing_file_error_lists_files_with_that_name(ctx: ToolContext) -> None
     names = re.escape(native("a/x.py, b/x.py"))
     with pytest.raises(ToolError, match=f"Files with that name: {names}$"):
         ReadFileTool().run({"path": "x.py"}, ctx)
-    with pytest.raises(ToolError, match=r"no such folder: \S+/x\.py$"):
+    with pytest.raises(ToolError, match=r"no such folder: \S+[/\\]x\.py$"):
         GlobTool().run({"pattern": "*", "path": "x.py"}, ctx)
 
 
@@ -1674,7 +1674,7 @@ def test_glob_finds_files_and_skips_ignored_dirs(ctx: ToolContext) -> None:
     *found, count = glob.run({"pattern": "**/*.py"}, ctx).splitlines()
     assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
-    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == "pkg/c.txt\n(1 file)"
+    assert glob.run({"pattern": "pkg/*.txt"}, ctx) == native("pkg/c.txt\n(1 file)")
     *found, count = glob.run({"pattern": "*.py"}, ctx).splitlines()
     assert sorted(found) == ["a.py", native("pkg/b.py")]
     assert count == "(2 files)"
@@ -1813,7 +1813,9 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
         == "ci.yml:1: x = 1"
     )
-    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
+    assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == native(
+        ".github/ci.yml\n(1 file)"
+    )
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
 
 
