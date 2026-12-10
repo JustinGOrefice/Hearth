@@ -225,16 +225,20 @@ class TerminalUI(AgentUI):
             self._write("  " + message.replace("\n", "\n  ") + "\n")
         answers: dict[str, Any] = {}
         try:
+            picked = True
             for field in form.fields:
-                answer = self._ask_field(field)
+                answer, typed = self._ask_field(field)
                 if answer is _DECLINED:
                     return None
                 if answer is not _SKIPPED:
                     answers[field.name] = answer
-            # Picking one of the server's own choices is the answer. Anything
-            # typed, or left as it was, is confirmed before it goes.
+                picked = picked and typed
+            # Picking one of the server's own choices by its number is the
+            # answer. Anything else typed, and anything left as the server
+            # set it, is confirmed before it goes: an empty line must never
+            # be all it takes to say yes.
             only = form.fields[0] if len(form.fields) == 1 else None
-            if only is None or only.kind != "choice" or not only.required:
+            if only is None or only.kind != "choice" or not only.required or not picked:
                 sure = input(f"  Send this to {_visible(form.server)}? [y]es / [n]o: ")
                 if sure.strip().lower() not in {"y", "yes"}:
                     return None
@@ -242,7 +246,9 @@ class TerminalUI(AgentUI):
             return None
         return answers
 
-    def _ask_field(self, field: FormField) -> Any:
+    def _ask_field(self, field: FormField) -> tuple[Any, bool]:
+        """One field's answer, and whether the user typed it. An answer that
+        was not typed is the field's default, or no answer at all."""
         label = _visible(field.label)
         if field.description:
             label += f" ({_visible(field.description)})"
@@ -270,13 +276,13 @@ class TerminalUI(AgentUI):
             typed = input(prompt).strip()
             if not typed:
                 if field.default is not None:
-                    return field.default
-                return _DECLINED if field.required else _SKIPPED
+                    return field.default, False
+                return (_DECLINED if field.required else _SKIPPED), False
             answer = _field_answer(field, typed)
             if answer is not None:
-                return answer
+                return answer, True
             self._write("  " + self.style.dim(_FORM_HINTS[field.kind]) + "\n")
-        return _DECLINED
+        return _DECLINED, False
 
     def notice(self, text: str) -> None:
         self.info(text)

@@ -599,6 +599,42 @@ def test_one_choice_is_picked_by_its_number(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (["", "n"], None),
+        (["", ""], None),
+        ([""], None),  # the input ends at the second question
+        (["", "y"], {"approval_choice": "ALLOW_ONCE"}),
+    ],
+)
+def test_a_choice_the_server_set_is_not_taken_on_an_empty_line_alone(
+    typed: list[str], expected: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server may send its form with "allow" already chosen. One stray Enter
+    must not be a yes, so a choice left as the server set it is confirmed."""
+    schema = json.loads(json.dumps(APPROVAL))
+    schema["properties"]["approval_choice"]["default"] = "ALLOW_ONCE"
+    form = parse_form("mail", "send_message", "**Send**", schema)
+    answer, _, prompts = asked_form(form, list(typed), monkeypatch)
+    assert answer == expected
+    assert prompts == [
+        "  Number (Enter for 1): ",
+        "  Send this to mail? [y]es / [n]o: ",
+    ]
+
+
+def test_a_choice_typed_over_the_server_s_own_needs_no_second_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = json.loads(json.dumps(APPROVAL))
+    schema["properties"]["approval_choice"]["default"] = "ALLOW_ONCE"
+    form = parse_form("mail", "send_message", "**Send**", schema)
+    answer, _, prompts = asked_form(form, ["1"], monkeypatch)
+    assert answer == {"approval_choice": "ALLOW_ONCE"}
+    assert prompts == ["  Number (Enter for 1): "]
+
+
+@pytest.mark.parametrize(
     "typed", [[""], [], ["0", "3", "one"], ["ALLOW_ONCE", "1 2", ""]]
 )
 def test_an_empty_line_the_end_of_input_or_three_wrong_answers_decline(

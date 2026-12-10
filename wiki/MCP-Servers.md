@@ -164,8 +164,10 @@ The MCP server mail asks, before it runs send_message:
   required, and otherwise says no. So does Ctrl-D, or three answers that do
   not fit. Ctrl-C cancels the call.
 - A form can have several fields: text, a number, yes or no, one choice or
-  several. After anything you typed, Hearth asks once more before it goes
-  to the server.
+  several. Picking one choice by its number is the answer. After anything
+  else, Hearth asks once more before it goes to the server, and that
+  includes a choice the server had already set and you left as it was: an
+  empty line alone never says yes.
 - What you type goes to that server and nowhere else. The protocol tells
   servers not to ask for passwords or the like this way: if one does, say
   no.
