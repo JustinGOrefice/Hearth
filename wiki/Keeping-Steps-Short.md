@@ -103,6 +103,17 @@ Small models waste steps in a few regular ways, and the agent handles each:
   subtracted from it.
   `edit_file` refuses an edit whose old and new text are the same, where it
   used to report an edit.
+- **Edits of a name the model made up.** In a long file of near-identical
+  sections, the model edits a line it has not read yet under a name made up
+  from the others: `PERISHABLES_RESTOCK_AT` for `PERISHABLE_RESTOCK_AT`
+  (#178). Told only that `old_text` was not found, it searched for the
+  made-up name again and again. Now, for each line of `old_text` that is not
+  in the file, `edit_file` names the file's lines that differ from it by a
+  letter or two (at least 0.9 alike), numbered as `read_file` numbers them.
+  A line with more than three such lines gets none, since which one was
+  meant is not clear. In the 4 recorded `long-file-edit` runs that made up
+  the name, the model then made the right edit at once: 6 steps instead of
+  9 to 11, and the run that had changed the wrong line passed.
 - **Edits with the wrong indentation.** When the first line of an edit
   belongs 4 spaces deep, the model often sends it, and every line after it,
   4 spaces deeper. How `read_file` shows the line makes no difference: with a

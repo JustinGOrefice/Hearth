@@ -766,6 +766,61 @@ def test_edit_errors(ctx: ToolContext) -> None:
         edit.run({"path": "a", "old_text": "xyz", "new_text": "xyz"}, ctx)
 
 
+def test_edit_names_the_line_a_made_up_name_was_meant_to_be(
+    ctx: ToolContext,
+) -> None:
+    # Qwen3.5 edits PERISHABLE_RESTOCK_AT under a name made from the other
+    # sections, PERISHABLES_, then searches for that name again and again.
+    sections = ["spices", "dairy", "frozen", "perishable"]
+    text = "".join(
+        f"{f'# -- {name} ':-<60}\n{name.upper()}_RESTOCK_AT = 10\n\n\n"
+        f"def {name}_needs_restock(stock):\n"
+        f"    return stock <= {name.upper()}_RESTOCK_AT\n\n\n"
+        for name in sections
+    )
+    path = ctx.cwd / "inventory.py"
+    path.write_bytes(text.replace("\n", "\r\n").encode())
+    edit = EditFileTool()
+
+    def error(old: str) -> str:
+        with pytest.raises(ToolError) as caught:
+            edit.run({"path": "inventory.py", "old_text": old, "new_text": "x"}, ctx)
+        return str(caught.value)
+
+    assert error("PERISHABLES_RESTOCK_AT = 10") == (
+        "old_text was not found. The closest line is:\n"
+        "26  PERISHABLE_RESTOCK_AT = 10\n"
+        "Copy old_text from the file exactly."
+    )
+    # Each line that is not in the file is matched on its own, ignoring
+    # indentation, and shown as it is in the file. A made-up header unlike
+    # any line in the file adds nothing.
+    assert error(
+        "# -- perishables ---\n"
+        "def perishables_needs_restock(stock):\n"
+        "        return stock <= PERISHABLES_RESTOCK_AT"
+    ) == (
+        "old_text was not found. The closest lines are:\n"
+        "29  def perishable_needs_restock(stock):\n"
+        "30      return stock <= PERISHABLE_RESTOCK_AT\n"
+        "Copy old_text from the file exactly."
+    )
+    # A line only loosely like one in the file (0.84 alike) is not offered:
+    # FROZEN_ is not what PRODUCE_ meant.
+    plain = "old_text was not found; read the file and copy it exactly"
+    assert error("PRODUCE_RESTOCK_AT = 10") == plain
+    # Nor are the lines when more than three are as close: which was meant
+    # is not known.
+    path.write_text("".join(f"ITEM_{n}_AT = 10\n" for n in range(1, 5)))
+    assert error("ITEM_0_AT = 10") == plain
+    path.write_text("".join(f"ITEM_{n}_AT = 10\n" for n in range(1, 4)))
+    assert error("ITEM_0_AT = 10") == (
+        "old_text was not found. The closest lines are:\n"
+        "1  ITEM_1_AT = 10\n2  ITEM_2_AT = 10\n3  ITEM_3_AT = 10\n"
+        "Copy old_text from the file exactly."
+    )
+
+
 def test_edit_matches_despite_blank_line_counts(ctx: ToolContext) -> None:
     # Qwen3.5 copied this file with one blank line where it has two.
     path = ctx.cwd / "api.py"
