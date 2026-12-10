@@ -697,12 +697,18 @@ def watch_reminders(
             try:
                 at = reminders.now()
                 reminders.beat(home, at)
-                for reminder in reminders.take_due(path, at):
+                for reminder in reminders.take_due(path, at, watcher=True):
                     text = reminders.announcement(reminder, at)
                     ui.info(f"[{at:%H:%M}] {text}")
                     if (why := show(text)) is not None:
-                        ui.warn(f"Could not show a notification: {why}")
-                if upcoming := reminders.pending(path):
+                        # Not lost: the next session shows it.
+                        reminders.give_back(path, reminder)
+                        ui.warn(
+                            f"Could not show a notification: {why}. The next "
+                            "session will show this reminder."
+                        )
+                waiting = [r for r in reminders.pending(path) if not r.unshown]
+                if upcoming := waiting:
                     ahead = (upcoming[0].due - reminders.now()).total_seconds()
                     wait = min(wait, max(ahead, 0.5))
             except (reminders.ReminderFileError, OSError) as exc:
@@ -1040,6 +1046,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return doctor(settings, ui)
     if args.command == "reminders":
         if args.watch:
+            if notify.command("") is None:
+                # Started anyway, it would take every reminder and show none.
+                ui.error(
+                    "Hearth has no way to show a desktop notification on "
+                    f"{notify.system()}"
+                    + (
+                        " (install notify-send: libnotify-bin)"
+                        if notify.system() == "linux"
+                        else ""
+                    )  # fmt: skip
+                    + ", so it has not started watching. Reminders still show "
+                    "in a session."
+                )
+                return 1
             return watch_reminders(settings, ui)
         try:
             ui.info(list_reminders(reminders.pending(settings.reminders_path),

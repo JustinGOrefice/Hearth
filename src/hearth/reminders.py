@@ -387,6 +387,9 @@ class Reminder:
     text: str
     due: datetime
     asked: str = ""
+    # The watcher took it but could not show it, and gave it back for the
+    # next session to show.
+    unshown: bool = False
 
     @classmethod
     def read(cls, entry: Any) -> Reminder | None:
@@ -397,7 +400,8 @@ class Reminder:
             if due.tzinfo is None:
                 due = due.astimezone()
             return cls(int(entry["id"]), str(entry["text"]), due,
-                       str(entry.get("asked", "")))  # fmt: skip
+                       str(entry.get("asked", "")),
+                       entry.get("unshown") is True)  # fmt: skip
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
 
@@ -530,13 +534,18 @@ def cancel(path: Path, number: int) -> Reminder | None:
     return result
 
 
-def take_due(path: Path, at: datetime) -> list[Reminder]:
+def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
     """Take the reminders due by at out of the file, to deliver them.
 
     A session and the watcher both call this, and what one takes the other
-    no longer sees, so each reminder is delivered once.
+    no longer sees, so each reminder is delivered once. watcher: leave the
+    reminders that the watcher has given back, for a session to show.
     """
-    if not path.exists() or not any(_utc(r.due) <= _utc(at) for r in pending(path)):
+
+    def wanted(r: Reminder | None) -> bool:
+        return bool(r and _utc(r.due) <= _utc(at) and not (watcher and r.unshown))
+
+    if not path.exists() or not any(wanted(r) for r in pending(path)):
         return []  # nothing to take: leave the file and the lock alone
 
     def change(data: dict[str, Any]) -> list[Reminder]:
@@ -544,7 +553,7 @@ def take_due(path: Path, at: datetime) -> list[Reminder]:
         kept: list[Any] = []
         for entry in data["reminders"]:
             found = Reminder.read(entry)
-            if found and _utc(found.due) <= _utc(at):
+            if found and wanted(found):
                 due.append(found)
             else:
                 kept.append(entry)
@@ -553,6 +562,20 @@ def take_due(path: Path, at: datetime) -> list[Reminder]:
 
     result: list[Reminder] = _change(path, change)
     return result
+
+
+def give_back(path: Path, reminder: Reminder) -> None:
+    """Put back a reminder the watcher took but could not show, so that the
+    next session shows it. The watcher does not take it again."""
+
+    def change(data: dict[str, Any]) -> None:
+        data["reminders"].append({
+            "id": reminder.id, "text": reminder.text,
+            "due": reminder.due.isoformat(timespec="seconds"),
+            "asked": reminder.asked, "unshown": True,
+        })  # fmt: skip
+
+    _change(path, change)
 
 
 def announcement(reminder: Reminder, at: datetime) -> str:

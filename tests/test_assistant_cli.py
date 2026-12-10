@@ -1395,11 +1395,19 @@ def test_watch_shows_due_reminders_as_notifications(
         return "notify-send failed: no D-Bus session" if "stand" in text else None
 
     assert cli.watch_reminders(settings, ui, show=show, sleep=sleep, rounds=2) == 0
+    # The one it could not show is not tried again and again.
+    assert len(shown) == 2
     assert shown[0].startswith("missed while off (due ") and shown[1] == "stand up"
     assert "Could not show a notification: notify-send failed" in output(ui)
+    assert "The next session will show this reminder" in output(ui)
     # It sleeps until the next one is due, but no longer than it takes to see
     # a reminder a session has added since.
     assert waits == [reminders.WATCH_SLEEP] * 2
+    left = reminders.pending(settings.reminders_path)
+    assert [(r.text, r.unshown) for r in left] == [("stand up", True), ("later", False)]
+    # Not lost: the next session shows it.
+    cli.show_due(settings.reminders_path, ui)
+    assert "Reminder: stand up" in output(ui)
     assert [r.text for r in reminders.pending(settings.reminders_path)] == ["later"]
     # Stopped, it says so.
     assert not reminders.watcher_running(settings.home, reminders.now())
@@ -1431,3 +1439,20 @@ def test_doctor_says_whether_the_watcher_runs(
         "Reminder watcher: not running, so reminders show only in a session (1 set)"
         in (" ".join(output(ui).split()))
     )
+
+
+def test_watch_does_not_start_without_a_way_to_notify(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from hearth import notify
+
+    monkeypatch.setattr(notify, "command", lambda *a, **k: None)
+    monkeypatch.setattr(notify, "system", lambda: "linux")
+    _set(settings, "due", -1)
+    assert cli.main(["reminders", "--watch"]) == 1
+    err = " ".join(capsys.readouterr().out.split())
+    assert "no way to show a desktop notification on linux (install notify-send" in err
+    # Left in the file, for a session to show.
+    assert len(cli.reminders.pending(settings.reminders_path)) == 1

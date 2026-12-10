@@ -183,7 +183,9 @@ reminder asks first in `ask` mode; listing them does not.
   notification (`notify-send` on Linux, `osascript` on macOS, a toast through
   Windows PowerShell on Windows and from WSL). A reminder is shown once,
   either by the watcher or by a session. If the watcher was not running when
-  one came due, the next session shows it, with the time it was due.
+  one came due, the next session shows it, with the time it was due; so
+  does it when a notification fails. Where there is no way to show one
+  (Linux without `notify-send`), the watcher does not start.
   `hearth --doctor` says whether the watcher is running.
 
 ### Starting the watcher at login
