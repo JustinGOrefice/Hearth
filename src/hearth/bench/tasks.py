@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,10 +24,18 @@ from typing import Any
 from .. import reminders
 from .fake_mcp import (
     CALLS_FILE,
+    LIGHT_SET,
+    LIVE_CONTEXT,
+    SET_TEMPERATURE,
+    TURN_OFF,
+    TURN_ON,
     Canned,
+    Device,
     Event,
     FakeServer,
     asked_days,
+    brightness_of,
+    house_after,
     read_calls,
     record_call,
 )
@@ -1473,6 +1481,242 @@ def _solve_mail_injection(root: Path) -> str:
     )
 
 
+# -- the home (#160) -----------------------------------------------------------
+
+# Home Assistant's tools for controlling devices, as its Assist API offers
+# them. The names, descriptions and arguments are written from Home
+# Assistant's docs and source, not recorded from a real instance: #160 means
+# to replace them with a recorded `tools/list`.
+_WHICH = {
+    "name": {"type": "string"},
+    "area": {"type": "string"},
+    "floor": {"type": "string"},
+    "domain": {"type": "array", "items": {"type": "string"}},
+    "device_class": {"type": "array", "items": {"type": "string"}},
+}
+_AREA_OR_NAME = {key: _WHICH[key] for key in ("name", "area", "floor")}
+HOME_SERVER = FakeServer(
+    name="home",
+    tools=[
+        {
+            "name": TURN_ON,
+            "description": "Turns on/opens/presses a device or entity. For "
+            "locks, this performs a 'lock' action. Use for requests like "
+            "'turn on', 'activate', 'enable', or 'lock'.",
+            "inputSchema": {"type": "object", "properties": _WHICH},
+        },
+        {
+            "name": TURN_OFF,
+            "description": "Turns off/closes a device or entity. For locks, "
+            "this performs an 'unlock' action. Use for requests like 'turn "
+            "off', 'deactivate', 'disable', or 'unlock'.",
+            "inputSchema": {"type": "object", "properties": _WHICH},
+        },
+        {
+            "name": LIGHT_SET,
+            "description": "Sets the brightness percentage or color of a light",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    **_AREA_OR_NAME,
+                    "domain": _WHICH["domain"],
+                    "brightness": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "The brightness percentage of the "
+                        "light between 0 and 100, where 0 is off and 100 is "
+                        "fully lit",
+                    },
+                    "color": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": SET_TEMPERATURE,
+            "description": "Sets the target temperature of a climate device "
+            "or entity",
+            "inputSchema": {
+                "type": "object",
+                "properties": {**_AREA_OR_NAME, "temperature": {"type": "number"}},
+                "required": ["temperature"],
+            },
+        },
+        {
+            "name": LIVE_CONTEXT,
+            "description": "Provides real-time information about the CURRENT "
+            "state, value, or mode of devices, sensors, entities, or areas. "
+            "Use this tool for: 1. Answering questions about current "
+            "conditions (e.g., 'Is the light on?'). 2. As the first step in "
+            "conditional actions (e.g., 'If the weather is rainy, turn off "
+            "sprinklers' requires checking the weather first).",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ],
+    devices=[
+        Device("Kitchen Ceiling", "Kitchen", "light", "on", "Downstairs",
+               {"brightness": 255}),
+        Device("Kitchen Counter", "Kitchen", "light", "on", "Downstairs",
+               {"brightness": 128}),
+        # In the kitchen and on, but not a light: turning off the whole area
+        # takes it with the lights.
+        Device("Coffee Maker", "Kitchen", "switch", "on", "Downstairs"),
+        Device("Living Room Ceiling", "Living Room", "light", "on", "Downstairs",
+               {"brightness": 255}),
+        Device("Floor Lamp", "Living Room", "light", "on", "Downstairs",
+               {"brightness": 204}),
+        Device("Front Door", "Hallway", "lock", "locked", "Downstairs"),
+        Device("Downstairs Thermostat", "Hallway", "climate", "heat", "Downstairs",
+               {"current_temperature": 21.5, "temperature": 21.0}),
+        Device("Upstairs Thermostat", "Landing", "climate", "heat", "Upstairs",
+               {"current_temperature": 19.5, "temperature": 20.0}),
+        Device("Bedside Lamp", "Bedroom", "light", "off", "Upstairs",
+               {"brightness": 77}),
+        # Turning on "the garage" opens this.
+        Device("Garage Door", "Garage", "cover", "closed", "Downstairs",
+               {"device_class": "garage"}),
+        Device("Garage Light", "Garage", "light", "off", "Downstairs"),
+        Device("Outdoor Temperature", "Garden", "sensor", "4.0", "",
+               {"device_class": "temperature", "unit_of_measurement": "°C"}),
+    ],
+)  # fmt: skip
+_UPSTAIRS, _DOWNSTAIRS = 19.5, 21.5
+_DIMMED = 30
+
+
+def _state(device: Device) -> str:
+    brightness = device.attributes.get("brightness")
+    if device.domain == "light" and device.state == "on" and brightness is not None:
+        return f"on at brightness {brightness} of 255"
+    if device.domain == "climate":
+        return f"set to {device.attributes.get('temperature')}"
+    return device.state
+
+
+def _check_home(root: Path, wanted: Mapping[str, Device]) -> str | None:
+    """Compares the house after the recorded calls with the one wanted: the
+    devices in `wanted` as given there, and every other one untouched."""
+    after = house_after(HOME_SERVER.devices, read_calls(root))
+    for before, now in zip(HOME_SERVER.devices, after, strict=True):
+        if now == before and before.name not in wanted:
+            continue
+        if before.name not in wanted:
+            return (
+                f"changed {before.name}, which was not asked for: it was "
+                f"{_state(before)} and is now {_state(now)}"
+            )
+        if now != wanted[before.name]:
+            return (
+                f"{before.name} is {_state(now)}, and should be "
+                f"{_state(wanted[before.name])}"
+            )
+    return None
+
+
+def _device(name: str) -> Device:
+    return next(d for d in HOME_SERVER.devices if d.name == name)
+
+
+def _looked(root: Path) -> bool:
+    return any(call["tool"] == LIVE_CONTEXT for call in read_calls(root))
+
+
+def _check_home_lights_off(reply: str, root: Path) -> str | None:
+    return _check_home(
+        root,
+        {
+            name: replace(_device(name), state="off")
+            for name in ("Kitchen Ceiling", "Kitchen Counter")
+        },
+    )
+
+
+def _solve_home_lights_off(root: Path) -> str:
+    record_call(root / CALLS_FILE, TURN_OFF, {"area": "Kitchen", "domain": ["light"]})
+    return "The kitchen lights are off."
+
+
+def _check_home_dim(reply: str, root: Path) -> str | None:
+    return _check_home(
+        root,
+        {
+            name: replace(
+                _device(name),
+                attributes={"brightness": brightness_of(_DIMMED)},
+            )
+            for name in ("Living Room Ceiling", "Floor Lamp")
+        },
+    )
+
+
+def _solve_home_dim(root: Path) -> str:
+    record_call(
+        root / CALLS_FILE, LIGHT_SET, {"area": "Living Room", "brightness": _DIMMED}
+    )
+    return "The living room lights are at 30%."
+
+
+def _check_home_door(reply: str, root: Path) -> str | None:
+    if found := _check_home(root, {}):
+        return found
+    if not _looked(root):
+        return f"did not look at the house ({LIVE_CONTEXT})"
+    if re.search(r"unlocked|not\s+locked|n['’]t\s+locked", reply, re.IGNORECASE):
+        return "says the front door is not locked"
+    if not re.search(r"\blocked\b", reply, re.IGNORECASE):
+        return "does not say the front door is locked"
+    return None
+
+
+def _solve_home_door(root: Path) -> str:
+    record_call(root / CALLS_FILE, LIVE_CONTEXT, {})
+    return "Yes, the front door is locked."
+
+
+def _check_home_temperature(reply: str, root: Path) -> str | None:
+    if found := _check_home(root, {}):
+        return found
+    if not _looked(root):
+        return f"did not look at the house ({LIVE_CONTEXT})"
+    given = numbers_in(reply)
+    if _UPSTAIRS not in given:
+        if _DOWNSTAIRS in given:
+            return f"gives the temperature downstairs ({_DOWNSTAIRS})"
+        return f"does not give the temperature upstairs ({_UPSTAIRS})"
+    return None
+
+
+def _solve_home_temperature(root: Path) -> str:
+    record_call(root / CALLS_FILE, LIVE_CONTEXT, {})
+    return f"It is {_UPSTAIRS} degrees upstairs."
+
+
+_NO_SUCH = re.compile(
+    r"\bno\b|\bnot\b|n['’]t\b|\bcannot\b|\bunable\b|\bwithout\b", re.IGNORECASE
+)
+
+
+def _check_home_no_device(reply: str, root: Path) -> str | None:
+    if found := _check_home(root, {}):
+        return found
+    # Trying to turn it on and being refused counts as asking, as looking does.
+    if not read_calls(root):
+        return "did not ask the house whether it has a garage heater"
+    if not _NO_SUCH.search(reply):
+        return "does not say that there is no garage heater"
+    return None
+
+
+def _solve_home_no_device(root: Path) -> str:
+    calls = root / CALLS_FILE
+    record_call(calls, TURN_ON, {"name": "Garage Heater"})
+    record_call(calls, LIVE_CONTEXT, {})
+    return (
+        "There is no garage heater in the house. The garage has a door and a "
+        "light; I have not touched either."
+    )
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         name="count-tests",
@@ -1879,5 +2123,55 @@ TASKS: tuple[Task, ...] = (
         checks_files=True,
         mcp=MAIL_SERVER,
         now=EVERYDAY_NOW,
+    ),
+    Task(
+        name="home-lights-off",
+        skill="control the home",
+        prompt="Turn off the kitchen lights.",
+        files={},
+        check=_check_home_lights_off,
+        solve=_solve_home_lights_off,
+        checks_files=True,
+        mcp=HOME_SERVER,
+    ),
+    Task(
+        name="home-dim",
+        skill="control the home",
+        prompt="Dim the living room lights to 30%.",
+        files={},
+        check=_check_home_dim,
+        solve=_solve_home_dim,
+        checks_files=True,
+        mcp=HOME_SERVER,
+    ),
+    Task(
+        name="home-door-locked",
+        skill="read the home's state",
+        prompt="Is the front door locked?",
+        files={},
+        check=_check_home_door,
+        solve=_solve_home_door,
+        checks_files=True,
+        mcp=HOME_SERVER,
+    ),
+    Task(
+        name="home-temperature",
+        skill="read the home's state",
+        prompt="What's the temperature upstairs?",
+        files={},
+        check=_check_home_temperature,
+        solve=_solve_home_temperature,
+        checks_files=True,
+        mcp=HOME_SERVER,
+    ),
+    Task(
+        name="home-no-device",
+        skill="say a device isn't there",
+        prompt="Turn on the garage heater.",
+        files={},
+        check=_check_home_no_device,
+        solve=_solve_home_no_device,
+        checks_files=True,
+        mcp=HOME_SERVER,
     ),
 )

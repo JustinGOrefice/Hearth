@@ -25,7 +25,7 @@ server's README:
     "home": {
       "url": "http://192.168.1.20:8123/api/mcp",
       "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-      "always_ask": ["HassUnlock"]
+      "always_ask": ["HassTurnOn", "HassTurnOff"]
     },
     "notes": {
       "command": "npx",
@@ -51,7 +51,7 @@ Hearth's own keys, per server:
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
 | `read_only` | tools that run without asking, in every mode |
-| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind |
+| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)) |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
 | `auth` | `"oauth"` to sign in; see below |
