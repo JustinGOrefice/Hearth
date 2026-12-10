@@ -1423,6 +1423,7 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
         "max_tokens": 2048,
         "context_budget": 16000,
         "tool_output_chars": 6000,
+        "replace_older_pages": True,
         "thinking": False,
         "max_steps": 25,
     }
