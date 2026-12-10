@@ -350,7 +350,9 @@ class Agent:
     policy: PermissionPolicy
     cwd: Path
     ui: AgentUI = field(default_factory=AgentUI)
-    tools: dict[str, Tool] = field(default_factory=default_tools)
+    # Left empty, the default tools for the settings (web_search with a
+    # search backend set).
+    tools: dict[str, Tool] = field(default_factory=dict)
     context_tokens: int = 32768
     messages: list[dict[str, Any]] = field(default_factory=list)
     last_stats: TurnStats = field(default_factory=TurnStats)
@@ -391,6 +393,8 @@ class Agent:
     _refused_tests: set[Path] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if not self.tools:
+            self.tools = default_tools(self.settings.search_url)
         self.ctx = ToolContext(
             cwd=self.cwd.resolve(),
             memory_path=self.settings.memory_path,
@@ -542,6 +546,11 @@ class Agent:
             self.settings.memory_path,
             self.settings.model,
             pythons=bash_pythons(),
+            web_search="web_search" in self.tools,
+            # A stand-in model in the tests has no server to name.
+            server=getattr(self.client, "name", None)
+            if getattr(self.client, "backend", "")
+            else None,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)

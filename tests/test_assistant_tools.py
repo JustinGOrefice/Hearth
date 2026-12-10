@@ -16,6 +16,7 @@ import pytest
 from hearth.permissions import PermissionPolicy
 from hearth.tools import (
     NO_FILES,
+    NO_RESULTS,
     BashLauncher,
     BashTool,
     EditFileTool,
@@ -29,6 +30,7 @@ from hearth.tools import (
     ToolContext,
     ToolError,
     WebFetchTool,
+    WebSearchTool,
     WriteFileTool,
     _expand_braces,
     _walk_files,
@@ -40,7 +42,9 @@ from hearth.tools import (
     find_test_files,
     html_to_text,
     is_read_only_command,
+    normalize_search_url,
     python_hint,
+    search_backend,
     suggest_tool,
     tool_for_verb,
     truncate,
@@ -2577,3 +2581,149 @@ def test_glob_ends_with_a_count_and_grep_does_not(ctx: ToolContext) -> None:
     )
     # Nothing found says so as before, with no count.
     assert GlobTool().run({"pattern": "*.rs"}, ctx) == NO_FILES
+
+
+# -- web_search (#163) ---------------------------------------------------------
+
+SEARXNG = "http://localhost:8888"
+
+
+def searxng(
+    results: list[dict[str, Any]] | None = None,
+    status: int = 200,
+    seen: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    """A SearXNG instance: 403 to a search without format=json, as it does
+    when JSON is not among its formats."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        if status != 200:
+            return httpx.Response(status, text="error")
+        if request.url.params.get("format") != "json":
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, json={"results": results or []})
+
+    return httpx.MockTransport(handler)
+
+
+def web_search() -> WebSearchTool:
+    backend = search_backend(SEARXNG)
+    assert backend is not None
+    return WebSearchTool(backend)
+
+
+def test_web_search_lists_numbered_results_for_web_fetch(ctx: ToolContext) -> None:
+    results = [
+        {"title": f"Page {n}", "url": f"https://site.test/{n}", "content": f"About {n}"}
+        for n in range(1, 13)
+    ]
+    # The same page twice, and one that is not a web page, are left out.
+    results.insert(1, {"title": "Again", "url": "https://site.test/1", "content": ""})
+    results.insert(2, {"title": "Ftp", "url": "ftp://site.test/x", "content": ""})
+    results[0]["content"] = "A long\nsnippet " + "word " * 100
+    seen: list[httpx.Request] = []
+    ctx.http_transport = searxng(results, seen=seen)
+
+    out = web_search().run({"query": "  hearth\n assistant "}, ctx)
+
+    [request] = seen
+    assert request.url.path == "/search"
+    assert dict(request.url.params) == {"q": "hearth assistant", "format": "json"}
+    lines = out.splitlines()
+    assert lines[:3] == ["1. Page 1", "   https://site.test/1", lines[2]]
+    assert lines[2].startswith("   A long snippet word") and lines[2].endswith("\u2026")
+    assert len(lines[2]) <= 3 + 160
+    assert lines[3:6] == ["2. Page 2", "   https://site.test/2", "   About 2"]
+    assert "8. Page 8" in lines and "9. Page 9" not in out
+    assert lines[-1] == "(Read a page with web_fetch and its URL.)"
+    assert len(out) < 6000
+
+
+def test_web_search_says_when_nothing_was_found(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng([])
+    tool = web_search()
+    out = tool.run({"query": "zzqx"}, ctx)
+    assert out.startswith(NO_RESULTS) and '"zzqx"' in out
+    assert tool.found_nothing({"query": "zzqx"}, out)
+    with pytest.raises(ToolError, match="give a query"):
+        tool.run({"query": "  "}, ctx)
+
+
+def test_web_search_reports_a_server_error(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng(status=500)
+    with pytest.raises(ToolError, match="returned HTTP 500"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_explains_searxng_with_json_turned_off(ctx: ToolContext) -> None:
+    ctx.http_transport = searxng(status=403)
+    with pytest.raises(ToolError, match=r"HTTP 403\). Tell the user to add json"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_reports_an_unreachable_or_odd_server(ctx: ToolContext) -> None:
+    def refused(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    ctx.http_transport = httpx.MockTransport(refused)
+    with pytest.raises(ToolError, match="could not search: refused"):
+        web_search().run({"query": "x"}, ctx)
+    ctx.http_transport = httpx.MockTransport(lambda r: httpx.Response(200, text="<>"))
+    with pytest.raises(ToolError, match="did not answer with JSON"):
+        web_search().run({"query": "x"}, ctx)
+
+
+def test_web_search_with_a_bad_url_names_the_setting(ctx: ToolContext) -> None:
+    # A typo in the port is not an httpx.HTTPError, and crashed the call.
+    backend = search_backend("localhost:888x")
+    assert backend is not None
+    tool = WebSearchTool(backend)
+    assert "SearXNG at http://localhost:888x," in tool.confirm_note({"query": "x"})
+    with pytest.raises(ToolError, match="HEARTH_SEARCH_URL is not a usable URL"):
+        tool.run({"query": "x"}, ctx)
+
+
+def test_web_search_is_offered_only_with_a_backend() -> None:
+    assert "web_search" not in default_tools()
+    assert "web_search" not in default_tools("")
+    names = list(default_tools("localhost:8888"))
+    assert names.index("web_search") == names.index("web_fetch") + 1
+    assert normalize_search_url("localhost:8888") == SEARXNG
+    assert normalize_search_url(f"{SEARXNG}/search/") == SEARXNG
+    assert normalize_search_url("https://s.test/searx/") == "https://s.test/searx"
+
+
+def test_web_search_asks_first_and_says_where_the_query_goes() -> None:
+    tool = web_search()
+    assert tool.kind({"query": "x"}) == "network"
+    assert not PermissionPolicy("ask").check(tool, {"query": "x"}).allowed
+    assert not PermissionPolicy("readonly").check(tool, {"query": "x"}).allowed
+    assert tool.confirm_note({"query": "x"}) == (
+        "The query goes to SearXNG at localhost:8888, which passes it on to "
+        "search engines such as Google and Bing."
+    )
+    assert WebFetchTool().confirm_note({"url": "x"}) == ""
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("search_web", "web_search"),
+        ("search_internet", "web_search"),
+        ("websearch", "web_search"),
+        ("google", "web_search"),
+        ("google_search", "web_search"),
+        ("search_code", "grep"),
+        ("search_files", "grep"),
+        ("search", "grep"),
+    ],
+)
+def test_made_up_web_search_names(name: str, expected: str | None) -> None:
+    assert tool_for_verb(name, default_tools(SEARXNG)) == expected
+
+
+def test_a_web_search_name_is_not_grep_without_web_search() -> None:
+    assert tool_for_verb("search_web", default_tools()) is None
+    assert tool_for_verb("search_code", default_tools()) == "grep"

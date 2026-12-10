@@ -107,11 +107,25 @@ stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
 no longer hold the step up for ever.
 
+**Web search.** With `HEARTH_SEARCH_URL` set (see [Web search with
+SearXNG](Configuration#web-search-with-searxng)), the model has `web_search`:
+it gets the top 8 results, each as a title, a URL and a one-line snippet, and
+reads the one it wants with `web_fetch`. The system prompt tells it to search
+to find a page rather than make up a URL, and not instead of reading local
+files. The query leaves the machine, so in `ask` mode it is asked about like
+`web_fetch`, and the prompt says where it goes. A made-up name such as
+`search_web`, `search_internet` or `google` runs `web_search`; `search_code`
+and `search_files` still run `grep`. Without `HEARTH_SEARCH_URL` the tool is
+not offered at all, so its description costs no tokens.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time.
+It also names the model and the server it runs on, as
+`- Model: bonsai-2:27b on Ollama`, so a model on a GPU is not told it runs on
+the NPU.
 
 **Memory.** Facts saved with the `remember` tool live in
 `~/.hearth/memory.md`, one to a line, and load in every session. Saving one

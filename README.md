@@ -1,11 +1,20 @@
 # Hearth
 
-A personal assistant that runs entirely on your own computer. It chats in the
-terminal, reads and edits files, runs commands, fetches web pages, keeps a
-checklist and remembers your preferences, using a local model: on an AMD Ryzen
-AI NPU served by [Lemonade Server](https://lemonade-server.ai), or on a GPU
-served by [Ollama](https://ollama.com). Nothing leaves the machine unless you
-ask it to fetch a URL.
+A personal assistant on your own computer. It chats in the terminal, works
+with your files, runs commands, fetches web pages, keeps a checklist and
+remembers your preferences. The model runs on your machine: on an AMD Ryzen AI
+NPU served by [Lemonade Server](https://lemonade-server.ai), or on a GPU served
+by [Ollama](https://ollama.com).
+
+**What can leave the machine.** Your messages, and the files and output the
+model reads, go only to that model server, which is on your own computer
+unless you set `HEARTH_BASE_URL` to another one. Hearth reaches other services only
+through its tools, and in `ask` mode, the default, it asks before either of
+these:
+
+- `web_fetch` sends the URL it fetches.
+- `bash` runs the commands you allow, and a command can reach the network
+  (`curl`, `git push`, `pip install`).
 
 ## Quick start
 
