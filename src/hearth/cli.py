@@ -15,6 +15,7 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -868,6 +869,45 @@ def watcher_status(settings: Settings) -> str:
     return line + ". `hearth reminders --watch` starts it; the wiki says how at login."
 
 
+def deliver(
+    path: Path,
+    taken: list[reminders.Reminder],
+    at: datetime,
+    show: Callable[[str], str | None],
+    ui: TerminalUI,
+) -> None:
+    """Show the reminders the watcher has taken out of the file. One it could
+    not show goes back for the next session, and so does every one not yet
+    shown when something stops it (Ctrl-C during a notification): taken out
+    of the file, a reminder that is neither shown nor put back is lost."""
+    left = list(taken)
+    try:
+        while left:
+            reminder = left[0]
+            text = reminders.announcement(reminder, at)
+            ui.info(f"[{at:%H:%M}] {text}")
+            why = show(text)
+            left.pop(0)
+            if why is not None:
+                ui.warn(
+                    f"Could not show a notification: {why}. The next session "
+                    "will show this reminder."
+                )
+                give_back(path, [reminder], ui)
+    finally:
+        give_back(path, left, ui)
+
+
+def give_back(path: Path, taken: list[reminders.Reminder], ui: TerminalUI) -> None:
+    """Put reminders back for the next session, each on its own, so that one
+    that cannot be written back does not keep the others out."""
+    for reminder in taken:
+        try:
+            reminders.give_back(path, reminder)
+        except reminders.ReminderFileError as exc:
+            ui.error(f"Reminder {reminder.id} ({reminder.text}) is lost: {exc}")
+
+
 def watch_reminders(
     settings: Settings,
     ui: TerminalUI,
@@ -888,16 +928,8 @@ def watch_reminders(
             try:
                 at = reminders.now()
                 reminders.beat(home, at)
-                for reminder in reminders.take_due(path, at, watcher=True):
-                    text = reminders.announcement(reminder, at)
-                    ui.info(f"[{at:%H:%M}] {text}")
-                    if (why := show(text)) is not None:
-                        # Not lost: the next session shows it.
-                        reminders.give_back(path, reminder)
-                        ui.warn(
-                            f"Could not show a notification: {why}. The next "
-                            "session will show this reminder."
-                        )
+                deliver(path, reminders.take_due(path, at, watcher=True), at,
+                        show, ui)  # fmt: skip
                 waiting = [r for r in reminders.pending(path) if not r.unshown]
                 if upcoming := waiting:
                     ahead = (upcoming[0].due - reminders.now()).total_seconds()

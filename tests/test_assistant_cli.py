@@ -1456,3 +1456,46 @@ def test_watch_does_not_start_without_a_way_to_notify(
     assert "no way to show a desktop notification on linux (install notify-send" in err
     # Left in the file, for a session to show.
     assert len(cli.reminders.pending(settings.reminders_path)) == 1
+
+
+def test_watch_gives_back_what_it_could_not_show_when_stopped(
+    settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    for text in ("first", "second", "third"):
+        _set(settings, text, -1)
+    shown: list[str] = []
+
+    def show(text: str) -> str | None:
+        if text == "second":
+            raise KeyboardInterrupt  # Ctrl-C while a notification is sent
+        shown.append(text)
+        return None
+
+    assert cli.watch_reminders(settings, ui, show=show, sleep=lambda s: None) == 0
+    assert shown == ["first"]
+    left = reminders.pending(settings.reminders_path)
+    assert [(r.text, r.unshown) for r in left] == [("second", True), ("third", True)]
+
+
+def test_one_reminder_that_cannot_go_back_does_not_keep_out_the_rest(
+    settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    for text in ("first", "second"):
+        _set(settings, text, -1)
+    taken = reminders.take_due(settings.reminders_path, reminders.now())
+    give_back = reminders.give_back
+
+    def fails_once(path: Path, reminder: reminders.Reminder) -> None:
+        if reminder.text == "first":
+            raise reminders.ReminderFileError("disk full")
+        give_back(path, reminder)
+
+    monkeypatch.setattr(reminders, "give_back", fails_once)
+    cli.deliver(settings.reminders_path, taken, reminders.now(),
+                lambda t: "no notify-send", ui)  # fmt: skip
+    assert "Reminder 1 (first) is lost: disk full" in output(ui)
+    assert [r.text for r in reminders.pending(settings.reminders_path)] == ["second"]
