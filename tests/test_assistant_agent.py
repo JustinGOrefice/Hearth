@@ -2139,6 +2139,9 @@ def test_settings_from_env(tmp_path: Path) -> None:
     )
     assert settings.search_url == "localhost:8888"
     assert Settings.from_env({"HEARTH_SEARCH_URL": " "}).search_url is None
+    for bad in ("localhost:888x", "ftp://host"):
+        with pytest.raises(ValueError, match=r"^HEARTH_SEARCH_URL=.*localhost:8888$"):
+            Settings.from_env({"HEARTH_SEARCH_URL": bad})
     assert settings.base_url == "http://10.0.0.2:13305/v1"
     assert settings.model == "Phi-4-NPU"
     assert settings.permission_mode == "readonly"

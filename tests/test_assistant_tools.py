@@ -2681,6 +2681,16 @@ def test_web_search_reports_an_unreachable_or_odd_server(ctx: ToolContext) -> No
         web_search().run({"query": "x"}, ctx)
 
 
+def test_web_search_with_a_bad_url_names_the_setting(ctx: ToolContext) -> None:
+    # A typo in the port is not an httpx.HTTPError, and crashed the call.
+    backend = search_backend("localhost:888x")
+    assert backend is not None
+    tool = WebSearchTool(backend)
+    assert "SearXNG at http://localhost:888x," in tool.confirm_note({"query": "x"})
+    with pytest.raises(ToolError, match="HEARTH_SEARCH_URL is not a usable URL"):
+        tool.run({"query": "x"}, ctx)
+
+
 def test_web_search_is_offered_only_with_a_backend() -> None:
     assert "web_search" not in default_tools()
     assert "web_search" not in default_tools("")

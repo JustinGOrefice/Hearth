@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 import httpx
 
 from . import memory
+from .config import normalize_search_url
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
 Kind = Literal["read", "write", "exec", "network", "memory"]
@@ -2255,9 +2256,13 @@ class SearxngBackend(SearchBackend):
         self.url = url
 
     def where(self) -> str:
+        try:
+            place = httpx.URL(self.url).netloc.decode()
+        except httpx.InvalidURL:
+            place = self.url
         return (
-            f"SearXNG at {httpx.URL(self.url).netloc.decode()}, which passes it "
-            "on to search engines such as Google and Bing"
+            f"SearXNG at {place}, which passes it on to search engines such as "
+            "Google and Bing"
         )
 
     def search(self, query: str, client: httpx.Client) -> list[SearchResult]:
@@ -2293,14 +2298,6 @@ class SearxngBackend(SearchBackend):
                 )
             )
         return results
-
-
-def normalize_search_url(url: str) -> str:
-    """HEARTH_SEARCH_URL: `host:port`, a URL, or one that ends in /search."""
-    url = url.strip().rstrip("/")
-    if "://" not in url:
-        url = f"http://{url}"
-    return url.removesuffix("/search")
 
 
 def search_backend(url: str | None) -> SearchBackend | None:
@@ -2343,6 +2340,10 @@ class WebSearchTool(Tool):
                 headers={"User-Agent": "hearth-assistant/0.2"},
             ) as client:
                 found = self.backend.search(query, client)
+        except httpx.InvalidURL as exc:
+            raise ToolError(
+                f"could not search: HEARTH_SEARCH_URL is not a usable URL ({exc})"
+            ) from exc
         except httpx.HTTPError as exc:
             raise ToolError(f"could not search: {exc}") from exc
         lines: list[str] = []
