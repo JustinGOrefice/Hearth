@@ -10,9 +10,43 @@
 | `HEARTH_TOOL_OUTPUT_CHARS` | `6000` | most characters of a tool's output the model is shown. `hearth -p` takes twice as many of the text piped to it |
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](Running-on-a-GPU) for what it costs |
+| `HEARTH_SEARCH_URL` | off | a [SearXNG](#web-search-with-searxng) instance, such as `localhost:8888`, for the `web_search` tool. Unset, the tool is not offered; a value that is not an http or https URL stops Hearth at start-up |
 | `HEARTH_HOME` | `~/.hearth` | memory and history |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams, and where an unexpected error happened |
 
 Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
 these. `--cwd` must name a folder that exists: if it does not, `hearth` and
 `hearth serve` stop with "... is not a folder." instead of starting.
+
+## Web search with SearXNG
+
+`web_search` looks things up through [SearXNG](https://docs.searxng.org), a
+metasearch engine you run yourself. Without it Hearth can only fetch a page
+whose URL it already has. Start one in Docker:
+
+```bash
+docker run --name searxng -d -p 8888:8080 -v "./searxng/:/etc/searxng/" docker.io/searxng/searxng:latest
+```
+
+SearXNG answers only in HTML until JSON is turned on. In the
+`./searxng/settings.yml` the first start wrote, add `json` to the formats, then
+`docker restart searxng`:
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+Then point Hearth at it:
+
+```bash
+export HEARTH_SEARCH_URL=localhost:8888
+```
+
+If JSON is still off, `web_search` fails with "refused a JSON search (HTTP
+403)". **What leaves the machine:** the search query. SearXNG passes it on to
+search engines such as Google and Bing, without your IP address or cookies,
+but the words themselves still reach them. In `ask` mode Hearth asks before
+each search and says where the query goes.
