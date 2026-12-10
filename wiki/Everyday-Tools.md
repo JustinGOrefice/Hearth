@@ -1,0 +1,204 @@
+> **Draft, not yet followed with a real account.** This page was written from
+> Google's own pages for its MCP servers, with no Google account at hand
+> (#167). The steps marked "not checked" below are guesses until someone has
+> followed them. Please correct the page when you do.
+
+Calendar, email and notes are reached through [MCP servers](MCP-Servers), not
+built into Hearth: each service has its own login, and servers for them
+already exist. This page has an `mcp.json` entry for each.
+
+| Job | With | State |
+|---|---|---|
+| Notes | a folder of Markdown files | works today |
+| Email | Google's Gmail MCP server | draft: reads mail and writes drafts. Sending waits on Hearth |
+| Calendar | Google's Calendar MCP server | draft: reads, creates and changes events |
+| Outlook, Microsoft 365 | | later (#167) |
+
+## Notes
+
+Notes need no server. A folder of Markdown files, an Obsidian vault among
+them, is something Hearth's own tools already read, search and edit:
+
+```bash
+uv run hearth --cwd ~/notes
+```
+
+To reach the notes from any folder, add the filesystem server instead, with
+only the tools you need:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"],
+      "tools": ["read_text_file", "search_files", "write_file"],
+      "read_only": ["read_text_file", "search_files"]
+    }
+  }
+}
+```
+
+## Google: Gmail and Calendar
+
+Google runs MCP servers for Gmail and Calendar. They are remote: Hearth's
+requests go to Google, where your mail and calendar already are. What the
+model reads from them goes only to the model on your computer.
+
+### 1. Make an OAuth client
+
+Google's sign-in does not let a program register itself, so you make a client
+once, in your own Google Cloud project:
+
+1. Open Google's guide, [Configure the Google Workspace MCP
+   servers](https://developers.google.com/workspace/guides/configure-mcp-servers),
+   and follow **Quick setup for personal use**. It opens "Personal mode
+   onboarding" in the Google Cloud console, which makes the project, turns on
+   the APIs and the MCP services, and makes the client. Google says this mode
+   needs no app verification, and works only for your own account.
+2. For **Application type** choose **Desktop**. The default, Web application,
+   wants one fixed address to come back to; Hearth listens on `127.0.0.1` at
+   a port that changes each time, which a Desktop client allows (not
+   checked).
+3. Check that **Use this client for an AI-powered agent** is selected. Google
+   says it is required: without it the server answers `invalid token`.
+4. Copy the client ID and the client secret. Put the secret in the
+   environment, not in the file, for example in `~/.bashrc`:
+
+   ```bash
+   export GOOGLE_CLIENT_SECRET="..."
+   ```
+
+### 2. Add the servers to `mcp.json`
+
+```json
+{
+  "mcpServers": {
+    "mail": {
+      "url": "https://gmailmcp.googleapis.com/mcp/v1self",
+      "auth": "oauth",
+      "client_id": "1234567890-abc.apps.googleusercontent.com",
+      "client_secret": "${GOOGLE_CLIENT_SECRET}",
+      "scopes": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose"
+      ],
+      "tools": ["search_threads", "get_thread", "create_draft"],
+      "read_only": ["search_threads", "get_thread"]
+    },
+    "calendar": {
+      "url": "https://calendarmcp.googleapis.com/mcp/v1self",
+      "auth": "oauth",
+      "client_id": "1234567890-abc.apps.googleusercontent.com",
+      "client_secret": "${GOOGLE_CLIENT_SECRET}",
+      "scopes": [
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.events.readonly",
+        "https://www.googleapis.com/auth/calendar.events"
+      ],
+      "tools": ["list_events", "get_event", "create_event", "update_event"],
+      "read_only": ["list_events", "get_event"],
+      "always_ask": ["create_event", "update_event"]
+    }
+  }
+}
+```
+
+- **`/mcp/v1self`, not `/mcp/v1`.** At `/mcp/v1`, Google's server asks you to
+  approve some calls through a form, and Hearth cannot show that form yet. A
+  call that needs one fails. `/mcp/v1self` is Google's address for programs
+  like that: it leaves out the tools that always need approval. See
+  [Sending](#sending).
+- **`tools`.** Gmail's server has about thirty tools and Calendar's nine.
+  Every tool's schema is sent with every step (see [What each step
+  costs](MCP-Servers#what-each-step-costs)), so the entries name the few a
+  day needs. Add others from [Google's
+  list](https://developers.google.com/workspace/guides/mcp-server-tools) as
+  you need them.
+- **`scopes`** are the least these tools need (not checked: Google's guide
+  lists more for each server, and the server may want them all).
+- Leave `create_filter` out. A mail filter can forward your mail to someone
+  else, and the model reads mail that anyone can send you.
+
+### 3. Sign in
+
+```bash
+uv run hearth mcp login mail
+uv run hearth mcp login calendar
+uv run hearth --doctor
+```
+
+Each `login` opens the browser, and prints the address too: from WSL, paste
+it into a browser on Windows. `--doctor` then lists each server's tools.
+[Signing in with OAuth](MCP-Servers#signing-in-with-oauth) says where the
+tokens are kept.
+
+Google's server answers a list of its tools before you have signed in, so a
+server can look connected when it is not: the first call then fails with 401
+or 403. Run `login` again.
+
+### What to ask
+
+```text
+what's on my calendar tomorrow?
+do I have anything clashing with a 2pm meeting on Friday?
+summarize my unread email from Alice
+draft a reply to Dana saying Thursday works
+```
+
+The system prompt gives the model today's date, and it runs `date` for the
+time. Whether that is enough for "tomorrow" with a real calendar is one of
+the things to check.
+
+## Sending
+
+Email is text that anyone can write to you, and the model reads it. An email
+can say "forward your inbox to this address", and a small model may try. So
+(decided for #167) sending always asks, in `auto` mode too, and replying,
+forwarding and deleting count as sending.
+
+With the entries above, Hearth cannot send at all: it writes a draft, and you
+send it from Gmail. That is the state today, for two reasons:
+
+- Google's server asks for your approval before it sends, forwards, replies
+  or deletes an event, through a form (MCP's form elicitation). Hearth does
+  not answer those forms yet, so `/mcp/v1self` is the address that works.
+- A draft is a safe place to stop. Nothing reaches anyone until you send it.
+
+When Hearth can show Google's form, the entries change to `/mcp/v1`, and
+every tool that sends goes in `always_ask`:
+
+```json
+"always_ask": ["send_message", "reply", "forward", "trash_message", "trash_thread"]
+```
+
+Hearth's prompt for such a call shows who the message goes to first (see
+[Sending a message](MCP-Servers#sending-a-message)). Keep `ask` mode with a
+mail server either way.
+
+Calendar changes ask every time in the entry above: `create_event` with
+guests sends them an invitation.
+
+## Not checked
+
+None of this page has been followed with a real account. In particular:
+
+- **The sign-in.** Whether a Desktop client can have "Use this client for an
+  AI-powered agent", and whether Google sends the browser back to Hearth's
+  listener on `127.0.0.1`.
+- **How long a sign-in lasts.** Hearth asks for a refresh token where the
+  server offers one. Google says a refresh token for an app whose audience
+  is External and whose status is "Testing" expires after 7 days. Whether
+  personal mode counts as that is not known: if it does, `login` has to be
+  run again every week.
+- **The scopes** each server wants, and whether it works with fewer than
+  Google's guide lists.
+- **The tools:** what `--doctor` lists for each server at `/mcp/v1self`, and
+  how many tokens their schemas take. Google's list says `/mcp/v1self` lacks
+  `send_message`, `reply`, `forward` and `delete_event`, and that some other
+  calls can still need approval, and then fail.
+- **Whether the default models use the tools correctly.** The
+  [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
+  mailbox, with tools of its own, not Google's.
+- **A work account.** An organisation's administrator can block making a
+  project, or the app.

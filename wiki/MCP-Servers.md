@@ -1,6 +1,8 @@
 Hearth can use the tools of [Model Context Protocol](https://modelcontextprotocol.io)
 (MCP) servers, so it can reach other programs, such as Home Assistant, a notes
-folder or a calendar, without a tool written for each.
+folder or a calendar, without a tool written for each. [Home
+Assistant](Home-Assistant) and [Everyday tools](Everyday-Tools) have entries
+for those.
 
 ## Installing
 
@@ -149,7 +151,8 @@ the terminal. From WSL the browser may not open: paste the printed address
 into a browser on Windows. Hearth registers itself with the server where the
 server allows it. Google's and Microsoft's sign-in services do not: give the
 `client_id` (and `client_secret`, which may be `${VAR}`) of a desktop client
-you made there, and the `scopes` it needs.
+you made there, and the `scopes` it needs. [Everyday
+tools](Everyday-Tools#google-gmail-and-calendar) has the steps for Google.
 
 `hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
 refresh them when they run out. They never wait on a browser: when there are no
