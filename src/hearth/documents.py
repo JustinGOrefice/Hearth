@@ -226,6 +226,7 @@ def _word_paragraph(paragraph: ElementTree.Element) -> str:
 # -- Excel ---------------------------------------------------------------------
 
 
+_EXCEL_COLUMNS = 16384  # A to XFD
 _CELL_REF = re.compile(r"([A-Z]+)(\d+)")
 
 
@@ -269,6 +270,8 @@ def _sheet_rows(sheet: ElementTree.Element, shared: list[str]) -> list[str]:
         for cell in row.findall(f"{_S}c"):
             match = _CELL_REF.match(cell.get("r", ""))
             at = _column(match.group(1)) if match else len(cells)
+            if at >= _EXCEL_COLUMNS:
+                continue  # not a real cell, and would be billions of tabs
             if value := _cell_value(cell, shared):
                 cells[at] = value
         if cells:

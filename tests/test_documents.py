@@ -317,3 +317,24 @@ def test_an_aes_pdf_with_no_way_to_read_it_says_what_to_install(
     (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
     with pytest.raises(ToolError, match="encrypted.*cryptography.*uv sync"):
         read(ctx, "lease.pdf")
+
+
+def test_a_cell_past_excels_last_column_is_left_out(ctx: ToolContext) -> None:
+    sheet = (
+        f'<worksheet xmlns="{S}"><sheetData><row r="1">'
+        '<c r="A1"><v>1</v></c><c r="ZZZZZZZZ1"><v>2</v></c><c r="XFD1"><v>3</v></c>'
+        "</row></sheetData></worksheet>"
+    )
+    write_zip(
+        ctx.cwd / "odd.xlsx",
+        {
+            "xl/workbook.xml": (
+                f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets>'
+                '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": rels({"rId1": "worksheets/sheet1.xml"}),
+            "xl/worksheets/sheet1.xml": sheet,
+        },
+    )
+    text = documents.document_text(ctx.cwd / "odd.xlsx")
+    assert text.splitlines()[1] == "1" + "\t" * 16383 + "3"
