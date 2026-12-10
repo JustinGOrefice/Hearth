@@ -183,7 +183,7 @@ class ToolContext:
         elif what != "folder":
             found = self.candidates(str(path.relative_to(self.cwd)), "file")
             if len(found) > 1:
-                names = ", ".join(str(p.relative_to(self.cwd)) for p in found[:5])
+                names = ", ".join(p.relative_to(self.cwd).as_posix() for p in found[:5])
                 message += f". Files with that name: {names}"
         return ToolError(message)
 
@@ -1350,7 +1350,7 @@ class ReplaceInFilesTool(Tool):
         changed: list[str] = []
         places = searched = in_longer = in_hidden = 0
         failed: list[str] = []
-        hits: list[tuple[Path, Path, str, int]] = []  # file, its name, text, places
+        hits: list[tuple[Path, str, str, int]] = []  # file, its name, text, places
         for file in [root] if root.is_file() else _walk_files(root):
             text = _whole_text(file)
             if text is None:
@@ -1360,11 +1360,11 @@ class ReplaceInFilesTool(Tool):
             in_longer += text.count(old) - found
             if not found:
                 continue
-            name = file.relative_to(base)
-            if any(part.startswith(".") for part in name.parts[:-1]):
+            relative = file.relative_to(base)
+            if any(part.startswith(".") for part in relative.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
                 continue
-            hits.append((file, name, text, found))
+            hits.append((file, relative.as_posix(), text, found))
         # Nothing is written before every file is read: a value in several
         # places is refused whole, not after the first file has changed.
         if sum(found for *_, found in hits) > 1 and not _holds_a_name(old):
@@ -1400,7 +1400,7 @@ class ReplaceInFilesTool(Tool):
         return "\n".join([head, *changed, *left])
 
     def _not_a_name(
-        self, old: str, word: re.Pattern[str], hits: list[tuple[Path, Path, str, int]]
+        self, old: str, word: re.Pattern[str], hits: list[tuple[Path, str, str, int]]
     ) -> ToolError:
         """Refuse a value that stands in several places, and list their lines.
 
@@ -1947,7 +1947,7 @@ class GlobTool(Tool):
         lines: list[str] = []
         size = 0
         for match in matches[: self.limit]:
-            line = str(match.relative_to(root))
+            line = match.relative_to(root).as_posix()
             if lines and size + len(line) > ctx.output_limit:
                 break
             lines.append(line)
@@ -2056,7 +2056,7 @@ class GrepTool(Tool):
         for file in files:
             if includes and not any(fnmatch.fnmatch(file.name, q) for q in includes):
                 continue
-            name = file.relative_to(base)
+            name = file.relative_to(base).as_posix()
             searched += 1
             used = left_out = 0
             for number, line in _text_lines(file):

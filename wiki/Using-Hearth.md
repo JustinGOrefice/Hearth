@@ -86,6 +86,10 @@ there. When it is WSL's `bash.exe`, they run in WSL through
 saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
+`glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
+working folder with `/`, as `pkg/b.py`, so the model can copy one into a
+command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
+take `/`.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
