@@ -117,7 +117,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the same in the 3 runs that made up a name. The model also writes a space
   after an underscore, `PERISHABLE_ RESTOCK_ AT` or `PAGE_ SIZE`, even in
   its own reasoning. Then the hint names the right line, but the model
-  usually types the space again, as it did with the plain message.
+  usually types the space again, as it did with the plain message. So when
+  `old_text` matches nowhere, `edit_file` tries it again with each space
+  after an underscore inside a name dropped, drops the same spaces in
+  `new_text`, and says so in its result: `read PAGE_ SIZE as PAGE_SIZE`
+  (#181). Text that has such a space in the file is matched as written. In
+  10 `project-page-size` runs a side, alternating with the code before it,
+  the 6 runs that wrote the space each made the edit at once and passed,
+  mostly in 8 or 9 steps; before, 3 of 7 such runs got through, in 12 to 20
+  steps, and one wrote `PAGE_ SIZE = 25` into the file.
 - **Edits with the wrong indentation.** When the first line of an edit
   belongs 4 spaces deep, the model often sends it, and every line after it,
   4 spaces deeper. How `read_file` shows the line makes no difference: with a
