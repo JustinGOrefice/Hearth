@@ -22,6 +22,22 @@ dependencies = [
     "httpx>=0.27",
 ]
 
+[project.optional-dependencies]
+# PDFs for read_file (#165).
+documents = [
+    "pypdf[crypto]>=5",
+]
+# Tools from MCP servers (#159). `keyring` keeps OAuth tokens in the operating
+# system's keyring where there is one.
+mcp = [
+    "mcp>=2.3,<3",
+    "keyring>=25",
+]
+# Every optional extra. Later extras join this one; CI installs it.
+all = [
+    "hearth-assistant[documents,mcp]",
+]
+
 [dependency-groups]
 dev = [
     "ruff>=0.15.7",
@@ -40,11 +56,6 @@ build-backend = "hatchling.build"
 hearth = "hearth.cli:main"
 hearth-bench = "hearth.bench.run:main"
 
-[project.optional-dependencies]
-documents = [
-    "pypdf[crypto]>=5",
-]
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/hearth"]
 
@@ -60,6 +71,7 @@ addopts = [
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
+    "real_schema_tokens: measure Hearth's own tool schemas, not the fixed count",
 ]
 
 [tool.ruff]

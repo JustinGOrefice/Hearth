@@ -24,7 +24,7 @@ jobs:
         run: uv python install 3.13
 
       - name: Install project and development dependencies
-        run: uv sync --locked --dev
+        run: uv sync --locked --dev --extra all
 
       - name: Lint
         run: uv run ruff check .
@@ -55,7 +55,7 @@ jobs:
         run: uv python install 3.13
 
       - name: Install project and development dependencies
-        run: uv sync --locked --dev
+        run: uv sync --locked --dev --extra all
 
       - name: Say which bash the tests will find
         run: Get-Command bash -All | Format-Table Source

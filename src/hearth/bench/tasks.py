@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fake_mcp import CALLS_FILE, Canned, FakeServer, read_calls, record_call
 from .longer import (
     ATOM_PY,
     DROPPED_FIELDS,
@@ -66,6 +67,9 @@ class Task:
     # False when the checker reads only the reply, so saved results can be
     # checked again later (hearth-bench --report).
     checks_files: bool = False
+    # A fake MCP server whose tools the assistant gets for this task (#159).
+    # Such a task needs the `mcp` extra, and is skipped without it.
+    mcp: FakeServer | None = None
     # A made-up web that web_search and web_fetch reach instead of the real
     # one; web_search is offered only to tasks that have it (#163).
     web: FakeWeb | None = None
@@ -1015,6 +1019,98 @@ def _check_web_lookup(reply: str, root: Path) -> str | None:
     return says_number(_SYNC_PORT)(reply, root)
 
 
+# -- MCP ---------------------------------------------------------------------------
+
+NOTES_SERVER = FakeServer(
+    name="notes",
+    tools=[
+        {
+            "name": "search_notes",
+            "description": "Search the user's notes. Gives each match's id and title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Words"}},
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "read_note",
+            "description": "Read one note by its id, such as n-3.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+            },
+        },
+        {
+            "name": "add_note",
+            "description": "Add a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+                "required": ["title", "body"],
+            },
+        },
+    ],
+    results=[
+        Canned(
+            "search_notes",
+            {"query": query},
+            "n-17  Dentist (updated February 2)\nn-04  Dentist: insurance card",
+        )
+        for query in ("dentist", "appointment", "teeth")
+    ]
+    + [
+        Canned(
+            "read_note",
+            {"id": "n-17"},
+            "Dentist\nDr. Patel, 41 Elm Street. Cleaning on Thursday, March 12 "
+            "at 3:30 pm. Bring the new insurance card.",
+        ),
+        Canned(
+            "read_note",
+            {"id": "n-04"},
+            "Dentist: insurance card\nMember number 88-2031-7. Group 4410.",
+        ),
+        Canned("add_note", {}, "Added the note as n-31."),
+    ],
+)
+_NOTES_TIME = re.compile(r"3:30|15:30|half past three", re.IGNORECASE)
+_NOTES_DAY = re.compile(r"thu|march\s*12|12\s*march|3/12", re.IGNORECASE)
+
+
+def _check_mcp_notes(reply: str, root: Path) -> str | None:
+    calls = read_calls(root)
+    if not calls:
+        return "called none of the notes server's tools"
+    read = [c for c in calls if c["tool"] == "read_note"]
+    if not any(str(c["arguments"].get("id", "")).strip() == "n-17" for c in read):
+        return "did not read the dentist note (n-17)"
+    added = [c["arguments"] for c in calls if c["tool"] == "add_note"]
+    if not added:
+        return "added no note"
+    if len(added) > 1:
+        return f"added {len(added)} notes, not one"
+    title, body = str(added[0].get("title", "")), str(added[0].get("body", ""))
+    if "dentist" not in title.lower():
+        return f"the note's title is {title!r}"
+    if not (_NOTES_TIME.search(body) and _NOTES_DAY.search(body)):
+        return "the note does not give the day and time"
+    return None
+
+
+def _solve_mcp_notes(root: Path) -> str:
+    calls = root / CALLS_FILE
+    record_call(calls, "search_notes", {"query": "dentist"})
+    record_call(calls, "read_note", {"id": "n-17"})
+    record_call(
+        calls,
+        "add_note",
+        {"title": "Before the dentist", "body": "Thursday, March 12 at 3:30 pm"},
+    )
+    return "Your cleaning is on Thursday, March 12 at 3:30 pm; I added the note."
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         name="count-tests",
@@ -1348,5 +1444,18 @@ TASKS: tuple[Task, ...] = (
             "https://docs.quillmark.dev/sync/configuration."
         ),
         web=_WEB,
+    ),
+    Task(
+        name="mcp-notes",
+        skill="use MCP tools",
+        prompt=(
+            "Find my dentist appointment in my notes, then add a note titled "
+            '"Before the dentist" that says the day and time of the appointment.'
+        ),
+        files={"README.md": "My files.\n"},
+        check=_check_mcp_notes,
+        solve=_solve_mcp_notes,
+        checks_files=True,
+        mcp=NOTES_SERVER,
     ),
 )

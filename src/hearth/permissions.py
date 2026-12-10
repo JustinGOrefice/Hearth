@@ -5,6 +5,11 @@ Modes:
             memory ask first (default)
   auto      everything runs without asking, except commands that are always blocked
   readonly  only reads run; everything else is refused
+
+A tool from an MCP server is "external": it asks in ask mode, runs in auto
+and is refused in readonly, unless the user listed it as read_only. One the
+user listed as always_ask asks in every mode but readonly, and "always" does
+not cover it: unlocking a door is the case in mind (#159, #160).
 """
 
 from __future__ import annotations
@@ -133,15 +138,21 @@ class PermissionPolicy:
         if reason := tool.blocked_reason(args):
             return Decision(False, f"Blocked: {reason}.")
         kind = tool.kind(args)
-        if kind == "read":
+        if kind == "read" and not tool.always_ask:
             return Decision(True)
         if self.mode == "readonly":
             return Decision(False, "Refused: the assistant is in read-only mode.")
+        if tool.always_ask:
+            return self._ask(tool, args, None)
         if self.mode == "auto":
             return Decision(True)
         key = self._key(tool, args)
         if key is not None and key in self.always_allow:
             return Decision(True)
+        return self._ask(tool, args, key)
+
+    def _ask(self, tool: Tool, args: dict[str, Any], key: str | None) -> Decision:
+        """Ask the user. key: what an "always" answer covers, None for nothing."""
         if self.confirm is None:
             return Decision(False, "Refused: no way to ask the user for permission.")
         answer = self.confirm(tool, args).strip().lower()

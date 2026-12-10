@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -19,7 +20,14 @@ from typing import Any, TextIO
 import httpx
 
 from . import __version__, memory, sessions
-from .agent import Agent, AgentUI, context_length, is_turn_start
+from .agent import (
+    Agent,
+    AgentUI,
+    McpSource,
+    context_length,
+    is_turn_start,
+    schema_tokens,
+)
 from .config import (
     BACKENDS,
     CONTEXT_MARGIN,
@@ -33,9 +41,16 @@ from .config import (
     normalize_base_url,
 )
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
+from .mcp_config import (
+    INSTALL_HINT,
+    extra_installed,
+    load_config,
+    start_servers,
+)
+from .mcp_tools import McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
-from .tools import Tool, format_todos, truncate
+from .tools import Tool, default_tools, format_todos, truncate
 
 HELP = """\
 Commands:
@@ -44,6 +59,7 @@ Commands:
   /model NAME      switch model (Lemonade's NPU models end in -NPU)
   /mode MODE       permissions: ask, auto or readonly
   /todos           show the current checklist
+  /mcp             show the MCP servers and their tools
   /memory          show what the assistant remembers about you
   /memory edit     open those facts in your editor
   /forget N        remove fact N, as /memory numbers them
@@ -159,9 +175,21 @@ class TerminalUI(AgentUI):
             detail = _describe_args(args)
         if note := tool.confirm_note(args):
             detail += f"\n  {note}"
-        self._write(self.style.yellow(f"\nAllow {tool.name}?") + f"\n  {detail}\n")
+        what = tool.name
+        if isinstance(tool, McpTool):
+            # The server's tool name is the server's text: shown escaped too.
+            what += (
+                f" ({_visible(tool.bare_name)}, from the MCP server "
+                f"{_visible(tool.server)})"
+            )
+        self._write(self.style.yellow(f"\nAllow {what}?") + f"\n  {detail}\n")
+        choices = (
+            "  [y]es / [n]o: "
+            if tool.always_ask
+            else ("  [y]es / [n]o / [a]lways for this session: ")
+        )
         try:
-            return input("  [y]es / [n]o / [a]lways for this session: ")
+            return input(choices)
         except EOFError:
             return "n"
 
@@ -233,10 +261,13 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["serve"],
+        choices=["serve", "mcp"],
         help="serve: offer the model, and Hearth's agent, to editors as an "
-        "OpenAI-compatible server",
+        "OpenAI-compatible server. mcp login NAME / mcp logout NAME: sign in "
+        "to an MCP server that uses OAuth, or forget its tokens",
     )
+    parser.add_argument("action", nargs="?", help=argparse.SUPPRESS)
+    parser.add_argument("server", nargs="?", help=argparse.SUPPRESS)
     parser.add_argument(
         "-p",
         "--prompt",
@@ -391,6 +422,14 @@ def connect(
 def doctor(
     settings: Settings, ui: TerminalUI, transport: httpx.BaseTransport | None = None
 ) -> int:
+    servers = doctor_mcp(settings, ui)
+    return max(servers, check_server(settings, ui, transport))
+
+
+def check_server(
+    settings: Settings, ui: TerminalUI, transport: httpx.BaseTransport | None = None
+) -> int:
+    """The model server: does it answer, is the model there, does its window fit."""
     try:
         client = connect(settings, transport)
     except ServerError as exc:
@@ -446,9 +485,10 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
         f"{client.name} loaded {settings.model} with a context window of {window:,} "
         f"tokens, but Hearth needs {needed:,}: HEARTH_CONTEXT_BUDGET "
         f"({settings.context_budget:,}) + HEARTH_MAX_TOKENS "
-        f"({settings.max_tokens:,}) + {CONTEXT_MARGIN:,} for the tool list.\n"
+        f"({settings.max_tokens:,}) + {settings.tool_tokens + CONTEXT_MARGIN:,} "
+        "for the tool schemas and a margin.\n"
     )
-    fits = window - settings.max_tokens - CONTEXT_MARGIN
+    fits = window - settings.max_tokens - settings.tool_tokens - CONTEXT_MARGIN
     if isinstance(client, LemonadeClient):
         fix += (
             f"Run `lemonade config set ctx_size={needed}` and `lemonade unload`, "
@@ -526,6 +566,216 @@ def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     return context_length(client, settings.model)
 
 
+# MCP schemas past this many tokens get a warning at startup: on the NPU,
+# every 1,000 tokens of schemas add about 2.5 s to every step.
+SCHEMA_WARNING = 2000
+
+
+def open_mcp(settings: Settings, ui: TerminalUI) -> McpSource | None:
+    """Start the MCP servers in mcp.json, if any, and count their schemas.
+
+    A bad entry, a server that does not start or a missing extra is a
+    warning, and Hearth starts without it.
+    """
+    config = load_config(settings.mcp_config_path)
+    if not config.servers and not config.errors:
+        return None
+    bridge, notices = start_servers(
+        config,
+        settings.home,
+        debug_log=settings.debug_log,
+        output_limit=settings.tool_output_chars,
+        say=ui.info,
+    )
+    for notice in notices:
+        ui.warn(notice)
+    if bridge is None:
+        return None
+    for notice in bridge.take_notices():
+        ui.warn(notice)
+    own = default_tools(settings.search_url)
+    theirs = bridge.list_tools(own)
+    settings.schema_tokens = schema_tokens([*own.values(), *theirs.values()])
+    added = schema_tokens(theirs.values()) if theirs else 0
+    if added > SCHEMA_WARNING:
+        per_server = _tokens_by_server(theirs.values())
+        ui.warn(
+            f"The MCP servers' tools take about {added:,} tokens of every request "
+            f"({', '.join(f'{name} {count:,}' for name, count in per_server)}), "
+            "which the model reads again on each step. A server's `tools` key "
+            "in mcp.json offers only the tools you list."
+        )
+    return bridge
+
+
+def _tokens_by_server(tools: Any) -> list[tuple[str, int]]:
+    by_server: dict[str, list[Tool]] = {}
+    for tool in tools:
+        by_server.setdefault(tool.server, []).append(tool)
+    return [(name, schema_tokens(group)) for name, group in by_server.items()]
+
+
+def close_mcp(bridge: McpSource | None) -> None:
+    if bridge is not None:
+        close = getattr(bridge, "close", None)
+        if close:
+            close()
+
+
+def show_mcp(agent: Agent, ui: TerminalUI) -> None:
+    """/mcp: each server, whether it runs, and its tools."""
+    bridge = agent.mcp
+    path = agent.settings.mcp_config_path
+    if bridge is None or not getattr(bridge, "servers", None):
+        if path.exists() and not extra_installed():
+            ui.info(f"{INSTALL_HINT}.")
+        else:
+            ui.info(f"No MCP servers. List them in {path} (see the wiki's MCP page).")
+        return
+    agent.sync_mcp_tools()
+    tools = [t for t in agent.tools.values() if isinstance(t, McpTool)]
+    for name, state in bridge.servers.items():  # type: ignore[attr-defined]
+        status = state.status + (f": {state.error}" if state.error else "")
+        ui.info(f"{_visible(name)} · {status} · {_visible(state.config.where())}")
+        for tool in (t for t in tools if t.server == name):
+            marks = [
+                mark
+                for mark, on in (
+                    ("read-only", tool.read_only),
+                    ("always asks", tool.always_ask),
+                )
+                if on
+            ]
+            extra = f"  [{', '.join(marks)}]" if marks else ""
+            ui.info(f"  {tool.name}{extra}")
+
+
+def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) -> int:
+    """`hearth mcp login NAME` and `hearth mcp logout NAME`."""
+    if args.action not in ("login", "logout") or not args.server:
+        ui.error("Use `hearth mcp login NAME` or `hearth mcp logout NAME`.")
+        return 2
+    config = load_config(settings.mcp_config_path)
+    server = config.server(args.server)
+    if server is None:
+        for error in config.errors:
+            ui.error(error)
+        ui.error(f"There is no MCP server {args.server!r} in {config.path}.")
+        return 1
+    if server.auth != "oauth":
+        ui.error(f'{server.name} does not sign in: its entry has no "auth": "oauth".')
+        return 1
+    if not extra_installed():
+        ui.error(f"{INSTALL_HINT}.")
+        return 1
+    from .mcp_auth import LoginListener, TokenStore, usable_keyring
+    from .mcp_client import McpBridge
+
+    store = TokenStore(server, settings.home, keyring=usable_keyring())
+    if args.action == "logout":
+        if store.logout():
+            ui.info(f"Signed out of {server.name}: its tokens are forgotten.")
+        else:
+            ui.info(f"{server.name} had no saved tokens.")
+        return 0
+    store.logout()  # a fresh sign-in, not the tokens that may have failed
+    listener = LoginListener()
+    single = type(config)(servers=[server], path=config.path)
+    try:
+        with McpBridge(
+            single, settings.home, login=listener, say=ui.info, start_timeout=360.0
+        ) as bridge:
+            bridge.start()
+            state = bridge.servers[server.name]
+            if state.status != "running":
+                ui.error(f"Could not sign in to {server.name}: {state.error}")
+                return 1
+            where = state.tokens.where() if state.tokens else "?"
+            ui.info(
+                f"Signed in to {server.name}: {len(state.tools)} tools. "
+                f"Tokens are kept in {where}."
+            )
+            for notice in bridge.take_notices():
+                ui.warn(notice)
+    finally:
+        listener.close()
+    return 0
+
+
+def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
+    """The extras, and each MCP server: does it start, its tools and their
+    cost in tokens, and where its tokens are kept. 1 if a server failed."""
+    import importlib.util
+
+    documents = importlib.util.find_spec("pypdf") is not None
+    ui.info(
+        f"Extras: mcp {'installed' if extra_installed() else 'not installed'}, "
+        f"documents {'installed' if documents else 'not installed'}"
+    )
+    path = settings.mcp_config_path
+    config = load_config(path)
+    own = schema_tokens(default_tools(settings.search_url).values())
+    if not config.servers and not config.errors:
+        ui.info(f"MCP servers: none in {path}")
+        ui.info(f"Tool schemas: about {own:,} tokens, all Hearth's own")
+        return 0
+    failed = bool(config.errors)
+    for error in config.errors:
+        ui.error(error)
+    for server in config.servers:
+        if not server.enabled:
+            ui.info(f"MCP server {server.name}: not enabled")
+    if not config.enabled:
+        return int(failed)
+    if not extra_installed():
+        ui.error(f"{INSTALL_HINT}.")
+        return 1
+    from .mcp_client import McpBridge
+
+    with McpBridge(config, settings.home, debug_log=settings.debug_log) as bridge:
+        bridge.start()
+        tools = bridge.list_tools(default_tools(settings.search_url))
+        for name, state in bridge.servers.items():
+            if state.status != "running":
+                ui.error(f"MCP server {name}: {state.error}")
+                failed = True
+                continue
+            mine = [
+                t for t in tools.values() if isinstance(t, McpTool) and t.server == name
+            ]
+            ui.info(
+                f"MCP server {name}: running, {len(mine)} tools offered, about "
+                f"{schema_tokens(mine) if mine else 0:,} tokens"
+            )
+            if state.tokens is not None:
+                ui.info(f"  tokens kept in {state.tokens.where()}")
+            for tool in mine:
+                hints = ", ".join(
+                    f"{key}={value}"
+                    for key, value in tool.annotations.items()
+                    if key.endswith("Hint")
+                )
+                kind = (
+                    "read-only"
+                    if tool.read_only
+                    else ("always asks" if tool.always_ask else "asks in ask mode")
+                )
+                ui.info(
+                    f"  {tool.name}: {kind}, ~{schema_tokens([tool])} tokens"
+                    + (f" (server says {_visible(hints)})" if hints else "")
+                )
+        for notice in bridge.take_notices():
+            ui.warn(notice)
+        added = schema_tokens(tools.values()) if tools else 0
+    # The window checked next is the one a real run asks for, with these.
+    settings.schema_tokens = own + added
+    ui.info(
+        f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
+        f"{added:,} from MCP servers)"
+    )
+    return int(failed)
+
+
 def serve(
     settings: Settings,
     ui: TerminalUI,
@@ -543,7 +793,9 @@ def serve(
     except ServerError as exc:
         ui.error(str(exc))
         return 1
-    with client:
+    bridge = open_mcp(settings, ui)
+    with client, contextlib.ExitStack() as stack:
+        stack.callback(close_mcp, bridge)
         try:
             server = ProxyServer(
                 (host, port),
@@ -552,6 +804,7 @@ def serve(
                 log=ui.info,
                 cwd=cwd,
                 context_tokens=context_length(client, settings.model),
+                mcp=bridge,
             )
         except OSError as exc:
             ui.error(f"Cannot listen on {host}:{port}: {exc.strerror or exc}")
@@ -789,6 +1042,8 @@ def handle_command(
             ui.info(f"Permission mode: {arg}")
         except ValueError as exc:
             ui.error(str(exc))
+    elif command == "mcp":
+        show_mcp(agent, ui)
     elif command == "todos":
         ui.info(format_todos(agent.ctx.todos))
     elif command == "memory" and arg == "edit":
@@ -1128,6 +1383,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         ui.error(str(exc))
         return 2
+    if args.command == "mcp":
+        return mcp_command(args, settings, ui)
+    if args.action is not None:
+        ui.error(f"hearth: unexpected argument {args.action!r}")
+        return 2
     if args.doctor:
         return doctor(settings, ui)
     if args.command == "serve":
@@ -1159,7 +1419,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ServerError as exc:
         ui.error(str(exc))
         return 1
-    with client:
+    # Before the model loads: their tools' schemas count towards its window.
+    bridge = open_mcp(settings, ui)
+    with client, contextlib.ExitStack() as stack:
+        stack.callback(close_mcp, bridge)
         policy = PermissionPolicy(mode=settings.permission_mode, confirm=ui.confirm)
         agent = Agent(
             client=client,
@@ -1168,6 +1431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cwd=cwd,
             ui=ui,
             context_tokens=load_or_warn(client, settings, ui),
+            mcp=bridge,
         )
         # A plain -p is not saved: scripts would push real conversations
         # out of the newest 100. With -c it goes on with one, and saves.

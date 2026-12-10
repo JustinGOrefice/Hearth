@@ -1,0 +1,409 @@
+"""Signing in to MCP servers that use OAuth (#159). Needs the `mcp` extra.
+
+The SDK's OAuthClientProvider runs the flow: discovery, client registration,
+PKCE and refresh. Hearth gives it three things:
+
+- where tokens are kept: the operating system's keyring where there is one
+  (Windows Credential Manager, the macOS Keychain, the Secret Service on a
+  Linux desktop), otherwise a file readable by the user only;
+- how the login page is shown: the browser, with the URL printed too, as
+  from WSL the browser may not open;
+- how the redirect is caught: a one-shot listener on 127.0.0.1.
+
+Logging in needs a terminal, so only `hearth mcp login NAME` does it.
+`hearth`, `-p` and `serve` use the tokens saved then, and say which command
+to run when there are none or they cannot be refreshed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import threading
+import time
+import webbrowser
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from mcp.client.auth import OAuthClientProvider
+from mcp.shared.auth import (
+    AuthorizationCodeResult,
+    OAuthClientInformationFull,
+    OAuthClientMetadata,
+    OAuthToken,
+)
+
+from . import __version__
+from .mcp_config import ServerConfig
+
+KEYRING_SERVICE = "hearth-mcp"
+# How long the listener waits for the browser to come back.
+LOGIN_TIMEOUT = 300.0
+CALLBACK_PATH = "/callback"
+_DONE_PAGE = (
+    b"<!doctype html><meta charset=utf-8><title>Hearth</title>"
+    b"<p>Signed in. You can close this page and go back to the terminal.</p>"
+)
+_FAILED_PAGE = (
+    b"<!doctype html><meta charset=utf-8><title>Hearth</title>"
+    b"<p>Sign-in did not finish. Go back to the terminal to see why.</p>"
+)
+
+
+class LoginNeeded(Exception):
+    """The server needs a sign-in, which only `hearth mcp login` can do."""
+
+    def __init__(self, server: str, why: str = "is not signed in") -> None:
+        super().__init__(f"{why}: run `hearth mcp login {server}`")
+        self.server = server
+
+
+def auth_folder(home: Path) -> Path:
+    return home / "mcp-auth"
+
+
+# -- the keyring ------------------------------------------------------------------
+
+
+def usable_keyring() -> Any | None:
+    """The keyring backend to keep tokens in, or None to use the file.
+
+    None counts when `keyring` is not installed or finds no backend (its
+    fail and null backends), and for the plain-text backends of
+    keyrings.alt, which are a file in disguise: Hearth's own file is no
+    worse.
+    """
+    try:
+        import keyring
+        from keyring.backends import chainer, fail, null
+    except ImportError:
+        return None
+    backend = keyring.get_keyring()
+    if isinstance(backend, chainer.ChainerBackend):
+        backends = [b for b in backend.backends if _real(b, fail, null)]
+        return backend if backends else None
+    return backend if _real(backend, fail, null) else None
+
+
+def _real(backend: Any, fail: Any, null: Any) -> bool:
+    if isinstance(backend, fail.Keyring | null.Keyring):
+        return False
+    return not type(backend).__module__.startswith("keyrings.alt")
+
+
+def keyring_name(backend: Any | None) -> str:
+    if backend is None:
+        return ""
+    return str(getattr(backend, "name", None) or type(backend).__name__)
+
+
+# -- token storage ----------------------------------------------------------------
+
+
+class TokenStore:
+    """The SDK's TokenStorage for one server.
+
+    The file, `<home>/mcp-auth/<server>.json`, is readable by the user only
+    (0600, in a 0700 folder). It always holds the registered client, which is
+    not secret, and holds the tokens too when there is no keyring or the
+    keyring refused them (Windows Credential Manager takes about 2.5 KB).
+    """
+
+    def __init__(
+        self,
+        server: ServerConfig,
+        home: Path,
+        redirect_uri: str | None = None,
+        keyring: Any | None = None,
+        warn: Callable[[str], None] | None = None,
+    ) -> None:
+        self.server = server
+        self.path = auth_folder(home) / f"{server.name}.json"
+        self.redirect_uri = redirect_uri
+        self.keyring = keyring
+        self.warn = warn or (lambda text: None)
+        # When the access token runs out, as a time.time(); the SDK does not
+        # keep it, and without it would send an expired token rather than
+        # refresh it first.
+        self.expires_at: float | None = None
+
+    # The SDK's four methods.
+
+    async def get_tokens(self) -> OAuthToken | None:
+        saved = self.read_tokens()
+        if saved is None:
+            return None
+        self.expires_at = saved.get("expires_at")
+        try:
+            return OAuthToken.model_validate(saved["tokens"])
+        except (KeyError, ValueError):
+            return None
+
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        self.save_tokens(tokens)
+
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        if self.server.client_id:
+            # A client the user registered themselves, as Google's and
+            # Microsoft's sign-in services need. A loopback redirect may use
+            # any port (RFC 8252).
+            return OAuthClientInformationFull(
+                client_id=self.server.client_id,
+                client_secret=self.server.client_secret,
+                redirect_uris=[self._redirect()],  # type: ignore[list-item]
+                token_endpoint_auth_method=(
+                    "client_secret_post" if self.server.client_secret else "none"
+                ),
+            )
+        client = self._read_file().get("client")
+        if not isinstance(client, dict):
+            return None
+        try:
+            info = OAuthClientInformationFull.model_validate(client)
+        except ValueError:
+            return None
+        # A client registered for another redirect port cannot be sent back to
+        # this listener: register again.
+        uris = [str(uri) for uri in info.redirect_uris or []]
+        if self.redirect_uri and self.redirect_uri not in uris:
+            return None
+        return info
+
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        data = self._read_file()
+        data["client"] = client_info.model_dump(mode="json", exclude_none=True)
+        self._write_file(data)
+
+    # Hearth's own.
+
+    def _redirect(self) -> str:
+        return self.redirect_uri or f"http://127.0.0.1{CALLBACK_PATH}"
+
+    def read_tokens(self) -> dict[str, Any] | None:
+        """The saved tokens, from the keyring first and then the file."""
+        if self.keyring is not None:
+            try:
+                text = self.keyring.get_password(KEYRING_SERVICE, self.server.name)
+            except Exception:  # noqa: BLE001 - a locked or broken keyring
+                text = None
+            if text:
+                with contextlib.suppress(ValueError):
+                    saved = json.loads(text)
+                    if isinstance(saved, dict):
+                        return saved
+        saved = self._read_file().get("tokens")
+        return saved if isinstance(saved, dict) else None
+
+    def save_tokens(self, tokens: OAuthToken) -> None:
+        self.expires_at = (
+            time.time() + tokens.expires_in if tokens.expires_in is not None else None
+        )
+        saved = {
+            "tokens": tokens.model_dump(mode="json", exclude_none=True),
+            "expires_at": self.expires_at,
+        }
+        data = self._read_file()
+        if self.keyring is not None:
+            try:
+                self.keyring.set_password(
+                    KEYRING_SERVICE, self.server.name, json.dumps(saved)
+                )
+            except Exception as exc:  # noqa: BLE001 - too large, or locked
+                self.warn(
+                    f"MCP server {self.server.name}: the keyring did not take its "
+                    f"tokens ({type(exc).__name__}), so they are kept in "
+                    f"{self.path}, readable by you only."
+                )
+            else:
+                if data.pop("tokens", None) is not None:
+                    self._write_file(data)
+                return
+        data["tokens"] = saved
+        self._write_file(data)
+
+    def where(self) -> str:
+        """Where this server's tokens are kept, for --doctor."""
+        saved_in_file = isinstance(self._read_file().get("tokens"), dict)
+        if self.keyring is not None and not saved_in_file:
+            return f"the keyring ({keyring_name(self.keyring)})"
+        return str(self.path)
+
+    def logout(self) -> bool:
+        """Forget the tokens and the registered client. True if any were kept."""
+        found = False
+        if self.keyring is not None:
+            with contextlib.suppress(Exception):
+                if self.keyring.get_password(KEYRING_SERVICE, self.server.name):
+                    self.keyring.delete_password(KEYRING_SERVICE, self.server.name)
+                    found = True
+        with contextlib.suppress(FileNotFoundError):
+            self.path.unlink()
+            found = True
+        return found
+
+    def _read_file(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_file(self, data: dict[str, Any]) -> None:
+        folder = self.path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):  # Windows keeps its own permissions
+            os.chmod(folder, 0o700)
+        temporary = self.path.with_suffix(".tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(temporary, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=1)
+        with contextlib.suppress(OSError):
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, self.path)
+
+
+# -- the provider -----------------------------------------------------------------
+
+
+class _Provider(OAuthClientProvider):
+    """The SDK's provider, told when the saved access token runs out.
+
+    The SDK computes that only for tokens it receives, so a token saved by an
+    earlier run would be sent after it expired, and the 401 would start a
+    whole new sign-in instead of a refresh.
+    """
+
+    store: TokenStore
+
+    async def _initialize(self) -> None:
+        await super()._initialize()
+        self.context.token_expiry_time = self.store.expires_at
+
+
+def oauth_provider(
+    server: ServerConfig,
+    home: Path,
+    *,
+    login: LoginListener | None = None,
+    open_browser: Callable[[str], Any] | None = None,
+    say: Callable[[str], None] = print,
+    warn: Callable[[str], None] | None = None,
+) -> tuple[OAuthClientProvider, TokenStore]:
+    """The provider for one server. With `login`, a sign-in can happen; without
+    one, a server that needs it raises LoginNeeded."""
+    assert server.url is not None
+    store = TokenStore(
+        server,
+        home,
+        redirect_uri=login.redirect_uri if login else None,
+        keyring=usable_keyring(),
+        warn=warn,
+    )
+    if not login:
+        saved = store._read_file().get("client")
+        uris = saved.get("redirect_uris") if isinstance(saved, dict) else None
+        if isinstance(uris, list) and uris:
+            store.redirect_uri = str(uris[0])
+    metadata = OAuthClientMetadata(
+        client_name="Hearth",
+        software_id="hearth-assistant",
+        software_version=__version__,
+        redirect_uris=[store._redirect()],  # type: ignore[list-item]
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+        token_endpoint_auth_method=(
+            "client_secret_post" if server.client_secret else "none"
+        ),
+        scope=" ".join(server.scopes) or None,
+    )
+
+    async def show_login_page(url: str) -> None:
+        if login is None:
+            # Never wait on a browser from -p or serve.
+            raise LoginNeeded(server.name)
+        say(
+            f"Sign in to {server.name} in your browser. If it does not open, "
+            f"open this address:\n{url}"
+        )
+        with contextlib.suppress(Exception):
+            (open_browser or webbrowser.open)(url)
+
+    async def wait_for_redirect() -> AuthorizationCodeResult:
+        if login is None:
+            raise LoginNeeded(server.name)
+        return await asyncio.to_thread(login.wait)
+
+    provider = _Provider(
+        server_url=server.url,
+        client_metadata=metadata,
+        storage=store,
+        redirect_handler=show_login_page,
+        callback_handler=wait_for_redirect,
+    )
+    provider.store = store
+    return provider, store
+
+
+# -- the redirect -----------------------------------------------------------------
+
+
+class LoginListener:
+    """A one-shot listener on 127.0.0.1 at a free port, for the redirect.
+
+    It takes the code and state, answers the browser with a page saying to go
+    back to the terminal, and gives up after LOGIN_TIMEOUT seconds.
+    """
+
+    def __init__(self, timeout: float = LOGIN_TIMEOUT) -> None:
+        self.timeout = timeout
+        self._result: dict[str, str] = {}
+        self._done = threading.Event()
+        listener = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+                parts = urlsplit(self.path)
+                if parts.path != CALLBACK_PATH:
+                    self.send_error(404)
+                    return
+                query = {k: v[0] for k, v in parse_qs(parts.query).items() if v}
+                ok = "code" in query
+                self.send_response(200 if ok else 400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(_DONE_PAGE if ok else _FAILED_PAGE)
+                if not listener._done.is_set():
+                    listener._result = query
+                    listener._done.set()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass  # the URL holds the code: keep it off the terminal
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.redirect_uri = f"http://127.0.0.1:{self.port}{CALLBACK_PATH}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def wait(self) -> AuthorizationCodeResult:
+        if not self._done.wait(self.timeout):
+            raise TimeoutError(
+                f"no sign-in came back within {self.timeout / 60:g} minutes"
+            )
+        result = self._result
+        if "code" not in result:
+            why = result.get("error_description") or result.get("error") or "no code"
+            raise PermissionError(f"the sign-in was refused: {why}")
+        return AuthorizationCodeResult(
+            code=result["code"], state=result.get("state"), iss=result.get("iss")
+        )
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
