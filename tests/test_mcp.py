@@ -663,6 +663,18 @@ def test_typed_answers_go_only_after_a_yes(
     ]
 
 
+def test_a_whole_number_of_any_length_is_taken_and_a_fraction_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A whole number too long for a float is still a whole number.
+    schema = {"required": ["count"], "properties": {"count": {"type": "integer"}}}
+    form = parse_form("shop", "order", "?", schema)
+    huge = "9" * 400
+    answer, shown, _ = asked_form(form, ["1.5", "inf", huge, "y"], monkeypatch)
+    assert answer == {"count": int(huge)}
+    assert shown.count("Type a whole number.") == 2
+
+
 def test_a_required_field_left_empty_declines_the_whole_form(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

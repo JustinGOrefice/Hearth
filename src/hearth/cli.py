@@ -326,7 +326,9 @@ def _field_answer(field: FormField, typed: str) -> Any:
     if field.kind == "text":
         return typed
     try:
-        number = int(typed) if field.kind == "integer" else float(typed)
+        if field.kind == "integer":
+            return int(typed)
+        number = float(typed)
     except ValueError:
         return None
     # "nan" and "inf" are floats to Python, and nothing JSON can carry.
