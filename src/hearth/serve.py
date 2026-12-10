@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent import Agent, AgentUI
+from .agent import Agent, AgentUI, McpSource
 from .config import Settings
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
@@ -550,8 +550,11 @@ class ProxyServer(ThreadingHTTPServer):
         log: Callable[[str], None] | None = None,
         cwd: Path | None = None,
         context_tokens: int = 32768,
+        mcp: McpSource | None = None,
     ) -> None:
         super().__init__(address, _Handler)
+        # One set of MCP servers for the process, shared by its sessions.
+        self.mcp = mcp
         self.client = client
         self.settings = settings
         self.log = log or (lambda line: None)
@@ -715,6 +718,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ui=transcript,
                 context_tokens=server.context_tokens,
                 messages=list(history),  # a copy: the agent adds to it
+                mcp=server.mcp,
             )
         else:
             # Its history holds the earlier turns' tool calls and results.

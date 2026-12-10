@@ -3,6 +3,7 @@
 - [Getting started](Getting-Started)
 - [Using Hearth](Using-Hearth)
 - [Configuration](Configuration)
+- [MCP servers](MCP-Servers)
 - [Running on the NPU](Running-on-the-NPU)
 - [Running on a GPU](Running-on-a-GPU)
 - [Keeping steps few and short](Keeping-Steps-Short)

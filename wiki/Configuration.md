@@ -11,13 +11,20 @@
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](Running-on-a-GPU) for what it costs |
 | `HEARTH_SAVE_SESSIONS` | `on` | `off` stops saving conversations for `hearth -c` and `--resume`. Saved ones can still be resumed. See [Using Hearth](Using-Hearth#picking-a-conversation-up-again) for what they hold |
-| `HEARTH_HOME` | `~/.hearth` | memory, reminders, history and saved conversations (`sessions`) |
+| `HEARTH_HOME` | `~/.hearth` | memory, reminders, history, saved conversations (`sessions`), `mcp.json` and MCP sign-ins |
 | `HEARTH_SEARCH_URL` | off | a [SearXNG](#web-search-with-searxng) instance, such as `localhost:8888`, for the `web_search` tool. Unset, the tool is not offered; a value that is not an http or https URL stops Hearth at start-up |
 | `HEARTH_DEBUG_LOG` | off | file to record raw requests and streams, and where an unexpected error happened |
 
 Flags `--backend`, `--model`, `--base-url`, `--mode` and `--cwd` override
 these. `--cwd` must name a folder that exists: if it does not, `hearth` and
 `hearth serve` stop with "... is not a folder." instead of starting.
+
+## MCP servers
+
+MCP servers are listed in a file, not in variables: `mcp.json` in
+`HEARTH_HOME`, in the `mcpServers` shape other clients use. `${VAR}` in it is
+read from the environment. See [MCP servers](MCP-Servers) for its keys, and for
+the `mcp` extra it needs.
 
 ## Web search with SearXNG
 

@@ -13,15 +13,26 @@ src/hearth/
 ├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── config.py        # settings and server discovery
+├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
+├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results
+├── mcp_client.py    # the bridge: one event loop thread holding every server (mcp extra)
+├── mcp_auth.py      # OAuth: token storage, the login page and redirect (mcp extra)
 └── bench/           # hearth-bench: tasks, the newsdesk project, a made-up web, the runner
 ```
 
 ## Tests and checks
 
-Install development dependencies:
+Install development dependencies, with every optional extra:
 ```bash
-uv sync --dev
+uv sync --dev --extra all
 ```
+
+The MCP tests (`tests/test_mcp_servers.py`) run servers written with the SDK's
+own classes (`tests/mcp_servers.py`): over stdio, over Streamable HTTP on a
+local port, and behind a fake OAuth authorization server. Without the `mcp`
+extra they are skipped. A new optional extra joins `all` in `pyproject.toml`,
+and CI installs `all`. Only `mcp_client.py`, `mcp_auth.py` and the
+benchmark's `fake_mcp.py` import the SDK; the rest of Hearth works without it.
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`. That job, `quality`,

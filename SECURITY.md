@@ -34,8 +34,16 @@ Hearth runs a model's tool calls on your computer, so these are in scope:
   made on this computer, and runs in `readonly` mode unless the server was started in
   `auto`. With `--host`, other computers using the plain model is intended.
 - Leaked secrets anywhere in the repository or its history.
+- A tool from an MCP server that runs without the permission its entry in
+  `mcp.json` gives it, an OAuth token written anywhere but the keyring or the
+  user-only file in `~/.hearth/mcp-auth`, or a token or `${VAR}` value in
+  `HEARTH_DEBUG_LOG`.
 
 Out of scope:
+
+- What an MCP server does. A server is trusted code you chose to run, with your
+  permissions, and its tool descriptions and results can try to steer the model,
+  as a web page can. Report those to the server's authors.
 
 - What a model says or does within the permissions you gave it, such as in `auto` mode.
 - Vulnerabilities in Lemonade, Ollama or the models themselves. Report those upstream.

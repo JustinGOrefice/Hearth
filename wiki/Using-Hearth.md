@@ -10,6 +10,7 @@ window's title.
 | `/model NAME` | switch model (NPU models end in `-NPU`) |
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/todos` | show the current checklist |
+| `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |
@@ -137,6 +138,31 @@ stops after 60 seconds, then returns what it has with a line saying where it
 stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
 no longer hold the step up for ever.
+
+**PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
+PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text
+files. The text is numbered and cut like any other file's, so `offset` and `limit` read a range of it, and
+each page, sheet or slide starts with a line such as `--- page 2 ---`. Word
+tables and Excel cells are separated by tabs, sheet by sheet. These files can
+be up to 50 MB.
+
+- **Word, Excel and PowerPoint** need nothing extra.
+- **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.
+  Hearth uses pypdf when it is installed, otherwise `pdftotext` when it is on
+  the PATH. To add pypdf, run `uv sync --extra documents` in Hearth's folder;
+  that adds `cryptography` too, which pypdf needs for encrypted PDFs. An
+  encrypted PDF that pypdf cannot read goes to `pdftotext`, and one locked
+  with a password is refused.
+  `pdftotext` comes with poppler (`poppler-utils` on Linux,
+  `brew install poppler` on macOS). With neither, `read_file` says what to
+  install.
+- **Scanned PDFs** have no text to read: `read_file` says so ("no text
+  found: this PDF may be scanned images"). Hearth does not read text from
+  images.
+- **Not searched.** `glob` finds these files by name, but `grep` does not
+  look inside them.
+- Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
+  refused as binary.
 
 **Web search.** With `HEARTH_SEARCH_URL` set (see [Web search with
 SearXNG](Configuration#web-search-with-searxng)), the model has `web_search`:

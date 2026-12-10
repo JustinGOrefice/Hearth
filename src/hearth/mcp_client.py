@@ -1,0 +1,462 @@
+"""A synchronous bridge to MCP servers (#159). Needs the `mcp` extra.
+
+The SDK's client is async only, and Hearth is synchronous with threads. One
+background thread runs an event loop that opens every server, each held open
+by a task of its own: the SDK's async library (anyio) needs a connection to be
+closed by the task that opened it. Hearth's side calls through
+`run_coroutine_threadsafe` with a time limit, and Ctrl-C cancels the waiting
+call. `hearth serve`'s request threads share the one bridge.
+
+Only `list_tools`, `call_tool`, `close` and the status for /mcp and --doctor
+are public, so the rest of Hearth never sees async code.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextlib
+import logging
+import os
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TextIO, TypeVar
+
+import httpx2
+import mcp_types
+from mcp import Client, StdioServerParameters
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+
+from . import __version__
+from .mcp_auth import LoginListener, LoginNeeded, TokenStore, oauth_provider
+from .mcp_config import START_TIMEOUT, McpConfig, ServerConfig
+from .mcp_tools import McpTool, result_text, unique_names
+from .tools import Tool, ToolError
+
+T = TypeVar("T")
+# Seconds between checks for Ctrl-C while a call waits.
+_WAIT_SLICE = 0.1
+# Tools a server may list, in pages, before the rest are left out.
+_MAX_PAGES = 20
+
+
+class _Deadline(Exception):
+    """A call ran out of its time limit (not a TimeoutError from inside it)."""
+
+
+@dataclass
+class ServerState:
+    config: ServerConfig
+    status: str = "starting"  # running, failed, stopped
+    error: str = ""
+    tools: list[mcp_types.Tool] = field(default_factory=list)
+    client: Client | None = None
+    stop: asyncio.Event | None = None
+    task: asyncio.Task[None] | None = None
+    tokens: TokenStore | None = None
+    # Whether a notice already said it stopped, so it is said once.
+    told: bool = False
+
+
+class McpBridge:
+    def __init__(
+        self,
+        config: McpConfig,
+        home: Path,
+        *,
+        debug_log: Path | None = None,
+        output_limit: int = 6000,
+        start_timeout: float = START_TIMEOUT,
+        login: LoginListener | None = None,
+        say: Callable[[str], None] = print,
+    ) -> None:
+        self.config = config
+        self.home = home
+        self.output_limit = output_limit
+        self.start_timeout = start_timeout
+        self.login = login
+        self.say = say
+        self.servers = {s.name: ServerState(s) for s in config.enabled}
+        # Bumped when a server's tools change, so the agent fetches them again.
+        self.version = 0
+        self._notices: list[str] = []
+        self._lock = threading.Lock()
+        # A stdio server's stderr: the debug log, never the terminal.
+        self._errlog: TextIO = _open_log(debug_log)
+        _quiet_libraries(self._errlog)
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="hearth-mcp", daemon=True
+        )
+        self._thread.start()
+        self._closed = False
+
+    # -- public -------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Start every server, in parallel, each within the time limit."""
+        if self.servers:
+            self._run(self._start_all(), None)
+
+    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
+        """Every running server's tools, by the name the model calls them."""
+        offered: list[tuple[ServerState, mcp_types.Tool]] = []
+        for state in self.servers.values():
+            if state.status != "running":
+                continue
+            wanted = state.config.tools
+            for tool in state.tools:
+                if wanted is None or tool.name in wanted:
+                    offered.append((state, tool))
+        names, notices = unique_names(
+            [(s.config.name, t.name) for s, t in offered], taken
+        )
+        self._notices.extend(n for n in notices if n not in self._notices)
+        tools: dict[str, Tool] = {}
+        for state, tool in offered:
+            name = names.get((state.config.name, tool.name))
+            if name is None:
+                continue
+            hints = (
+                tool.annotations.model_dump(exclude_none=True, by_alias=True)
+                if tool.annotations
+                else {}
+            )
+            tools[name] = McpTool(
+                self,
+                state.config.name,
+                tool.name,
+                tool.description or tool.title or tool.name,
+                tool.input_schema,
+                name=name,
+                read_only=tool.name in state.config.read_only,
+                always_ask=tool.name in state.config.always_ask,
+                annotations=hints,
+            )
+        return tools
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        state = self.servers.get(server)
+        if state is None or state.status != "running" or state.client is None:
+            why = f": {state.error}" if state and state.error else ""
+            raise ToolError(f"the MCP server {server} is not running{why}")
+        timeout = state.config.timeout
+        try:
+            return self._run(self._call(state, tool, args), timeout)
+        except _Deadline:
+            raise ToolError(
+                f"{server} did not answer within {timeout:g} seconds"
+            ) from None
+
+    def take_notices(self) -> list[str]:
+        """What happened to servers since the last call: one line each."""
+        with self._lock:
+            for state in self.servers.values():
+                if state.status == "failed" and not state.told:
+                    state.told = True
+                    self._notices.append(
+                        f"MCP server {state.config.name} is not running: "
+                        f"{state.error}. Its tools are left out."
+                    )
+            notices, self._notices = self._notices, []
+        return notices
+
+    def close(self) -> None:
+        """Stop every server, with its process tree, and the loop."""
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._run(self._stop_all(), 15.0)
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(5.0)
+        with contextlib.suppress(Exception):
+            self._loop.close()
+        self._errlog.close()
+
+    def __enter__(self) -> McpBridge:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # -- the loop's side ----------------------------------------------------------
+
+    def _run(self, coro: Coroutine[Any, Any, T], timeout: float | None) -> T:
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            # In short waits: a long one is not woken by Ctrl-C everywhere
+            # (on Windows, never).
+            # Only the deadline is _Deadline: a TimeoutError the call itself
+            # raises (a time limit inside the SDK) comes out of result() as is.
+            while True:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    future.cancel()
+                    raise _Deadline
+                wait = _WAIT_SLICE if left is None else min(left, _WAIT_SLICE)
+                done, _ = concurrent.futures.wait([future], timeout=wait)
+                if done:
+                    return future.result()
+        except BaseException:
+            # Ctrl-C while waiting: the call is cancelled on the server too.
+            future.cancel()
+            raise
+
+    async def _start_all(self) -> None:
+        await asyncio.gather(*(self._start(s) for s in self.servers.values()))
+
+    async def _start(self, state: ServerState) -> None:
+        ready = asyncio.Event()
+        state.stop = asyncio.Event()
+        state.task = asyncio.create_task(self._hold(state, ready))
+        try:
+            await asyncio.wait_for(ready.wait(), self.start_timeout)
+        except TimeoutError:
+            state.task.cancel()
+            with contextlib.suppress(BaseException):
+                await state.task
+            state.status = "failed"
+            state.error = f"it did not start within {self.start_timeout:g} seconds"
+
+    async def _hold(self, state: ServerState, ready: asyncio.Event) -> None:
+        """Open the server, list its tools, and keep it open until stopped."""
+        try:
+            async with self._open(state) as client:
+                state.tools = await self._fetch_tools(client)
+                state.client = client
+                state.status = "running"
+                ready.set()
+                assert state.stop is not None
+                async with contextlib.AsyncExitStack() as stack:
+                    watcher = await self._watch_tools(state, client, stack)
+                    try:
+                        await state.stop.wait()
+                    finally:
+                        if watcher is not None:
+                            watcher.cancel()
+                            with contextlib.suppress(BaseException):
+                                await watcher
+        except asyncio.CancelledError:
+            if state.status == "starting":
+                raise
+        except BaseException as exc:  # noqa: BLE001 - said in a notice instead
+            if state.status != "stopped":
+                state.status = "failed"
+                state.error = describe(exc)
+        finally:
+            state.client = None
+            if state.status == "running":
+                state.status = "stopped"
+            ready.set()
+            with self._lock:
+                self.version += 1
+
+    @contextlib.asynccontextmanager
+    async def _open(self, state: ServerState) -> AsyncIterator[Client]:
+        config = state.config
+        common: dict[str, Any] = {
+            "message_handler": self._handler(state),
+            "client_info": mcp_types.Implementation(name="hearth", version=__version__),
+        }
+        if config.command:
+            params = StdioServerParameters(
+                command=config.command,
+                args=config.args,
+                env=config.env or None,
+                cwd=config.cwd,
+            )
+            from mcp.client.stdio import stdio_client
+
+            async with Client(stdio_client(params, self._errlog), **common) as client:
+                yield client
+            return
+        assert config.url is not None
+        auth = None
+        if config.auth == "oauth":
+            auth, state.tokens = oauth_provider(
+                config, self.home, login=self.login, say=self.say, warn=self._warn
+            )
+        async with httpx2.AsyncClient(
+            headers=config.headers,
+            auth=auth,
+            timeout=httpx2.Timeout(config.timeout, connect=10.0),
+            follow_redirects=True,
+        ) as http:
+            transport = streamable_http_client(config.url, http_client=http)
+            async with Client(transport, **common) as client:
+                yield client
+
+    async def _watch_tools(
+        self, state: ServerState, client: Client, stack: contextlib.AsyncExitStack
+    ) -> asyncio.Task[None] | None:
+        """Fetch the tools again when the server says they changed.
+
+        From protocol version 2026-07-28 that comes through a
+        `subscriptions/listen` stream; before it, as a notification, which
+        `_handler` takes. A server that offers neither keeps its first list.
+        """
+        try:
+            subscription = await stack.enter_async_context(
+                client.listen(tools_list_changed=True)
+            )
+        except Exception:  # noqa: BLE001 - an older protocol, or not offered
+            return None
+
+        async def follow() -> None:
+            with contextlib.suppress(Exception):
+                async for _event in subscription:
+                    await self._refresh(state)
+
+        return asyncio.create_task(follow())
+
+    def _handler(self, state: ServerState) -> Any:
+        async def handle(message: Any) -> None:
+            if isinstance(message, mcp_types.ToolListChangedNotification):
+                asyncio.get_running_loop().create_task(self._refresh(state))
+
+        return handle
+
+    async def _refresh(self, state: ServerState) -> None:
+        if state.client is None:
+            return
+        try:
+            state.tools = await self._fetch_tools(state.client, refresh=True)
+        except Exception:  # noqa: BLE001 - keep the tools it had
+            return
+        with self._lock:
+            self.version += 1
+
+    @staticmethod
+    async def _fetch_tools(client: Client, refresh: bool = False) -> list[Any]:
+        tools: list[Any] = []
+        cursor: str | None = None
+        for _ in range(_MAX_PAGES):
+            page = await client.list_tools(
+                cursor=cursor, cache_mode="refresh" if refresh else "use"
+            )
+            tools.extend(page.tools)
+            cursor = page.next_cursor
+            if not cursor:
+                break
+        return tools
+
+    async def _call(self, state: ServerState, tool: str, args: dict[str, Any]) -> str:
+        client = state.client
+        if client is None:
+            raise ToolError(f"the MCP server {state.config.name} is not running")
+        try:
+            result = await client.call_tool(tool, args)
+        except MCPError as exc:
+            if await self._died(client, exc):
+                # The server died: say so once, and drop its tools.
+                state.status = "failed"
+                state.error = "it stopped"
+                if state.stop is not None:
+                    state.stop.set()
+                with self._lock:
+                    self.version += 1
+                raise ToolError(
+                    f"the MCP server {state.config.name} stopped during the call"
+                ) from None
+            raise ToolError(str(exc)) from None
+        return result_text(
+            result.content,
+            result.structured_content,
+            bool(result.is_error),
+            self.output_limit,
+        )
+
+    @staticmethod
+    async def _died(client: Client, exc: MCPError) -> bool:
+        """Whether an error means the connection is gone, not that a tool failed.
+
+        The SDK reports a dropped connection as CONNECTION_CLOSED (-32000), but
+        a running server may answer with that code and any message too ("the
+        issue is closed"). So a second request decides: a server that answers
+        it in any way is alive.
+        """
+        if exc.code != mcp_types.CONNECTION_CLOSED:
+            return False
+        try:
+            # Not ping, which 2026-07-28 removed: a request every server has.
+            await asyncio.wait_for(client.list_tools(cache_mode="refresh"), 5.0)
+        except MCPError as again:
+            # An answer of any kind, an error too, is a live server.
+            return again.code == mcp_types.CONNECTION_CLOSED
+        except Exception:  # noqa: BLE001 - no answer: the connection is gone
+            return True
+        return False
+
+    async def _stop_all(self) -> None:
+        tasks = []
+        for state in self.servers.values():
+            if state.status == "running":
+                state.status = "stopped"
+            if state.stop is not None:
+                state.stop.set()
+            if state.task is not None:
+                tasks.append(state.task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=10.0)
+
+    def _warn(self, text: str) -> None:
+        with self._lock:
+            if text not in self._notices:
+                self._notices.append(text)
+
+
+def _open_log(path: Path | None) -> TextIO:
+    """The debug log to append to, or the null device without one (or when
+    it cannot be opened: a server's stderr is not worth stopping for)."""
+    if path is not None:
+        try:
+            return open(path, "a", encoding="utf-8")  # noqa: SIM115 - closed in close()
+        except OSError:
+            pass
+    return open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
+_LOG_HANDLERS: dict[str, logging.Handler] = {}
+
+
+def _quiet_libraries(errlog: TextIO) -> None:
+    """Send the SDK's warnings to the debug log, not the terminal.
+
+    Left alone, an error it logs (such as "OAuth flow error" with its
+    traceback) is printed under the reply. Only warnings and errors are
+    kept: the SDK's and httpx2's requests are not, so no URL with a code in
+    it reaches the log.
+    """
+    for name in ("mcp", "httpx2", "httpcore2"):
+        logger = logging.getLogger(name)
+        if old := _LOG_HANDLERS.pop(name, None):
+            logger.removeHandler(old)
+        handler = logging.StreamHandler(errlog)
+        handler.setLevel(logging.WARNING)
+        logger.addHandler(handler)
+        logger.setLevel(logging.WARNING)
+        logger.propagate = False
+        _LOG_HANDLERS[name] = handler
+
+
+def describe(exc: BaseException) -> str:
+    """One line for why a server failed, from inside the task groups that
+    anyio wraps errors in. Never a header's or a token's value."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    if isinstance(exc, LoginNeeded):
+        return str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return f"cannot run {exc.filename or 'its command'}: not found"
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return f"it answered HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx2.ConnectError):
+        return "cannot connect to it"
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__

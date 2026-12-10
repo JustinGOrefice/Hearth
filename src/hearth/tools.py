@@ -33,9 +33,17 @@ import httpx
 
 from . import memory, reminders
 from .config import normalize_search_url
+from .documents import FORMATS as DOCUMENT_FORMATS
+from .documents import (
+    MAX_DOCUMENT_BYTES,
+    DocumentError,
+    document_text,
+    is_document,
+)
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
-Kind = Literal["read", "write", "exec", "network", "memory"]
+# external: a tool from an MCP server, which can do anything its server does.
+Kind = Literal["read", "write", "exec", "network", "memory", "external"]
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
@@ -252,15 +260,20 @@ _TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
 
 
 class Tool(ABC):
-    name: ClassVar[str]
-    description: ClassVar[str]
-    parameters: ClassVar[dict[str, Any]]
+    # Class attributes for Hearth's own tools; a tool from an MCP server sets
+    # them per instance.
+    name: str
+    description: str
+    parameters: dict[str, Any]
     default_kind: ClassVar[Kind] = "read"
     # What the `path` argument must point at, for tools that need it to exist.
     path_kind: ClassVar[PathKind | None] = None
     # True when the output shows how things are now (a file's contents, a
     # search), so an older result of the same call is out of date.
     shows_state: ClassVar[bool] = False
+    # True for a tool that asks before every call, in auto mode too, and that
+    # an "always" answer does not cover (MCP's always_ask).
+    always_ask: bool = False
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -1131,7 +1144,8 @@ def _is_read_only_program(words: list[str]) -> bool:
 class ReadFileTool(Tool):
     name = "read_file"
     description = (
-        "Read a text file. Lines are numbered. Use offset/limit for big files."
+        "Read a text, PDF, Word, Excel or PowerPoint file. Lines are numbered. "
+        "Use offset/limit for big files."
     )
     parameters = _obj(
         ["path"],
@@ -1181,16 +1195,31 @@ class ReadFileTool(Tool):
             return adapted, note
         return args, ""
 
+    def _lines(self, path: Path) -> list[str]:
+        size = path.stat().st_size
+        if is_document(path):
+            # Read as text, then numbered and cut like any other file (#165).
+            if size > MAX_DOCUMENT_BYTES:
+                raise ToolError(f"{path} is larger than 50 MB")
+            try:
+                return document_text(path).splitlines()
+            except DocumentError as error:
+                raise ToolError(str(error)) from error
+        if size > self.max_bytes:
+            raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
+        raw = path.read_bytes()
+        if b"\0" in raw[:4096]:
+            raise ToolError(
+                f"{path} looks like a binary file. read_file reads text files "
+                f"and {DOCUMENT_FORMATS} files"
+            )
+        return raw.decode("utf-8", errors="replace").splitlines()
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
         if not path.is_file():
             raise ctx.missing("file", path)
-        if path.stat().st_size > self.max_bytes:
-            raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
-        raw = path.read_bytes()
-        if b"\0" in raw[:4096]:
-            raise ToolError(f"{path} looks like a binary file")
-        lines = raw.decode("utf-8", errors="replace").splitlines()
+        lines = self._lines(path)
         offset = max(int(args.get("offset") or 1), 1)
         limit = max(int(args.get("limit") or 400), 1)
         chosen = lines[offset - 1 : offset - 1 + limit]

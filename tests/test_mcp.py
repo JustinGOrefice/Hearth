@@ -1,0 +1,541 @@
+"""Tests for MCP servers' tools that need no server (#159): the config file,
+names, schemas, results, permissions, the budget and the agent."""
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hearth import cli, mcp_config
+from hearth.agent import Agent, AgentUI, schema_tokens
+from hearth.config import CONTEXT_MARGIN, Settings
+from hearth.llm import Completion, ToolCall
+from hearth.mcp_config import (
+    INSTALL_HINT,
+    ConfigError,
+    load_config,
+    parse_server,
+    start_servers,
+)
+from hearth.mcp_tools import (
+    McpTool,
+    bare_match,
+    prepare_schema,
+    result_text,
+    tool_name,
+    unique_names,
+)
+from hearth.permissions import PermissionPolicy
+from hearth.prompt import build_system_prompt
+from hearth.tools import ToolError, default_tools
+
+# -- the config file ----------------------------------------------------------------
+
+
+def write_config(home: Path, servers: dict[str, Any]) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    return path
+
+
+def test_reads_both_kinds_of_server_with_variables(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        {
+            "home": {
+                "url": "http://192.168.1.20:8123/api/mcp",
+                "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
+                "always_ask": ["unlock"],
+            },
+            "notes": {
+                "command": "npx",
+                "args": ["-y", "server-filesystem", "${NOTES}"],
+                "env": {"KEY": "${HA_TOKEN}"},
+                "tools": ["read_file"],
+                "read_only": ["read_file"],
+            },
+            "off": {"command": "x", "enabled": False},
+        },
+    )
+    config = load_config(path, {"HA_TOKEN": "secret", "NOTES": "/home/me/notes"})
+    assert config.errors == []
+    home, notes, off = config.servers
+    assert home.headers == {"Authorization": "Bearer secret"}
+    assert home.transport == "http" and home.always_ask == {"unlock"}
+    assert notes.args == ["-y", "server-filesystem", "/home/me/notes"]
+    assert notes.env == {"KEY": "secret"} and notes.tools == ["read_file"]
+    assert notes.read_only == {"read_file"} and notes.transport == "stdio"
+    assert [s.name for s in config.enabled] == ["home", "notes"]
+    # Where a server runs is shown by /mcp: never a header's value.
+    assert "secret" not in home.where()
+
+
+def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        {
+            "home": {"url": "http://h/mcp", "headers": {"A": "Bearer ${HA_TOKEN}"}},
+            "ok": {"command": "x"},
+        },
+    )
+    config = load_config(path, {"OTHER": "value"})
+    assert [s.name for s in config.servers] == ["ok"]  # starts without the bad one
+    assert config.errors == [
+        "MCP server 'home': headers.A: the environment variable HA_TOKEN is not set"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entry", "error"),
+    [
+        ({"command": "x", "url": "http://h"}, "give either command"),
+        ({}, "give either command"),
+        ({"command": "x", "color": 1}, "unknown key 'color'"),
+        ({"command": ""}, "command must be a string"),
+        ({"command": "x", "args": "-y"}, "args must be a list of strings"),
+        ({"url": "ftp://h"}, "url must start with"),
+        ({"url": "http://h", "type": "sse"}, "type 'sse' is not supported"),
+        ({"command": "x", "headers": {}}, "headers is for a server with a url"),
+        ({"url": "http://h", "env": {}}, "env is for a server with a command"),
+        ({"command": "x", "auth": "oauth"}, "auth is for a server with a url"),
+        ({"url": "http://h", "auth": "basic"}, 'auth can only be "oauth"'),
+        ({"url": "http://h", "client_id": "a"}, 'client_id needs "auth"'),
+        ({"command": "x", "enabled": "no"}, "enabled must be true or false"),
+        ({"command": "x", "timeout": 0}, "timeout must be above 0"),
+        ({"command": "x", "timeout": "5"}, "timeout is a number"),
+        (
+            {"command": "x", "read_only": ["a"], "always_ask": ["a"]},
+            "'a' is in both read_only and always_ask",
+        ),
+        ("npx", "give the server as an object"),
+    ],
+)
+def test_a_bad_entry_names_the_key(entry: Any, error: str) -> None:
+    with pytest.raises(ConfigError, match=error.replace("(", r"\(")):
+        parse_server("s", entry, {})
+
+
+@pytest.mark.parametrize("name", ["", "has space", "a.b", "_x", "x" * 33])
+def test_a_server_name_must_fit_in_a_tool_name(name: str) -> None:
+    with pytest.raises(ConfigError, match="a name is up to 32"):
+        parse_server(name, {"command": "x"}, {})
+
+
+def test_oauth_entry(tmp_path: Path) -> None:
+    server = parse_server(
+        "mail",
+        {
+            "url": "https://mail.example/mcp",
+            "auth": "oauth",
+            "client_id": "id",
+            "client_secret": "${SECRET}",
+            "scopes": ["read", "send"],
+            "timeout": 5,
+        },
+        {"SECRET": "s3"},
+    )
+    assert (server.auth, server.client_id, server.client_secret) == (
+        "oauth",
+        "id",
+        "s3",
+    )
+    assert server.scopes == ["read", "send"] and server.timeout == 5.0
+
+
+def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) -> None:
+    assert load_config(tmp_path / "mcp.json").servers == []
+    assert load_config(tmp_path / "mcp.json").errors == []
+    path = tmp_path / "mcp.json"
+    path.write_text("{", encoding="utf-8")
+    assert "not valid JSON (line 1" in load_config(path).errors[0]
+    path.write_text('{"servers": {}}', encoding="utf-8")
+    assert "mcpServers" in load_config(path).errors[0]
+
+
+def test_without_the_extra_hearth_starts_and_names_the_install_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_config, "extra_installed", lambda: False)
+    config = load_config(write_config(tmp_path, {"notes": {"command": "x"}}))
+    bridge, notices = start_servers(config, tmp_path)
+    assert bridge is None
+    assert notices == [f"{INSTALL_HINT}. Started without notes."]
+    assert "uv sync --extra mcp" in INSTALL_HINT
+
+
+# -- names, schemas and results ----------------------------------------------------
+
+
+def test_tool_names_are_prefixed_cleaned_and_cut() -> None:
+    assert tool_name("home", "HassTurnOn") == "home_HassTurnOn"
+    assert tool_name("notes", "read file.v2") == "notes_read_file_v2"
+    assert len(tool_name("s", "x" * 100)) == 64
+
+
+def test_a_clashing_name_is_left_out_with_a_notice() -> None:
+    long = "y" * 70
+    names, notices = unique_names(
+        [("a", "bash"), ("s", long + "1"), ("s", long + "2"), ("b", "ok")],
+        ["bash", "a_bash"],
+    )
+    assert names == {("s", long + "1"): tool_name("s", long), ("b", "ok"): "b_ok"}
+    assert len(notices) == 2 and "a_bash is taken" in notices[0]
+
+
+class Host:
+    def __init__(self, results: dict[str, str] | None = None) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.results = results or {}
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        self.calls.append((server, tool, args))
+        return self.results.get(tool, "ok")
+
+
+def mcp_tool(host: Any = None, tool: str = "HassTurnOn", **kwargs: Any) -> McpTool:
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "on": {"type": "boolean"}},
+        "required": ["name"],
+    }
+    return McpTool(host or Host(), "home", tool, "Turn on.", schema, **kwargs)
+
+
+def test_a_bare_name_is_taken_for_the_prefixed_one() -> None:
+    tools: dict[str, Any] = {**default_tools()}
+    tool = mcp_tool()
+    tools[tool.name] = tool
+    assert bare_match("HassTurnOn", tools) is tool
+    assert bare_match("hassturnon", tools) is None
+    assert bare_match("home_hassturnon", tools) is tool
+    other = McpTool(Host(), "office", "HassTurnOn", "", {})
+    tools[other.name] = other
+    assert bare_match("HassTurnOn", tools) is None  # two servers have it
+
+
+def test_schemas_are_inlined_and_lose_their_titles() -> None:
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "moveArguments",
+        "type": "object",
+        "properties": {
+            "start": {"$ref": "#/$defs/Point", "description": "From"},
+            "title": {"type": "string", "title": "Title"},
+            "tree": {"$ref": "#/$defs/Node"},
+            "either": {"anyOf": [{"$ref": "#/$defs/Point"}, {"type": "null"}]},
+        },
+        "$defs": {
+            "Point": {
+                "title": "Point",
+                "type": "object",
+                "properties": {"x": {"type": "integer", "title": "X"}},
+            },
+            "Node": {
+                "type": "object",
+                "properties": {"child": {"$ref": "#/$defs/Node"}},
+            },
+        },
+    }
+    prepared = prepare_schema(schema)
+    text = json.dumps(prepared)
+    assert "$ref" not in text and "$defs" not in text and "$schema" not in text
+    assert '"title": "' not in text  # every title dropped...
+    assert "title" in prepared["properties"]  # ...but not a property so named
+    assert prepared["properties"]["start"] == {
+        "type": "object",
+        "properties": {"x": {"type": "integer"}},
+        "description": "From",
+    }
+    assert prepared["properties"]["either"]["anyOf"][0]["type"] == "object"
+    # A reference into itself stops after three levels.
+    node = prepared["properties"]["tree"]
+    for _ in range(3):
+        node = node["properties"]["child"]
+    assert node == {"type": "object"}
+    assert schema["$defs"]  # the server's own copy is not changed
+
+
+def test_a_schema_that_is_not_an_object_becomes_one() -> None:
+    assert prepare_schema(None) == {"type": "object", "properties": {}}
+    assert prepare_schema({"properties": {}})["type"] == "object"
+
+
+def test_results_are_joined_text() -> None:
+    blocks = [
+        {"type": "text", "text": "one"},
+        {"type": "image", "data": "...", "mimeType": "image/png"},
+        {"type": "audio", "data": "..."},
+        {"type": "resource_link", "uri": "file:///a"},
+        {"type": "resource", "resource": {"uri": "file:///b", "text": "bee"}},
+        {"type": "resource", "resource": {"uri": "file:///c", "blob": "..."}},
+    ]
+    assert result_text(blocks, None, False, 1000) == (
+        "one\n[image omitted]\n[audio omitted]\n[resource: file:///a]\nbee\n"
+        "[resource omitted: file:///c]"
+    )
+    assert result_text([], {"temp": 21}, False, 1000) == '{\n "temp": 21\n}'
+    assert result_text([], None, False, 1000) == "(no output)"
+    assert "characters omitted" in result_text([{"type": "text", "text": "x" * 500}],
+                                               None, False, 100)  # fmt: skip
+
+
+def test_an_error_result_raises_tool_error() -> None:
+    with pytest.raises(ToolError, match="no such light"):
+        result_text([{"type": "text", "text": "no such light"}], None, True, 1000)
+    with pytest.raises(ToolError, match="reported an error"):
+        result_text([], None, True, 1000)
+
+
+def test_the_tool_runs_through_its_host_by_its_bare_name() -> None:
+    host = Host({"HassTurnOn": "on"})
+    tool = mcp_tool(host)
+    assert tool.run({"name": "lamp"}, None) == "on"  # type: ignore[arg-type]
+    assert host.calls == [("home", "HassTurnOn", {"name": "lamp"})]
+    assert tool.schema()["function"]["name"] == "home_HassTurnOn"
+    # Repairs read the parameters: a boolean given as a string is mended.
+    assert tool.coerce({"name": "x", "on": "False"})[0] == {"name": "x", "on": False}
+
+
+# -- permissions --------------------------------------------------------------------
+
+
+def answering(answer: str, asked: list[str]) -> Any:
+    def confirm(tool: Any, args: dict[str, Any]) -> str:
+        asked.append(tool.name)
+        return answer
+
+    return confirm
+
+
+@pytest.mark.parametrize(
+    ("mode", "allowed", "asks"),
+    [("ask", True, True), ("auto", True, False), ("readonly", False, False)],
+)
+def test_an_external_tool_follows_the_mode(
+    mode: str, allowed: bool, asks: bool
+) -> None:
+    asked: list[str] = []
+    policy = PermissionPolicy(mode, confirm=answering("y", asked))
+    assert policy.check(mcp_tool(), {"name": "x"}).allowed is allowed
+    assert bool(asked) is asks
+
+
+@pytest.mark.parametrize("mode", ["ask", "auto", "readonly"])
+def test_a_read_only_tool_runs_in_every_mode(mode: str) -> None:
+    asked: list[str] = []
+    policy = PermissionPolicy(mode, confirm=answering("n", asked))
+    assert policy.check(mcp_tool(read_only=True), {}).allowed and not asked
+
+
+def test_always_ask_asks_in_auto_mode_and_always_does_not_cover_it() -> None:
+    asked: list[str] = []
+    tool = mcp_tool(tool="unlock", always_ask=True)
+    policy = PermissionPolicy("auto", confirm=answering("a", asked))
+    assert policy.check(tool, {}).allowed
+    assert policy.check(tool, {}).allowed
+    assert asked == ["home_unlock", "home_unlock"] and not policy.always_allow
+    assert (
+        not PermissionPolicy("readonly", confirm=answering("y", []))
+        .check(tool, {})
+        .allowed
+    )
+    # hearth serve cannot ask anyone: refused even in auto mode.
+    refused = PermissionPolicy("auto").check(tool, {})
+    assert not refused.allowed and "no way to ask" in refused.reason
+
+
+def test_always_covers_an_external_tool_for_the_session() -> None:
+    asked: list[str] = []
+    policy = PermissionPolicy("ask", confirm=answering("a", asked))
+    assert policy.check(mcp_tool(), {"name": "x"}).allowed
+    assert policy.check(mcp_tool(), {"name": "y"}).allowed
+    assert asked == ["home_HassTurnOn"]
+
+
+def test_the_prompt_names_the_server_and_escapes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    shown: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda text: shown.append(text) or "y")
+    tool = McpTool(Host(), "home", "Hass\x1b[2JOn", "", {}, name="home_HassOn")
+    ui.confirm(tool, {"name": "lamp\r"})
+    out = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "Allow home_HassOn (Hass\\x1b[2JOn, from the MCP server home)?" in out
+    assert '"lamp\\r"' in out
+    assert "[a]lways" in shown[0]
+    ui.confirm(mcp_tool(always_ask=True), {})
+    assert shown[1] == "  [y]es / [n]o: "
+
+
+# -- the agent ----------------------------------------------------------------------
+
+
+class FakeBridge:
+    def __init__(self, tools: list[McpTool]) -> None:
+        self.tools = tools
+        self.version = 0
+        self.notices: list[str] = []
+
+    def list_tools(self, taken: Any = ()) -> dict[str, Any]:
+        names, notices = unique_names([(t.server, t.bare_name) for t in self.tools],
+                                      taken)  # fmt: skip
+        self.notices += notices
+        return {t.name: t for t in self.tools if (t.server, t.bare_name) in names}
+
+    def take_notices(self) -> list[str]:
+        notices, self.notices = self.notices, []
+        return notices
+
+
+class Model:
+    def __init__(self, *replies: Completion) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict[str, Any]] = []
+
+    def chat(self, messages: Any, *, model: Any, tools: Any = None, **kw: Any) -> Any:
+        self.requests.append({"messages": list(messages), "tools": tools})
+        return self.replies.pop(0)
+
+
+class Notes(AgentUI):
+    def __init__(self) -> None:
+        self.notices: list[str] = []
+
+    def notice(self, text: str) -> None:
+        self.notices.append(text)
+
+
+def calling(name: str, args: dict[str, Any]) -> Completion:
+    return Completion("", tool_calls=[ToolCall("c1", name, args)])
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(home=tmp_path / "home")
+
+
+def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Host({"HassTurnOn": "The lamp is on."})
+    bridge = FakeBridge([mcp_tool(host)])
+    model = Model(calling("HassTurnOn", {"name": "lamp"}), Completion("Done."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("lamp on") == "Done."
+    assert "home_HassTurnOn" in [
+        t["function"]["name"] for t in model.requests[0]["tools"]
+    ]
+    assert host.calls == [("home", "HassTurnOn", {"name": "lamp"})]
+    result = agent.messages[2]["content"]
+    assert result.endswith("The lamp is on.")
+    assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
+
+
+def test_a_failed_call_is_a_tool_error_the_model_hears(
+    settings: Settings, tmp_path: Path
+) -> None:
+    class Failing(Host):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            raise ToolError("no such light")
+
+    bridge = FakeBridge([mcp_tool(Failing())])
+    model = Model(calling("home_HassTurnOn", {"name": "x"}), Completion("Sorry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("lamp on")
+    assert agent.messages[2]["content"] == "Error: no such light"
+
+
+def test_tools_follow_the_bridge_and_its_notices_reach_the_user(
+    settings: Settings, tmp_path: Path
+) -> None:
+    bridge = FakeBridge([mcp_tool(), McpTool(Host(), "a", "bash", "", {})])
+    ui = Notes()
+    model = Model(Completion("one"), Completion("two"))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, ui=ui, mcp=bridge
+    )
+    agent.run("hi")
+    assert "home_HassTurnOn" in agent.tools and "a_bash" in agent.tools
+    # The server stops: its tools are taken away at the next turn.
+    bridge.tools, bridge.version = [], 1
+    bridge.notices = ["MCP server home is not running: it stopped."]
+    agent.run("again")
+    assert not [t for t in agent.tools.values() if isinstance(t, McpTool)]
+    assert "bash" in agent.tools
+    assert ui.notices == ["MCP server home is not running: it stopped."]
+    assert "Connected through MCP" not in model.requests[1]["messages"][0]["content"]
+
+
+def test_the_budget_falls_by_the_schemas_size(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path,
+                  context_tokens=20000)  # fmt: skip
+    before = agent.budget
+    tools = [mcp_tool(tool=f"tool{n}") for n in range(40)]
+    agent.mcp = FakeBridge(tools)
+    agent.sync_mcp_tools()
+    assert before < settings.context_budget
+    assert agent.budget == before - schema_tokens(tools)
+    assert schema_tokens(tools) > 1000
+
+
+@pytest.mark.real_schema_tokens
+def test_the_window_asked_for_counts_every_schema(settings: Settings) -> None:
+    own = schema_tokens(default_tools().values())
+    assert settings.tool_tokens == own > 1000
+    base = settings.context_budget + settings.max_tokens + CONTEXT_MARGIN
+    assert settings.context_window == base + own
+    settings.schema_tokens = own + 3000
+    assert settings.context_window == base + own + 3000
+
+
+def test_the_prompt_names_each_server(tmp_path: Path) -> None:
+    prompt = build_system_prompt(tmp_path, tmp_path / "m.md", "m",
+                                 mcp_servers=["home", "notes"])  # fmt: skip
+    assert "- Connected through MCP: home, notes (each one's tools start with" in prompt
+    assert "Connected through MCP" not in build_system_prompt(tmp_path, tmp_path, "m")
+
+
+def test_slash_mcp_with_no_servers(settings: Settings, tmp_path: Path) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui)
+    cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
+    assert "No MCP servers. List them in" in ui.out.getvalue()  # type: ignore[attr-defined]
+
+
+def test_mcp_command_needs_a_known_oauth_server(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEARTH_HOME", str(settings.home))
+    write_config(settings.home, {"notes": {"command": "x"}})
+    out = io.StringIO()
+    terminal = cli.TerminalUI
+    monkeypatch.setattr(cli, "TerminalUI", lambda: terminal(out=out, color=False))
+    assert cli.main(["mcp", "login"]) == 2
+    assert cli.main(["mcp", "login", "mail"]) == 1
+    assert "There is no MCP server 'mail'" in out.getvalue()
+    assert cli.main(["mcp", "login", "notes"]) == 1
+    assert 'its entry has no "auth": "oauth"' in out.getvalue()
+    assert cli.main(["serve", "extra"]) == 2
+
+
+def test_doctor_without_servers_counts_hearths_own_schemas(
+    settings: Settings,
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor_mcp(settings, ui) == 0
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "Extras: mcp" in text and "MCP servers: none in" in text
+    assert "all Hearth's own" in text
+
+
+def test_doctor_reports_a_bad_entry(settings: Settings) -> None:
+    write_config(settings.home, {"bad": {"command": "x", "colour": 1}})
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor_mcp(settings, ui) == 1
+    assert "MCP server 'bad': unknown key 'colour'" in ui.out.getvalue()  # type: ignore[attr-defined]

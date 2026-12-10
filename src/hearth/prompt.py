@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +58,7 @@ def build_system_prompt(
     now: datetime | None = None,
     pythons: tuple[str, ...] | None = None,
     server: str | None = None,
+    mcp_servers: Sequence[str] = (),
     web_search: bool = False,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
@@ -64,6 +66,8 @@ def build_system_prompt(
     server: the model server's name (Lemonade, Ollama), said beside the model
     so the model is not told it runs on the NPU when it runs on a GPU (#171).
 
+    mcp_servers: the MCP servers whose tools the model has (#159). Each is a
+    program the user chose to connect, and can reach beyond the machine.
     web_search: whether the tool is offered, so the model is told when to use
     it, and that its query leaves the machine (#163).
     """
@@ -81,6 +85,11 @@ def build_system_prompt(
         f"- Date: {now:%A, %B %d, %Y}\n"
         f"- Model: {model}{f' on {server}' if server else ''}"
     )
+    if mcp_servers:
+        environment += (
+            f"\n- Connected through MCP: {', '.join(mcp_servers)} (each one's "
+            "tools start with its name)"
+        )
     # Said only when it matters: with both names working there is no mistake
     # to prevent, and every line here is read again on each step.
     if pythons == ():
