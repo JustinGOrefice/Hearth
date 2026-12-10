@@ -113,7 +113,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   A line with more than three such lines gets none, since which one was
   meant is not clear. In the 4 recorded `long-file-edit` runs that made up
   the name, the model then made the right edit at once: 6 steps instead of
-  9 to 11, and the run that had changed the wrong line passed.
+  9 to 11, and the run that had changed the wrong line passed. Live, it did
+  the same in the 3 runs that made up a name. The model also writes a space
+  after an underscore, `PERISHABLE_ RESTOCK_ AT` or `PAGE_ SIZE`, even in
+  its own reasoning. Then the hint names the right line, but the model
+  usually types the space again, as it did with the plain message.
 - **Edits with the wrong indentation.** When the first line of an edit
   belongs 4 spaces deep, the model often sends it, and every line after it,
   4 spaces deeper. How `read_file` shows the line makes no difference: with a
