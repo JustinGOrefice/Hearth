@@ -14,6 +14,8 @@ window's title.
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |
 | `/reset` | start a new conversation |
+| `/sessions` | list saved conversations, newest first |
+| `/resume [N]` | go back to a saved conversation: the one `/sessions` numbers N, or pick from the list |
 | `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
 
 **Messages of several lines.** Enter sends a message. To give one more lines:
@@ -34,6 +36,33 @@ docstrings: an indented `"""` does not end the block, and neither does one
 with more of the paste after it (on Windows outside WSL, where a paste cannot
 be told from typing, that one does). Ctrl-C drops a message that is not sent
 yet. Lines piped to `hearth` are still a turn each.
+
+**Picking a conversation up again.** Each conversation is saved after every
+turn, so quitting does not lose it:
+
+| Flag | What it does |
+|---|---|
+| `hearth -c` (`--continue`) | go on with the newest conversation started in this folder (or in `--cwd`) |
+| `hearth --resume` | list recent conversations (when, folder, title, turns) and ask which |
+| `hearth -c -p "request"` | one request in the newest conversation here, saved to it, for scripts |
+
+A resumed conversation has its checklist back (`/todos`), and goes on with the
+model you have now, which can be another one. Old turns are trimmed to the
+context budget as in any long conversation. One started in another folder
+moves Hearth to that folder, since its paths are relative to it, and says
+so; one whose folder is gone is not resumed. `/reset` starts a new
+conversation and keeps the old one saved.
+
+- **Where.** In `~/.hearth/sessions` (under `HEARTH_HOME`), a JSON file per
+  conversation. Only the newest 100 are kept.
+- **What they hold.** Everything the model saw: your requests, its replies,
+  and the files, command output and web pages it read, which can include a
+  key from a file it opened. On Linux and macOS only you can read them
+  (0600, in a folder that is 0700). Delete a file, or the folder, to forget a
+  conversation; a file Hearth cannot read is named, not loaded.
+- **Not saved.** A plain `hearth -p` without `-c`, so scripts do not push
+  out real conversations, `hearth serve` (the editor keeps its own), and
+  anything with `HEARTH_SAVE_SESSIONS=off`.
 
 **One request, with input piped in.** `hearth -p "request"` answers one
 request and exits. Text piped to it goes with the request:

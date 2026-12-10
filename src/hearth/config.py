@@ -61,6 +61,8 @@ class Settings:
     keep_alive: str | int | None = "30m"
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
+    # Whether interactive conversations are saved, for `hearth --continue`.
+    save_sessions: bool = True
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
 
     @property
@@ -75,6 +77,10 @@ class Settings:
     @property
     def history_path(self) -> Path:
         return self.home / "history"
+
+    @property
+    def sessions_path(self) -> Path:
+        return self.home / "sessions"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -106,6 +112,8 @@ class Settings:
             settings.context_budget_set = True
         if thinking := env.get("HEARTH_THINKING"):
             settings.thinking = thinking.strip().lower() not in OFF
+        if save := env.get("HEARTH_SAVE_SESSIONS"):
+            settings.save_sessions = save.strip().lower() not in OFF
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
             settings.keep_alive = parse_keep_alive(keep_alive)
         return settings
