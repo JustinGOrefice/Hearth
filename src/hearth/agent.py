@@ -542,6 +542,10 @@ class Agent:
             self.settings.memory_path,
             self.settings.model,
             pythons=bash_pythons(),
+            # A stand-in model in the tests has no server to name.
+            server=getattr(self.client, "name", None)
+            if getattr(self.client, "backend", "")
+            else None,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)

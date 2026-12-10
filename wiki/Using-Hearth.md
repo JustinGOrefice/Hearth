@@ -108,6 +108,9 @@ no longer hold the step up for ever.
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time.
+It also names the model and the server it runs on, as
+`- Model: bonsai-2:27b on Ollama`, so a model on a GPU is not told it runs on
+the NPU.
 
 **Memory.** Facts saved with the `remember` tool live in
 `~/.hearth/memory.md`, one to a line, and load in every session. Saving one

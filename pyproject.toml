@@ -1,14 +1,14 @@
 [project]
 name = "hearth-assistant"
 version = "0.2.0"
-description = "A local personal assistant that runs on an AMD Ryzen AI NPU through Lemonade Server"
+description = "A personal assistant on your own computer, with a local model on a Ryzen AI NPU (Lemonade Server) or a GPU (Ollama)"
 readme = "README.md"
 requires-python = ">=3.13"
 license = {text = "MIT"}
 authors = [
     {name = "Justin Orefice", email = "39930031+JustinGOrefice@users.noreply.github.com"}
 ]
-keywords = ["assistant", "agent", "llm", "npu", "lemonade", "ryzen-ai", "local-ai"]
+keywords = ["assistant", "agent", "llm", "local-ai", "npu", "lemonade", "ryzen-ai", "gpu", "ollama"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
