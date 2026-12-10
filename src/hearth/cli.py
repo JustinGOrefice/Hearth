@@ -740,6 +740,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
         for notice in bridge.take_notices():
             ui.warn(notice)
         added = schema_tokens(tools.values()) if tools else 0
+    # The window checked next is the one a real run asks for, with these.
+    settings.schema_tokens = own + added
     ui.info(
         f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
         f"{added:,} from MCP servers)"

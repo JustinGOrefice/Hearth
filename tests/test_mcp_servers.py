@@ -447,3 +447,30 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         assert "  t_add\n" in ui.out.getvalue()  # type: ignore[attr-defined]
     finally:
         cli.close_mcp(bridge)
+
+
+def test_a_timeout_inside_the_call_is_its_own_error_at_once(home: Path) -> None:
+    async def times_out() -> None:
+        raise TimeoutError("inside the SDK")
+
+    with bridge_for(home=home) as bridge:
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="inside the SDK"):
+            bridge._run(times_out(), 30)
+        assert time.monotonic() - start < 2  # not a busy loop to the deadline
+
+
+def test_doctor_checks_the_window_a_run_with_the_servers_asks_for(
+    settings: Settings,
+) -> None:
+    own = settings.tool_tokens
+    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    cli.doctor_mcp(settings, ui)
+    assert settings.schema_tokens is not None and settings.schema_tokens > own
+    from hearth.config import CONTEXT_MARGIN
+
+    assert settings.context_window == (
+        settings.context_budget + settings.max_tokens + settings.schema_tokens
+        + CONTEXT_MARGIN
+    )  # fmt: skip

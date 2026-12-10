@@ -44,6 +44,10 @@ _WAIT_SLICE = 0.1
 _MAX_PAGES = 20
 
 
+class _Deadline(Exception):
+    """A call ran out of its time limit (not a TimeoutError from inside it)."""
+
+
 @dataclass
 class ServerState:
     config: ServerConfig
@@ -143,7 +147,7 @@ class McpBridge:
         timeout = state.config.timeout
         try:
             return self._run(self._call(state, tool, args), timeout)
-        except TimeoutError:
+        except _Deadline:
             raise ToolError(
                 f"{server} did not answer within {timeout:g} seconds"
             ) from None
@@ -188,19 +192,17 @@ class McpBridge:
         try:
             # In short waits: a long one is not woken by Ctrl-C everywhere
             # (on Windows, never).
+            # Only the deadline is _Deadline: a TimeoutError the call itself
+            # raises (a time limit inside the SDK) comes out of result() as is.
             while True:
                 left = None if deadline is None else deadline - time.monotonic()
                 if left is not None and left <= 0:
-                    raise concurrent.futures.TimeoutError
-                try:
-                    return future.result(
-                        _WAIT_SLICE if left is None else min(left, _WAIT_SLICE)
-                    )
-                except concurrent.futures.TimeoutError:
-                    continue
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            raise TimeoutError from None
+                    future.cancel()
+                    raise _Deadline
+                wait = _WAIT_SLICE if left is None else min(left, _WAIT_SLICE)
+                done, _ = concurrent.futures.wait([future], timeout=wait)
+                if done:
+                    return future.result()
         except BaseException:
             # Ctrl-C while waiting: the call is cancelled on the server too.
             future.cancel()
