@@ -461,3 +461,16 @@ def test_pdftotext_output_past_the_limit_is_refused(
     (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
     with pytest.raises(ToolError, match="PDF's text is over"):
         read(ctx, "lease.pdf")
+
+
+def test_a_damaged_member_says_the_file_could_not_be_read(ctx: ToolContext) -> None:
+    path = ctx.cwd / "plan.docx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", "<w:document>" + "x" * 5000)
+    data = bytearray(path.read_bytes())
+    start = data.index(b"word/document.xml") + len(b"word/document.xml")
+    for at in range(start + 2, start + 12):
+        data[at] ^= 0xFF
+    path.write_bytes(bytes(data))
+    with pytest.raises(ToolError, match=r"could not be read as a \.docx file"):
+        read(ctx, "plan.docx")

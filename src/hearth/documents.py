@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import time
 import zipfile
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
@@ -64,7 +65,15 @@ def document_text(path: Path) -> str:
     reader = _READERS[path.suffix.lower()]
     try:
         return reader(path)
-    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as error:
+    except (
+        zipfile.BadZipFile,
+        KeyError,
+        ElementTree.ParseError,
+        zlib.error,  # a damaged member
+        EOFError,  # a file cut short
+        RuntimeError,  # a member locked with a password
+        NotImplementedError,  # a compression zipfile does not know
+    ) as error:
         kind = path.suffix.lower()
         raise DocumentError(
             f"{path} could not be read as a {kind} file ({error})"
