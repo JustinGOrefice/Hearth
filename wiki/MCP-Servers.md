@@ -79,6 +79,8 @@ only one server has it. The system prompt names each connected server.
 - A stdio server's own output on stderr goes to `HEARTH_DEBUG_LOG`, not the
   terminal.
 - `hearth serve` starts one set of servers, shared by its sessions.
+- A server can ask you something before it finishes a call: see [When a
+  server asks you something](#when-a-server-asks-you-something).
 - A server that says its tools changed has them fetched again.
 
 `/mcp` lists the servers, whether each is running, and its tools.
@@ -135,6 +137,52 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 
 Read the recipients before you answer: an address you did not ask for is the
 sign that something the model read is steering it.
+
+### When a server asks you something
+
+A server can put a question of its own to you in the middle of a call (MCP
+calls this form elicitation). Google's mail server does it before it sends.
+With a message made up for this page, it looks like this:
+
+```text
+The MCP server mail asks, before it runs send_message:
+  Send this email?
+  To: alice@example.com
+  Subject: Numbers for Friday
+  Approval choice
+    1. Allow once
+    2. Deny
+    3. Always allow this tool
+  Number (Enter to decline):
+```
+
+- The first line is Hearth's, and says which server asks and for which tool.
+  Everything under it is the server's text, shown as it came, with anything
+  that would move the cursor or recolour the terminal written as escapes.
+- Choices are picked by number, and the server gets the value behind the
+  label. An empty line takes a field's default, skips a field that is not
+  required, and otherwise says no. So does Ctrl-D, or three answers that do
+  not fit. Ctrl-C cancels the call.
+- A form can have several fields: text, a number, yes or no, one choice or
+  several. Picking one choice by its number is the answer. After anything
+  else, Hearth asks once more before it goes to the server, and that
+  includes a choice the server had already set and you left as it was: an
+  empty line alone never says yes.
+- What you type goes to that server and nowhere else. The protocol tells
+  servers not to ask for passwords or the like this way: if one does, say
+  no.
+- The time you take is not counted against the call's `timeout`.
+- This is the server's question, not Hearth's: it comes in every mode, and
+  after Hearth's own prompt for a tool that asks. What an answer such as
+  "Always allow" covers, and for how long, is the server's to say. A tool in
+  `always_ask` goes on asking at Hearth's prompt whatever the server
+  remembers.
+- `hearth serve` and the benchmark have nobody to ask. There Hearth does not
+  tell servers it can ask, and a call that needs an answer fails with a line
+  that says so.
+- Hearth does not open a web page a server asks for (URL elicitation), and
+  declines a form with a field of a kind it cannot show. Either gets a
+  notice.
 
 ## Signing in with OAuth
 

@@ -9,6 +9,11 @@ call. `hearth serve`'s request threads share the one bridge.
 
 Only `list_tools`, `call_tool`, `close` and the status for /mcp and --doctor
 are public, so the rest of Hearth never sees async code.
+
+A server may ask the user something in the middle of a call (form
+elicitation: Google's mail server asks before it sends). The question comes
+in on the loop's thread, and is answered on the thread that made the call,
+where the terminal is: `_run` hands it to `ask` between its short waits.
 """
 
 from __future__ import annotations
@@ -16,8 +21,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import logging
 import os
+import queue
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
@@ -34,7 +41,15 @@ from mcp.shared.exceptions import MCPError
 from . import __version__
 from .mcp_auth import LoginListener, LoginNeeded, TokenStore, oauth_provider
 from .mcp_config import START_TIMEOUT, McpConfig, ServerConfig
-from .mcp_tools import McpTool, result_text, unique_names
+from .mcp_tools import (
+    Form,
+    FormAnswer,
+    FormError,
+    McpTool,
+    parse_form,
+    result_text,
+    unique_names,
+)
 from .tools import Tool, ToolError
 
 T = TypeVar("T")
@@ -44,8 +59,30 @@ _WAIT_SLICE = 0.1
 _MAX_PAGES = 20
 
 
+# How the SDK settles on a protocol version: "auto", but for the tests of
+# servers that speak an older one.
+_CONNECT_MODE = "auto"
+
+
 class _Deadline(Exception):
     """A call ran out of its time limit (not a TimeoutError from inside it)."""
+
+
+@dataclass
+class _Call:
+    """One call in flight, and the questions its server has for the user."""
+
+    tool: str
+    questions: queue.SimpleQueue[tuple[Form, asyncio.Future[FormAnswer]]] = field(
+        default_factory=queue.SimpleQueue
+    )
+
+
+# The call a task on the loop belongs to. The SDK answers a question from
+# tasks it starts inside the call, which inherit this.
+_CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
+    "hearth_mcp_call", default=None
+)
 
 
 @dataclass
@@ -58,6 +95,7 @@ class ServerState:
     stop: asyncio.Event | None = None
     task: asyncio.Task[None] | None = None
     tokens: TokenStore | None = None
+    calls: list[_Call] = field(default_factory=list)
     # Whether a notice already said it stopped, so it is said once.
     told: bool = False
 
@@ -73,6 +111,7 @@ class McpBridge:
         start_timeout: float = START_TIMEOUT,
         login: LoginListener | None = None,
         say: Callable[[str], None] = print,
+        ask: Callable[[Form], FormAnswer] | None = None,
     ) -> None:
         self.config = config
         self.home = home
@@ -80,6 +119,10 @@ class McpBridge:
         self.start_timeout = start_timeout
         self.login = login
         self.say = say
+        # Puts a server's question to the user, on the thread that made the
+        # call. None where nobody can answer (`hearth serve`): servers are
+        # then not told that Hearth can ask.
+        self.ask = ask
         self.servers = {s.name: ServerState(s) for s in config.enabled}
         # Bumped when a server's tools change, so the agent fetches them again.
         self.version = 0
@@ -145,8 +188,9 @@ class McpBridge:
             why = f": {state.error}" if state and state.error else ""
             raise ToolError(f"the MCP server {server} is not running{why}")
         timeout = state.config.timeout
+        call = _Call(tool)
         try:
-            return self._run(self._call(state, tool, args), timeout)
+            return self._run(self._call(state, call, args), timeout, call)
         except _Deadline:
             raise ToolError(
                 f"{server} did not answer within {timeout:g} seconds"
@@ -186,7 +230,12 @@ class McpBridge:
 
     # -- the loop's side ----------------------------------------------------------
 
-    def _run(self, coro: Coroutine[Any, Any, T], timeout: float | None) -> T:
+    def _run(
+        self,
+        coro: Coroutine[Any, Any, T],
+        timeout: float | None,
+        call: _Call | None = None,
+    ) -> T:
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
@@ -203,10 +252,28 @@ class McpBridge:
                 done, _ = concurrent.futures.wait([future], timeout=wait)
                 if done:
                     return future.result()
+                if call is not None:
+                    # The time the user takes to answer is not the server's.
+                    waited = self._answer(call)
+                    if deadline is not None:
+                        deadline += waited
         except BaseException:
             # Ctrl-C while waiting: the call is cancelled on the server too.
             future.cancel()
             raise
+
+    def _answer(self, call: _Call) -> float:
+        """Put the call's waiting questions to the user: the seconds it took."""
+        began = time.monotonic()
+        while self.ask is not None:
+            try:
+                form, reply = call.questions.get_nowait()
+            except queue.Empty:
+                break
+            # Ctrl-C here ends the call, as it does while the server works.
+            answer = self.ask(form)
+            self._loop.call_soon_threadsafe(_settle, reply, answer)
+        return time.monotonic() - began
 
     async def _start_all(self) -> None:
         await asyncio.gather(*(self._start(s) for s in self.servers.values()))
@@ -263,7 +330,10 @@ class McpBridge:
         common: dict[str, Any] = {
             "message_handler": self._handler(state),
             "client_info": mcp_types.Implementation(name="hearth", version=__version__),
+            "mode": _CONNECT_MODE,
         }
+        if self.ask is not None:
+            common["elicitation_callback"] = self._questions(state)
         if config.command:
             params = StdioServerParameters(
                 command=config.command,
@@ -322,6 +392,46 @@ class McpBridge:
 
         return handle
 
+    def _questions(self, state: ServerState) -> Any:
+        """What the SDK calls when the server asks the user something."""
+        name = state.config.name
+
+        async def elicit(
+            context: Any, params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ElicitResult:
+            # An older server asks from outside the call's task: the question
+            # is then for the one call it has in flight, if it is only one.
+            call = _CALL.get() or (state.calls[0] if len(state.calls) == 1 else None)
+            if call is None:
+                return mcp_types.ElicitResult(action="cancel")
+            if not isinstance(params, mcp_types.ElicitRequestFormParams):
+                self._warn(
+                    f"MCP server {name} asked to open a web page before it "
+                    f"would run {call.tool}, which Hearth does not do. "
+                    "The call was declined."
+                )
+                return mcp_types.ElicitResult(action="decline")
+            try:
+                form = parse_form(
+                    name, call.tool, params.message, params.requested_schema
+                )
+            except FormError as exc:
+                self._warn(
+                    f"MCP server {name} asked a question Hearth cannot show "
+                    f"before it would run {call.tool}: {exc}. The call was declined."
+                )
+                return mcp_types.ElicitResult(action="decline")
+            reply: asyncio.Future[FormAnswer] = (
+                asyncio.get_running_loop().create_future()
+            )
+            call.questions.put((form, reply))
+            answer = await reply
+            if answer is None:
+                return mcp_types.ElicitResult(action="decline")
+            return mcp_types.ElicitResult(action="accept", content=answer)
+
+        return elicit
+
     async def _refresh(self, state: ServerState) -> None:
         if state.client is None:
             return
@@ -346,13 +456,22 @@ class McpBridge:
                 break
         return tools
 
-    async def _call(self, state: ServerState, tool: str, args: dict[str, Any]) -> str:
+    async def _call(self, state: ServerState, call: _Call, args: dict[str, Any]) -> str:
         client = state.client
+        tool = call.tool
         if client is None:
             raise ToolError(f"the MCP server {state.config.name} is not running")
+        token = _CALL.set(call)
+        state.calls.append(call)
         try:
             result = await client.call_tool(tool, args)
         except MCPError as exc:
+            if self.ask is None and _wants_an_answer(exc):
+                raise ToolError(
+                    f"{state.config.name} asks the user a question before it "
+                    f"runs {tool}, and nobody can answer it here. It can be "
+                    "answered in Hearth's own chat in the terminal."
+                ) from None
             if await self._died(client, exc):
                 # The server died: say so once, and drop its tools.
                 state.status = "failed"
@@ -365,6 +484,9 @@ class McpBridge:
                     f"the MCP server {state.config.name} stopped during the call"
                 ) from None
             raise ToolError(str(exc)) from None
+        finally:
+            state.calls.remove(call)
+            _CALL.reset(token)
         return result_text(
             result.content,
             result.structured_content,
@@ -409,6 +531,20 @@ class McpBridge:
         with self._lock:
             if text not in self._notices:
                 self._notices.append(text)
+
+
+def _settle(reply: asyncio.Future[FormAnswer], answer: FormAnswer) -> None:
+    if not reply.done():
+        reply.set_result(answer)
+
+
+def _wants_an_answer(exc: MCPError) -> bool:
+    """Whether a call failed because its server wanted to ask the user
+    something, and Hearth had not said it could: the server's own refusal, or
+    the SDK's when the question came anyway."""
+    return exc.code == mcp_types.MISSING_REQUIRED_CLIENT_CAPABILITY or (
+        exc.code == mcp_types.INVALID_REQUEST and "licitation" in str(exc)
+    )
 
 
 def _open_log(path: Path | None) -> TextIO:

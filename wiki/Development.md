@@ -14,7 +14,7 @@ src/hearth/
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
-├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results
+├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form
 ├── mcp_client.py    # the bridge: one event loop thread holding every server (mcp extra)
 ├── mcp_auth.py      # OAuth: token storage, the login page and redirect (mcp extra)
 └── bench/           # hearth-bench: tasks, the newsdesk project, a made-up web, the runner

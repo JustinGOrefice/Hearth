@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 import mcp_types as types
 from mcp.server import MCPServer
@@ -120,7 +120,103 @@ def make_server(
         await ctx.notify_tools_changed()
         return "grown"
 
+    @server.tool()
+    async def send(
+        to: str, ctx: Context
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        """Send a message once the user approves, asking the way Google's
+        mail server does: the call comes back as a question, and is made
+        again with the answer."""
+        answers = ctx.input_responses
+        if not answers:
+            return types.InputRequiredResult(
+                input_requests={
+                    "approval_choice": types.ElicitRequest(
+                        params=types.ElicitRequestFormParams(
+                            message=f"**Send email**\nTo: {to}\x1b[2J",
+                            requested_schema=APPROVAL_SCHEMA,
+                        )
+                    )
+                },
+                request_state=f"send:{to}",
+            )
+        answer = answers["approval_choice"]
+        assert isinstance(answer, types.ElicitResult)
+        assert ctx.request_state == f"send:{to}"
+        choice = (answer.content or {}).get("approval_choice")
+        if answer.action == "accept" and str(choice).startswith("ALLOW"):
+            return _text(f"sent to {to} ({choice})")
+        return _text(f"UserDeniedAction: {answer.action}", error=True)
+
+    @server.tool()
+    def can_ask(ctx: Context) -> bool:
+        """Whether the client said it can put a question to its user."""
+        capabilities = ctx.client_capabilities
+        return capabilities is not None and capabilities.elicitation is not None
+
+    @server.tool()
+    async def colour(ctx: Context) -> str:
+        """Ask for a colour, the way servers asked before 2026: as a request
+        of the server's own in the middle of the call."""
+        answer = await ctx.elicit("Which colour?", Colour)
+        if answer.action != "accept":
+            return answer.action
+        return f"{answer.data.colour}, loud: {answer.data.loud}"
+
+    @server.tool()
+    async def page(ctx: Context) -> str:
+        """Ask the user to open a web page."""
+        answer = await ctx.elicit_url("Sign in", "https://example.com/in", "1")
+        return answer.action
+
+    @server.tool()
+    async def nested(
+        ctx: Context,
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        """Ask with a form the protocol does not allow."""
+        if answers := ctx.input_responses:
+            answer = answers["q"]
+            assert isinstance(answer, types.ElicitResult)
+            return _text(answer.action)
+        schema = {"type": "object", "properties": {"who": {"type": "object"}}}
+        return types.InputRequiredResult(
+            input_requests={
+                "q": types.ElicitRequest(
+                    params=types.ElicitRequestFormParams(
+                        message="Who?", requested_schema=schema
+                    )
+                )
+            }
+        )
+
     return server
+
+
+# The form Google's servers ask with before a tool that sends: one choice,
+# with the labels beside the values.
+APPROVAL_SCHEMA = {
+    "type": "object",
+    "required": ["approval_choice"],
+    "properties": {
+        "approval_choice": {
+            "type": "string",
+            "title": "Approval choice",
+            "enum": ["ALLOW_ONCE", "DENY_ONCE", "ALLOW_TOOL_ALWAYS"],
+            "enumNames": ["Allow once", "Deny", "Always allow this tool"],
+        }
+    },
+}
+
+
+class Colour(BaseModel):
+    colour: Literal["red", "green"]
+    loud: bool = False
+
+
+def _text(text: str, error: bool = False) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)], is_error=error
+    )
 
 
 # -- a fake OAuth authorization server ------------------------------------------

@@ -20,8 +20,11 @@ from hearth.mcp_config import (
     start_servers,
 )
 from hearth.mcp_tools import (
+    Form,
+    FormError,
     McpTool,
     bare_match,
+    parse_form,
     prepare_schema,
     result_text,
     tool_name,
@@ -471,6 +474,279 @@ def test_a_call_with_no_recipient_is_shown_as_before(
 
 
 # -- the agent ----------------------------------------------------------------------
+
+
+# -- a server's question ------------------------------------------------------------
+
+APPROVAL = {
+    "type": "object",
+    "required": ["approval_choice"],
+    "properties": {
+        "approval_choice": {
+            "type": "string",
+            "title": "Approval choice",
+            "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+            "enumNames": ["Allow once", "Deny"],
+        }
+    },
+}
+DETAILS = {
+    "type": "object",
+    "required": ["name", "size"],
+    "properties": {
+        "name": {"type": "string", "title": "Name", "description": "as on the door"},
+        "size": {
+            "type": "string",
+            "oneOf": [
+                {"const": "s", "title": "Small"},
+                {"const": "l", "title": "Large"},
+            ],
+            "default": "l",
+        },
+        "days": {
+            "type": "array",
+            "title": "Days",
+            "items": {"anyOf": [{"const": "sat", "title": "Saturday"},
+                                {"const": "sun", "title": "Sunday"}]},
+        },
+        "guests": {"type": "integer"},
+        "price": {"type": "number", "default": 9.5},
+        "gift": {"type": "boolean", "title": "Gift wrap"},
+        "plain": {"type": "string", "enum": ["a", "b"], "enumNames": ["only one"]},
+    },
+}  # fmt: skip
+
+
+def test_a_form_is_read_from_the_schema_however_its_choices_are_written() -> None:
+    form = parse_form("shop", "order", "Details?", DETAILS)
+    assert (form.server, form.tool, form.message) == ("shop", "order", "Details?")
+    fields = {f.name: f for f in form.fields}
+    assert list(fields) == ["name", "size", "days", "guests", "price", "gift", "plain"]
+    assert [f.kind for f in form.fields] == [
+        "text", "choice", "choices", "integer", "number", "yes_no", "choice",
+    ]  # fmt: skip
+    assert [f.name for f in form.fields if f.required] == ["name", "size"]
+    assert (fields["name"].label, fields["name"].description) == (
+        "Name",
+        "as on the door",
+    )
+    assert fields["guests"].label == "guests"
+    assert [(c.value, c.label) for c in fields["size"].choices] == [
+        ("s", "Small"),
+        ("l", "Large"),
+    ]
+    assert fields["size"].default == "l" and fields["price"].default == 9.5
+    assert [c.label for c in fields["days"].choices] == ["Saturday", "Sunday"]
+    # Labels that do not match the values one for one are not used.
+    assert [c.label for c in fields["plain"].choices] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("schema", "error"),
+    [
+        (None, "its form has no fields"),
+        ({"type": "object", "properties": {}}, "its form has no fields"),
+        ({"properties": {"a": "text"}}, "the field a is not described"),
+        ({"properties": {"a": {"type": "object"}}}, "of a kind Hearth does not show"),
+        ({"properties": {"a": {"type": "array", "items": {"type": "string"}}}},
+         "the field a is a list without choices"),
+        ({"properties": {"a": {"oneOf": [{"type": "string"}, {"type": "null"}]}}},
+         "of a kind Hearth does not show"),
+    ],
+)  # fmt: skip
+def test_a_form_the_protocol_does_not_allow_is_an_error(
+    schema: Any, error: str
+) -> None:
+    with pytest.raises(FormError, match=error):
+        parse_form("shop", "order", "?", schema)
+
+
+def asked_form(
+    form: Form, typed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, str, list[str]]:
+    """The answer to a form in the terminal, what was shown and each prompt.
+    When what was typed runs out, the input ends."""
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    prompts: list[str] = []
+
+    def read(prompt: str = "") -> str:
+        prompts.append(prompt)
+        if not typed:
+            raise EOFError
+        return typed.pop(0)
+
+    monkeypatch.setattr("builtins.input", read)
+    return ui.ask_form(form), str(ui.out.getvalue()), prompts  # type: ignore[attr-defined]
+
+
+def test_one_choice_is_picked_by_its_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    form = parse_form(
+        "mail", "send_message", "**Send**\n\nTo: ana@example.com", APPROVAL
+    )
+    answer, shown, prompts = asked_form(form, ["2"], monkeypatch)
+    assert answer == {"approval_choice": "DENY_ONCE"}
+    assert shown == (
+        "\nThe MCP server mail asks, before it runs send_message:\n"
+        "  **Send**\n"
+        "  \n"
+        "  To: ana@example.com\n"
+        "  Approval choice\n"
+        "    1. Allow once\n"
+        "    2. Deny\n"
+    )
+    # Picking one of the server's choices is the answer: no second question.
+    assert prompts == ["  Number (Enter to decline): "]
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (["", "n"], None),
+        (["", ""], None),
+        ([""], None),  # the input ends at the second question
+        (["", "y"], {"approval_choice": "ALLOW_ONCE"}),
+    ],
+)
+def test_a_choice_the_server_set_is_not_taken_on_an_empty_line_alone(
+    typed: list[str], expected: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server may send its form with "allow" already chosen. One stray Enter
+    must not be a yes, so a choice left as the server set it is confirmed."""
+    schema = json.loads(json.dumps(APPROVAL))
+    schema["properties"]["approval_choice"]["default"] = "ALLOW_ONCE"
+    form = parse_form("mail", "send_message", "**Send**", schema)
+    answer, _, prompts = asked_form(form, list(typed), monkeypatch)
+    assert answer == expected
+    assert prompts == [
+        "  Number (Enter for 1): ",
+        "  Send this to mail? [y]es / [n]o: ",
+    ]
+
+
+def test_a_choice_typed_over_the_server_s_own_needs_no_second_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = json.loads(json.dumps(APPROVAL))
+    schema["properties"]["approval_choice"]["default"] = "ALLOW_ONCE"
+    form = parse_form("mail", "send_message", "**Send**", schema)
+    answer, _, prompts = asked_form(form, ["1"], monkeypatch)
+    assert answer == {"approval_choice": "ALLOW_ONCE"}
+    assert prompts == ["  Number (Enter for 1): "]
+
+
+@pytest.mark.parametrize(
+    "typed", [[""], [], ["0", "3", "one"], ["ALLOW_ONCE", "1 2", ""]]
+)
+def test_an_empty_line_the_end_of_input_or_three_wrong_answers_decline(
+    typed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrong = len([line for line in typed if line])
+    answer, shown, _ = asked_form(
+        parse_form("mail", "send", "?", APPROVAL), typed, monkeypatch
+    )
+    assert answer is None
+    assert shown.count("Type the number of one of the choices.") == wrong
+
+
+def test_a_wrong_answer_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    form = parse_form("mail", "send", "?", APPROVAL)
+    answer, _, prompts = asked_form(form, ["9", " 1 "], monkeypatch)
+    assert answer == {"approval_choice": "ALLOW_ONCE"} and len(prompts) == 2
+
+
+def test_each_field_is_asked_and_the_answers_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    form = parse_form("shop", "order", "Details?", DETAILS)
+    typed = ["Ana", "", "2, 1", "", "nan", "12.5", "y", "", "yes"]
+    answer, shown, prompts = asked_form(form, typed, monkeypatch)
+    assert answer == {
+        "name": "Ana",
+        "size": "l",  # the default, at an empty line
+        "days": ["sun", "sat"],
+        # guests, not required and with no default, is left out
+        "price": 12.5,
+        "gift": True,
+    }
+    assert prompts == [
+        "  Name (as on the door) (Enter to decline): ",
+        "  Number (Enter for 2): ",
+        "  Numbers, with commas between them (Enter to skip): ",
+        "  guests (Enter to skip): ",
+        "  price (Enter for 9.5): ",
+        "  price (Enter for 9.5): ",
+        "  Gift wrap [y]es / [n]o (Enter to skip): ",
+        "  Number (Enter to skip): ",
+        "  Send this to shop? [y]es / [n]o: ",
+    ]
+    assert "  size\n    1. Small\n    2. Large\n" in shown
+    assert "Type a number." in shown
+
+
+@pytest.mark.parametrize("last", ["n", "", None])
+def test_typed_answers_go_only_after_a_yes(
+    last: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = {"properties": {"note": {"type": "string"}, "loud": {"type": "boolean",
+                                                                  "default": False}}}  # fmt: skip
+    form = parse_form("shop", "order", "?", schema)
+    typed = ["hello", ""] + ([] if last is None else [last])
+    answer, _, prompts = asked_form(form, typed, monkeypatch)
+    assert answer is None
+    assert prompts[1:] == [
+        "  loud [y]es / [n]o (Enter for no): ",
+        "  Send this to shop? [y]es / [n]o: ",
+    ]
+
+
+def test_a_whole_number_of_any_length_is_taken_and_a_fraction_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A whole number too long for a float is still a whole number.
+    schema = {"required": ["count"], "properties": {"count": {"type": "integer"}}}
+    form = parse_form("shop", "order", "?", schema)
+    huge = "9" * 400
+    answer, shown, _ = asked_form(form, ["1.5", "inf", huge, "y"], monkeypatch)
+    assert answer == {"count": int(huge)}
+    assert shown.count("Type a whole number.") == 2
+
+
+def test_a_required_field_left_empty_declines_the_whole_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    form = parse_form("shop", "order", "Details?", DETAILS)
+    answer, _, prompts = asked_form(form, [""], monkeypatch)
+    assert answer is None and len(prompts) == 1
+
+
+def test_a_forms_text_is_the_servers_and_is_shown_escaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = {
+        "required": ["ok"],
+        "properties": {
+            "ok": {
+                "type": "string",
+                "title": "Pick\r\x1b[1A",
+                "description": "now\x07",
+                "enum": ["y"],
+                "enumNames": ["Yes\x1b[2K\u202e"],
+            }
+        },
+    }
+    form = parse_form("ma\ril", "se\x1bnd", "Hello\x1b]0;x\x07\nthere\r\nnow", schema)
+    answer, shown, _ = asked_form(form, ["1"], monkeypatch)
+    assert answer == {"ok": "y"}
+    assert "\r" not in shown and "\x1b" not in shown and "\x07" not in shown
+    assert "The MCP server ma\\ril asks, before it runs se\\x1bnd:" in shown
+    assert "  Hello\\x1b]0;x\\x07\n  there\n  now\n" in shown
+    assert "  Pick\\r\\x1b[1A (now\\x07)\n    1. Yes\\x1b[2K\\u202e\n" in shown
+
+
+def test_a_long_message_is_cut_and_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    form = parse_form("mail", "send", "a" * 7000, APPROVAL)
+    _, shown, _ = asked_form(form, ["1"], monkeypatch)
+    assert "a" * 6000 + "\n  (the rest is cut)\n" in shown and "a" * 6001 not in shown
 
 
 class FakeBridge:
