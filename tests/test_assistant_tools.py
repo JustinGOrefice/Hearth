@@ -524,7 +524,8 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "echo x >/dev/sda", 'echo x > "/dev/sda"', "echo x > '/dev/sda'",
      "echo x > /dev/nvme0n1", "cat disk.img >> /dev/mmcblk0", "cat disk.img >| /dev/vda",
      "cat disk.img &> /dev/hda", "cat disk.img >& /dev/sdb1", "echo x 1<>/dev/sda",
-     "echo x > /dev/mapper/root", "echo x > /dev/shm/../sda", "echo x > /dev/null2"],
+     "echo x > /dev/mapper/root", "echo x > /dev/shm/../sda", "echo x > /dev/null2",
+     "echo x > /dev/clipboard2", "echo x > /dev/clipboard/../sda"],
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
@@ -553,6 +554,8 @@ def test_bash_allows_harmless_mentions_of_mkfs_and_dd(command: str) -> None:
      "echo AT > /dev/ttyUSB0", "echo x > /dev/fd/3", "echo x > /dev/pts/2",
      "echo x > /dev/shm/scratch.txt", "exec 3<>/dev/tcp/localhost/8080",
      "echo ping > /dev/udp/127.0.0.1/53",
+     # Git Bash's name for the Windows clipboard.
+     "git diff > /dev/clipboard", 'cat notes.txt >"/dev/clipboard"',
      # Not a redirect onto a device at all.
      "ls -l /dev/sda > out.txt", "echo x > dev/sda", "cat /dev/sda1 | head -c 16",
      'echo "a > b"', 'rm -rf "$HOME"/build'],

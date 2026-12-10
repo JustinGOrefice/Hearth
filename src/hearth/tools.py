@@ -53,11 +53,13 @@ BLOCKED_COMMANDS = [
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     # Output sent to a device (`>`, `>>`, `&>`, `>|`, `>&`), except to one that
     # cannot hold a disk's data: it throws the text away, prints it, or sends
-    # it to a terminal, a serial port, shared memory or the network (#156).
+    # it to a terminal, a serial port, shared memory, the network or, in Git
+    # Bash, the Windows clipboard (#156).
     # Under /dev/shm and bash's /dev/tcp and /dev/udp any path will do, unless
     # it has a `..`, which could lead back out to a disk.
     re.compile(
         r">[|&]?\s*/dev/(?!(null|zero|full|u?random|std(in|out|err)|console|tty\w*"
+        r"|clipboard"
         r"|(fd|pts)/\d+|(shm|tcp|udp)/(?![^\s;|&()<>]*\.\.)[^\s;|&()<>]*)"
         r"(?=$|[\s;|&()<>]))"
     ),

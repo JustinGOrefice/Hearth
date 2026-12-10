@@ -74,8 +74,9 @@ pipes, redirects or nests others, one with an option before its subcommand
 everything; `readonly` refuses all changes. Commands such as `rm -rf /`,
 `mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are always
 blocked, with the device quoted or not (a command that only reads, such as
-`grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr` or a
-terminal, is not), but that list is a last-resort safety net, not a sandbox:
+`grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
+terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
+last-resort safety net, not a sandbox:
 use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
