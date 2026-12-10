@@ -86,7 +86,8 @@ def command(
     on = on or system()
     if on == "linux":
         program = which("notify-send")
-        return [program, "--app-name=Hearth", title, body] if program else None
+        # After --, a body such as "- buy milk" is not read as an option.
+        return [program, "--app-name=Hearth", "--", title, body] if program else None
     if on == "macos":
         program = which("osascript")
         if not program:

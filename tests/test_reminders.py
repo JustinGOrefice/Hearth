@@ -397,8 +397,10 @@ def which(*present: str):
 
 def test_linux_uses_notify_send() -> None:
     argv = notify.command("tea; rm -rf ~", on="linux", which=which("notify-send"))
-    assert argv == ["/usr/bin/notify-send", "--app-name=Hearth", notify.TITLE,
+    assert argv == ["/usr/bin/notify-send", "--app-name=Hearth", "--", notify.TITLE,
                     "tea; rm -rf ~"]  # fmt: skip
+    argv = notify.command("- buy milk", on="linux", which=which("notify-send"))
+    assert argv is not None and argv[-3:] == ["--", notify.TITLE, "- buy milk"]
     assert notify.command("tea", on="linux", which=which()) is None
 
 
