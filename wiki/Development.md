@@ -9,6 +9,7 @@ src/hearth/
 ├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
+├── memory.py        # the remembered facts in memory.md: read, add, remove
 ├── config.py        # settings and server discovery
 └── bench/           # hearth-bench: tasks, the newsdesk project, the runner
 ```
