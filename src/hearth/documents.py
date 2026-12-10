@@ -199,9 +199,11 @@ def _word_blocks(parent: ElementTree.Element) -> Iterator[str]:
         if child.tag == f"{_W}p":
             yield _word_paragraph(child)
         elif child.tag == f"{_W}tbl":
-            for row in child.iter(f"{_W}tr"):
+            # Only the table's own rows: a table nested in a cell is read
+            # with that cell, on one line, its tabs turned to spaces.
+            for row in child.findall(f"{_W}tr"):
                 cells = [
-                    " ".join(_word_paragraph(p) for p in cell.iter(f"{_W}p")).strip()
+                    " ".join(_word_blocks(cell)).replace("\t", " ").strip()
                     for cell in row.findall(f"{_W}tc")
                 ]
                 yield "\t".join(cells)

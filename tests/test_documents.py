@@ -338,3 +338,24 @@ def test_a_cell_past_excels_last_column_is_left_out(ctx: ToolContext) -> None:
     )
     text = documents.document_text(ctx.cwd / "odd.xlsx")
     assert text.splitlines()[1] == "1" + "\t" * 16383 + "3"
+
+
+def test_a_table_in_a_table_is_read_once(ctx: ToolContext) -> None:
+    def cell(inside: str) -> str:
+        return f"<w:tc>{inside}</w:tc>"
+
+    inner = "<w:tbl><w:tr>{}</w:tr></w:tbl>".format(
+        cell(f"<w:p>{run('inner1')}</w:p>") + cell(f"<w:p>{run('inner2')}</w:p>")
+    )
+    outer = "<w:tbl><w:tr>{}</w:tr></w:tbl>".format(
+        cell(f"<w:p>{run('outer')}</w:p>{inner}") + cell(f"<w:p>{run('B')}</w:p>")
+    )
+    write_zip(
+        ctx.cwd / "nested.docx",
+        {
+            "word/document.xml": f'<w:document xmlns:w="{W}"><w:body>{outer}</w:body></w:document>'
+        },
+    )
+    assert documents.document_text(ctx.cwd / "nested.docx") == (
+        "outer inner1 inner2\tB"
+    )
