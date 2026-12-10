@@ -377,10 +377,8 @@ CUT_OFF_ADVICE = (
     "only the lines that need it with edit_file, or write a long new file a "
     "part at a time."
 )
-# After a call the reply limit cut off, the request is sent once more with
-# this many times the limit, or what the window has room for (#125).
-LONGER_REPLY = 4
-# Kept free in the window besides the prompt the server counted.
+# Kept free in the window besides the prompt the server counted, when a
+# request is sent again with all the room left for its reply (#125).
 LONGER_REPLY_MARGIN = 256
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
@@ -699,9 +697,14 @@ class Agent:
         Qwen3.5 said it would write the file a part at a time, then sent a
         call as long as the first, until its steps ran out (#125): it does
         not stop a call early. Replies at temperature 0 repeat, so the same
-        request with a bigger limit writes the same call, and further. Asked
-        once, at LONGER_REPLY times the limit or what the window has room
-        for: a call stuck repeating itself is not asked again (LOOPED_CALL).
+        request with a bigger limit writes the same call, and further.
+
+        Asked once, with all the room the window has left. Four times the
+        limit was too little: 30 small functions took Qwen3.5 about 2,400
+        tokens, and 100 about 9,000, so the bigger reply was cut off too and
+        the whole round came again. The model stops when the call is done, so
+        more room costs nothing then. A call stuck repeating itself is not
+        asked again (LOOPED_CALL): more room would only repeat it longer.
         """
         if not any(
             c.cut_off and c.parse_error == CUT_OFF for c in completion.tool_calls
@@ -711,8 +714,7 @@ class Agent:
         if not prompt:  # without the server's count, the room is not known
             return None
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
-        longer = min(self.settings.max_tokens * LONGER_REPLY, room)
-        return longer if longer > self.settings.max_tokens else None
+        return room if room > self.settings.max_tokens else None
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None

@@ -269,7 +269,8 @@ def test_a_cut_off_call_is_asked_for_again_with_a_bigger_limit(
 
     assert agent.run("write long.py with sixty small functions") == "Done."
 
-    assert model.max_tokens == [600, 2400, 600]
+    # All the window has room for: 20,096 - 3,000 - 256.
+    assert model.max_tokens == [600, 16840, 600]
     assert (tmp_path / "long.py").read_text() == "def f():\n    pass\n" * 60
     # The cut-off reply is not kept: only the whole call is.
     assert agent.messages[1]["tool_calls"][0]["id"] == whole.id
@@ -279,7 +280,7 @@ def test_a_cut_off_call_is_asked_for_again_with_a_bigger_limit(
     assert (
         "notice",
         "(The reply reached its limit of 600 tokens in the middle of a write_file "
-        "call: asking again with room for 2400.)",
+        "call: asking again with room for 16840.)",
     ) in agent.ui.events
 
 
