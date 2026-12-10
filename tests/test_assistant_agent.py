@@ -57,6 +57,7 @@ from hearth.llm import (
     LOOPED_CALL,
     REPETITION,
     Completion,
+    OllamaClient,
     ServerError,
     Timing,
     ToolCall,
@@ -1840,6 +1841,45 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
     assert "Model: M-NPU" in prompt
     assert "Project instructions from AGENTS.md:\nAlways use uv." in prompt
     assert "- Name is Sam" in prompt
+
+
+def test_system_prompt_names_the_server_the_model_runs_on(tmp_path: Path) -> None:
+    # The prompt said "a local model on an AMD Ryzen AI NPU, served by
+    # Lemonade" on Ollama too, where the model runs on a GPU (#171).
+    def prompt(server: str | None) -> str:
+        return build_system_prompt(
+            tmp_path, tmp_path / "none", "m", datetime(2026, 1, 2), server=server
+        )
+
+    assert "- Model: m on Ollama" in prompt("Ollama")
+    assert "- Model: m on Lemonade" in prompt("Lemonade")
+    assert "- Model: m\n" in prompt(None) + "\n"
+    for server in ("Ollama", "Lemonade", None):
+        assert "NPU" not in prompt(server)
+        assert "personal assistant on the user's own computer" in prompt(server)
+        assert "software engineer" not in prompt(server)
+
+
+class FakeOllama(FakeModel):
+    """FakeModel's replies from a client that names itself as OllamaClient does."""
+
+    name = OllamaClient.name
+    backend = OllamaClient.backend
+
+
+def test_the_agent_tells_the_model_which_server_it_runs_on(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.model = "bonsai-2:27b"
+    model = FakeOllama(Completion("Hi"))
+    make_agent(model, settings, tmp_path).run("hello")
+    system = model.requests[0][0]["content"]
+    assert "- Model: bonsai-2:27b on Ollama" in system
+    assert "NPU" not in system
+
+    plain = FakeModel(Completion("Hi"))
+    make_agent(plain, settings, tmp_path).run("hello")
+    assert "- Model: bonsai-2:27b\n" in plain.requests[0][0]["content"] + "\n"
 
 
 def test_system_prompt_keeps_the_newest_whole_facts(tmp_path: Path) -> None:

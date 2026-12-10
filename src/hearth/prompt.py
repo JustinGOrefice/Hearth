@@ -13,9 +13,9 @@ PROJECT_FILES = ("HEARTH.md", "AGENTS.md", "CLAUDE.md")
 PROJECT_LIMIT = 4000
 
 IDENTITY = """\
-You are Hearth, a personal assistant for a software engineer. You run \
-entirely on their own computer: a local model on an AMD Ryzen AI NPU, served \
-by Lemonade. Nothing leaves the machine unless you use web_fetch.
+You are Hearth, a personal assistant on the user's own computer. You run as \
+a local model, and work with their files, commands and the web, and with \
+whatever else they connect to you. Only your tools reach beyond the machine.
 
 How to work:
 - Use tools to look things up and to act. Never guess file contents or command \
@@ -48,8 +48,13 @@ def build_system_prompt(
     model: str,
     now: datetime | None = None,
     pythons: tuple[str, ...] | None = None,
+    server: str | None = None,
 ) -> str:
-    """pythons: the commands that run Python in bash (see tools.bash_pythons)."""
+    """pythons: the commands that run Python in bash (see tools.bash_pythons).
+
+    server: the model server's name (Lemonade, Ollama), said beside the model
+    so the model is not told it runs on the NPU when it runs on a GPU (#171).
+    """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
     python = pythons[0] if pythons else "python3"
@@ -62,7 +67,7 @@ def build_system_prompt(
         # prompt prefix from reusing anything after it (#29). The model can
         # run date when it needs the time.
         f"- Date: {now:%A, %B %d, %Y}\n"
-        f"- Model: {model}"
+        f"- Model: {model}{f' on {server}' if server else ''}"
     )
     # Said only when it matters: with both names working there is no mistake
     # to prevent, and every line here is read again on each step.
