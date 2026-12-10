@@ -841,6 +841,53 @@ def test_edit_reads_a_name_with_a_space_after_an_underscore(
     assert path.read_text() == "PAGE_SIZE = 50\n"
 
 
+def test_edit_reads_new_texts_name_as_old_texts(ctx: ToolContext) -> None:
+    # Qwen3.5 copied old_text right and wrote PAGE_ SIZE in new_text only,
+    # which put PAGE_ SIZE = 25 in the file (#183).
+    edit = EditFileTool()
+    path = ctx.cwd / "articles.py"
+
+    def run(text: str, old: str, new: str) -> tuple[str, str]:
+        path.write_text(text)
+        out = edit.run({"path": "articles.py", "old_text": old, "new_text": new}, ctx)
+        return out[out.index("(") :], path.read_text()
+
+    assert run(
+        "PAGE_SIZE = 50  # on each page\n",
+        "PAGE_SIZE = 50  # on each page",
+        "PAGE_ SIZE = 25  # on each page",
+    ) == (
+        "(1 replacement; read PAGE_ SIZE as PAGE_SIZE in new_text)",
+        "PAGE_SIZE = 25  # on each page\n",
+    )
+    # Names with more in front or behind are read whole, and the indentation
+    # is put right as well.
+    assert run(
+        "def f():\n    MY_PAGE_SIZE_MAX = 50\n",
+        "        MY_PAGE_SIZE_MAX = 50",
+        "        MY_PAGE_ SIZE_MAX = 25",
+    ) == (
+        "(1 replacement, matched ignoring indentation: the file has 4 spaces "
+        "where old_text has 8 spaces, and new_text was re-indented to match; "
+        "read MY_PAGE_ SIZE_MAX as MY_PAGE_SIZE_MAX in new_text)",
+        "def f():\n    MY_PAGE_SIZE_MAX = 25\n",
+    )
+    # Not a name old_text lacks, or has with the space: those may be meant.
+    assert run("A = 1\n", "A = 1", "A = 1\nNEW_ NAME = 2") == (
+        "(1 replacement)",
+        "A = 1\nNEW_ NAME = 2\n",
+    )
+    assert run("s = 'snake_ case'\n", "s = 'snake_ case'", "s = 'snake_ case!'") == (
+        "(1 replacement)",
+        "s = 'snake_ case!'\n",
+    )
+    # Nor part of a longer name: PAGE_SIZE is not in MY_PAGE_SIZE.
+    assert run("MY_PAGE_SIZE = 50\n", "MY_PAGE_SIZE = 50", "PAGE_ SIZE = 25") == (
+        "(1 replacement)",
+        "PAGE_ SIZE = 25\n",
+    )
+
+
 def test_edit_names_the_line_a_made_up_name_was_meant_to_be(
     ctx: ToolContext,
 ) -> None:
