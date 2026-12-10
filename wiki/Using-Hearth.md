@@ -115,6 +115,10 @@ there. When it is WSL's `bash.exe`, they run in WSL through
 saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
+`glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
+working folder with `/`, as `pkg/b.py`, so the model can copy one into a
+command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
+take `/`.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
@@ -131,6 +135,17 @@ stops after 60 seconds, then returns what it has with a line saying where it
 stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
 no longer hold the step up for ever.
+
+**Web search.** With `HEARTH_SEARCH_URL` set (see [Web search with
+SearXNG](Configuration#web-search-with-searxng)), the model has `web_search`:
+it gets the top 8 results, each as a title, a URL and a one-line snippet, and
+reads the one it wants with `web_fetch`. The system prompt tells it to search
+to find a page rather than make up a URL, and not instead of reading local
+files. The query leaves the machine, so in `ask` mode it is asked about like
+`web_fetch`, and the prompt says where it goes. A made-up name such as
+`search_web`, `search_internet` or `google` runs `web_search`; `search_code`
+and `search_files` still run `grep`. Without `HEARTH_SEARCH_URL` the tool is
+not offered at all, so its description costs no tokens.
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
