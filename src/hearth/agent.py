@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -370,6 +371,10 @@ class Agent:
     last_stats: TurnStats = field(default_factory=TurnStats)
     # The MCP servers' tools join `tools` at the start of each turn (#159).
     mcp: McpSource | None = None
+    # The day the prompt gives as today's; the clock's when left out. The
+    # benchmark sets it for tasks about a calendar, so that "tomorrow" is the
+    # same day on every run (#167).
+    now: datetime | None = None
     _mcp_version: int | None = field(default=None, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
@@ -592,6 +597,7 @@ class Agent:
             self.ctx.cwd,
             self.settings.memory_path,
             self.settings.model,
+            now=self.now,
             pythons=bash_pythons(),
             web_search="web_search" in self.tools,
             # A stand-in model in the tests has no server to name.

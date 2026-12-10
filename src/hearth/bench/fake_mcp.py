@@ -3,7 +3,8 @@
 A task gives it:
 - its tools, as a recorded `tools/list` (name, description, inputSchema);
 - canned results per call, matched on the tool and its arguments;
-- a file to record the calls it gets in, which the task's check reads.
+- a file to record the calls it gets in, which the task's check reads;
+- for a calendar, its events, which one tool lists between two days (#167).
 
 Run as `python -m hearth.bench.fake_mcp SPEC.json CALLS.jsonl`, over stdio.
 #160 (a recorded Home Assistant) and #167 (calendar and email) reuse it.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -49,20 +51,57 @@ def _same(want: Any, given: Any) -> bool:
 
 
 @dataclass(frozen=True)
+class Event:
+    """An event in a fake calendar, as text: 2026-03-11, 12:30, 13:30."""
+
+    day: str
+    start: str
+    end: str
+    title: str
+
+    def line(self) -> str:
+        on = date.fromisoformat(self.day)
+        return f"{on:%a} {self.day}  {self.start}-{self.end}  {self.title}"
+
+
+@dataclass(frozen=True)
 class FakeServer:
     name: str
     tools: list[dict[str, Any]]
     results: list[Canned] = field(default_factory=list)
     # The result of a call nothing canned matches.
     default: str = "Nothing found."
+    # A calendar (#167): `events_tool` lists the events from its `start` day
+    # to its `end` day, both included. A range cannot be canned: a model may
+    # ask for the one day, the week around it, or the day as a time.
+    events_tool: str = ""
+    events: list[Event] = field(default_factory=list)
 
     def answer(self, tool: str, args: dict[str, Any]) -> Canned:
         if tool not in {t["name"] for t in self.tools}:
             return Canned(tool, {}, f"Unknown tool: {tool}", is_error=True)
+        if tool == self.events_tool:
+            return self._events_between(tool, args)
         for canned in self.results:
             if canned.matches(tool, args):
                 return canned
         return Canned(tool, {}, self.default)
+
+    def _events_between(self, tool: str, args: dict[str, Any]) -> Canned:
+        days = asked_days(args)
+        if days is None:
+            return Canned(
+                tool,
+                {},
+                "start and end must be days written as YYYY-MM-DD, such as "
+                "2026-03-11, with end not before start.",
+                is_error=True,
+            )
+        start, end = days
+        found = [e for e in self.events if start <= date.fromisoformat(e.day) <= end]
+        if not found:
+            return Canned(tool, {}, f"No events from {start} to {end}.")
+        return Canned(tool, {}, "\n".join(event.line() for event in found))
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1)
@@ -71,6 +110,7 @@ class FakeServer:
     def from_json(cls, text: str) -> FakeServer:
         data = json.loads(text)
         data["results"] = [Canned(**canned) for canned in data.get("results", [])]
+        data["events"] = [Event(**event) for event in data.get("events", [])]
         return cls(**data)
 
     def entry(self, spec: Path, calls: Path) -> dict[str, Any]:
@@ -79,6 +119,24 @@ class FakeServer:
             "command": sys.executable,
             "args": ["-m", "hearth.bench.fake_mcp", str(spec), str(calls)],
         }
+
+
+def asked_days(args: dict[str, Any]) -> tuple[date, date] | None:
+    """The first and last day a call for events asked for, or None when its
+    `start` and `end` are not days in order. A time after the day is read as
+    that day (2026-03-11T09:00), and `end` left out as the start day."""
+    try:
+        start = _day(args.get("start"))
+        end = _day(args.get("end") or args.get("start"))
+    except ValueError:
+        return None
+    return (start, end) if start <= end else None
+
+
+def _day(value: Any) -> date:
+    if not isinstance(value, str):
+        raise ValueError("not a day")
+    return date.fromisoformat(value.strip()[:10])
 
 
 def read_calls(root: Path) -> list[dict[str, Any]]:

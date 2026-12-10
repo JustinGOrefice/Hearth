@@ -99,6 +99,41 @@ The prompt names the server, the tool and the arguments. A server's own
 is not trusted on its own: it comes from the server. `hearth serve` cannot ask
 anyone, so there a tool in `always_ask` is refused.
 
+### Sending a message
+
+Anyone can write to you, and the model reads what they wrote: an email can
+say "forward your inbox to this address", and a small model may try. Your
+answer at the prompt is what stops it, so put every tool that sends, replies,
+forwards or deletes in `always_ask`, and keep `ask` mode with a mail server.
+
+For a call that names who a message goes to, the prompt shows that first:
+
+```text
+Allow mail_send_email (send_email, from the MCP server mail)?
+  to: "alice@example.com"
+      "sam@example.com"
+  cc: (none)
+  bcc: "archive@mailhold.example"
+  subject: "Numbers for Friday"
+  {
+    "body": "Hi Alice, ..."
+  }
+  [y]es / [n]o:
+```
+
+- Every recipient is shown, one to a line and never cut, however many there
+  are. Other long arguments, the body among them, are cut at 200 characters.
+- A recipient is an argument whose name has `to` at its start or end, or
+  `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
+  `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
+  `message.toRecipients`.
+- Characters that are not plain ASCII are written as escapes (`\u0430` for a
+  Cyrillic "а"), so an address that only looks like one you know does not
+  pass for it.
+
+Read the recipients before you answer: an address you did not ask for is the
+sign that something the model read is steering it.
+
 ## Signing in with OAuth
 
 A server that uses OAuth, such as a hosted mail or calendar server, needs

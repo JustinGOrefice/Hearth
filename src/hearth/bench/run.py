@@ -307,6 +307,7 @@ def run_task(
             ui=ui,
             context_tokens=context_tokens,
             mcp=bridge,
+            now=task.now,
         )
         if task.web:
             agent.ctx.http_transport = task.web.transport()

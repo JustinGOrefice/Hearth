@@ -371,6 +371,105 @@ def test_the_prompt_names_the_server_and_escapes_it(
     assert shown[1] == "  [y]es / [n]o: "
 
 
+def confirmed(args: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> str:
+    """What the permission prompt shows for a call to a mail server's tool."""
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    monkeypatch.setattr("builtins.input", lambda text: "n")
+    tool = McpTool(Host(), "mail", "send_email", "", {}, always_ask=True)
+    ui.confirm(tool, args)
+    return str(ui.out.getvalue())  # type: ignore[attr-defined]
+
+
+def test_a_send_shows_every_recipient_first_and_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An instruction in an email shows up here: an address the user never
+    # named, at the end of a long list or in bcc (#167).
+    many = [f"person{n}@example.com" for n in range(30)]
+    out = confirmed(
+        {
+            "body": "Hi Alice,\n" + "z" * 300,
+            "subject": "Numbers for Friday",
+            "bcc": ["archive@mailhold.example"],
+            "to": [*many, "last@mailhold.example"],
+            "cc": [],
+        },
+        monkeypatch,
+    )
+    assert out.startswith(
+        "\nAllow mail_send_email (send_email, from the MCP server mail)?\n"
+        '  to: "person0@example.com"\n'
+        '      "person1@example.com"\n'
+    )
+    assert out.endswith(
+        '      "last@mailhold.example"\n'
+        "  cc: (none)\n"
+        '  bcc: "archive@mailhold.example"\n'
+        '  subject: "Numbers for Friday"\n'
+        "  {\n"
+        '    "body": "Hi Alice,\\n' + "z" * 190 + '..."\n'
+        "  }\n"
+    )
+    assert all(f'"{who}"\n' in out for who in many)
+
+
+def test_a_send_shows_recipients_inside_a_message_and_escapes_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Microsoft's shape. A right-to-left override would show the address
+    # backwards, and a Cyrillic "а" reads as a Latin one.
+    out = confirmed(
+        {
+            "message": {
+                "subject": "Hello",
+                "body": {"content": "Hi"},
+                "toRecipients": [{"emailAddress": {"address": "\u202eevil@x.example"}}],
+                "ccRecipients": ["\u0430lice@example.com"],
+            },
+            "saveToSentItems": True,
+        },
+        monkeypatch,
+    )
+    assert (
+        '  message.toRecipients: {"emailAddress": {"address": '
+        '"\\u202eevil@x.example"}}\n'
+        '  message.ccRecipients: "\\u0430lice@example.com"\n'
+        '  message.subject: "Hello"\n'
+        "  {\n"
+    ) in out
+    assert '"saveToSentItems": true' in out and "\u202e" not in out
+
+
+@pytest.mark.parametrize(
+    ("args", "first"),
+    [
+        ({"id": "m-41", "forward_to": "x@y.example"}, 'forward_to: "x@y.example"'),
+        ({"Subject": "s", "BCC": "b@x.example", "To": "a@x.example"},
+         'To: "a@x.example"\n  BCC: "b@x.example"\n  Subject: "s"'),
+        ({"recipients": "a@x.example, b@x.example"},
+         'recipients: "a@x.example, b@x.example"'),
+        ({"to\r": None}, "to\\r: (none)"),
+    ],
+)  # fmt: skip
+def test_a_send_is_known_by_its_argument_names(
+    args: dict[str, Any], first: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = confirmed(args, monkeypatch)
+    assert out.splitlines()[2] == "  " + first.splitlines()[0]
+    assert first in out
+
+
+def test_a_call_with_no_recipient_is_shown_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = {"name": "kitchen", "total": 2, "photo": "x", "saveToSentItems": 1}
+    out = confirmed(args, monkeypatch)
+    assert (
+        out.splitlines()[2:]
+        == ("  " + json.dumps(args, indent=2)).replace("\n", "\n  ").splitlines()
+    )
+
+
 # -- the agent ----------------------------------------------------------------------
 
 

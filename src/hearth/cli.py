@@ -176,6 +176,8 @@ class TerminalUI(AgentUI):
         # go through json.dumps, which escapes them already.
         if tool.name == "bash":
             detail = _visible(str(args.get("command")))
+        elif isinstance(tool, McpTool):
+            detail = _describe_send(args) or _describe_args(args)
         else:
             detail = _describe_args(args)
         if note := tool.confirm_note(args):
@@ -251,10 +253,85 @@ def _plain(text: str) -> str:
 
 
 def _describe_args(args: dict[str, Any]) -> str:
-    shown = {
-        k: (v if len(str(v)) <= 200 else str(v)[:200] + "...") for k, v in args.items()
-    }
+    shown = {k: _cut(v) for k, v in args.items()}
     return json.dumps(shown, indent=2).replace("\n", "\n  ")
+
+
+# Words of an argument's name that say who a message goes to: to,
+# toRecipients, bcc_addresses, forward_to. In the order they are shown. A name
+# that is not a recipient's can hold one (a calendar's `to` day): it is then
+# only shown first, which costs nothing.
+_RECIPIENT_WORDS = ("to", "cc", "bcc", "recipient", "recipients")
+_NAME_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+# How far into the arguments a recipient is looked for: Microsoft's mail
+# tools put them in a message inside the arguments.
+_SEND_DEPTH = 2
+
+
+def _describe_send(args: dict[str, Any]) -> str | None:
+    """The arguments of a call that sends a message, with who it goes to
+    first and in full, then the subject, then the rest. None for a call that
+    names no recipient.
+
+    The user decides from this whether a message goes out. An email the model
+    read can tell it to forward the user's mail elsewhere, and that shows in
+    the recipients (#167). So no recipient is cut, as a long value is in
+    `_describe_args`, and each is on a line of its own.
+    """
+    recipients, subjects, rest = _send_fields(args, (), 0)
+    if not recipients:
+        return None
+    recipients.sort(key=lambda field: field[0])
+    lines: list[str] = []
+    for _, name, value in recipients:
+        shown = [json.dumps(who) for who in _each(value)] or ["(none)"]
+        label = f"{_visible(name)}: "
+        lines.append(label + shown[0])
+        lines += [" " * len(label) + who for who in shown[1:]]
+    for name, value in subjects:
+        lines.append(f"{_visible(name)}: {json.dumps(_cut(value))}")
+    text = "\n  ".join(lines)
+    return f"{text}\n  {_describe_args(rest)}" if rest else text
+
+
+def _send_fields(
+    args: dict[str, Any], path: tuple[str, ...], depth: int
+) -> tuple[list[tuple[int, str, Any]], list[tuple[str, Any]], dict[str, Any]]:
+    """The recipients (with their place in `_RECIPIENT_WORDS`), the subjects
+    and what is left, each named by its path: message.toRecipients."""
+    recipients: list[tuple[int, str, Any]] = []
+    subjects: list[tuple[str, Any]] = []
+    rest: dict[str, Any] = {}
+    for key, value in args.items():
+        words = [word.lower() for word in _NAME_WORD.findall(str(key))]
+        # "to" at either end only: saveToSentItems is not a recipient.
+        if "to" not in (words[:1] + words[-1:]):
+            words = [word for word in words if word != "to"]
+        name = ".".join((*path, str(key)))
+        if ranks := [i for i, w in enumerate(_RECIPIENT_WORDS) if w in words]:
+            recipients.append((ranks[0], name, value))
+        elif "subject" in words:
+            subjects.append((name, value))
+        elif isinstance(value, dict) and depth < _SEND_DEPTH:
+            found, titles, left = _send_fields(value, (*path, str(key)), depth + 1)
+            recipients += found
+            subjects += titles
+            if left or not value:
+                rest[key] = left
+        else:
+            rest[key] = value
+    return recipients, subjects, rest
+
+
+def _each(value: Any) -> list[Any]:
+    """A recipient argument as a list: one address, a list of them, or none."""
+    if value is None or value == "" or value == []:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _cut(value: Any) -> Any:
+    return value if len(str(value)) <= 200 else str(value)[:200] + "..."
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
