@@ -318,6 +318,7 @@ def _pptx_text(path: Path) -> str:
         presentation = "ppt/presentation.xml"
         targets = _targets(archive, presentation)
         slides = []
+        left = _MAX_TEXT_CHARS  # a deck can list one large slide many times
         ids = _xml(archive, presentation).iter(f"{_P}sldId")
         for number, slide in enumerate(ids, 1):
             target = targets.get(slide.get(f"{_R}id", ""))
@@ -327,6 +328,9 @@ def _pptx_text(path: Path) -> str:
                 _slide_paragraph(p) for p in _xml(archive, target).iter(f"{_A}p")
             ]
             text = "\n".join(p for p in paragraphs if p.strip())
+            left -= len(text)
+            if left < 0:
+                raise DocumentError("the presentation's text is over 64 MB")
             slides.append((str(number), text))
     return _marked("slide", slides)
 

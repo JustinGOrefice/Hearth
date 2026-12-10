@@ -406,3 +406,27 @@ def test_cells_without_a_reference_keep_their_columns(ctx: ToolContext) -> None:
     )
     text = documents.document_text(ctx.cwd / "plain.xlsx")
     assert text.splitlines()[1:] == ["Name\tAge", "\t42"]
+
+
+def test_a_deck_that_lists_a_slide_too_often_is_refused(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 10_000)
+    ids = "".join(f'<p:sldId id="{256 + n}" r:id="rId1"/>' for n in range(20))
+    write_zip(
+        ctx.cwd / "loop.pptx",
+        {
+            "ppt/presentation.xml": (
+                f'<p:presentation xmlns:p="{P}" xmlns:r="{R}">'
+                f"<p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+            ),
+            "ppt/_rels/presentation.xml.rels": rels({"rId1": "slides/slide1.xml"}),
+            "ppt/slides/slide1.xml": (
+                f'<p:sld xmlns:p="{P}" xmlns:a="{A}"><a:p><a:r><a:t>'
+                + "x" * 1000
+                + "</a:t></a:r></a:p></p:sld>"
+            ),
+        },
+    )
+    with pytest.raises(ToolError, match="presentation's text is over"):
+        read(ctx, "loop.pptx")
