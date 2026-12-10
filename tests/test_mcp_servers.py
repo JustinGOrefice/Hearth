@@ -20,13 +20,14 @@ pytest.importorskip("keyring")
 
 from keyring.backend import KeyringBackend  # noqa: E402
 
-from hearth import cli, mcp_auth  # noqa: E402
+from hearth import cli, mcp_auth, mcp_client  # noqa: E402
 from hearth.agent import Agent  # noqa: E402
 from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
 from hearth.mcp_client import McpBridge  # noqa: E402
 from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
+from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
 from hearth.tools import ToolError  # noqa: E402
 
@@ -170,6 +171,180 @@ def test_the_agent_calls_a_server_tool_end_to_end(home: Path, tmp_path: Path) ->
         assert agent.run("add") == "It is 42."
         # Called by its bare name, and refused: readonly, and not read_only.
         assert "read-only mode" in agent.messages[2]["content"]
+
+
+# -- a server that asks the user ------------------------------------------------------
+
+
+def answering(answer: FormAnswer, asked: list[Form]) -> Any:
+    def ask(form: Form) -> FormAnswer:
+        asked.append(form)
+        return answer
+
+    return ask
+
+
+def test_a_servers_approval_form_is_answered_and_the_call_goes_on(home: Path) -> None:
+    asked: list[Form] = []
+    threads: list[int] = []
+
+    def ask(form: Form) -> FormAnswer:
+        asked.append(form)
+        threads.append(threading.get_ident())
+        return {"approval_choice": "ALLOW_ONCE"}
+
+    with bridge_for(stdio(), home=home, ask=ask) as bridge:
+        assert bridge.call_tool("t", "can_ask", {}) == "true"
+        sent = bridge.call_tool("t", "send", {"to": "ana@example.com"})
+        assert sent == "sent to ana@example.com (ALLOW_ONCE)"
+        assert bridge.take_notices() == []
+    [form] = asked
+    assert (form.server, form.tool) == ("t", "send")
+    assert form.message.startswith("**Send email**\nTo: ana@example.com")
+    [field] = form.fields
+    assert (field.name, field.kind, field.required) == (
+        "approval_choice",
+        "choice",
+        True,
+    )
+    assert [(c.value, c.label) for c in field.choices] == [
+        ("ALLOW_ONCE", "Allow once"),
+        ("DENY_ONCE", "Deny"),
+        ("ALLOW_TOOL_ALWAYS", "Always allow this tool"),
+    ]
+    # Asked on the thread that made the call, where the terminal is.
+    assert threads == [threading.get_ident()]
+
+
+def test_a_no_to_the_form_is_the_servers_refusal(home: Path) -> None:
+    asked: list[Form] = []
+    with bridge_for(stdio(), home=home, ask=answering(None, asked)) as bridge:
+        with pytest.raises(ToolError, match="UserDeniedAction: decline"):
+            bridge.call_tool("t", "send", {"to": "ana@example.com"})
+        assert len(asked) == 1
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
+def test_the_time_taken_to_answer_is_not_the_servers(home: Path) -> None:
+    def ask(form: Form) -> FormAnswer:
+        time.sleep(1.5)
+        return {"approval_choice": "ALLOW_ONCE"}
+
+    with bridge_for(stdio(timeout=1), home=home, ask=ask) as bridge:
+        sent = bridge.call_tool("t", "send", {"to": "ana@example.com"})
+        assert sent == "sent to ana@example.com (ALLOW_ONCE)"
+
+
+def test_ctrl_c_at_the_question_cancels_the_call(home: Path) -> None:
+    def ask(form: Form) -> FormAnswer:
+        raise KeyboardInterrupt
+
+    with bridge_for(stdio(), home=home, ask=ask) as bridge:
+        with pytest.raises(KeyboardInterrupt):
+            bridge.call_tool("t", "send", {"to": "ana@example.com"})
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
+def test_an_older_server_asks_in_the_middle_of_the_call(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before protocol 2026-07-28 the question is a request of the server's
+    # own, which arrives outside the call's task.
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
+    asked: list[Form] = []
+    ask = answering({"colour": "green", "loud": True}, asked)
+    with bridge_for(stdio(), home=home, ask=ask) as bridge:
+        assert bridge.call_tool("t", "colour", {}) == "green, loud: True"
+        [form] = asked
+        assert (form.tool, form.message) == ("colour", "Which colour?")
+        assert [(f.name, f.kind, f.required) for f in form.fields] == [
+            ("colour", "choice", True),
+            ("loud", "yes_no", False),
+        ]
+        assert form.fields[1].default is False
+        # A web page to open is not a form: declined, and said.
+        assert bridge.call_tool("t", "page", {}) == "decline"
+        [notice] = bridge.take_notices()
+        assert "t asked to open a web page before it would run page" in notice
+        assert len(asked) == 1
+
+
+def test_a_form_hearth_cannot_show_is_declined_and_said(home: Path) -> None:
+    asked: list[Form] = []
+    with bridge_for(stdio(), home=home, ask=answering({}, asked)) as bridge:
+        assert bridge.call_tool("t", "nested", {}) == "decline"
+        [notice] = bridge.take_notices()
+        assert "t asked a question Hearth cannot show before it would run nested" in (
+            notice
+        )
+        assert "the field who is of a kind Hearth does not show" in notice
+    assert asked == []
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_with_nobody_to_ask_the_server_is_not_told_hearth_can_and_the_model_hears_why(
+    home: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    tool = "send" if mode == "auto" else "colour"
+    with bridge_for(stdio(), home=home) as bridge:
+        assert bridge.call_tool("t", "can_ask", {}) == "false"
+        with pytest.raises(ToolError, match="nobody can answer it here") as error:
+            bridge.call_tool("t", tool, {"to": "ana@example.com"})
+        assert f"t asks the user a question before it runs {tool}" in str(error.value)
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
+def test_the_terminal_shows_the_form_and_the_agent_sends(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Model:
+        def __init__(self) -> None:
+            self.replies = [
+                Completion(
+                    "", tool_calls=[ToolCall("1", "t_send", {"to": "ana@example.com"})]
+                ),
+                Completion("Sent."),
+            ]
+
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return self.replies.pop(0)
+
+    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    prompts: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda text="": prompts.append(text) or "1")
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    bridge = cli.open_mcp(settings, ui, can_ask=True)
+    try:
+        agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui,
+                      mcp=bridge)  # fmt: skip
+        assert agent.run("send it") == "Sent."
+        assert "sent to ana@example.com (ALLOW_ONCE)" in agent.messages[2]["content"]
+    finally:
+        cli.close_mcp(bridge)
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    # The server's message is shown whole, with what it would do to the
+    # terminal written out.
+    assert (
+        "\nThe MCP server t asks, before it runs send:\n"
+        "  **Send email**\n"
+        "  To: ana@example.com\\x1b[2J\n"
+        "  Approval choice\n"
+        "    1. Allow once\n"
+        "    2. Deny\n"
+        "    3. Always allow this tool\n"
+    ) in text
+    assert prompts == ["  Number (Enter to decline): "]
+
+
+def test_hearth_serve_starts_the_servers_with_nobody_to_ask(settings: Settings) -> None:
+    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    bridge = cli.open_mcp(settings, ui)
+    try:
+        assert bridge is not None and bridge.ask is None  # type: ignore[attr-defined]
+    finally:
+        cli.close_mcp(bridge)
 
 
 # -- Streamable HTTP --------------------------------------------------------------
@@ -413,7 +588,7 @@ def test_mcp_login_and_logout_commands(
         assert cli.main(["mcp", "login", "mail"]) == 0
     text = out.getvalue()
     assert "Sign in to mail in your browser" in text and "/authorize?" in text
-    assert "Signed in to mail: 10 tools. Tokens are kept in" in text
+    assert "Signed in to mail: 15 tools. Tokens are kept in" in text
     assert cli.main(["mcp", "logout", "mail"]) == 0
     assert "Signed out of mail" in out.getvalue()
     assert not (settings.home / "mcp-auth" / "mail.json").exists()
@@ -432,7 +607,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert cli.doctor_mcp(settings, ui) == 1
     text = ui.out.getvalue()  # type: ignore[attr-defined]
     assert "Extras: mcp installed" in text
-    assert "MCP server t: running, 10 tools offered, about" in text
+    assert "MCP server t: running, 15 tools offered, about" in text
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
     assert "t_unlock: always asks" in text and "destructiveHint=True" in text
     assert "MCP server gone: cannot run" in text

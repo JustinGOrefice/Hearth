@@ -259,11 +259,13 @@ def start_servers(
     debug_log: Path | None = None,
     output_limit: int = 6000,
     say: Callable[[str], None] = print,
+    ask: Callable[[Any], Any] | None = None,
 ) -> tuple[Any | None, list[str]]:
     """Start the servers in the file: the bridge, or None, and notices.
 
     A bad entry, or a missing extra, is a notice and Hearth starts without
-    those servers.
+    those servers. ask: puts a question a server has in the middle of a call
+    to the user (a `mcp_tools.Form`; the answers by field, or None for no).
     """
     notices = list(config.errors)
     if not config.enabled:
@@ -275,7 +277,12 @@ def start_servers(
     from .mcp_client import McpBridge
 
     bridge = McpBridge(
-        config, home, debug_log=debug_log, output_limit=output_limit, say=say
+        config,
+        home,
+        debug_log=debug_log,
+        output_limit=output_limit,
+        say=say,
+        ask=ask,
     )
     bridge.start()
     return bridge, notices
