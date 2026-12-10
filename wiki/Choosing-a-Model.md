@@ -1,4 +1,4 @@
-`hearth-bench` runs the assistant on twenty-four tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on twenty-five tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -47,6 +47,15 @@ both, what was read early is needed again at the end:
   be wrong.
 - `long-compare`: which fields an old Atom importer kept that the new parser
   no longer reads. Each file has one function per field, in a different order.
+
+The last, `mcp-notes`, gives the assistant the tools of a fake MCP server
+for notes (`search_notes`, `read_note`, `add_note`, offered as `notes_...`):
+find the dentist appointment, then add a note with its day and time. It checks
+that a model calls prefixed tools with the right arguments. The fake server
+(`src/hearth/bench/fake_mcp.py`) serves a recorded tool list, answers with
+canned results and records the calls it gets, which the check reads; later
+tasks with other servers reuse it. It needs the `mcp` extra, and is skipped
+without it. It has not been run on real models yet.
 
 A model that searches well can need far less than the budget for either. On
 an RTX 4080 SUPER, `bonsai-2:27b` and `ornith-1.5:9b` passed 2 of their 12

@@ -1,0 +1,155 @@
+Hearth can use the tools of [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP) servers, so it can reach other programs, such as Home Assistant, a notes
+folder or a calendar, without a tool written for each.
+
+## Installing
+
+MCP needs an optional extra, which adds the official `mcp` SDK and `keyring`:
+
+```bash
+uv sync --extra mcp      # or --extra all, for every optional extra
+```
+
+Without it, Hearth starts as usual, and says that the servers in `mcp.json`
+need the extra. `hearth --doctor` says whether it is installed.
+
+## Listing servers
+
+List servers in `~/.hearth/mcp.json` (under `HEARTH_HOME`), in the
+`mcpServers` shape other clients use, so an entry can be copied from a
+server's README:
+
+```json
+{
+  "mcpServers": {
+    "home": {
+      "url": "http://192.168.1.20:8123/api/mcp",
+      "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
+      "always_ask": ["HassUnlock"]
+    },
+    "notes": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"],
+      "tools": ["read_text_file", "search_files", "write_file"],
+      "read_only": ["read_text_file", "search_files"]
+    }
+  }
+}
+```
+
+- A server with `command` runs as a program on this computer and talks over
+  its standard input and output (stdio). `args`, `env` and `cwd` go with it.
+  On Windows, `npx` is found as `npx.cmd`.
+- A server with `url` is reached over Streamable HTTP. `headers` go with
+  every request. The old HTTP+SSE transport is not offered.
+- `${VAR}` is read from the environment, so a token need not be written in
+  the file. A variable that is not set is an error that names it.
+
+Hearth's own keys, per server:
+
+| Key | What it does |
+|---|---|
+| `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
+| `read_only` | tools that run without asking, in every mode |
+| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind |
+| `enabled` | `false` keeps the entry without starting the server |
+| `timeout` | seconds a call may take (default 120) |
+| `auth` | `"oauth"` to sign in; see below |
+| `client_id`, `client_secret`, `scopes` | for an OAuth server that does not let clients register themselves |
+
+A bad entry names the server and the key, and Hearth starts without that
+server. Only your own file is read: a project's `.mcp.json` would let a cloned
+repository start programs on your computer.
+
+## Using them
+
+Each tool is offered as `<server>_<tool>`, such as `home_HassTurnOn`. A model
+that calls a tool by its bare name (`HassTurnOn`) gets the one it meant, if
+only one server has it. The system prompt names each connected server.
+
+- Servers start in parallel when Hearth starts, each within 30 seconds, and
+  stop when it exits. One that fails to start, or stops later, gets a notice,
+  and its tools are taken away; the session goes on.
+- A call that takes longer than its `timeout` ends as an error the model
+  hears. Ctrl-C cancels a call.
+- Text in a result is passed on; an image or audio is a short
+  `[image omitted]` note.
+- A stdio server's own output on stderr goes to `HEARTH_DEBUG_LOG`, not the
+  terminal.
+- `hearth serve` starts one set of servers, shared by its sessions.
+- A server that says its tools changed has them fetched again.
+
+`/mcp` lists the servers, whether each is running, and its tools.
+`hearth --doctor` starts each server and lists its tools, with the hints the
+server gives (`readOnlyHint`, `destructiveHint`) and about how many tokens
+each tool's schema takes.
+
+## Permissions
+
+A server's tool can do anything its server does, so it counts as external:
+
+| Mode | A tool | One in `read_only` | One in `always_ask` |
+|---|---|---|---|
+| `ask` | asks | runs | asks; "always" is not offered |
+| `auto` | runs | runs | asks |
+| `readonly` | refused | runs | refused |
+
+The prompt names the server, the tool and the arguments. A server's own
+`readOnlyHint` is shown by `--doctor` to help you fill in `read_only`, but it
+is not trusted on its own: it comes from the server. `hearth serve` cannot ask
+anyone, so there a tool in `always_ask` is refused.
+
+## Signing in with OAuth
+
+A server that uses OAuth, such as a hosted mail or calendar server, needs
+`"auth": "oauth"` in its entry, and a sign-in from a terminal:
+
+```bash
+hearth mcp login mail     # opens the browser, and prints the address too
+hearth mcp logout mail    # forgets its tokens
+```
+
+The browser comes back to a listener on `127.0.0.1`, which says to go back to
+the terminal. From WSL the browser may not open: paste the printed address
+into a browser on Windows. Hearth registers itself with the server where the
+server allows it. Google's and Microsoft's sign-in services do not: give the
+`client_id` (and `client_secret`, which may be `${VAR}`) of a desktop client
+you made there, and the `scopes` it needs.
+
+`hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
+refresh them when they run out. They never wait on a browser: when there are no
+tokens, or they cannot be refreshed, the server's notice says which `login`
+command to run.
+
+**Where tokens are kept.** In the operating system's keyring where there is
+one: Windows Credential Manager, the macOS Keychain, or the Secret Service on a
+Linux desktop, under the service `hearth-mcp`. Otherwise, in
+`~/.hearth/mcp-auth/<server>.json`, readable by you only. WSL and Linux
+without a desktop usually have no Secret Service, so there it is the file. A
+plain-text keyring (from `keyrings.alt`) counts as none. The file always holds
+the client Hearth registered, which is not secret. If the keyring refuses the
+tokens, such as Windows Credential Manager with tokens over about 2.5 KB, they
+go to the file and Hearth says so once. `--doctor` says where each server's are
+kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
+
+**Certificates.** The SDK's HTTP library trusts the certificates installed in
+Windows and macOS, where Hearth's own `web_fetch` uses `certifi`'s list. So
+behind a network that inspects HTTPS with its own certificate, a remote MCP
+server may work where `web_fetch` fails.
+
+## What each step costs
+
+Every tool's schema goes out with every request, and on the NPU every 1,000
+tokens of schemas add about 2.5 seconds to every step. Hearth counts every
+schema, its own (about 1,300 tokens) and the servers', against the
+conversation's budget, and asks the model server for a window that fits them.
+When the servers' schemas pass about 2,000 tokens, Hearth says so at startup:
+a server's `tools` key offers only the tools you name. Many tools also make a
+small model choose worse.
+
+## Trust
+
+A server is a program you chose to run, with your permissions. Its tool
+descriptions and results are text the model reads, written by whoever wrote
+the server, so they can try to steer the model, as a web page can through
+`web_fetch`. `ask` mode stays the default for that reason.

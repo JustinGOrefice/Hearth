@@ -1,0 +1,281 @@
+"""The MCP servers the user lists in ~/.hearth/mcp.json (#159).
+
+The file has the `mcpServers` shape other clients use, so an entry can be
+copied from a server's README. Reading it needs no extra packages: only
+running the servers needs the `mcp` extra.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Keys an entry may have: the server's own, then Hearth's.
+_STDIO_KEYS = {"command", "args", "env", "cwd"}
+_HTTP_KEYS = {"url", "headers"}
+_HEARTH_KEYS = {
+    "type", "tools", "read_only", "always_ask", "enabled", "auth", "client_id",
+    "client_secret", "scopes", "timeout",
+}  # fmt: skip
+# `type` is written by some clients ("stdio", "http", "streamable-http"). The
+# old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
+# offered.
+_TYPES = {"stdio", "http", "streamable-http", "streamableHttp"}
+# A server's name starts every tool name it offers, which OpenAI-style
+# function names limit to these characters.
+_SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# Seconds to start a server, and for a call to answer.
+START_TIMEOUT = 30.0
+CALL_TIMEOUT = 120.0
+
+
+class ConfigError(ValueError):
+    """An entry that cannot be used. The message names the server and the key."""
+
+
+@dataclass
+class ServerConfig:
+    name: str
+    command: str | None = None
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    # Only these tools are offered to the model; None offers all.
+    tools: list[str] | None = None
+    # Tools that run without asking.
+    read_only: frozenset[str] = frozenset()
+    # Tools that ask even in auto mode, and that "always" does not cover.
+    always_ask: frozenset[str] = frozenset()
+    enabled: bool = True
+    # "oauth" to sign in with `hearth mcp login NAME`.
+    auth: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    scopes: list[str] = field(default_factory=list)
+    timeout: float = CALL_TIMEOUT
+
+    @property
+    def transport(self) -> str:
+        return "stdio" if self.command else "http"
+
+    def where(self) -> str:
+        """Where the server runs, for /mcp and --doctor. Never a header's value."""
+        if self.url:
+            return self.url
+        return " ".join([str(self.command), *self.args])
+
+
+@dataclass
+class McpConfig:
+    servers: list[ServerConfig] = field(default_factory=list)
+    # One line per entry that could not be used; Hearth starts without it.
+    errors: list[str] = field(default_factory=list)
+    path: Path | None = None
+
+    @property
+    def enabled(self) -> list[ServerConfig]:
+        return [server for server in self.servers if server.enabled]
+
+    def server(self, name: str) -> ServerConfig | None:
+        return next((s for s in self.servers if s.name == name), None)
+
+
+def config_path(home: Path) -> Path:
+    return home / "mcp.json"
+
+
+def load_config(path: Path, env: Mapping[str, str] | None = None) -> McpConfig:
+    """Read the file. A missing file is no servers; a broken one is an error."""
+    env = os.environ if env is None else env
+    config = McpConfig(path=path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return config
+    except OSError as exc:
+        config.errors.append(f"{path}: cannot read it: {exc.strerror or exc}")
+        return config
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        config.errors.append(
+            f"{path}: not valid JSON (line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        )
+        return config
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        config.errors.append(f'{path}: give the servers as {{"mcpServers": {{...}}}}')
+        return config
+    for name, entry in servers.items():
+        try:
+            config.servers.append(parse_server(str(name), entry, env))
+        except ConfigError as exc:
+            config.errors.append(f"MCP server {name!r}: {exc}")
+    return config
+
+
+def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
+    if not _SERVER_NAME.fullmatch(name):
+        raise ConfigError(
+            "a name is up to 32 letters, digits, - and _, starting with a "
+            "letter or digit, as it starts the name of each of its tools"
+        )
+    if not isinstance(entry, dict):
+        raise ConfigError("give the server as an object")
+    unknown = set(entry) - _STDIO_KEYS - _HTTP_KEYS - _HEARTH_KEYS
+    if unknown:
+        raise ConfigError(f"unknown key {sorted(unknown)[0]!r}")
+    server = ServerConfig(name=name)
+    server.enabled = _bool(entry, "enabled", True)
+    kind = entry.get("type")
+    if kind is not None and kind not in _TYPES:
+        raise ConfigError(
+            f"type {kind!r} is not supported; use stdio or http (the old "
+            "HTTP+SSE transport is not offered)"
+        )
+    has_command, has_url = "command" in entry, "url" in entry
+    if has_command == has_url:
+        raise ConfigError("give either command (a program to run) or url")
+    if has_command:
+        if extra := set(entry) & _HTTP_KEYS:
+            raise ConfigError(f"{sorted(extra)[0]} is for a server with a url")
+        server.command = _expand(_str(entry, "command"), "command", env)
+        server.args = [_expand(a, "args", env) for a in _strings(entry, "args")]
+        server.env = {
+            k: _expand(v, f"env.{k}", env) for k, v in _string_map(entry, "env").items()
+        }
+        if "cwd" in entry:
+            server.cwd = str(Path(_expand(_str(entry, "cwd"), "cwd", env)).expanduser())
+    else:
+        if extra := set(entry) & (_STDIO_KEYS - {"command"}):
+            raise ConfigError(f"{sorted(extra)[0]} is for a server with a command")
+        server.url = _expand(_str(entry, "url"), "url", env)
+        if not re.match(r"https?://", server.url):
+            raise ConfigError("url must start with http:// or https://")
+        server.headers = {
+            k: _expand(v, f"headers.{k}", env)
+            for k, v in _string_map(entry, "headers").items()
+        }
+    if "tools" in entry:
+        server.tools = _strings(entry, "tools")
+    server.read_only = frozenset(_strings(entry, "read_only"))
+    server.always_ask = frozenset(_strings(entry, "always_ask"))
+    if both := server.read_only & server.always_ask:
+        raise ConfigError(f"{sorted(both)[0]!r} is in both read_only and always_ask")
+    auth = entry.get("auth")
+    if auth is not None:
+        if auth != "oauth":
+            raise ConfigError('auth can only be "oauth"')
+        if server.url is None:
+            raise ConfigError("auth is for a server with a url")
+        server.auth = auth
+    for key in ("client_id", "client_secret"):
+        if key in entry:
+            if server.auth is None:
+                raise ConfigError(f'{key} needs "auth": "oauth"')
+            setattr(server, key, _expand(_str(entry, key), key, env))
+    if "scopes" in entry:
+        if server.auth is None:
+            raise ConfigError('scopes needs "auth": "oauth"')
+        server.scopes = _strings(entry, "scopes")
+    if "timeout" in entry:
+        timeout = entry["timeout"]
+        if not isinstance(timeout, int | float) or isinstance(timeout, bool):
+            raise ConfigError("timeout is a number of seconds")
+        if timeout <= 0:
+            raise ConfigError("timeout must be above 0")
+        server.timeout = float(timeout)
+    return server
+
+
+def _expand(value: str, key: str, env: Mapping[str, str]) -> str:
+    """Put in each ${VAR}. An unset variable is an error that names it, never
+    its value, so no token reaches a message or the debug log."""
+
+    def value_of(match: re.Match[str]) -> str:
+        name = match[1]
+        if name not in env:
+            raise ConfigError(f"{key}: the environment variable {name} is not set")
+        return env[name]
+
+    return _VARIABLE.sub(value_of, value)
+
+
+def _str(entry: dict[str, Any], key: str) -> str:
+    value = entry[key]
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{key} must be a string")
+    return value
+
+
+def _bool(entry: dict[str, Any], key: str, default: bool) -> bool:
+    value = entry.get(key, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} must be true or false")
+    return value
+
+
+def _strings(entry: dict[str, Any], key: str) -> list[str]:
+    value = entry.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"{key} must be a list of strings")
+    return list(value)
+
+
+def _string_map(entry: dict[str, Any], key: str) -> dict[str, str]:
+    value = entry.get(key, {})
+    if not isinstance(value, dict) or not all(
+        isinstance(v, str) for v in value.values()
+    ):
+        raise ConfigError(f"{key} must be an object of strings")
+    return {str(k): v for k, v in value.items()}
+
+
+INSTALL_HINT = (
+    "Tools from MCP servers need the mcp extra: run `uv sync --extra mcp` in "
+    "Hearth's folder"
+)
+
+
+def extra_installed() -> bool:
+    """Whether the `mcp` extra is installed: the SDK, and keyring with it."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(name) for name in ("mcp", "keyring"))
+
+
+def start_servers(
+    config: McpConfig,
+    home: Path,
+    *,
+    debug_log: Path | None = None,
+    output_limit: int = 6000,
+    say: Callable[[str], None] = print,
+) -> tuple[Any | None, list[str]]:
+    """Start the servers in the file: the bridge, or None, and notices.
+
+    A bad entry, or a missing extra, is a notice and Hearth starts without
+    those servers.
+    """
+    notices = list(config.errors)
+    if not config.enabled:
+        return None, notices
+    if not extra_installed():
+        names = ", ".join(s.name for s in config.enabled)
+        notices.append(f"{INSTALL_HINT}. Started without {names}.")
+        return None, notices
+    from .mcp_client import McpBridge
+
+    bridge = McpBridge(
+        config, home, debug_log=debug_log, output_limit=output_limit, say=say
+    )
+    bridge.start()
+    return bridge, notices

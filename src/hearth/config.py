@@ -19,8 +19,10 @@ OLLAMA_PORT = 11434
 # Servers Hearth can run on; with none set, it uses the first that answers.
 BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
-# Tokens of the window kept back for the tool schemas (~1k) and estimation error.
-CONTEXT_MARGIN = 2048
+# Tokens of the window kept back for estimation error. The tool schemas are
+# measured and kept back on their own (Settings.schema_tokens, #159): Hearth's
+# own take about 1,300, and each MCP server adds its tools'.
+CONTEXT_MARGIN = 768
 OFF = ("off", "0", "false", "no")
 
 
@@ -62,11 +64,28 @@ class Settings:
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
+    # Estimated tokens of every tool schema sent with each request: None for
+    # Hearth's own tools only. Set when MCP servers add theirs.
+    schema_tokens: int | None = None
+
+    @property
+    def tool_tokens(self) -> int:
+        if self.schema_tokens is not None:
+            return self.schema_tokens
+        from .agent import schema_tokens
+        from .tools import default_tools
+
+        return schema_tokens(default_tools().values())
 
     @property
     def context_window(self) -> int:
-        """The window Hearth asks the server for: the budget, a reply and the margin."""
-        return self.context_budget + self.max_tokens + CONTEXT_MARGIN
+        """The window Hearth asks the server for: the budget, a reply, the tool
+        schemas and the margin."""
+        return self.context_budget + self.max_tokens + self.tool_tokens + CONTEXT_MARGIN
+
+    @property
+    def mcp_config_path(self) -> Path:
+        return self.home / "mcp.json"
 
     @property
     def memory_path(self) -> Path:

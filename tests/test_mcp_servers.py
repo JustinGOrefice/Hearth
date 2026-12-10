@@ -1,0 +1,449 @@
+"""Tests against real MCP servers, over stdio and Streamable HTTP, and OAuth
+against a fake authorization server (#159). They need the `mcp` extra, which
+CI installs; without it they are skipped."""
+
+import _thread
+import io
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+pytest.importorskip("mcp")
+pytest.importorskip("keyring")
+
+from keyring.backend import KeyringBackend  # noqa: E402
+
+from hearth import cli, mcp_auth  # noqa: E402
+from hearth.agent import Agent  # noqa: E402
+from hearth.config import Settings  # noqa: E402
+from hearth.llm import Completion, ToolCall  # noqa: E402
+from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
+from hearth.mcp_client import McpBridge  # noqa: E402
+from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
+from hearth.permissions import PermissionPolicy  # noqa: E402
+from hearth.tools import ToolError  # noqa: E402
+
+from .mcp_servers import OAuthServer, http_server  # noqa: E402
+
+SERVER = str(Path(__file__).with_name("mcp_servers.py"))
+
+
+def stdio(name: str = "t", **extra: Any) -> ServerConfig:
+    return parse_server(
+        name, {"command": sys.executable, "args": [SERVER], **extra}, {}
+    )
+
+
+def bridge_for(*servers: ServerConfig, home: Path, **kwargs: Any) -> McpBridge:
+    bridge = McpBridge(McpConfig(servers=list(servers)), home, **kwargs)
+    bridge.start()
+    return bridge
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # No real keyring in the tests: the file, unless a test gives one.
+    monkeypatch.setattr(mcp_auth, "usable_keyring", lambda: None)
+    return tmp_path / "home"
+
+
+# -- stdio --------------------------------------------------------------------------
+
+
+def test_lists_and_calls_tools_over_stdio(home: Path, tmp_path: Path) -> None:
+    log = tmp_path / "debug.log"
+    with bridge_for(stdio(read_only=["add"]), home=home, debug_log=log) as bridge:
+        tools = bridge.list_tools(["bash"])
+        assert {"t_add", "t_echo", "t_fail", "t_distance", "t_picture"} <= set(tools)
+        add = tools["t_add"]
+        assert add.kind({}) == "read" and tools["t_echo"].kind({}) == "external"
+        assert add.annotations.get("readOnlyHint") is True  # type: ignore[attr-defined]
+        assert add.run({"a": 2, "b": 5}, None) == "7"  # type: ignore[arg-type]
+        assert tools["t_picture"].run({}, None) == "[image omitted]\na cat"  # type: ignore[arg-type]
+        # A pydantic model's $ref is written out in place.
+        assert "$ref" not in json.dumps(tools["t_distance"].parameters)
+        with pytest.raises(ToolError, match="Error executing tool fail"):
+            tools["t_fail"].run({"why": "nope"}, None)  # type: ignore[arg-type]
+    # The server's stderr went to the debug log, not the terminal.
+    assert "ValueError: nope" in log.read_text(encoding="utf-8")
+
+
+def test_only_the_tools_listed_are_offered(home: Path) -> None:
+    with bridge_for(stdio(tools=["add", "echo"]), home=home) as bridge:
+        assert set(bridge.list_tools()) == {"t_add", "t_echo"}
+
+
+def test_a_server_that_dies_is_reported_once_and_its_tools_removed(home: Path) -> None:
+    with bridge_for(stdio(), home=home) as bridge:
+        version = bridge.version
+        with pytest.raises(ToolError, match="stopped during the call"):
+            bridge.list_tools()["t_die"].run({}, None)  # type: ignore[arg-type]
+        assert bridge.version > version
+        assert bridge.list_tools() == {}
+        assert bridge.take_notices() == [
+            "MCP server t is not running: it stopped. Its tools are left out."
+        ]
+        assert bridge.take_notices() == []
+        with pytest.raises(ToolError, match="not running"):
+            bridge.call_tool("t", "add", {"a": 1, "b": 1})
+
+
+def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
+    missing = parse_server("gone", {"command": "no-such-program-hearth"}, {})
+    silent = parse_server(
+        "silent",
+        {"command": sys.executable, "args": ["-c", "import time; time.sleep(60)"]},
+        {},
+    )
+    start = time.monotonic()
+    with bridge_for(missing, silent, stdio(), home=home, start_timeout=2) as bridge:
+        assert time.monotonic() - start < 10  # in parallel, each within the limit
+        notices = bridge.take_notices()
+        assert any("gone is not running: cannot run" in n for n in notices)
+        assert any("did not start within 2 seconds" in n for n in notices)
+        assert set(t.split("_")[0] for t in bridge.list_tools()) == {"t"}
+
+
+def test_a_call_that_hangs_ends_at_the_time_limit(home: Path) -> None:
+    with bridge_for(stdio(timeout=1), home=home) as bridge:
+        slow = bridge.list_tools()["t_slow"]
+        with pytest.raises(ToolError, match="did not answer within 1 seconds"):
+            slow.run({"seconds": 30}, None)  # type: ignore[arg-type]
+        # The server goes on answering.
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
+def test_ctrl_c_cancels_the_call_and_the_server_goes_on(home: Path) -> None:
+    with bridge_for(stdio(), home=home) as bridge:
+        timer = threading.Timer(0.5, _thread.interrupt_main)
+        timer.start()
+        start = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            bridge.call_tool("t", "slow", {"seconds": 30})
+        assert time.monotonic() - start < 10
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
+
+
+def test_a_changed_tool_list_is_fetched_again(home: Path) -> None:
+    with bridge_for(stdio(), home=home) as bridge:
+        assert "t_extra" not in bridge.list_tools()
+        version = bridge.version
+        assert bridge.call_tool("t", "grow", {}) == "grown"
+        deadline = time.monotonic() + 10
+        while bridge.version == version and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert "t_extra" in bridge.list_tools()
+
+
+def test_the_agent_calls_a_server_tool_end_to_end(home: Path, tmp_path: Path) -> None:
+    class Model:
+        def __init__(self) -> None:
+            self.replies = [
+                Completion("", tool_calls=[ToolCall("1", "add", {"a": 20, "b": 22})]),
+                Completion("It is 42."),
+            ]
+
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return self.replies.pop(0)
+
+    with bridge_for(stdio(), home=home) as bridge:
+        agent = Agent(Model(), Settings(home=home), PermissionPolicy("readonly"),
+                      tmp_path, mcp=bridge)  # fmt: skip
+        assert agent.run("add") == "It is 42."
+        # Called by its bare name, and refused: readonly, and not read_only.
+        assert "read-only mode" in agent.messages[2]["content"]
+
+
+# -- Streamable HTTP --------------------------------------------------------------
+
+
+def test_lists_and_calls_tools_over_http(home: Path) -> None:
+    with http_server() as url:
+        server = parse_server("web", {"url": url, "headers": {"X-Key": "${K}"}},
+                              {"K": "v"})  # fmt: skip
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.call_tool("web", "echo", {"text": "hi"}) == "echo: hi"
+            assert "web_add" in bridge.list_tools()
+
+
+def test_an_http_server_that_is_not_there(home: Path) -> None:
+    from .mcp_servers import free_port
+
+    server = parse_server("web", {"url": f"http://127.0.0.1:{free_port()}/mcp"}, {})
+    with bridge_for(server, home=home, start_timeout=10) as bridge:
+        assert bridge.servers["web"].status == "failed"
+        assert bridge.list_tools() == {}
+
+
+# -- OAuth --------------------------------------------------------------------------
+
+
+def browser(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stand in for the browser: follow the login page back to the listener."""
+    opened: list[str] = []
+
+    def open_page(url: str) -> bool:
+        opened.append(url)
+        threading.Thread(
+            target=lambda: httpx.get(url, follow_redirects=True), daemon=True
+        ).start()
+        return True
+
+    monkeypatch.setattr(mcp_auth.webbrowser, "open", open_page)
+    return opened
+
+
+def oauth_entry(url: str) -> ServerConfig:
+    return parse_server("mail", {"url": url, "auth": "oauth"}, {})
+
+
+def login(server: ServerConfig, home: Path) -> McpBridge:
+    listener = LoginListener(timeout=20)
+    try:
+        with bridge_for(server, home=home, login=listener, say=lambda t: None) as b:
+            return b
+    finally:
+        listener.close()
+
+
+def test_login_then_tokens_are_reused_and_refreshed(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = browser(monkeypatch)
+    auth = OAuthServer()
+    with http_server(auth) as url:
+        server = oauth_entry(url)
+        # Before a login, -p and serve say which command to run.
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.servers["mail"].error == (
+                "is not signed in: run `hearth mcp login mail`"
+            )
+        assert opened == []  # no browser outside a login
+        done = login(server, home)
+        assert done.servers["mail"].status == "stopped"  # it ran, then closed
+        assert len(opened) == 1 and "/authorize?" in opened[0]
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        # The access token runs out: the next start refreshes it.
+        path = home / "mcp-auth" / "mail.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["tokens"]["expires_at"] = time.time() - 5
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        auth.expire_all()
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.servers["mail"].status == "running"
+        assert auth.refreshed == 1
+        assert len(opened) == 1
+
+
+def test_a_refused_refresh_asks_for_a_login(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser(monkeypatch)
+    auth = OAuthServer()
+    with http_server(auth) as url:
+        server = oauth_entry(url)
+        login(server, home)
+        auth.expire_all()
+        auth.refresh.clear()
+        with bridge_for(server, home=home) as bridge:
+            assert "run `hearth mcp login mail`" in bridge.servers["mail"].error
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps its own permissions")
+def test_the_token_file_is_readable_by_the_user_only(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser(monkeypatch)
+    with http_server(OAuthServer()) as url:
+        login(oauth_entry(url), home)
+    path = home / "mcp-auth" / "mail.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"client", "tokens"}
+
+
+def test_a_refused_sign_in_says_why(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser(monkeypatch)
+    auth = OAuthServer()
+    auth.denied = True
+    with http_server(auth) as url:
+        done = login(oauth_entry(url), home)
+    assert "the sign-in was refused: access_denied" in done.servers["mail"].error
+
+
+# -- token storage ------------------------------------------------------------------
+
+
+class MemoryKeyring(KeyringBackend):
+    priority = 1  # type: ignore[assignment]
+
+    def __init__(self, fail_writes: bool = False) -> None:
+        super().__init__()
+        self.saved: dict[tuple[str, str], str] = {}
+        self.fail_writes = fail_writes
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.saved.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        if self.fail_writes:
+            raise OSError("too large")
+        self.saved[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        del self.saved[(service, username)]
+
+
+def token() -> Any:
+    from mcp.shared.auth import OAuthToken
+
+    return OAuthToken(access_token="a" * 40, expires_in=60, refresh_token="r")
+
+
+def test_tokens_go_to_the_keyring_and_the_client_to_the_file(tmp_path: Path) -> None:
+    import asyncio
+
+    ring = MemoryKeyring()
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+    store = TokenStore(server, tmp_path, keyring=ring)
+    store.save_tokens(token())
+    assert (
+        json.loads(ring.saved[("hearth-mcp", "mail")])["tokens"]["refresh_token"] == "r"
+    )
+    assert not store.path.exists()  # nothing secret in the file
+    again = TokenStore(server, tmp_path, keyring=ring)
+    loaded = asyncio.run(again.get_tokens())
+    assert loaded is not None and loaded.access_token == "a" * 40
+    assert again.expires_at and again.expires_at > time.time()
+    assert store.where().startswith("the keyring (")
+    assert store.logout() and not ring.saved
+    assert asyncio.run(again.get_tokens()) is None
+
+
+def test_a_keyring_that_refuses_falls_back_to_the_file(tmp_path: Path) -> None:
+    warned: list[str] = []
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+    store = TokenStore(server, tmp_path, keyring=MemoryKeyring(fail_writes=True),
+                       warn=warned.append)  # fmt: skip
+    store.save_tokens(token())
+    assert "the keyring did not take its tokens (OSError)" in warned[0]
+    assert store.read_tokens()["tokens"]["refresh_token"] == "r"  # type: ignore[index]
+    assert store.where() == str(store.path)
+
+
+def test_which_keyrings_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    import keyring
+    from keyring.backends import fail
+
+    monkeypatch.setattr(keyring, "get_keyring", lambda: fail.Keyring())
+    assert usable_keyring() is None
+    plain = type(
+        "PlaintextKeyring", (MemoryKeyring,), {"__module__": "keyrings.alt.file"}
+    )
+    monkeypatch.setattr(keyring, "get_keyring", lambda: plain())
+    assert usable_keyring() is None
+    ring = MemoryKeyring()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: ring)
+    assert usable_keyring() is ring
+
+
+def test_a_client_of_the_users_own_is_offered_for_any_port(tmp_path: Path) -> None:
+    import asyncio
+
+    server = ServerConfig(name="g", url="http://g/mcp", auth="oauth",
+                          client_id="id", client_secret="s")  # fmt: skip
+    store = TokenStore(server, tmp_path, redirect_uri="http://127.0.0.1:5555/callback")
+    info = asyncio.run(store.get_client_info())
+    assert info is not None and info.client_id == "id" and info.client_secret == "s"
+    assert [str(u) for u in info.redirect_uris or []] == [
+        "http://127.0.0.1:5555/callback"
+    ]
+
+
+# -- the commands -------------------------------------------------------------------
+
+
+@pytest.fixture
+def settings(home: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    monkeypatch.setenv("HEARTH_HOME", str(home))
+    return Settings(home=home)
+
+
+def write_config(home: Path, servers: dict[str, Any]) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mcp.json").write_text(json.dumps({"mcpServers": servers}),
+                                   encoding="utf-8")  # fmt: skip
+
+
+def terminal(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
+    out = io.StringIO()
+    make = cli.TerminalUI
+    monkeypatch.setattr(cli, "TerminalUI", lambda: make(out=out, color=False))
+    return out
+
+
+def test_mcp_login_and_logout_commands(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser(monkeypatch)
+    out = terminal(monkeypatch)
+    with http_server(OAuthServer()) as url:
+        write_config(settings.home, {"mail": {"url": url, "auth": "oauth"}})
+        assert cli.main(["mcp", "login", "mail"]) == 0
+    text = out.getvalue()
+    assert "Sign in to mail in your browser" in text and "/authorize?" in text
+    assert "Signed in to mail: 9 tools. Tokens are kept in" in text
+    assert cli.main(["mcp", "logout", "mail"]) == 0
+    assert "Signed out of mail" in out.getvalue()
+    assert not (settings.home / "mcp-auth" / "mail.json").exists()
+
+
+def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> None:
+    write_config(
+        settings.home,
+        {
+            "t": {"command": sys.executable, "args": [SERVER], "read_only": ["add"],
+                  "always_ask": ["unlock"]},
+            "gone": {"command": "no-such-program-hearth"},
+        },
+    )  # fmt: skip
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor_mcp(settings, ui) == 1
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "Extras: mcp installed" in text
+    assert "MCP server t: running, 9 tools offered, about" in text
+    assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
+    assert "t_unlock: always asks" in text and "destructiveHint=True" in text
+    assert "MCP server gone: cannot run" in text
+    assert "Tool schemas: about" in text and "from MCP servers" in text
+
+
+def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    monkeypatch.setattr(cli, "SCHEMA_WARNING", 10)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    bridge = cli.open_mcp(settings, ui)
+    try:
+        text = ui.out.getvalue()  # type: ignore[attr-defined]
+        assert "The MCP servers' tools take about" in text and "(t " in text
+        assert "`tools` key" in text
+        assert settings.schema_tokens and settings.schema_tokens > 1000
+        agent = Agent(None, settings, PermissionPolicy("ask"), tmp_path, ui=ui,  # type: ignore[arg-type]
+                      mcp=bridge)  # fmt: skip
+        cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
+        assert "t · running · " in ui.out.getvalue()  # type: ignore[attr-defined]
+        assert "  t_add\n" in ui.out.getvalue()  # type: ignore[attr-defined]
+    finally:
+        cli.close_mcp(bridge)

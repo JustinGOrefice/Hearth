@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -19,6 +20,7 @@ from .llm import (
     new_call_id,
     unparsed_call,
 )
+from .mcp_tools import McpTool, bare_match
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -252,6 +254,16 @@ class ChatModel(Protocol):
     ) -> Completion: ...
 
 
+class McpSource(Protocol):
+    """The MCP bridge, as the agent uses it."""
+
+    version: int
+
+    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]: ...
+
+    def take_notices(self) -> list[str]: ...
+
+
 class AgentUI:
     """Hooks for showing progress. The default shows nothing."""
 
@@ -354,6 +366,9 @@ class Agent:
     context_tokens: int = 32768
     messages: list[dict[str, Any]] = field(default_factory=list)
     last_stats: TurnStats = field(default_factory=TurnStats)
+    # The MCP servers' tools join `tools` at the start of each turn (#159).
+    mcp: McpSource | None = None
+    _mcp_version: int | None = field(default=None, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
     # Per call (tool and arguments): the tool messages holding its newest
@@ -403,13 +418,43 @@ class Agent:
     def budget(self) -> int:
         """How many tokens of conversation are sent to the model at most.
 
-        The margin covers the tool schemas (~1k tokens) and estimation error.
-        Hearth asks the server for a window that fits the budget, but a model
-        loaded without that request gets whatever window fits in free memory:
-        9,007 tokens one day, 31,535 another.
+        The tool schemas go out with every request, so their size is taken
+        from the window; the margin covers estimation error. Hearth asks the
+        server for a window that fits the budget, but a model loaded without
+        that request gets whatever window fits in free memory: 9,007 tokens
+        one day, 31,535 another.
         """
-        room = self.context_tokens - self.settings.max_tokens - CONTEXT_MARGIN
+        room = (
+            self.context_tokens
+            - self.settings.max_tokens
+            - schema_tokens(self.tools.values())
+            - CONTEXT_MARGIN
+        )
         return min(room, self.settings.context_budget)
+
+    def sync_mcp_tools(self) -> None:
+        """Bring the MCP servers' tools up to date, and pass on their notices:
+        a server that stopped has its tools taken away."""
+        if self.mcp is None:
+            return
+        for notice in self.mcp.take_notices():
+            self.ui.notice(notice)
+        if self.mcp.version == self._mcp_version:
+            return
+        self._mcp_version = self.mcp.version
+        own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
+        self.tools = {**own, **self.mcp.list_tools(own)}
+        for notice in self.mcp.take_notices():
+            self.ui.notice(notice)
+
+    @property
+    def mcp_servers(self) -> list[str]:
+        """The servers whose tools the model has, in the order first offered."""
+        return list(
+            dict.fromkeys(
+                t.server for t in self.tools.values() if isinstance(t, McpTool)
+            )
+        )
 
     def reset(self) -> None:
         self.messages.clear()
@@ -433,6 +478,7 @@ class Agent:
         self._guarded_tests.clear()
         self._refused_tests.clear()
         self._pages.clear()
+        self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = 0
         try:
@@ -546,6 +592,7 @@ class Agent:
             server=getattr(self.client, "name", None)
             if getattr(self.client, "backend", "")
             else None,
+            mcp_servers=self.mcp_servers,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)
@@ -578,7 +625,9 @@ class Agent:
         notes: list[str] = []
         tool = self.tools.get(call.name)
         if tool is None:
-            tool = self._stand_in(call)
+            # A tool of an MCP server called without the server's name:
+            # HassTurnOn for home_HassTurnOn.
+            tool = bare_match(call.name, self.tools) or self._stand_in(call)
             if tool is None:
                 guess = suggest_tool(call.name, self.tools)
                 hint = f" Did you mean {guess}?" if guess else ""
@@ -1127,6 +1176,11 @@ def written_command(text: str) -> str | None:
     ):
         return None
     return command
+
+
+def schema_tokens(tools: Iterable[Tool]) -> int:
+    """About how many tokens the tools' schemas take in each request."""
+    return int(len(json.dumps([t.schema() for t in tools])) / CHARS_PER_TOKEN)
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:

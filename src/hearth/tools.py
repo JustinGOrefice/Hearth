@@ -34,7 +34,8 @@ import httpx
 from . import memory
 from .llm import LINE_RANGES, alias_note, rename_aliases
 
-Kind = Literal["read", "write", "exec", "network", "memory"]
+# external: a tool from an MCP server, which can do anything its server does.
+Kind = Literal["read", "write", "exec", "network", "memory", "external"]
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
@@ -245,15 +246,20 @@ _TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
 
 
 class Tool(ABC):
-    name: ClassVar[str]
-    description: ClassVar[str]
-    parameters: ClassVar[dict[str, Any]]
+    # Class attributes for Hearth's own tools; a tool from an MCP server sets
+    # them per instance.
+    name: str
+    description: str
+    parameters: dict[str, Any]
     default_kind: ClassVar[Kind] = "read"
     # What the `path` argument must point at, for tools that need it to exist.
     path_kind: ClassVar[PathKind | None] = None
     # True when the output shows how things are now (a file's contents, a
     # search), so an older result of the same call is out of date.
     shows_state: ClassVar[bool] = False
+    # True for a tool that asks before every call, in auto mode too, and that
+    # an "always" answer does not cover (MCP's always_ask).
+    always_ask: bool = False
 
     def schema(self) -> dict[str, Any]:
         return {

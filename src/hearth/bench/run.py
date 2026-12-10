@@ -40,7 +40,9 @@ from ..config import (
     parse_tokens,
 )
 from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
+from ..mcp_config import INSTALL_HINT, McpConfig, extra_installed, parse_server
 from ..permissions import PermissionPolicy
+from .fake_mcp import CALLS_FILE
 from .tasks import TASKS, Task
 
 # Hearth's own step limit, so a pass is what a user would see: at 15, a run
@@ -288,22 +290,42 @@ def run_task(
         tool_output_chars=tool_output_chars,
     )
     ui = BenchUI(verbose, folder=work)
-    agent = Agent(
-        client=client,
-        settings=settings,
-        policy=PermissionPolicy("auto"),
-        cwd=work,
-        ui=ui,
-        context_tokens=context_tokens,
-    )
     result = TaskResult(model=model, task=task.name, skill=task.skill, run=run,
                         passed=False)  # fmt: skip
+    bridge = None
     try:
+        if task.mcp is not None:
+            bridge = start_fake_server(task, root, work)
+        agent = Agent(
+            client=client,
+            settings=settings,
+            policy=PermissionPolicy("auto"),
+            cwd=work,
+            ui=ui,
+            context_tokens=context_tokens,
+            mcp=bridge,
+        )
         _run_and_check(agent, task, work, result, ui)
     finally:
+        if bridge is not None:
+            bridge.close()
         if not keep:
             shutil.rmtree(root, ignore_errors=True)
     return result
+
+
+def start_fake_server(task: Task, root: Path, work: Path) -> Any:
+    """Start the task's fake MCP server, recording its calls in `work`."""
+    from ..mcp_client import McpBridge
+
+    assert task.mcp is not None
+    spec = root / f"{task.mcp.name}.json"
+    spec.write_text(task.mcp.to_json(), encoding="utf-8")
+    entry = task.mcp.entry(spec, work / CALLS_FILE)
+    config = McpConfig(servers=[parse_server(task.mcp.name, entry, {})])
+    bridge = McpBridge(config, root / "home")
+    bridge.start()
+    return bridge
 
 
 def _run_and_check(
@@ -712,6 +734,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\n" + reads)
         return 0
     tasks = pick_tasks(args.tasks)
+    if not extra_installed() and (skipped := [t.name for t in tasks if t.mcp]):
+        print(f"Skipping {', '.join(skipped)}: {INSTALL_HINT}.", file=sys.stderr)
+        tasks = [t for t in tasks if not t.mcp]
     if args.list:
         for task in tasks:
             print(f"{task.name:18} {task.skill:18} {task.prompt}")

@@ -10,6 +10,7 @@ window's title.
 | `/model NAME` | switch model (NPU models end in `-NPU`) |
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/todos` | show the current checklist |
+| `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |

@@ -55,7 +55,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 24
+    assert len(BY_NAME) == len(TASKS) == 25
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -1186,10 +1186,11 @@ def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
 
 
 def test_only_editing_tasks_check_files() -> None:
+    # mcp-notes reads the calls its fake server recorded in the folder.
     assert {t.name for t in TASKS if t.checks_files} == {
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
         "two-failing-tests", "long-file-edit", "many-files",
-        "project-page-size", "long-report-doc"}  # fmt: skip
+        "project-page-size", "long-report-doc", "mcp-notes"}  # fmt: skip
 
 
 class Server(ScriptedModel):
@@ -1458,3 +1459,48 @@ def test_main_runs_a_model_whose_window_cannot_be_read(
     assert record["models"]["m"]["window"] is None
     assert isinstance(record["models"]["m"]["load_seconds"], float)
     assert [r["passed"] for r in record["results"]] == [True]
+
+
+def test_mcp_notes_runs_with_its_fake_server(tmp_path: Path) -> None:
+    pytest.importorskip("mcp")
+    model = ScriptedModel(
+        Completion("", tool_calls=[
+            ToolCall(id="1", name="notes_search_notes",
+                     arguments={"query": "dentist appointment"}),
+        ]),
+        # The bare name is taken for notes_read_note.
+        Completion("", tool_calls=[
+            ToolCall(id="2", name="read_note", arguments={"id": "n-17"}),
+        ]),
+        Completion("", tool_calls=[
+            ToolCall(id="3", name="notes_add_note", arguments={
+                "title": "Before the dentist", "body": "Thursday March 12, 3:30 pm"}),
+        ]),
+        Completion("Added it."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["mcp-notes"])
+    assert result.passed, result.reason
+    assert result.tools_used == [
+        "notes_search_notes", "notes_read_note", "notes_add_note"]  # fmt: skip
+
+
+def test_mcp_notes_rejects_a_wrong_note(tmp_path: Path) -> None:
+    from hearth.bench.fake_mcp import CALLS_FILE, record_call
+
+    task = BY_NAME["mcp-notes"]
+    record_call(tmp_path / CALLS_FILE, "read_note", {"id": "n-04"})
+    assert task.check("", tmp_path) == "did not read the dentist note (n-17)"
+    record_call(tmp_path / CALLS_FILE, "read_note", {"id": "n-17"})
+    record_call(tmp_path / CALLS_FILE, "add_note", {"title": "Dentist", "body": "soon"})
+    assert task.check("", tmp_path) == "the note does not give the day and time"
+
+
+def test_the_fake_server_matches_canned_results() -> None:
+    from hearth.bench.fake_mcp import FakeServer
+    from hearth.bench.tasks import NOTES_SERVER
+
+    again = FakeServer.from_json(NOTES_SERVER.to_json())
+    assert again == NOTES_SERVER
+    assert "n-17" in again.answer("search_notes", {"query": " My DENTIST "}).text
+    assert again.answer("search_notes", {"query": "cat"}).text == "Nothing found."
+    assert again.answer("nope", {}).is_error
