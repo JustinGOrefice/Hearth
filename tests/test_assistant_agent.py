@@ -583,8 +583,8 @@ def test_a_wrong_path_with_several_matches_is_not_guessed(
     )
     agent = make_agent(model, settings, tmp_path)
     agent.run("read x.py")
-    names = f"{Path('a', 'x.py')}, {Path('b', 'x.py')}"  # a\x.py on Windows
-    assert tool_results(agent)[0].endswith(f"Files with that name: {names}")
+    # Given with / on Windows too, as the model should write them (#189).
+    assert tool_results(agent)[0].endswith("Files with that name: a/x.py, b/x.py")
     assert ("failed", "read_file", "tool-error") in agent.ui.events
 
 
