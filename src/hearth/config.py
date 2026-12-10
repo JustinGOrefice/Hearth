@@ -98,6 +98,10 @@ class Settings:
         return self.home / "memory.md"
 
     @property
+    def reminders_path(self) -> Path:
+        return self.home / "reminders.json"
+
+    @property
     def history_path(self) -> Path:
         return self.home / "history"
 

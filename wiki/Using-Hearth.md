@@ -14,6 +14,8 @@ window's title.
 | `/memory` | list what it remembers about you, numbered |
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |
+| `/reminders` | list the reminders that are set, numbered |
+| `/reminders cancel N` | remove reminder N |
 | `/reset` | start a new conversation |
 | `/sessions` | list saved conversations, newest first |
 | `/resume [N]` | go back to a saved conversation: the one `/sessions` numbers N, or pick from the list |
@@ -206,3 +208,100 @@ asks first in `ask` mode, and so does removing one.
   oldest facts no longer reach the model: Hearth says so when it starts, and
   `/memory` says which facts they are. Remove what is out of date to make
   room.
+
+## Reminders and timers
+
+Ask in plain words: "remind me at 3pm to call the dentist", "set a 20-minute
+timer". The model calls `remind` with the time in your words, and Hearth, not
+the model, works out when that is, by the computer's clock. The reply says
+the time it set, such as `Reminder 2 set for Thu 10 Dec, 15:00 (in 5 hours):
+call the dentist`, so a misreading shows at once. Setting or cancelling a
+reminder asks first in `ask` mode; listing them does not.
+
+- **Times it reads.** `in 20 minutes`, `20m`, `in 1h30m`, `an hour and a
+  half`; `at 15:00`, `at 3pm`, `noon`; `tomorrow 9am`, `tonight at 8`,
+  `friday 14:30`, `next monday`; `dec 24 6pm`, `2026-12-24 18:00`. A clock
+  time with no day is the next time the clock shows it, so `at 15:00` after
+  15:00 is tomorrow, and `at 9` at 10:00 is 21:00. With a day and no am or
+  pm, 1 to 6 is afternoon (`tomorrow at 3` is 15:00). A day with no time is
+  9:00. Before 4:00, `tomorrow` is the day that has just begun. Hours count
+  real time and days keep the time of day, across a change of the clocks.
+- **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
+  with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
+  can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
+  the shell.
+- **In a session.** Reminders that came due while Hearth was closed show when
+  it starts. One that comes due during a session shows once the current
+  reply has finished, before the next prompt.
+- **With Hearth closed.** `hearth reminders --watch` is a small process with
+  no model: it sleeps until a reminder is due, then shows it as a desktop
+  notification (`notify-send` on Linux, `osascript` on macOS, a toast through
+  Windows PowerShell on Windows and from WSL). A reminder is shown once,
+  either by the watcher or by a session. If the watcher was not running when
+  one came due, the next session shows it, with the time it was due; so
+  does it when a notification fails. Where there is no way to show one
+  (Linux without `notify-send`), the watcher does not start.
+  `hearth --doctor` says whether the watcher is running.
+
+### Starting the watcher at login
+
+In each of these, `~/Hearth` stands for the folder Hearth is cloned in.
+
+**Linux.** Save this as `~/.config/autostart/hearth-reminders.desktop`. It
+starts with the desktop, so `notify-send` reaches it (install it with
+`sudo apt install libnotify-bin` if it is missing):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Hearth reminders
+Exec=sh -c 'cd ~/Hearth && exec uv run hearth reminders --watch'
+X-GNOME-Autostart-enabled=true
+```
+
+**macOS.** Save this as `~/Library/LaunchAgents/com.hearth.reminders.plist`,
+with your user name and the full path to `uv` (`which uv`), then run
+`launchctl load ~/Library/LaunchAgents/com.hearth.reminders.plist`. The first
+notification may ask for permission for Script Editor (osascript's).
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hearth.reminders</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/.local/bin/uv</string>
+    <string>run</string><string>hearth</string>
+    <string>reminders</string><string>--watch</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/you/Hearth</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+**Windows.** In PowerShell, from the folder Hearth is cloned in:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "powershell.exe" `
+  -Argument "-WindowStyle Hidden -Command uv run hearth reminders --watch" `
+  -WorkingDirectory (Get-Location)
+Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
+  -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+```
+
+**WSL.** WSL starts nothing at login, so let Windows start it. In PowerShell:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "wsl.exe" `
+  -Argument "-e bash -lc 'cd ~/Hearth && exec uv run hearth reminders --watch'"
+Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
+  -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+```
+
+The notifications come from Windows, through `powershell.exe`, so WSL needs
+Windows' programs on its `PATH` (the default) or at `/mnt/c`.

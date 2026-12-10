@@ -2200,7 +2200,8 @@ def test_schemas_and_missing_args() -> None:
     tools = default_tools()
     assert set(tools) == {
         "bash", "read_file", "write_file", "edit_file", "replace_in_files", "glob",
-        "grep", "web_fetch", "todo_write", "remember", "forget",
+        "grep", "web_fetch", "todo_write", "remember", "forget", "remind",
+        "reminders",
     }  # fmt: skip
     for tool in tools.values():
         schema = tool.schema()["function"]

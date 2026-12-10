@@ -6,10 +6,12 @@ src/hearth/
 ├── agent.py         # agent loop, context trimming, nudges
 ├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
-├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory
+├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory, reminders
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
+├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
+├── notify.py        # desktop notifications for hearth reminders --watch
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results

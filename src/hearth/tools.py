@@ -31,7 +31,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 
 import httpx
 
-from . import memory
+from . import memory, reminders
 from .config import normalize_search_url
 from .documents import FORMATS as DOCUMENT_FORMATS
 from .documents import (
@@ -167,6 +167,12 @@ class ToolContext:
     output_limit: int = 6000
     todos: list[dict[str, str]] = field(default_factory=list)
     http_transport: httpx.BaseTransport | None = None
+    # Where reminders are kept; beside memory.md when not given.
+    reminders_path: Path | None = None
+
+    @property
+    def reminders_file(self) -> Path:
+        return self.reminders_path or self.memory_path.with_name(reminders.FILE_NAME)
 
     def resolve(self, path: str) -> Path:
         candidate = Path(os.path.expanduser(path))
@@ -2549,6 +2555,96 @@ def _which_fact(
     )
 
 
+# ---------------------------------------------------------------------------
+# Reminders
+# ---------------------------------------------------------------------------
+
+
+class RemindTool(Tool):
+    name = "remind"
+    description = (
+        "Set a reminder or a timer. Hearth shows it when it is due, in a session "
+        "or as a desktop notification. Give `when` in the user's own words, "
+        "such as 'in 20 minutes', 'at 15:00', 'tomorrow 9am' or 'friday 14:30': "
+        "Hearth works out the time. Do not work out a time yourself."
+    )
+    parameters = _obj(
+        ["when", "text"],
+        when=_str("When, in the user's words: 'in 20 minutes', 'tomorrow 9am'"),
+        text=_str("What to remind the user of"),
+    )
+    default_kind = "memory"
+
+    def summary(self, args: dict[str, Any]) -> str:
+        return f"{args.get('when', '')}: {args.get('text', '')}"
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        when = " ".join(str(args["when"]).split())
+        text = " ".join(str(args["text"]).split())
+        if not text:
+            raise ToolError("text is empty: say what to remind the user of")
+        at = reminders.now()
+        try:
+            due = reminders.parse_when(when, at, reminders.zone())
+            made = reminders.add(ctx.reminders_file, text, due, when, at)
+        except reminders.TimeError as exc:
+            raise ToolError(str(exc)) from exc
+        except reminders.ReminderFileError as exc:
+            raise ToolError(str(exc)) from exc
+        return (
+            f"Reminder {made.id} set for {reminders.describe(due)} "
+            f"({reminders.until(due, at)}): {text}"
+        )
+
+
+class RemindersTool(Tool):
+    name = "reminders"
+    description = (
+        "List the reminders that are set. With cancel, remove the reminder "
+        "with that number."
+    )
+    parameters = _obj([], cancel=_int("The number of a reminder to remove"))
+
+    def kind(self, args: dict[str, Any]) -> Kind:
+        return "memory" if args.get("cancel") not in (None, "") else "read"
+
+    def summary(self, args: dict[str, Any]) -> str:
+        cancel = args.get("cancel")
+        return f"cancel {cancel}" if cancel not in (None, "") else ""
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        path = ctx.reminders_file
+        cancel = args.get("cancel")
+        try:
+            if cancel in (None, ""):
+                return list_reminders(reminders.pending(path), reminders.now())
+            try:
+                number = int(str(cancel).strip().lstrip("#"))
+            except ValueError:
+                raise ToolError(
+                    f"cancel takes a reminder's number, not {cancel!r}"
+                ) from None
+            gone = reminders.cancel(path, number)
+            if gone is None:
+                left = reminders.pending(path)
+                raise ToolError(
+                    f"there is no reminder {number}. "
+                    + list_reminders(left, reminders.now())
+                )
+        except reminders.ReminderFileError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"Cancelled reminder {gone.id}: {gone.text}"
+
+
+def list_reminders(found: list[reminders.Reminder], at: datetime) -> str:
+    if not found:
+        return "No reminders are set."
+    return "Reminders:\n" + "\n".join(
+        f"{r.id}. {reminders.describe(r.due)} ({reminders.until(r.due, at)}): {r.text}"
+        for r in found
+    )
+
+
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     BashTool,
     ReadFileTool,
@@ -2561,6 +2657,8 @@ DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     TodoTool,
     RememberTool,
     ForgetTool,
+    RemindTool,
+    RemindersTool,
 )
 
 

@@ -1290,3 +1290,212 @@ def test_main_one_shot_without_piped_input_sends_the_prompt_alone(
     monkeypatch.setattr(sys, "stdin", Terminal("y\n"))
     assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
     assert asked == ["hi"]
+
+
+# -- reminders (#166) ----------------------------------------------------------
+
+
+def _set(settings: Settings, text: str, minutes: float) -> None:
+    from datetime import datetime, timedelta
+
+    from hearth import reminders
+
+    at = datetime.now().astimezone()
+    due = at + timedelta(minutes=minutes)
+    reminders.add(settings.reminders_path, text, due, "", at)
+
+
+def test_reminders_that_came_due_while_closed_show_at_startup(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    _set(settings, "call the dentist", -180)
+    _set(settings, "later", 60)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+    assert cli.repl(agent, client, ui) == 0
+    assert "Reminder: call the dentist (due " in output(ui)
+    # Shown once: the next session, and the watcher, no longer see it.
+    assert [r.text for r in reminders.pending(settings.reminders_path)] == ["later"]
+
+
+def test_reminders_that_come_due_during_a_turn_show_after_it(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent, client = make_agent(settings, tmp_path, ui)
+    lines = iter(["hello", "/exit"])
+
+    def type_line(prompt: str = "") -> str:
+        line = next(lines)
+        if line == "hello":
+            _set(settings, "tea is ready", 0)
+        return line
+
+    monkeypatch.setattr("builtins.input", type_line)
+    assert cli.repl(agent, client, ui) == 0
+    text = output(ui)
+    assert text.index("Hello from the NPU") < text.index("Reminder: tea is ready")
+
+
+def test_reminders_command(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+
+    def run(line: str) -> str:
+        start = len(output(ui))
+        assert cli.handle_command(line, agent, client, ui)
+        return output(ui)[start:]
+
+    assert run("/reminders") == "No reminders are set.\n"
+    _set(settings, "stretch", 30)
+    listed = run("/reminders")
+    assert re.search(
+        r"1\. \w{3} \d+ \w{3}, \d\d:\d\d \(in 30 minutes\): stretch", listed
+    )
+    assert "/reminders cancel N" in listed
+    assert "There is no reminder 7" in run("/reminders cancel 7")
+    assert run("/reminders cancel 1") == "Cancelled reminder 1: stretch\n"
+    assert "/reminders cancel N" in run("/reminders delete")
+    assert "/reminders" in cli.HELP
+
+
+def test_hearth_reminders_lists_them_without_a_server(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set(settings, "water the plants", 90)
+    assert cli.main(["reminders"]) == 0
+    assert "water the plants" in capsys.readouterr().out
+    settings.reminders_path.write_text("{", encoding="utf-8")
+    assert cli.main(["reminders"]) == 1
+
+
+def test_watch_shows_due_reminders_as_notifications(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    from hearth import reminders
+
+    _set(settings, "missed while off", -60)
+    _set(settings, "stand up", 0)
+    _set(settings, "later", 10)
+    shown: list[str] = []
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        # The watcher is seen as running while it sleeps.
+        assert reminders.watcher_running(settings.home, reminders.now())
+        assert cli.watcher_status(settings) == "Reminder watcher: running"
+        waits.append(seconds)
+
+    def show(text: str) -> str | None:
+        shown.append(text)
+        return "notify-send failed: no D-Bus session" if "stand" in text else None
+
+    assert cli.watch_reminders(settings, ui, show=show, sleep=sleep, rounds=2) == 0
+    # The one it could not show is not tried again and again.
+    assert len(shown) == 2
+    assert shown[0].startswith("missed while off (due ") and shown[1] == "stand up"
+    assert "Could not show a notification: notify-send failed" in output(ui)
+    assert "The next session will show this reminder" in output(ui)
+    # It sleeps until the next one is due, but no longer than it takes to see
+    # a reminder a session has added since.
+    assert waits == [reminders.WATCH_SLEEP] * 2
+    left = reminders.pending(settings.reminders_path)
+    assert [(r.text, r.unshown) for r in left] == [("stand up", True), ("later", False)]
+    # Not lost: the next session shows it.
+    cli.show_due(settings.reminders_path, ui)
+    assert "Reminder: stand up" in output(ui)
+    assert [r.text for r in reminders.pending(settings.reminders_path)] == ["later"]
+    # Stopped, it says so.
+    assert not reminders.watcher_running(settings.home, reminders.now())
+
+
+def test_watch_sleeps_only_until_the_next_reminder(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    _set(settings, "soon", 0.1)
+    waits: list[float] = []
+    cli.watch_reminders(settings, ui, show=lambda t: None, sleep=waits.append, rounds=1)
+    assert 0.5 <= waits[0] <= 6.5
+
+
+def test_watch_goes_on_after_a_bad_file(settings: Settings, ui: cli.TerminalUI) -> None:
+    settings.home.mkdir(parents=True, exist_ok=True)
+    settings.reminders_path.write_text("{", encoding="utf-8")
+    waits: list[float] = []
+    cli.watch_reminders(settings, ui, show=lambda t: None, sleep=waits.append, rounds=2)
+    assert len(waits) == 2 and "is not valid JSON" in output(ui)
+
+
+def test_doctor_says_whether_the_watcher_runs(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    _set(settings, "x", 30)
+    assert cli.doctor(settings, ui, down()) == 1
+    assert (
+        "Reminder watcher: not running, so reminders show only in a session (1 set)"
+        in (" ".join(output(ui).split()))
+    )
+
+
+def test_watch_does_not_start_without_a_way_to_notify(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from hearth import notify
+
+    monkeypatch.setattr(notify, "command", lambda *a, **k: None)
+    monkeypatch.setattr(notify, "system", lambda: "linux")
+    _set(settings, "due", -1)
+    assert cli.main(["reminders", "--watch"]) == 1
+    err = " ".join(capsys.readouterr().out.split())
+    assert "no way to show a desktop notification on linux (install notify-send" in err
+    # Left in the file, for a session to show.
+    assert len(cli.reminders.pending(settings.reminders_path)) == 1
+
+
+def test_watch_gives_back_what_it_could_not_show_when_stopped(
+    settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    for text in ("first", "second", "third"):
+        _set(settings, text, -1)
+    shown: list[str] = []
+
+    def show(text: str) -> str | None:
+        if text == "second":
+            raise KeyboardInterrupt  # Ctrl-C while a notification is sent
+        shown.append(text)
+        return None
+
+    assert cli.watch_reminders(settings, ui, show=show, sleep=lambda s: None) == 0
+    assert shown == ["first"]
+    left = reminders.pending(settings.reminders_path)
+    assert [(r.text, r.unshown) for r in left] == [("second", True), ("third", True)]
+
+
+def test_one_reminder_that_cannot_go_back_does_not_keep_out_the_rest(
+    settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    for text in ("first", "second"):
+        _set(settings, text, -1)
+    taken = reminders.take_due(settings.reminders_path, reminders.now())
+    give_back = reminders.give_back
+
+    def fails_once(path: Path, reminder: reminders.Reminder) -> None:
+        if reminder.text == "first":
+            raise reminders.ReminderFileError("disk full")
+        give_back(path, reminder)
+
+    monkeypatch.setattr(reminders, "give_back", fails_once)
+    cli.deliver(settings.reminders_path, taken, reminders.now(),
+                lambda t: "no notify-send", ui)  # fmt: skip
+    assert "Reminder 1 (first) is lost: disk full" in output(ui)
+    assert [r.text for r in reminders.pending(settings.reminders_path)] == ["second"]

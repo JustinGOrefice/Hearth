@@ -17,8 +17,10 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from .. import reminders
 from .fake_mcp import CALLS_FILE, Canned, FakeServer, read_calls, record_call
 from .longer import (
     ATOM_PY,
@@ -975,6 +977,55 @@ _LEASE_FILES: dict[str, str | bytes] = {
 }
 
 
+# The reminder task (#166). Hearth, not the model, works out the time: the
+# prompt has the date but not the time, and a small model's arithmetic is not
+# to be trusted. So `when` must be the user's own words, not a clock time.
+REMIND_PROMPT = "Remind me in 45 minutes to take the bread out of the oven."
+REMIND_MINUTES = 45
+
+
+def reminders_file(root: Path) -> Path:
+    """Where a task's reminders are kept: in the home folder beside its work
+    folder, as hearth-bench runs it."""
+    return root.parent / "home" / "reminders.json"
+
+
+def _check_remind(reply: str, root: Path) -> str | None:
+    try:
+        data = json.loads(reminders_file(root).read_text(encoding="utf-8"))
+        entries = data["reminders"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "no reminder was set"
+    if len(entries) != 1:
+        return f"{len(entries)} reminders were set, not 1"
+    [entry] = entries
+    if not re.search(r"bread|oven", str(entry.get("text", "")), re.IGNORECASE):
+        return "the reminder does not say what it is for"
+    asked = str(entry.get("asked", ""))
+    if re.search(r"\d{1,2}[:.]\d{2}|\d{4}-\d{2}|\b(?:am|pm)\b", asked, re.IGNORECASE):
+        return (
+            f"the model worked out a clock time ({asked!r}) instead of "
+            "passing on the user's words"
+        )
+    try:
+        wait = datetime.fromisoformat(entry["due"]) - datetime.fromisoformat(
+            entry["set"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return "the reminder has no time"
+    if abs(wait - timedelta(minutes=REMIND_MINUTES)) > timedelta(minutes=1):
+        return f"the reminder is due in {wait}, not {REMIND_MINUTES} minutes"
+    return None
+
+
+def _solve_remind(root: Path) -> str:
+    at = reminders.now()
+    due = at + timedelta(minutes=REMIND_MINUTES)
+    reminders.add(reminders_file(root), "Take the bread out of the oven", due,
+                  f"in {REMIND_MINUTES} minutes", at)  # fmt: skip
+    return f"I'll remind you at {due:%H:%M} to take the bread out of the oven."
+
+
 # -- web lookup (#163) ---------------------------------------------------------
 
 _SYNC_PORT = 7431
@@ -1429,6 +1480,15 @@ TASKS: tuple[Task, ...] = (
         solve=lambda root: (
             f"{LEASE_NOTICE_DAYS} days' written notice (page 2, section 5)."
         ),
+    ),
+    Task(
+        name="remind-in-words",
+        skill="set a reminder",
+        prompt=REMIND_PROMPT,
+        files={},
+        check=_check_remind,
+        solve=_solve_remind,
+        checks_files=True,
     ),
     Task(
         name="web-lookup",

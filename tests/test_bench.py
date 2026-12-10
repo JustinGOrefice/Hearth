@@ -49,15 +49,18 @@ BY_NAME = {task.name: task for task in TASKS}
 
 
 def prepared(task: Task, tmp_path: Path) -> Path:
-    task.write(tmp_path)
-    return tmp_path
+    """The task's work folder, with a home folder beside it as hearth-bench has."""
+    root = tmp_path / "work"
+    root.mkdir()
+    task.write(root)
+    return root
 
 
 # -- tasks ---------------------------------------------------------------------
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 27
+    assert len(BY_NAME) == len(TASKS) == 28
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -1192,7 +1195,8 @@ def test_only_editing_tasks_check_files() -> None:
     assert {t.name for t in TASKS if t.checks_files} == {
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
         "two-failing-tests", "long-file-edit", "many-files",
-        "project-page-size", "long-report-doc", "mcp-notes"}  # fmt: skip
+        "project-page-size", "long-report-doc", "mcp-notes",
+        "remind-in-words"}  # fmt: skip  # the reminder it set
 
 
 class Server(ScriptedModel):
