@@ -395,6 +395,7 @@ def test_memory_edit_opens_the_file_in_the_editor(
         Path(command[-1]).write_text("- Name is Sam\n\n- Likes tea\n", "utf-8")
 
     monkeypatch.setattr(cli.subprocess, "run", editor)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)  # wherever this runs
     monkeypatch.setenv("EDITOR", "code --wait")
     monkeypatch.delenv("VISUAL", raising=False)
     assert cli.handle_command("/memory edit", agent, client, ui)
@@ -444,6 +445,64 @@ def test_editor_command(
         cli.shutil, "which", lambda name: name if name in found else None
     )
     assert cli.editor_command(windows) == command
+
+
+def test_editor_command_gives_the_program_by_its_whole_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Windows starts a program by a bare name only when it is an .exe. VS
+    # Code's `code` is code.cmd, which shutil.which finds and Windows does not.
+    shim = r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\bin\code.CMD"
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.setattr(cli.shutil, "which", {"code": shim}.get)
+    monkeypatch.setenv("EDITOR", "code")
+    assert cli.editor_command(windows=True) == [shim]
+    monkeypatch.setenv("EDITOR", "code --wait")
+    assert cli.editor_command(windows=True) == [shim, "--wait"]
+    monkeypatch.setattr(cli.shutil, "which", {"nano": "/usr/bin/nano"}.get)
+    monkeypatch.setenv("EDITOR", "nano -w")
+    assert cli.editor_command(windows=False) == ["/usr/bin/nano", "-w"]
+
+
+@pytest.mark.parametrize("editor", ["hearth-test-editor", "hearth-test-editor --wait"])
+def test_memory_edit_starts_an_editor_that_is_a_script(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    editor: str,
+) -> None:
+    # No stand-in for subprocess here: the editor is a real script on the
+    # PATH that adds a fact to the file it is given last. On Windows it is a
+    # .cmd, as VS Code's `code` is.
+    agent, client = make_agent(settings, tmp_path, ui)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    if os.name == "nt":
+        (folder / "hearth-test-editor.cmd").write_text(
+            "@echo off\n"
+            ":next\n"
+            'if not "%~2"=="" (shift & goto next)\n'
+            'echo - Likes tea>>"%~1"\n'
+        )
+    else:
+        script = folder / "hearth-test-editor"
+        script.write_text(
+            '#!/bin/sh\nfor last; do :; done\necho "- Likes tea" >> "$last"\n'
+        )
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("EDITOR", editor)
+    monkeypatch.delenv("VISUAL", raising=False)
+    if os.name == "nt":
+        # What Windows does with the bare name, which is why it is not used.
+        with pytest.raises(FileNotFoundError):
+            cli.subprocess.run(["hearth-test-editor", str(tmp_path / "x")], check=False)
+
+    assert cli.handle_command("/memory edit", agent, client, ui)
+
+    assert output(ui) == "memory.md holds 1 fact.\n"
+    assert cli.memory.read_facts(settings.memory_path) == ["- Likes tea"]
 
 
 @pytest.mark.usefixtures("ansi_code_page")

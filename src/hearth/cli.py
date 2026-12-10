@@ -670,19 +670,26 @@ def forget_fact(arg: str, path: Path, ui: TerminalUI) -> None:
 
 
 def editor_command(windows: bool = os.name == "nt") -> list[str] | None:
-    """The user's editor as a command: $VISUAL, $EDITOR, or one that is there."""
+    """The user's editor as a command: $VISUAL, $EDITOR, or one that is there.
+
+    The program is given by its whole path where it is found. Windows starts
+    a program by a bare name only when it is an .exe, and VS Code's `code` is
+    code.cmd: `EDITOR=code --wait` could not be started.
+    """
     for name in ("VISUAL", "EDITOR"):
         value = os.environ.get(name, "").strip()
         if not value:
             continue
         # A program's path may hold spaces: C:\Program Files\...\notepad++.exe.
-        if shutil.which(value):
-            return [value]
+        if found := shutil.which(value):
+            return [found]
         try:  # with options, as in `code --wait`
             words = shlex.split(value, posix=not windows)
         except ValueError:
             return [value]
-        return [word.strip('"') for word in words] if windows else words
+        if windows:
+            words = [word.strip('"') for word in words]
+        return [shutil.which(words[0]) or words[0], *words[1:]]
     if windows:
         return ["notepad"]
     return next(([name] for name in ("nano", "vi") if shutil.which(name)), None)
