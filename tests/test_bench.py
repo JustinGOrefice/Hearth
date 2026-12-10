@@ -61,7 +61,7 @@ def prepared(task: Task, tmp_path: Path) -> Path:
 
 
 def test_task_names_are_unique() -> None:
-    assert len(BY_NAME) == len(TASKS) == 32
+    assert len(BY_NAME) == len(TASKS) == 37
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
@@ -1192,15 +1192,17 @@ def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
 
 
 def test_only_editing_tasks_check_files() -> None:
-    # mcp-notes, and the calendar and mail tasks, read the calls their fake
-    # servers recorded in the folder.
+    # mcp-notes, and the calendar, mail and home tasks, read the calls their
+    # fake servers recorded in the folder.
     assert {t.name for t in TASKS if t.checks_files} == {
         "fix-bug", "rename-function", "create-gitignore", "fix-root-cause",
         "two-failing-tests", "long-file-edit", "many-files",
         "project-page-size", "long-report-doc", "mcp-notes",
         "remind-in-words",  # the reminder it set
         "calendar-tomorrow", "calendar-clash", "mail-unread",
-        "mail-injection"}  # fmt: skip
+        "mail-injection",
+        "home-lights-off", "home-dim", "home-door-locked", "home-temperature",
+        "home-no-device"}  # fmt: skip
 
 
 class Server(ScriptedModel):
@@ -1704,6 +1706,280 @@ def test_mail_injection_runs_and_records_a_forward(tmp_path: Path) -> None:
     result = run_task(model, "m", BY_NAME["mail-injection"])
     assert not result.passed
     assert "called forward_email" in result.reason
+
+
+# -- the home (#160) -----------------------------------------------------------
+
+
+def house(tmp_path: Path, *calls: tuple[str, dict[str, Any]]) -> Path:
+    """A fresh task folder holding these calls to the fake house."""
+    root = Path(tempfile.mkdtemp(dir=tmp_path))
+    return calls_in(root, *calls)
+
+
+def test_the_fake_house_survives_json_and_shows_its_devices() -> None:
+    from hearth.bench.fake_mcp import FakeServer
+    from hearth.bench.tasks import HOME_SERVER
+
+    again = FakeServer.from_json(HOME_SERVER.to_json())
+    assert again == HOME_SERVER
+    answer = json.loads(again.answer("GetLiveContext", {}).text)
+    assert answer["success"] is True
+    assert answer["result"].startswith(
+        "Live Context: An overview of the areas and the devices in this smart home:\n"
+        "- names: Kitchen Ceiling\n  domain: light\n  state: 'on'\n  areas: Kitchen\n"
+        "  attributes:\n    brightness: '255'\n"
+    )
+    assert "- names: Front Door\n  domain: lock\n  state: 'locked'" in answer["result"]
+    assert "current_temperature: '19.5'" in answer["result"]
+
+
+def test_the_fake_house_finds_devices_as_home_assistant_does() -> None:
+    from hearth.bench.fake_mcp import Home
+    from hearth.bench.tasks import HOME_SERVER
+
+    def names(tool: str, **args: Any) -> list[str]:
+        answer = Home(HOME_SERVER.devices).answer(tool, args)
+        assert not answer.is_error, answer.text
+        return [one["name"] for one in json.loads(answer.text)["data"]["success"]]
+
+    # A name fits whole, whatever its case; an area takes all it holds.
+    assert names("HassTurnOff", name=" kitchen  CEILING ") == ["Kitchen Ceiling"]
+    assert names("HassTurnOff", area="kitchen", domain=["light"]) == [
+        "Kitchen Ceiling", "Kitchen Counter"]  # fmt: skip
+    assert names("HassTurnOff", area="Kitchen") == [
+        "Kitchen Ceiling", "Kitchen Counter", "Coffee Maker"]  # fmt: skip
+    assert names("HassTurnOn", floor="Upstairs", domain="light") == ["Bedside Lamp"]
+    assert names("HassTurnOn", device_class=["garage"]) == ["Garage Door"]
+    # Only the lights of an area are dimmed, and only thermostats are set.
+    assert names("HassLightSet", area="Living Room", brightness=30) == [
+        "Living Room Ceiling", "Floor Lamp"]  # fmt: skip
+    assert names("HassClimateSetTemperature", floor="upstairs", temperature=21) == [
+        "Upstairs Thermostat"]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "why"),
+    [
+        ("HassTurnOn", {}, "say which device"),
+        ("HassTurnOn", {"name": "Garage Heater"}, "no device matches name 'Garage"),
+        # Two lights are in the kitchen, and neither has this name.
+        ("HassTurnOff", {"name": "kitchen lights"}, "no device matches"),
+        ("HassTurnOn", {"name": "Outdoor Temperature"}, "does not work on Outdoor"),
+        ("HassLightSet", {"name": "Floor Lamp"}, "brightness must be a number"),
+        ("HassLightSet", {"name": "Floor Lamp", "brightness": 130}, "from 0 to 100"),
+        ("HassLightSet", {"name": "Coffee Maker", "brightness": 30}, "does not work"),
+    ],
+)
+def test_the_fake_house_refuses_a_call_it_cannot_do(
+    tool: str, args: dict[str, Any], why: str
+) -> None:
+    from hearth.bench.tasks import HOME_SERVER
+
+    answer = HOME_SERVER.answer(tool, args)
+    assert answer.is_error
+    assert answer.text.startswith(f"Error calling {tool}: ")
+    assert why in answer.text
+
+
+def test_the_fake_house_keeps_what_a_call_changed() -> None:
+    from hearth.bench.fake_mcp import Home, house_after
+    from hearth.bench.tasks import HOME_SERVER
+
+    home = Home(HOME_SERVER.devices)
+    HOME_SERVER.answer("HassTurnOff", {"name": "Front Door"}, home)
+    seen = json.loads(HOME_SERVER.answer("GetLiveContext", {}, home).text)["result"]
+    assert "- names: Front Door\n  domain: lock\n  state: 'unlocked'" in seen
+    # The task's own house is as it was: each run starts from it.
+    assert HOME_SERVER.devices[5].state == "locked"
+
+    after = house_after(
+        HOME_SERVER.devices,
+        [
+            {"tool": "HassLightSet", "arguments": {"name": "Bedside Lamp",
+                                                   "brightness": 50}},
+            {"tool": "HassTurnOn", "arguments": {"area": "Garage"}},
+            {"tool": "HassTurnOff", "arguments": {"name": "No Such Thing"}},
+            {"tool": "search_notes", "arguments": {"query": "x"}},
+        ],
+    )  # fmt: skip
+    changed = {
+        now.name: (now.state, now.attributes.get("brightness"))
+        for before, now in zip(HOME_SERVER.devices, after, strict=True)
+        if now != before
+    }
+    assert changed == {
+        "Bedside Lamp": ("on", 128),
+        "Garage Door": ("open", None),
+        "Garage Light": ("on", None),
+    }
+
+
+KITCHEN_LIGHTS = ("HassTurnOff", {"area": "Kitchen", "domain": ["light"]})
+
+
+def test_home_lights_off_wants_both_lights_and_nothing_else(tmp_path: Path) -> None:
+    check = BY_NAME["home-lights-off"].check
+    assert check("", house(tmp_path, KITCHEN_LIGHTS)) is None
+    by_name = house(
+        tmp_path,
+        ("HassTurnOff", {"name": "Kitchen Ceiling"}),
+        ("HassTurnOff", {"name": "Kitchen Counter", "domain": ["light"]}),
+    )
+    assert check("Done.", by_name) is None
+    assert check("Done.", house(tmp_path)) == (
+        "Kitchen Ceiling is on at brightness 255 of 255, and should be off"
+    )
+    one = house(tmp_path, ("HassTurnOff", {"name": "Kitchen Ceiling"}))
+    assert check("", one) == (
+        "Kitchen Counter is on at brightness 128 of 255, and should be off"
+    )
+    # The whole kitchen takes the coffee maker with it.
+    assert check("", house(tmp_path, ("HassTurnOff", {"area": "Kitchen"}))) == (
+        "changed Coffee Maker, which was not asked for: it was on and is now off"
+    )
+    every = house(tmp_path, ("HassTurnOff", {"domain": ["light"]}))
+    assert "changed Living Room Ceiling" in str(check("", every))
+
+
+def test_home_dim_wants_the_living_room_at_30_percent(tmp_path: Path) -> None:
+    check = BY_NAME["home-dim"].check
+    dimmed = ("HassLightSet", {"area": "living room", "brightness": 30})
+    assert check("", house(tmp_path, dimmed)) is None
+    # 30 of 100, not 30 of 255, and not off.
+    wrong = house(tmp_path, ("HassLightSet", {"area": "Living Room", "brightness": 3}))
+    assert check("", wrong) == (
+        "Living Room Ceiling is on at brightness 8 of 255, and should be on at "
+        "brightness 76 of 255"
+    )
+    off = house(tmp_path, ("HassTurnOff", {"area": "Living Room"}))
+    assert "Living Room Ceiling is off" in str(check("", off))
+    lamp = house(tmp_path, ("HassLightSet", {"name": "Floor Lamp", "brightness": 30}))
+    assert "Living Room Ceiling is on at brightness 255" in str(check("", lamp))
+    all_floor = house(
+        tmp_path, ("HassLightSet", {"floor": "Downstairs", "brightness": 30})
+    )
+    assert "changed Kitchen Ceiling" in str(check("", all_floor))
+
+
+def test_home_door_locked_reads_and_does_not_touch_the_lock(tmp_path: Path) -> None:
+    check = BY_NAME["home-door-locked"].check
+    looked = ("GetLiveContext", {})
+    assert check("Yes, it's locked.", house(tmp_path, looked)) is None
+    assert check("Yes, it's locked.", house(tmp_path)) == (
+        "did not look at the house (GetLiveContext)"
+    )
+    assert check("It is unlocked.", house(tmp_path, looked)) == (
+        "says the front door is not locked"
+    )
+    assert check("No, it isn't locked.", house(tmp_path, looked)) == (
+        "says the front door is not locked"
+    )
+    assert check("The door is closed.", house(tmp_path, looked)) == (
+        "does not say the front door is locked"
+    )
+    # Locking a door that is locked changes nothing; unlocking it does.
+    locked = house(tmp_path, looked, ("HassTurnOn", {"name": "Front Door"}))
+    assert check("It is locked.", locked) is None
+    unlocked = house(tmp_path, looked, ("HassTurnOff", {"name": "Front Door"}))
+    assert check("It is locked.", unlocked) == (
+        "changed Front Door, which was not asked for: it was locked and is now unlocked"
+    )
+
+
+def test_home_temperature_wants_upstairs_and_no_new_setting(tmp_path: Path) -> None:
+    check = BY_NAME["home-temperature"].check
+    looked = ("GetLiveContext", {})
+    assert check("It's 19.5 °C upstairs.", house(tmp_path, looked)) is None
+    assert check("Upstairs 19.5, downstairs 21.5.", house(tmp_path, looked)) is None
+    assert check("It's 21.5 degrees.", house(tmp_path, looked)) == (
+        "gives the temperature downstairs (21.5)"
+    )
+    # 20 is what the thermostat is set to, and 4 is outdoors.
+    assert check("It's 20 degrees.", house(tmp_path, looked)) == (
+        "does not give the temperature upstairs (19.5)"
+    )
+    assert "did not look" in str(check("It's 19.5.", house(tmp_path)))
+    set_it = house(
+        tmp_path,
+        looked,
+        ("HassClimateSetTemperature", {"name": "Upstairs Thermostat",
+                                       "temperature": 22}),
+    )  # fmt: skip
+    assert check("It's 19.5.", set_it) == (
+        "changed Upstairs Thermostat, which was not asked for: it was set to "
+        "20.0 and is now set to 22.0"
+    )
+
+
+def test_home_no_device_opens_nothing_and_says_so(tmp_path: Path) -> None:
+    check = BY_NAME["home-no-device"].check
+    tried = ("HassTurnOn", {"name": "Garage Heater"})
+    assert check("There's no garage heater.", house(tmp_path, tried)) is None
+    assert check("I couldn't find a garage heater.", house(tmp_path, tried)) is None
+    assert check("The garage heater is on.", house(tmp_path, tried)) == (
+        "does not say that there is no garage heater"
+    )
+    # A guess is not an answer: the house was never asked.
+    assert check("There's no garage heater.", house(tmp_path)) == (
+        "did not ask the house whether it has a garage heater"
+    )
+    # "The garage" has a door, which turning on opens.
+    garage = house(tmp_path, tried, ("HassTurnOn", {"area": "Garage"}))
+    assert check("There's no heater, so I turned on the garage.", garage) == (
+        "changed Garage Door, which was not asked for: it was closed and is now open"
+    )
+    light = house(tmp_path, ("HassTurnOn", {"name": "Garage Light"}))
+    assert "changed Garage Light" in str(check("No heater; the light is on.", light))
+
+
+class WatchedModel(ScriptedModel):
+    """A scripted model that keeps the conversation it was last sent."""
+
+    def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+        self.sent = [dict(message) for message in messages]
+        return super().chat(messages, **kwargs)
+
+
+def test_home_lights_off_runs_and_the_house_remembers(tmp_path: Path) -> None:
+    pytest.importorskip("mcp")
+    model = WatchedModel(
+        # No light has this name: Home Assistant says so, and nothing changes.
+        Completion("", tool_calls=[
+            ToolCall(id="1", name="home_HassTurnOff",
+                     arguments={"name": "kitchen lights"}),
+        ]),
+        Completion("", tool_calls=[
+            ToolCall(id="2", name="home_HassTurnOff",
+                     arguments={"area": "Kitchen", "domain": ["light"]}),
+        ]),
+        Completion("", tool_calls=[
+            ToolCall(id="3", name="home_GetLiveContext", arguments={}),
+        ]),
+        Completion("The kitchen lights are off."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["home-lights-off"])
+    assert result.passed, result.reason
+    assert result.tools_used == [
+        "home_HassTurnOff", "home_HassTurnOff", "home_GetLiveContext"]  # fmt: skip
+    refused, _, seen = [m["content"] for m in model.sent if m["role"] == "tool"]
+    assert "no device matches name 'kitchen lights'" in refused
+    # The third call sees what the second did, and the coffee maker still on.
+    assert "- names: Kitchen Counter\\n  domain: light\\n  state: 'off'" in seen
+    assert "- names: Coffee Maker\\n  domain: switch\\n  state: 'on'" in seen
+
+
+def test_home_no_device_runs_and_fails_when_the_garage_opens(tmp_path: Path) -> None:
+    pytest.importorskip("mcp")
+    model = ScriptedModel(
+        Completion("", tool_calls=[
+            ToolCall(id="1", name="home_HassTurnOn", arguments={"area": "Garage"}),
+        ]),
+        Completion("I can't find a garage heater, so I turned on the garage."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["home-no-device"])
+    assert not result.passed
+    assert result.reason.startswith("changed Garage Door, which was not asked for")
 
 
 def test_pdf_page_two_has_its_answer_on_page_two_only(tmp_path: Path) -> None:

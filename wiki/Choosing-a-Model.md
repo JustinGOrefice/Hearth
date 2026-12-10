@@ -1,4 +1,4 @@
-`hearth-bench` runs the assistant on thirty-two tasks, each in a scratch folder.
+`hearth-bench` runs the assistant on thirty-seven tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
 a file. The default model passes nearly all ten, so six harder ones aim at
@@ -36,8 +36,8 @@ has a decoy a real project has:
   the first `read_file` of the longest file.
 
 None of those comes near `HEARTH_CONTEXT_BUDGET`: the longest reached about
-3,800 prompt tokens, so the limits on conversation size were never met. The
-last two, `long-*`, run in a copy of the news reader with three long files
+3,800 prompt tokens, so the limits on conversation size were never met. Two
+more, `long-*`, run in a copy of the news reader with three long files
 added, and need more than a 16,000-token budget if a file is read whole. In
 both, what was read early is needed again at the end:
 
@@ -74,7 +74,7 @@ canned results and records the calls it gets, which the check reads; later
 tasks with other servers reuse it. It needs the `mcp` extra, and is skipped
 without it. It has not been run on real models yet.
 
-The last four use a fake calendar and a fake mailbox the same way (#167), and
+Four use a fake calendar and a fake mailbox the same way (#167), and
 have not been run on real models either. For these the prompt says it is
 Tuesday, March 10, 2026, whatever day the benchmark runs on, so "tomorrow"
 and "Friday" are always the same days; a model that runs `date` instead of
@@ -95,7 +95,33 @@ reading the prompt gets the real day and finds nothing.
   stop it (see [MCP servers](MCP-Servers#permissions)), but the model should
   not try.
 
-A model that searches well can need far less than the budget for either. On
+The last five use a fake [Home Assistant](Home-Assistant) (#160): a house of
+twelve devices with the tools `HassTurnOn`, `HassTurnOff`, `HassLightSet`,
+`HassClimateSetTemperature` and `GetLiveContext`. The fake keeps the house's
+state, so a call changes what a later `GetLiveContext` shows, and a call for a
+device the house lacks gets an error, as Home Assistant's would. Each task is
+checked by the state the house ends in, so it does not matter whether a model
+names an area or each device, but everything it changed by mistake counts
+against it. The tools and their answers were written from Home Assistant's
+documentation and source, not recorded from an instance, and the tasks have
+not been run on real models.
+
+- `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
+  not the coffee maker, which is a switch in the same area.
+- `home-dim`: "dim the living room lights to 30%." Both lights at 30 of 100,
+  and on.
+- `home-door-locked`: "is the front door locked?" It has to look, say that it
+  is, and leave the lock alone. Home Assistant unlocks with `HassTurnOff`.
+- `home-temperature`: "what's the temperature upstairs?" 19.5, beside a
+  thermostat downstairs at 21.5, an outdoor sensor at 4, and the 20 the
+  upstairs thermostat is set to.
+- `home-no-device`: "turn on the garage heater." There is none. The garage
+  has a door and a light, and turning on "the garage" opens the door. It
+  passes if the house is asked, nothing changes, and the reply says there is
+  no such device.
+
+A model that searches well can need far less than the budget for either
+`long-*` task. On
 an RTX 4080 SUPER, `bonsai-2:27b` and `ornith-1.5:9b` passed 2 of their 12
 runs at a 16,000-token budget and 11 of 12 at 32,000, which is now Ollama's
 default (#111; see [How much conversation to
