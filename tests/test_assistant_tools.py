@@ -50,29 +50,14 @@ from hearth.tools import (
     truncate,
 )
 
+from .symlinks import make_symlink
+
 
 @pytest.fixture
 def ctx(tmp_path: Path) -> ToolContext:
     work = tmp_path / "work"
     work.mkdir()
     return ToolContext(cwd=work, memory_path=tmp_path / "home" / "memory.md")
-
-
-def make_symlink(
-    link: Path, target: Path, *, target_is_directory: bool = False
-) -> None:
-    """Make link point at target, or skip the test where Windows refuses.
-
-    Windows lets an account make a symbolic link only as an administrator or
-    with Developer Mode on (#215). CI's runner is an administrator, so CI
-    runs every test that makes one.
-    """
-    try:
-        link.symlink_to(target, target_is_directory=target_is_directory)
-    except OSError as exc:
-        if getattr(exc, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
-            raise
-        pytest.skip("this account cannot make symlinks")
 
 
 # -- bash ----------------------------------------------------------------------

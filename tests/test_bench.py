@@ -55,6 +55,8 @@ from hearth.llm import (
     ToolCall,
 )
 
+from .symlinks import make_symlink
+
 BY_NAME = {task.name: task for task in TASKS}
 
 
@@ -615,10 +617,7 @@ def test_failures_hide_a_scratch_folder_that_has_a_second_name(
     # when the user's name is long. Tools give paths in full, so the folder
     # was not found in them and every run recorded its own random path (#101).
     (tmp_path / "private").mkdir()
-    try:
-        (tmp_path / "var").symlink_to(tmp_path / "private", target_is_directory=True)
-    except OSError:
-        pytest.skip("needs symbolic links")
+    make_symlink(tmp_path / "var", tmp_path / "private", target_is_directory=True)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "var"))
     result = run_task(BesideTheFolder("helpers.py"), "m", BY_NAME["fix-bug"])
     [failure] = result.failures
