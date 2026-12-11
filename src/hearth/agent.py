@@ -99,11 +99,18 @@ EMPTY_NOTE = "(The model gave an empty reply. Try asking again in other words.)"
 # its reply was empty, and never that it had been cut off (GPU runs for
 # #125). A reply that spent the limit on thinking looks the same, so the
 # words cover both.
+# How to send less at once. write_file's append is named: told only to write
+# a long file "a part at a time", Qwen3.5-4B-NPU sent another call as long as
+# the first, and bonsai-2:27b replaced the file with each part (#125).
+SEND_LESS = (
+    "Send less at once: change only the lines that need it with edit_file, "
+    "or write a long file a part at a time, the first part with write_file "
+    "and each next part with write_file and append set to true."
+)
 CUT_OFF_NUDGE = (
     "Your reply reached its length limit before a tool call or an answer was "
     "complete, so nothing of it arrived. A tool call as long as that one "
-    "would be cut off again. Send less at once: change only the lines that "
-    "need it with edit_file, or write a long new file a part at a time."
+    f"would be cut off again. {SEND_LESS}"
 )
 CUT_OFF_NOTE = (
     "(The model's replies kept reaching the length limit before a tool call "
@@ -405,11 +412,7 @@ COPIED_NOTE = (
 )
 # Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
 # same place.
-CUT_OFF_ADVICE = (
-    "The same call again would be cut off again. Send less at once: change "
-    "only the lines that need it with edit_file, or write a long new file a "
-    "part at a time."
-)
+CUT_OFF_ADVICE = f"The same call again would be cut off again. {SEND_LESS}"
 # Kept free in the window besides the prompt the server counted, when a
 # request is sent again with all the room left for its reply (#125).
 LONGER_REPLY_MARGIN = 256

@@ -1265,12 +1265,21 @@ class ReadFileTool(Tool):
 
 
 class WriteFileTool(Tool):
+    """Create or replace a file, or add to its end.
+
+    append is how a file too long for one reply is written a part at a time.
+    Without it, the advice after a cut-off call could not be followed:
+    bonsai-2:27b wrote f00 to f49, replaced the file with f50 to f99, then
+    added the rest with edit_file, and kept 71 of 121 functions (#125).
+    """
+
     name = "write_file"
-    description = "Create a file or replace its whole contents."
+    description = "Create a file or replace its whole contents, or add to its end."
     parameters = _obj(
         ["path", "content"],
         path=_str("File path"),
-        content=_str("The complete new contents"),
+        content=_str("The complete new contents, or with append the part to add"),
+        append={"type": "boolean", "description": "Add content to the end"},
     )
     default_kind = "write"
 
@@ -1279,12 +1288,34 @@ class WriteFileTool(Tool):
         existed = path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
         content = str(args["content"])
-        if existed and uses_crlf(path) and "\r\n" not in content:
+        crlf = existed and uses_crlf(path)
+        if crlf and "\r\n" not in content:
             content = content.replace("\n", "\r\n")
+        if args.get("append") is True and existed:
+            return self._append(path, content, "\r\n" if crlf else "\n")
         with path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(content)
         verb = "Replaced" if existed else "Created"
         return f"{verb} {path} ({len(content.splitlines())} lines)"
+
+    @staticmethod
+    def _append(path: Path, content: str, newline: str) -> str:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                ends_line = handle.read(1) == b"\n"
+            else:
+                ends_line = True
+        # A part that ends without a line break would otherwise run into the
+        # first line of the next: "return 1def f2():".
+        if not ends_line and not content.startswith(("\n", "\r\n")):
+            content = newline + content
+        with path.open("a", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        total = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        added = len(content.strip("\r\n").splitlines())
+        return f"Added {added} lines to {path}; it now has {total} lines"
 
 
 class EditFileTool(Tool):

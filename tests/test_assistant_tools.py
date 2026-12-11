@@ -846,6 +846,64 @@ def test_write_then_edit(ctx: ToolContext) -> None:
     assert "Replaced" in WriteFileTool().run({"path": "d/a.py", "content": ""}, ctx)
 
 
+def test_write_file_appends_a_file_a_part_at_a_time(ctx: ToolContext) -> None:
+    # bonsai-2:27b replaced the file with each part, and kept 71 of 121
+    # functions (#125).
+    write = WriteFileTool()
+    first = {"path": "long.py", "content": "def f0():\n    return 0\n"}
+    assert write.run(first, ctx).startswith("Created ")
+    second = {"path": "long.py", "content": "def f1():\n    return 1\n", "append": True}
+    result = write.run(second, ctx)
+    assert result.startswith("Added 2 lines to ")
+    assert result.endswith("long.py; it now has 4 lines")
+    assert (ctx.cwd / "long.py").read_text() == (
+        "def f0():\n    return 0\ndef f1():\n    return 1\n"
+    )
+    # Without append, or with it false, the file is replaced as before.
+    for append in ({}, {"append": False}):
+        assert write.run({**first, **append}, ctx).startswith("Replaced ")
+        assert (ctx.cwd / "long.py").read_text() == first["content"]
+
+
+def test_write_file_append_creates_a_file_that_is_not_there(ctx: ToolContext) -> None:
+    args = {"path": "new/a.py", "content": "x = 1\n", "append": True}
+    assert WriteFileTool().run(args, ctx).startswith("Created ")
+    assert (ctx.cwd / "new/a.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "part", "after"),
+    [
+        # A part that ended without a line break does not run into the next.
+        ("a = 1", "b = 2\n", "a = 1\nb = 2\n"),
+        ("a = 1", "\nb = 2", "a = 1\nb = 2"),
+        ("a = 1\n", "b = 2", "a = 1\nb = 2"),
+        ("", "b = 2\n", "b = 2\n"),
+    ],
+)
+def test_write_file_append_keeps_parts_on_their_own_lines(
+    before: str, part: str, after: str, ctx: ToolContext
+) -> None:
+    (ctx.cwd / "a.py").write_bytes(before.encode())
+    WriteFileTool().run({"path": "a.py", "content": part, "append": True}, ctx)
+    assert (ctx.cwd / "a.py").read_bytes() == after.encode()
+
+
+def test_write_file_append_keeps_windows_line_endings(ctx: ToolContext) -> None:
+    path = ctx.cwd / "win.txt"
+    path.write_bytes(b"one\r\ntwo")
+    WriteFileTool().run({"path": "win.txt", "content": "three\n", "append": True}, ctx)
+    assert path.read_bytes() == b"one\r\ntwo\r\nthree\r\n"
+
+
+def test_write_file_reads_append_given_as_a_string(ctx: ToolContext) -> None:
+    write = WriteFileTool()
+    args, _ = write.coerce({"path": "a.py", "content": "y\n", "append": "true"})
+    assert args["append"] is True
+    args, _ = write.coerce({"path": "a.py", "content": "y\n", "append": "False"})
+    assert args["append"] is False
+
+
 def test_edit_and_write_keep_windows_line_endings(ctx: ToolContext) -> None:
     path = ctx.cwd / "win.txt"
     path.write_bytes(b"one\r\ntwo\r\nthree\r\n")

@@ -98,7 +98,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   then sent less.
   When the window has no room for a longer reply, or the longer reply is
   cut off too, the model is told that its reply was cut off and to send less
-  at once. A call stuck repeating itself is not asked for again. When
+  at once: to change only the lines that need it with `edit_file`, or to
+  write a long file a part at a time, the first part with `write_file` and
+  each next part with its `append` set to true. Before `append`,
+  `write_file` could only replace a file, so that advice could not be
+  followed: `bonsai-2:27b` replaced the file with each part. A call stuck repeating itself is not asked for again. When
   `hearth serve` passes a model's reply on to an editor, it leaves the call
   out, so the editor sees a reply that ended at its length limit.
   Ollama does not pass a cut-off call on at all: the reply comes back

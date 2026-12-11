@@ -76,7 +76,7 @@ from hearth.llm import (
 )
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
-from hearth.tools import EditFileTool, Tool, ToolContext
+from hearth.tools import EditFileTool, Tool, ToolContext, WriteFileTool
 
 
 class FakeModel:
@@ -223,6 +223,15 @@ def test_tool_problems_are_reported_to_the_model(
     assert expected in agent.messages[2]["content"]
     ends = [e for e in agent.ui.events if e[0] in ("end", "failed")]
     assert ends == [("end", bad_call.name, False), ("failed", bad_call.name, kind)]
+
+
+def test_the_cut_off_advice_names_write_files_append() -> None:
+    # Told only to write "a part at a time", Qwen3.5-4B-NPU sent another call
+    # as long as the first, and bonsai-2:27b replaced the file with each
+    # part (#125).
+    assert "append" in WriteFileTool.parameters["properties"]
+    for advice in (CUT_OFF_ADVICE, CUT_OFF_NUDGE):
+        assert "each next part with write_file and append set to true" in advice
 
 
 def test_a_call_cut_off_by_the_token_limit_is_not_run(
