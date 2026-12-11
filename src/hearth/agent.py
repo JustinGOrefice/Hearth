@@ -196,6 +196,13 @@ FAILING_NOTE = (
     "(Stopped: the model kept making calls that failed. Try asking again in "
     "other words.)"
 )
+# A "no" to a permission question ends the turn. Told only that the user had
+# declined and to ask them how to proceed, a model sent the same bash command
+# three more times, to be asked about each, until the user stopped it (#230).
+DECLINED_NOTE = "(Stopped: you said no to {tool}. Say how you would like to go on.)"
+# The result of each call in the same reply after the one the user said no to.
+# They are not run, and not asked about.
+NOT_RUN = "Not run: the user said no to an earlier call in this reply."
 # Sent once a turn when the model gives its answer after changing code without
 # running the tests the folder has. Asked to fix the cause of a crash, Qwen3.5
 # fixed it where it showed (report.py), saw the script run and said it was
@@ -534,6 +541,8 @@ class Agent:
     )
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
+    # The tool the user said no to this turn, which ends the turn (#230).
+    _declined: str | None = field(default=None, init=False, repr=False)
     # Whether a request in the conversation speaks of JSON or tool calls, so
     # that no JSON in a reply is taken for a call; and whether
     # EDIT_AS_TEXT_NUDGE was sent this turn.
@@ -620,6 +629,7 @@ class Agent:
         self._unfound.clear()
         self._failing.clear()
         self._written.clear()
+        self._declined = None
         self._json_asked = self._asked_for_json()
         self._edit_nudged = False
         self._untested.clear()
@@ -752,10 +762,18 @@ class Agent:
                         stats.attribute_calls += call.form == ATTRIBUTES
                         stats.python_calls += call.form == PYTHON
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
-                    message["content"] = self._run_tool(call, message)
-                    if call is written:
-                        message["content"] = f"{written_note}\n{message['content']}"
+                    if self._declined:
+                        message["content"] = NOT_RUN
+                    else:
+                        message["content"] = self._run_tool(call, message)
+                        if call is written:
+                            message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
+                if self._declined:
+                    note = DECLINED_NOTE.format(tool=self._declined)
+                    self.messages.append({"role": "assistant", "content": note})
+                    self.ui.notice(note)
+                    return note
                 if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
                     self.messages.append({"role": "assistant", "content": CUT_OFF_NOTE})
                     self.ui.notice(CUT_OFF_NOTE)
@@ -947,6 +965,8 @@ class Agent:
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
+                if decision.declined:
+                    self._declined = tool.name
                 return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:

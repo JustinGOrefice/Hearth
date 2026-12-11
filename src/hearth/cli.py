@@ -170,7 +170,7 @@ class TerminalUI(AgentUI):
         mark = self.style.dim("  ⎿ ") if ok else self.style.red("  ✗ ")
         self._write(mark + self.style.dim(preview + more) + "\n")
 
-    def confirm(self, tool: Tool, args: dict[str, Any]) -> str:
+    def confirm(self, tool: Tool, args: dict[str, Any]) -> str | None:
         # The user decides from this text whether the command runs, so it must
         # show every character of it: a raw carriage return or escape sequence
         # could overwrite or hide part of the line (#90). Other tools' arguments
@@ -203,7 +203,10 @@ class TerminalUI(AgentUI):
         try:
             return input(choices)
         except EOFError:
-            return "n"
+            # Ctrl-D at a terminal is a no, which ends the turn (#230). Input
+            # piped in that has run out has nobody behind it, as with
+            # `cat log | hearth -p`: the call is refused and the turn goes on.
+            return "n" if stdin_is_terminal() else None
 
     def ask_form(self, form: Form) -> FormAnswer:
         """Put an MCP server's question to the user: the answers by field,
@@ -1605,6 +1608,14 @@ def lines_waiting(windows: bool = os.name == "nt") -> bool:
             return False
         return bool(select.select([sys.stdin], [], [], PASTE_WAIT)[0])
     except (OSError, ValueError, AttributeError):  # closed, or not a real file
+        return False
+
+
+def stdin_is_terminal() -> bool:
+    """Whether standard input is a terminal, where someone can type."""
+    try:
+        return sys.stdin.isatty()
+    except (OSError, ValueError, AttributeError):  # closed, or none at all
         return False
 
 
