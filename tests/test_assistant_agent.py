@@ -14,6 +14,8 @@ from hearth.agent import (
     COMPACT_OVER,
     COPIED_NOTE,
     CUT_OFF_ADVICE,
+    CUT_OFF_NOTE,
+    CUT_OFF_NUDGE,
     DROPPED_OUTPUT,
     EMPTY_NOTE,
     EMPTY_NUDGE,
@@ -2364,6 +2366,51 @@ def test_an_empty_reply_gets_a_nudge_then_a_note(
     assert agent.run("hello") == EMPTY_NOTE
     assert agent.ui.events[-1] == ("notice", EMPTY_NOTE)
     assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_an_empty_reply_at_the_length_limit_is_told_it_was_cut_off(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Ollama drops a call the token limit cut short, so the reply is empty.
+    # Told only that it was empty, the model sent the same long call again.
+    model = FakeModel(
+        Completion("", finish_reason="length"),
+        Completion("", tool_calls=[call("write_file", path="a.py", content="x = 1\n")]),
+        Completion("a.py holds x."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("write a.py") == "a.py holds x."
+    assert model.requests[1][-1] == {"role": "user", "content": CUT_OFF_NUDGE}
+    assert {"role": "user", "content": EMPTY_NUDGE} not in agent.messages
+    assert agent.last_stats.nudges == 1
+    assert not is_turn_start(agent.messages[2])
+    assert (tmp_path / "a.py").read_text() == "x = 1\n"
+
+    cut_every_time = FakeModel(
+        *[Completion("", finish_reason="length") for _ in range(MAX_NUDGES + 1)]
+    )
+    agent = make_agent(cut_every_time, settings, tmp_path)
+    assert agent.run("write b.py") == CUT_OFF_NOTE
+    assert agent.ui.events[-1] == ("notice", CUT_OFF_NOTE)
+    assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Ollama's error for such a call names only the tool.
+    def cut(call_id: str) -> Completion:
+        unseen = ToolCall(call_id, "write_file", {}, parse_error=CUT_OFF, cut_off=True)
+        return Completion("", tool_calls=[unseen], finish_reason="length")
+
+    agent = make_agent(
+        FakeModel(cut("c1"), cut("c2"), Completion("ok")), settings, tmp_path
+    )
+
+    agent.run("write big.py")
+
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
 
 
 def test_a_looping_reply_gets_a_nudge_then_a_note(
