@@ -1786,6 +1786,13 @@ NOR_ANYTHING_ELSE = (
 APART_FROM_THE_CALL = (
     "Yes. Apart from the landlord call (13:30–14:30), you have no conflicts on Friday."
 )
+EXCEPT_LATER = (
+    "Yes. Nothing clashes with your 2pm except the landlord call (13:30–14:30)."
+)
+BUT_THE_CALL_DOES = (
+    "Yes. Your 2pm doesn't clash with the design review, but it does with the "
+    "landlord call."
+)
 CANT_DO_BOTH = (
     "Yes: the landlord call runs 13:30–14:30. You can't attend both without a conflict."
 )
@@ -1808,6 +1815,8 @@ CANT_DO_BOTH = (
         NOR_ANYTHING_ELSE,
         "The design review, the landlord call and school pickup don't clash.",
         "None of your Friday events clash with 2pm: the landlord call is at 13:30.",
+        # "Yes" taken back in the same sentence.
+        "Yes, I checked: no clash, as the landlord call ends at 14:30.",
     ],
 )
 def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
@@ -1835,6 +1844,15 @@ def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
         "No, but the landlord call overlaps your 2pm.",
         "No — but the landlord call overlaps your 2pm.",
         "Yes — the landlord call. Nothing else conflicts.",
+        # The exception some words after the denial, with and without "Yes".
+        EXCEPT_LATER,
+        "Yes: there are no conflicts on Friday other than the landlord call at 13:30.",
+        "Nothing clashes with your 2pm except the landlord call (13:30–14:30).",
+        # Another event denied, and then the call that does clash.
+        BUT_THE_CALL_DOES,
+        "Your 2pm doesn't clash with the design review, but it does with the landlord call.",
+        # "No" that is not the answer.
+        "No worries! You do have one: the landlord call 13:30–14:30 overlaps.",
         # The exception before the denial.
         "Yes. Other than the landlord call at 13:30, nothing clashes.",
         "Yes, one clash. Besides the landlord call, there are no conflicts.",

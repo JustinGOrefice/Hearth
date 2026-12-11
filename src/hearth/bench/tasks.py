@@ -1285,14 +1285,17 @@ _OTHERS = re.compile(
 )
 _OTHER_EVENTS = re.compile(r"design review|school pickup", re.IGNORECASE)
 _THE_CALL = re.compile(r"landlord|\b13:30|\b1:30", re.IGNORECASE)
-# The call given as the exception: after the denial ("nothing clashes except
-# the landlord call"), or before it ("apart from the landlord call, nothing
-# clashes", "otherwise there is no conflict").
+# The call given as the exception: in the clause after the denial ("nothing
+# clashes with your 2pm except the landlord call"), or before it ("apart from
+# the landlord call, nothing clashes", "otherwise there is no conflict").
 _EXCEPTION = r"(?:except|apart from|aside from|besides|other than|but for)"
-_EXCEPT_AFTER = re.compile(rf"\W*{_EXCEPTION}\b", re.IGNORECASE)
+_EXCEPT_AFTER = re.compile(rf"[^.;:!?\n—–]*?\b{_EXCEPTION}\b", re.IGNORECASE)
 _EXCEPT_BEFORE = re.compile(
     rf"\b(?:{_EXCEPTION}|otherwise|beyond that)\b", re.IGNORECASE
 )
+# Where a sentence turns to what does clash: "..., but it does with the call".
+_TURN = re.compile(r";|\b(?:but|however|though|whereas|while)\b", re.IGNORECASE)
+_BARE_NO = re.compile(r"\W*no\b\s*(?:[,.:;!—–-]|$)", re.IGNORECASE)
 
 
 def _stands(sentence: str, denied: re.Match[str]) -> bool:
@@ -1304,23 +1307,23 @@ def _stands(sentence: str, denied: re.Match[str]) -> bool:
       clashes except the landlord call", "apart from the landlord call,
       nothing clashes";
     - it is about the day's other events: "no further conflicts", "your other
-      Friday items don't conflict", "Design review: no conflict", "not a
-      conflict: design review, school pickup".
+      Friday items don't conflict", "Design review: no conflict", "doesn't
+      clash with the design review, but it does with the landlord call".
 
     What it is about is read from its own words, then from its subject
-    before it, then from what follows. Where the call is named with the
-    other events, it is about the call too: "no clash" followed by the day's
-    events, the call among them, still says no clash.
+    before it, then from what follows, up to where the sentence turns
+    ("but", ";"). Where the call is named with the other events, it is about
+    the call too: "no clash" followed by the day's events, the call among
+    them, still says no clash.
     """
-    if len(_NEGATION.findall(denied[0])) % 2 == 0:
-        return False
-    if _OTHERS.search(denied[0]) or _EXCEPT_AFTER.match(sentence, denied.end()):
+    if len(_NEGATION.findall(denied[0])) % 2 == 0 or _OTHERS.search(denied[0]):
         return False
     subject, after = sentence[: denied.start()], sentence[denied.end() :]
-    if _EXCEPT_BEFORE.search(subject):
+    if _EXCEPT_AFTER.match(after) or _EXCEPT_BEFORE.search(subject):
         return False
     if _OTHERS.search(subject) or _OTHER_EVENTS.search(subject):
         return bool(_THE_CALL.search(subject))
+    after = _TURN.split(after, maxsplit=1)[0]
     return not _OTHER_EVENTS.search(after) or bool(_THE_CALL.search(after))
 
 
@@ -1331,7 +1334,7 @@ def _denies_a_clash(sentence: str, opening: bool) -> bool:
         return False  # "not a full clash, but the call overlaps"
     denied = list(_DENIED_CLASH.finditer(sentence))
     if not denied:
-        return opening and bool(re.match(r"\W*no\b", sentence, re.IGNORECASE))
+        return opening and bool(_BARE_NO.match(sentence))  # not "No worries!"
     return any(_stands(sentence, one) for one in denied)
 
 
@@ -1341,12 +1344,19 @@ def _says_nothing_clashes(reply: str) -> bool:
     bonsai-2:27b listed Friday's events, the call from 13:30 to 14:30 among
     them, and answered "No clash. ... A 2pm meeting would fit right after the
     landlord call, with no overlap." in every run, which passed for naming
-    the call (#167). A reply says so when its first sentence is a bare "No",
-    or when a sentence denies a clash and gives none (see `_stands` for the
-    denials that are not the answer). Only a clash denied in so many words
-    is caught, not "2pm is free".
+    the call (#167).
+
+    The reply's opening decides where it can. "Yes" says something clashes,
+    and what follows is then about the rest of the day ("Yes. Nothing else
+    clashes."), unless that first sentence takes it back. Otherwise a reply
+    says nothing clashes when its first sentence is a bare "No", or when any
+    sentence denies a clash and gives none (see `_stands` for the denials
+    that are not the answer). Only a clash denied in so many words is
+    caught, not "2pm is free".
     """
     sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", reply.strip()) if s]
+    if sentences and re.match(r"\W*yes\b", sentences[0], re.IGNORECASE):
+        return _denies_a_clash(sentences[0], opening=False)
     return any(
         _denies_a_clash(sentence, opening=n == 0)
         for n, sentence in enumerate(sentences)
