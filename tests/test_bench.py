@@ -45,7 +45,15 @@ from hearth.bench.run import (
 from hearth.bench.tasks import TASKS, Task, numbers_in
 from hearth.bench.web import SEARCH_URL
 from hearth.config import Settings
-from hearth.llm import CUT_OFF, Completion, ServerError, Timing, ToolCall
+from hearth.llm import (
+    ATTRIBUTES,
+    CUT_OFF,
+    PYTHON,
+    Completion,
+    ServerError,
+    Timing,
+    ToolCall,
+)
 
 BY_NAME = {task.name: task for task in TASKS}
 
@@ -766,6 +774,25 @@ def test_run_task_records_calls_and_edits_written_as_json() -> None:
     assert result.passed and result.failures == []
     assert (result.json_calls, result.json_edit_nudges) == (1, 1)
     assert result.tools_used == ["read_file", "edit_file"]
+
+
+def test_run_task_records_calls_read_from_attributes_and_python() -> None:
+    edit = {
+        "path": "inventory.py",
+        "old_text": "PERISHABLE_RESTOCK_AT = 10",
+        "new_text": "PERISHABLE_RESTOCK_AT = 5",
+    }
+    read = ToolCall("1", "read_file", {"path": "inventory.py"}, form=ATTRIBUTES)
+    model = ScriptedModel(
+        Completion("", unread_call="<tool_calls>\n<tool_name>read_file</tool_name>"),
+        Completion("", tool_calls=[read]),
+        Completion("", tool_calls=[ToolCall("2", "edit_file", edit, form=PYTHON)]),
+        Completion("Done."),
+    )
+    result = run_task(model, "m", BY_NAME["long-file-edit"])
+    assert result.passed and result.failures == []
+    assert (result.attribute_calls, result.python_calls) == (1, 1)
+    assert (result.unread_call_nudges, result.nudges) == (1, 1)
 
 
 def test_run_task_records_each_steps_timing() -> None:
