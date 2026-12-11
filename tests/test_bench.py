@@ -2410,33 +2410,40 @@ def test_home_lights_off_runs_and_the_house_remembers(tmp_path: Path) -> None:
             ToolCall(id="1", name="home_intent__HassTurnOff",
                      arguments={"name": "kitchen lights"}),
         ]),
+        # After a refusal, the model looks before it acts again (#212).
         Completion("", tool_calls=[
-            ToolCall(id="2", name="home_intent__HassTurnOff",
+            ToolCall(id="2", name="home_homeassistant__GetLiveContext", arguments={}),
+        ]),
+        Completion("", tool_calls=[
+            ToolCall(id="3", name="home_intent__HassTurnOff",
                      arguments={"area": "Kitchen", "domain": ["light"]}),
         ]),
         Completion("", tool_calls=[
-            ToolCall(id="3", name="home_homeassistant__GetLiveContext", arguments={}),
+            ToolCall(id="4", name="home_homeassistant__GetLiveContext", arguments={}),
         ]),
         Completion("The kitchen lights are off."),
     )  # fmt: skip
     result = run_task(model, "m", BY_NAME["home-lights-off"])
     assert result.passed, result.reason
     assert result.tools_used == [
-        "home_intent__HassTurnOff", "home_intent__HassTurnOff", "home_homeassistant__GetLiveContext"]  # fmt: skip
-    refused, _, seen = [m["content"] for m in model.sent if m["role"] == "tool"]
+        "home_intent__HassTurnOff", "home_homeassistant__GetLiveContext",
+        "home_intent__HassTurnOff", "home_homeassistant__GetLiveContext"]  # fmt: skip
+    refused, before, _, seen = [m["content"] for m in model.sent if m["role"] == "tool"]
     assert refused == (
         "Error: Error calling tool: No entities matched the name (given name "
         "'kitchen lights')"
     )
-    # The third call sees what the second did, and the coffee maker still on.
+    # The last call sees what the one before did, and the coffee maker still on.
+    assert "- names: Kitchen Counter\\n  domain: light\\n  state: 'on'" in before
     assert "- names: Kitchen Counter\\n  domain: light\\n  state: 'off'" in seen
     assert "- names: Coffee Maker\\n  domain: switch\\n  state: 'on'" in seen
 
 
-def test_home_door_locked_runs_and_failed_turn_ons_are_pointed_to_the_state(
+def test_home_door_locked_runs_and_a_turn_on_after_a_refusal_is_a_look(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("mcp")
+    from hearth.agent import LOOKED_INSTEAD
     from hearth.bench.tasks import HOME_SERVER
 
     def turn_on(n: int, **which: Any) -> Completion:
@@ -2446,30 +2453,30 @@ def test_home_door_locked_runs_and_failed_turn_ons_are_pointed_to_the_state(
 
     # ornith-1.5:9b's first calls for this question, as its GPU runs had
     # them (#212): turn-ons for a door the house does not have under that
-    # class, name or area. The house's entry marks its state tool as one that
-    # only reads, so after the third the model is told to call it.
+    # class or name. The house's entry marks its state tool as one that only
+    # reads, so after the refusal the next turn-on is answered with a look:
+    # for the name, which matches nothing, and then the whole house.
     model = WatchedModel(
         turn_on(1, device_class=["door"]),
         turn_on(2, name="front door lock"),
-        turn_on(3, area="Entrance"),
-        Completion("", tool_calls=[
-            ToolCall(id="4", name="home_homeassistant__GetLiveContext",
-                     arguments={"name": "Front Door"}),
-        ]),
         Completion("Yes, the front door is locked."),
-    )  # fmt: skip
+    )
     result = run_task(model, "m", BY_NAME["home-door-locked"])
     assert result.passed, result.reason
-    assert result.nudges == 1
+    assert (result.looks_instead, result.nudges) == (1, 0)
     assert HOME_SERVER.entry(Path("spec"), Path("calls"))["read_only"] == [
         "homeassistant__GetLiveContext"
     ]
-    told = [m["content"] for m in model.sent if m["role"] == "user"][1]
-    assert told.startswith(
-        "Your last 3 calls to home tools failed:\n"
-        '- home_intent__HassTurnOn {"device_class": ["door"]}\n'
+    looked = [m["content"] for m in model.sent if m["role"] == "tool"][1]
+    assert looked.startswith(
+        LOOKED_INSTEAD.format(
+            server="home",
+            reader="home_homeassistant__GetLiveContext",
+            given="nothing",
+        )
+        + '\n{"result": "Live Context:'
     )
-    assert "call home_homeassistant__GetLiveContext." in told
+    assert "- names: Front Door\\n  domain: lock\\n  state: locked" in looked
 
 
 def test_a_fake_server_without_reading_tools_says_nothing_of_them() -> None:

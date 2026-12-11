@@ -148,8 +148,9 @@ address (not checked).
 `homeassistant__GetLiveContext` only reads the state of the exposed devices,
 so `read_only` lets it run without asking. Leave the line out to be asked.
 The line also tells Hearth which tool reads the house: when a model's calls
-to Home Assistant keep failing, Hearth names it as the one to call (see
-[What to ask](#what-to-ask)).
+to Home Assistant keep failing, Hearth names it as the one to call, and once
+Home Assistant has refused a call that acts, Hearth looks with it in place of
+the next one (see [What to ask](#what-to-ask)).
 
 ### The tools
 
@@ -283,6 +284,17 @@ other 3 it went on with calls that act, and the house accepted some: the
 front door was unlocked and locked again, and a thermostat was set a degree
 higher. `bonsai-2:27b`, the default on Ollama, read the state with its first
 call in all 10 of its runs of the two questions, and made no call that acts.
+
+A small model also uses a call that acts to look: an accepted turn-on answers
+with the devices it matched. Asked to turn on a garage heater the house does
+not have, `ornith-1.5:9b` turned on the whole garage to see what was there,
+which opened the garage door in 2 of 5 runs. So once Home Assistant has
+refused a call that acts, Hearth runs the next one as a look instead:
+`homeassistant__GetLiveContext`, with the call's name or area where it gives
+one (see [Keeping steps short](Keeping-Steps-Short)). With that,
+`ornith-1.5:9b` opened no garage door in its five runs, answered the two
+questions above 10 of 10 in 2 to 4 calls a run instead of 4 to 11, and passed
+24 of the 25 home runs, against 23 without it (#212).
 
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a

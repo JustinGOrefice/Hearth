@@ -13,6 +13,8 @@ from hearth.agent import (
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
+    LOOK_FIRST,
+    LOOKED_INSTEAD,
     Agent,
     AgentUI,
     failing_nudge,
@@ -1114,7 +1116,9 @@ def test_calls_in_a_row_that_fail_get_a_word_that_names_the_reading_tool(
 ) -> None:
     # Asked whether the front door was locked, ornith-1.5:9b made one turn-on
     # call a step for a door under another name each time, and never read the
-    # house's state. No two calls were the same, so nothing stopped it.
+    # house's state. No two calls were the same, so nothing stopped it. Here
+    # read-only mode refuses them before they reach the house, so no look is
+    # made for the model (LOOKED_INSTEAD), and the word names the tool.
     host = House()
     model = Model(
         turn_on(1, "front door lock"),
@@ -1124,7 +1128,7 @@ def test_calls_in_a_row_that_fail_get_a_word_that_names_the_reading_tool(
         Completion("Yes, it is locked."),
     )
     bridge = FakeBridge(house_tools(host, read_only=True))
-    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent = Agent(model, settings, PermissionPolicy("readonly"), tmp_path, mcp=bridge)
 
     assert agent.run("Is the front door locked?") == "Yes, it is locked."
 
@@ -1186,8 +1190,10 @@ def test_the_word_names_no_tool_the_entry_does_not_mark_as_reading(
 def test_a_call_that_works_starts_the_count_of_failed_calls_again(
     settings: Settings, tmp_path: Path
 ) -> None:
+    # Without a tool that only reads, the calls that act after a refusal are
+    # not held back (LOOK_FIRST), so the lamp that works is turned on.
     def run(*replies: Completion) -> Agent:
-        bridge = FakeBridge(house_tools(House(), read_only=True))
+        bridge = FakeBridge(house_tools(House()))
         agent = Agent(
             Model(*replies), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge
         )
@@ -1261,11 +1267,179 @@ def test_failing_on_after_two_words_from_the_user_ends_the_turn(
 
     assert agent.run("Is the front door locked?") == FAILING_NOTE
 
-    assert agent.last_stats.steps == 3 * FAILURES_BEFORE_NUDGE
-    assert len(host.calls) == 3 * FAILURES_BEFORE_NUDGE
+    # After each refusal the next call is answered with a look instead
+    # (LOOKED_INSTEAD), which neither ends the run of failures nor counts.
+    turn_ons = [c for c in host.calls if c[1] == "HassTurnOn"]
+    looks = [c for c in host.calls if c[1] == "GetLiveContext"]
+    assert len(turn_ons) == 3 * FAILURES_BEFORE_NUDGE
+    assert len(looks) == len(turn_ons) - 1
+    assert agent.last_stats.steps == len(host.calls)
+    assert agent.last_stats.looks_instead == len(looks)
     # Each word lists only the calls since the one before.
     assert [text.count("\n- ") for text in said(agent)[1:]] == [3, 3]
     assert ui.notices == [FAILING_NOTE]
+
+
+def results(agent: Agent) -> list[str]:
+    return [m["content"] for m in agent.messages if m["role"] == "tool"]
+
+
+class Garage(House):
+    """A house whose look takes a name, and finds no heater."""
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        if tool == "GetLiveContext":
+            self.calls.append((server, tool, args))
+            if "heater" in args.get("name", ""):
+                raise ToolError("No exposed entities matched name 'heater'")
+            return f"- names: Garage Door {json.dumps(args)}"
+        return super().call_tool(server, tool, args)
+
+
+def garage_tools(host: Host) -> list[McpTool]:
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+    look = McpTool(host, "home", "GetLiveContext", "", schema, read_only=True)
+    return [mcp_tool(host), look]
+
+
+def test_after_a_refused_call_that_acts_the_next_is_answered_with_a_look(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked to turn on a garage heater there is none of, ornith-1.5:9b had
+    # two turn-ons refused, then turned on the whole garage "to check what is
+    # there", which opened the garage door (GPU runs for #212).
+    host = Garage()
+    model = Model(
+        turn_on(1, "garage heater"),  # refused by the house
+        turn_on(2, "garage"),  # held back, and answered with a look
+        turn_on(3, "lamp"),  # after a look, calls that act run again
+        Completion("There is no garage heater. I turned on the lamp."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+
+    agent.run("Turn on the garage heater.")
+
+    looked = LOOKED_INSTEAD.format(
+        server="home", reader="home_GetLiveContext", given='{"name": "garage"}'
+    )
+    assert looked == (
+        "(Not run: home refused a call that changes things, so this one waits "
+        "until you have looked. Here is what home_GetLiveContext shows, called "
+        'with {"name": "garage"}. Act on what it shows.)'
+    )
+    assert results(agent)[1] == f'{looked}\n- names: Garage Door {{"name": "garage"}}'
+    assert results(agent)[2] == "ok"
+    assert host.calls == [
+        ("home", "HassTurnOn", {"name": "garage heater"}),
+        ("home", "GetLiveContext", {"name": "garage"}),
+        ("home", "HassTurnOn", {"name": "lamp"}),
+    ]
+    assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (1, 0)
+
+
+def test_a_look_refused_with_the_calls_arguments_is_made_with_none(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Garage()
+    model = Model(
+        turn_on(1, "garage heater"),
+        turn_on(2, "heater"),
+        Completion("There is no heater."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Turn on the garage heater.")
+    looked = LOOKED_INSTEAD.format(
+        server="home", reader="home_GetLiveContext", given="nothing"
+    )
+    assert results(agent)[1] == f"{looked}\n- names: Garage Door {{}}"
+    assert host.calls[1:] == [
+        ("home", "GetLiveContext", {"name": "heater"}),
+        ("home", "GetLiveContext", {}),
+    ]
+
+
+def test_when_no_look_works_the_call_is_held_back_and_counts_as_failed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    class Blind(Garage):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            if tool == "GetLiveContext":
+                self.calls.append((server, tool, args))
+                raise ToolError("the house did not answer")
+            return super().call_tool(server, tool, args)
+
+    host = Blind()
+    model = Model(
+        turn_on(1, "garage heater"),
+        turn_on(2, "garage"),
+        turn_on(3, "lamp"),
+        Completion("The house is not answering."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Turn on the garage heater.")
+    held = LOOK_FIRST.format(server="home", readers="home_GetLiveContext")
+    assert results(agent)[1:] == [held, held]
+    assert [c for c in host.calls if c[1] == "HassTurnOn"] == [
+        ("home", "HassTurnOn", {"name": "garage heater"})
+    ]
+    # The refusal and the two held back are three failed calls in a row.
+    assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (0, 1)
+
+
+def test_a_refused_look_holds_back_nothing(settings: Settings, tmp_path: Path) -> None:
+    class Busy(House):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            if tool == "GetLiveContext":
+                raise ToolError("the house is busy")
+            return super().call_tool(server, tool, args)
+
+    host = Busy()
+    model = Model(
+        calling("home_GetLiveContext", {}),
+        turn_on(1, "lamp"),
+        Completion("The lamp is on."),
+    )
+    bridge = FakeBridge(house_tools(host, read_only=True))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Turn on the lamp.") == "The lamp is on."
+    assert host.calls == [("home", "HassTurnOn", {"name": "lamp"})]
+
+
+def test_nothing_is_held_back_without_a_tool_that_only_reads(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = House()
+    model = Model(
+        *(turn_on(n, f"door {n}") for n in range(3)),
+        turn_on(3, "lamp"),
+        Completion("There is no door, but the lamp is on."),
+    )
+    bridge = FakeBridge(house_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Is the front door locked?")
+    assert agent.last_stats.nudges == 1
+    assert host.calls[-1] == ("home", "HassTurnOn", {"name": "lamp"})
+    assert results(agent)[-1] == "ok"
+
+
+def test_calls_that_act_are_held_back_only_until_the_turn_ends(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = House()
+    model = Model(
+        *(turn_on(n, f"door {n}") for n in range(3)),
+        Completion("I could not find the door."),
+        turn_on(3, "lamp"),
+        Completion("The lamp is on."),
+    )
+    bridge = FakeBridge(house_tools(host, read_only=True))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Is the front door locked?")
+    assert agent.run("Turn on the lamp.") == "The lamp is on."
+    assert host.calls[-1] == ("home", "HassTurnOn", {"name": "lamp"})
 
 
 def test_tools_follow_the_bridge_and_its_notices_reach_the_user(
