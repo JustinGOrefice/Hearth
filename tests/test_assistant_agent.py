@@ -2221,6 +2221,49 @@ def test_the_model_corrects_and_forgets_what_it_remembered(
     assert settings.memory_path.read_text(encoding="utf-8") == before
 
 
+def test_remember_points_at_an_old_fact_only_when_no_call_takes_it_out(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Remember first and forget after, in one reply: when remember runs, the
+    # old fact is still saved, but the forget beside it takes it out (#219).
+    settings.memory_path.parent.mkdir(parents=True)
+    settings.memory_path.write_text(
+        "- Works at Acme (2026-12-01)\n- Uses npm for JavaScript projects (2026-12-01)\n",
+        encoding="utf-8",
+    )
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("remember", "c1", fact="Works at Globex"),
+                call("forget", "c2", fact="Works at Acme"),
+            ],
+        ),
+        Completion(
+            "",
+            tool_calls=[
+                call("remember", "c3", fact="Uses pnpm for JavaScript projects")
+            ],
+        ),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("I work at Globex now, and use pnpm.") == "Done."
+
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results == [
+        "Remembered: Works at Globex",
+        "Forgot: Works at Acme (2026-12-01)",
+        (
+            "Remembered: Uses pnpm for JavaScript projects\n"
+            'An older fact is still saved and may say otherwise: "Uses npm for '
+            'JavaScript projects". Unless it is removed, both stay in your memory. '
+            "If the new one corrects it, call forget with that text."
+        ),
+    ]
+
+
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
     # A backend that reuses a repeated prompt prefix loses it all when the
     # system prompt changes, so it must not change from minute to minute.

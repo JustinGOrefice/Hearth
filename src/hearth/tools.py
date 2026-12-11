@@ -169,6 +169,9 @@ class ToolContext:
     http_transport: httpx.BaseTransport | None = None
     # Where reminders are kept; beside memory.md when not given.
     reminders_path: Path | None = None
+    # The calls in the model's reply being run, by name and arguments, so that
+    # remember does not point at a fact a forget beside it takes out (#219).
+    reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     @property
     def reminders_file(self) -> Path:
@@ -2502,7 +2505,48 @@ class RememberTool(Tool):
         if replaces and not gone:
             which = _which_fact(facts, found, replaces, apart_from=already)
             result.append(f"Nothing was replaced: {which}")
+        elif not replaces and not already:
+            result += _older_facts(facts, fact, ctx)
         return "\n".join(result)
+
+
+def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
+    """Name the saved facts that the new one may correct, if any is like it.
+
+    Told "I've moved from npm to pnpm", Qwen3.5 saved the new fact beside the
+    old one, without replaces (#186). It acts on a hint in a tool's result
+    (#178), so this is one; better none than one that points at an unrelated
+    fact, which the model may then remove (#219).
+
+    The words matter. Told only that the old fact "may say otherwise", with
+    replaces or forget to choose from, Qwen3.5 took it out in 2 of the 4
+    corrections where the hint fired. Told also that both stay in its memory
+    unless it is removed, and to call forget, it took it out in all 4: the
+    points this wording was chosen on (#219).
+    """
+    # Facts that another call of the same reply takes out, or has.
+    going: set[int] = set()
+    for name, args in ctx.reply_calls:
+        key = {"forget": "fact", "remember": "replaces"}.get(name)
+        text = " ".join(str(args.get(key) or "").split()) if key else ""
+        found = memory.find(facts, text)
+        if found and memory.same(facts, found):
+            going.update(found)
+    texts = [memory.text_of(facts[i]) for i in memory.alike(facts, fact, 2, going)]
+    quoted = " and ".join(f'"{text}"' for text in texts)
+    if len(texts) == 1:
+        return [
+            f"An older fact is still saved and may say otherwise: {quoted}. Unless "
+            "it is removed, both stay in your memory. If the new one corrects it, "
+            "call forget with that text."
+        ]
+    if texts:
+        return [
+            f"Older facts are still saved and may say otherwise: {quoted}. Unless "
+            "they are removed, all stay in your memory. If the new one corrects "
+            "them, call forget with the text of each it corrects."
+        ]
+    return []
 
 
 class ForgetTool(Tool):

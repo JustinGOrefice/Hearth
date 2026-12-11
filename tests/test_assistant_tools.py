@@ -2201,6 +2201,116 @@ def test_remember_does_not_save_a_fact_twice(facts: ToolContext) -> None:
     assert remembered(facts) == FACTS[:2]
 
 
+# The facts #186 asked Qwen3.5 to correct.
+OLD_FACTS = [
+    "- Uses npm for JavaScript projects (2026-12-01)",
+    "- Works at Acme (2026-12-01)",
+    "- Prefers tabs in Python (2026-12-01)",
+    "- Prefers tabs in Go (2026-12-01)",
+]
+
+
+@pytest.fixture
+def old_facts(ctx: ToolContext) -> ToolContext:
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_text("".join(f"{fact}\n" for fact in OLD_FACTS), "utf-8")
+    return ctx
+
+
+def test_remember_points_at_an_older_fact_the_new_one_may_correct(
+    old_facts: ToolContext,
+) -> None:
+    # Told "I've moved from npm to pnpm", Qwen3.5 saved the new fact beside
+    # the old one, without replaces (#186, #219).
+    out = RememberTool().run({"fact": "Uses pnpm for JavaScript projects"}, old_facts)
+    assert out == (
+        "Remembered: Uses pnpm for JavaScript projects\n"
+        'An older fact is still saved and may say otherwise: "Uses npm for '
+        'JavaScript projects". Unless it is removed, both stay in your memory. If '
+        "the new one corrects it, call forget with that text."
+    )
+    out = RememberTool().run({"fact": "User works at Globex"}, old_facts)
+    assert out.splitlines()[1].startswith(
+        'An older fact is still saved and may say otherwise: "Works at Acme".'
+    )
+    # Nothing is taken out: whether it is a correction is the model's to say.
+    assert remembered(old_facts)[:4] == OLD_FACTS
+    # Given to forget as the result says, the old fact goes.
+    out = ForgetTool().run({"fact": "Uses npm for JavaScript projects"}, old_facts)
+    assert out == f"Forgot: {OLD_FACTS[0][2:]}"
+
+
+def test_remember_names_two_older_facts_at_most(old_facts: ToolContext) -> None:
+    out = RememberTool().run({"fact": "Prefers tabs in Rust"}, old_facts)
+    assert out == (
+        "Remembered: Prefers tabs in Rust\n"
+        'Older facts are still saved and may say otherwise: "Prefers tabs in '
+        'Python" and "Prefers tabs in Go". Unless they are removed, all stay in '
+        "your memory. If the new one corrects them, call forget with the text of "
+        "each it corrects."
+    )
+    # Now three are alike, and the first two are named.
+    out = RememberTool().run({"fact": "Prefers tabs in C"}, old_facts)
+    assert out.splitlines()[1].startswith(
+        'Older facts are still saved and may say otherwise: "Prefers tabs in '
+        'Python" and "Prefers tabs in Go".'
+    )
+
+
+def test_remember_names_no_fact_that_only_shares_a_word(old_facts: ToolContext) -> None:
+    # Better none than an unrelated fact, which the model may then remove.
+    out = RememberTool().run({"fact": "Uses Python for work"}, old_facts)
+    assert out == "Remembered: Uses Python for work"
+    old_facts.memory_path.unlink()
+    out = RememberTool().run({"fact": "Works at Globex"}, old_facts)
+    assert out == "Remembered: Works at Globex"
+
+
+def test_remember_names_no_older_fact_that_is_taken_out(old_facts: ToolContext) -> None:
+    # By a forget in the same reply: named, the model would forget it again.
+    old_facts.reply_calls = [
+        ("remember", {"fact": "User works at Globex"}),
+        ("forget", {"fact": "works at  ACME"}),
+    ]
+    out = RememberTool().run({"fact": "User works at Globex"}, old_facts)
+    assert out == "Remembered: User works at Globex"
+    # A forget of another fact, or of text that fits two, takes none of them.
+    old_facts.reply_calls = [("forget", {"fact": "Prefers tabs in Go"})]
+    out = RememberTool().run({"fact": "Uses pnpm for JavaScript projects"}, old_facts)
+    assert 'may say otherwise: "Uses npm for JavaScript projects"' in out
+    old_facts.reply_calls = [("forget", {"fact": "tabs"}), ("bash", {"fact": "tabs"})]
+    out = RememberTool().run({"fact": "Prefers tabs in Rust"}, old_facts)
+    assert 'otherwise: "Prefers tabs in Python" and "Prefers tabs in Go"' in out
+    old_facts.reply_calls = []
+
+    # By replaces: the result says so, or names the closest when it missed.
+    out = RememberTool().run(
+        {"fact": "Uses yarn for JavaScript projects", "replaces": "Uses npm"},
+        old_facts,
+    )
+    assert out == (
+        "Remembered: Uses yarn for JavaScript projects\n"
+        "Forgot: Uses npm for JavaScript projects (2026-12-01)"
+    )
+    out = RememberTool().run(
+        {"fact": "Works at Initech", "replaces": "User works at Acme"}, old_facts
+    )
+    assert out.splitlines()[:3] == [
+        "Remembered: Works at Initech",
+        (
+            "Nothing was replaced: no remembered fact matches User works at Acme. "
+            "The closest:"
+        ),
+        "- Works at Acme (2026-12-01)",
+    ]
+    assert out.splitlines()[-1] == "Call forget with the text of the one you mean."
+    assert "may say otherwise" not in out
+    # A fact remembered already is not saved again, and nothing new is said.
+    out = RememberTool().run({"fact": "user works at  GLOBEX"}, old_facts)
+    assert out.startswith("Already remembered: User works at Globex (")
+    assert len(out.splitlines()) == 1
+
+
 def test_memory_tools_leave_a_file_that_is_not_utf8_as_it_is(ctx: ToolContext) -> None:
     # Saved by hand in Windows' own encoding: written back as it was read,
     # the é would be lost.

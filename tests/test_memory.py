@@ -66,6 +66,71 @@ def test_closest_offers_only_facts_that_are_alike() -> None:
     assert memory.closest([], "anything") == []
 
 
+# What Qwen3.5 saved in #186's runs, and corrections in other domains, with
+# the old fact each one corrects (#219).
+@pytest.mark.parametrize(
+    ("new", "old"),
+    [
+        ("User uses pnpm instead of npm for JavaScript projects.", "Uses npm for JavaScript projects"),
+        ("Uses pnpm for JavaScript projects", "Uses npm for JavaScript projects"),
+        ("User prefers yarn for JavaScript projects instead of npm.", "Uses npm for JavaScript projects"),
+        ("User no longer works at Acme.", "Works at Acme"),
+        ("User works at Globex", "Works at Acme"),
+        ("User left Acme last month", "Works at Acme"),
+        ("Does not prefer tabs in Python or Go", "Prefers tabs in Python"),
+        ("Prefers spaces in Go", "Prefers tabs in Go"),
+        ("Uses Neovim as their editor", "Uses VS Code as their editor"),
+        ("User lives in Denver", "Lives in Boston"),
+        ("User's dog is named Max, not Rex", "Has a dog named Rex"),
+    ],
+)  # fmt: skip
+def test_alike_finds_the_fact_a_new_one_may_correct(new: str, old: str) -> None:
+    facts = ["- Name is Sam (2026-01-02)", f"- {old} (2026-12-01)"]
+    assert memory.alike(facts, new) == [1]
+
+
+# Better no fact than one that is not about the same thing: the model may
+# remove it. A word in common is not enough.
+@pytest.mark.parametrize(
+    ("new", "old"),
+    [
+        ("Uses Python for work", "Works at Acme"),
+        ("Uses Python for work", "Prefers tabs in Python"),
+        ("Uses Python for work", "Uses npm for JavaScript projects"),
+        ("Writes tests in Python", "Prefers tabs in Python"),
+        ("Prefers pytest for Python tests", "Prefers tabs in Python"),
+        ("Prefers dark mode", "Prefers tabs in Python"),
+        ("Has a cat named Tom", "Has a dog named Rex"),
+        ("Uses TypeScript for frontend projects", "Uses npm for JavaScript projects"),
+        ("Works from home on Fridays", "Works at Acme"),
+        ("Lives with two cats", "Lives in Boston"),
+        ("Prefers spaces in Go", "Prefers tabs in Python"),
+    ],
+)  # fmt: skip
+def test_alike_leaves_out_facts_that_only_share_a_word(new: str, old: str) -> None:
+    assert memory.alike([f"- {old} (2026-12-01)"], new) == []
+
+
+def test_alike_gives_the_most_alike_first_and_each_fact_once() -> None:
+    facts = [
+        "- Prefers tabs in Python (2026-12-01)",
+        "- Prefers tabs in Go (2026-12-01)",
+        "- prefers  TABS in go (2026-12-05)",  # remembered twice
+        "- Prefers tabs in C (2026-12-01)",
+        "- Works at Acme (2026-12-01)",
+    ]
+    assert memory.alike(facts, "Prefers spaces in Go") == [1]
+    # Three are alike; two are given, the first copy of a fact for both.
+    assert memory.alike(facts, "Prefers tabs in Rust") == [0, 1]
+    assert memory.alike(facts, "Prefers tabs in Rust", most=1) == [0]
+    assert memory.alike(facts, "Prefers tabs in Rust", apart_from=[0, 1]) == [2, 3]
+    assert memory.alike(facts, "Prefers tabs in Rust", apart_from=[0, 1, 2]) == [3]
+    # A fact that says what the new one says is not one it corrects.
+    assert memory.alike(facts, "User works at  ACME.") == []
+    assert memory.alike(facts, "?!") == []
+    assert memory.alike([], "Works at Globex") == []
+
+
 def test_known_finds_a_fact_whatever_its_date() -> None:
     assert memory.known(FACTS, "i use  NPM") == [1]
     assert memory.known(FACTS, "I use npm (2026-12-09)") == [1]

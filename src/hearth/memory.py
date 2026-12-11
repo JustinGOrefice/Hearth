@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 # Characters of the file that reach the system prompt.
@@ -19,6 +20,34 @@ OMITTED = "[... older entries omitted]"
 _FACT = re.compile(r"^\s*(?:[-*]\s+)?(.*?)(?:\s*\(\d{4}-\d{2}-\d{2}\))?\s*$")
 # How alike a fact must be to text that matches none, to be offered for it.
 _CLOSE = 0.6
+
+# How alike, word for word, a new fact must be to an old one to say something
+# else of the same thing (#219). From the facts Qwen3.5 wrote in #186's runs:
+# "Works at Globex" against "Works at Acme" is 0.67. Facts that are only
+# like each other are at most 0.6: "Has a cat named Tom" against "Has a dog
+# named Rex" is 0.5, "Uses TypeScript for frontend projects" against "Uses
+# npm for JavaScript projects" 0.6.
+_ALIKE = 0.65
+_WORD = re.compile(r"[\w+#]+(?:['.\-][\w+#]+)*")
+# Words left out before facts are compared.
+_SKIPPED = frozenset({"a", "an", "the", "user"})
+# Words that say nothing of what a fact is about, even in common with another
+# fact. A fact's other words are its subject: npm, javascript and project in
+# "Uses npm for JavaScript projects".
+_COMMON = frozenset(
+    """
+    i me my mine we us our you your he him his she her they them their it its
+    this that these those some any every all each both other another
+    is am are was were be been being has have had having do does did doing
+    will would can could should may might must shall
+    not no never don't doesn't didn't isn't longer more anymore now currently
+    still also too only just really actually instead usually always often well
+    of for in at on to from with without as by about into over under than then
+    and or but so if when while
+    use used using prefer preferred like liked love loved want wanted need
+    needed work worked working live lived living named called
+    """.split()
+)
 
 
 class NotUtf8(ValueError):
@@ -93,6 +122,66 @@ def closest(facts: list[str], text: str) -> list[int]:
         for i, fact in enumerate(facts)
     ]
     return [i for score, i in sorted(scored, reverse=True)[:3] if score >= _CLOSE]
+
+
+def _words(fact: str) -> tuple[list[str], set[str]]:
+    """A fact's words, to compare it with others, and the words of its subject.
+
+    In lower case, without a plural's s, so that "Uses" is "use", and without
+    "the" or "user": Qwen3.5 writes "User works at Globex".
+    """
+    words: list[str] = []
+    subject: set[str] = set()
+    for word in _WORD.findall(text_of(fact).casefold()):
+        word = word.removesuffix("'s")
+        plural = len(word) > 3 and word.endswith("s") and not word.endswith("ss")
+        stem = word[:-1] if plural else word
+        if stem in _SKIPPED:
+            continue
+        words.append(stem)
+        if word not in _COMMON and stem not in _COMMON:
+            subject.add(stem)
+    return words, subject
+
+
+def alike(
+    facts: list[str], fact: str, most: int = 2, apart_from: Iterable[int] = ()
+) -> list[int]:
+    """Facts that may say something else of what fact is about, the most alike first.
+
+    One is alike when it says the same, word for word, but for a word or two
+    ("Works at Globex" and "Works at Acme"), or when fact names its subject:
+    two of its words that are not common ("Uses pnpm instead of npm for
+    JavaScript projects" and "Uses npm for JavaScript projects"), or its only
+    one ("Left Acme last month" and "Works at Acme"). One word in common is
+    not enough: "Uses Python for work" is not about "Prefers tabs in Python".
+    Copies of one fact count once; facts that say what fact says, none.
+    apart_from: facts that are not looked at.
+    """
+    words, subject = _words(fact)
+    if not words:
+        return []
+    skip = set(apart_from)
+    matcher = difflib.SequenceMatcher(None, b=words)
+    scored = []
+    for i, old in enumerate(facts):
+        old_words, old_subject = _words(old)
+        if i in skip or old_words == words:
+            continue
+        matcher.set_seq1(old_words)
+        ratio = matcher.ratio()
+        shared = len(subject & old_subject)
+        named = min(2, len(old_subject))
+        if ratio >= _ALIKE or (named and shared >= named):
+            scored.append((-ratio, -shared, i))
+    found: list[int] = []
+    texts: set[str] = set()
+    for _, _, i in sorted(scored):
+        text = _plain(text_of(facts[i]))
+        if text not in texts and len(found) < most:
+            texts.add(text)
+            found.append(i)
+    return found
 
 
 def known(facts: list[str], fact: str) -> list[int]:
