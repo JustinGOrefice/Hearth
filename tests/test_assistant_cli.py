@@ -1269,10 +1269,10 @@ def test_main_one_shot_cuts_long_piped_input_and_says_so(
         "Input piped in with the request:\n```\nstart of the log\n"
     )
     assert prompt.endswith("\nthe error is at the end\n```\n\nwhy did this fail?")
-    assert f"[{len(log) - 12_000} characters omitted]" in prompt
-    assert len(prompt) < 12_200
+    assert f"[{len(log) - 6_000} characters omitted]" in prompt
+    assert len(prompt) < 6_200
     assert (
-        f"(The piped input is {len(log):,} characters long. The model gets 12,000 "
+        f"(The piped input is {len(log):,} characters long. The model gets 6,000 "
         "of them, from its start and its end.)"
     ) in capsys.readouterr().out
 

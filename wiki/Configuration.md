@@ -7,7 +7,7 @@
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |
 | `HEARTH_MAX_TOKENS` | `2048` | reply length limit |
 | `HEARTH_CONTEXT_BUDGET` | `16000` on Lemonade, `32000` on Ollama | most tokens of conversation sent per step. See [On a GPU with Ollama](Running-on-a-GPU#how-much-conversation-to-send) for why they differ |
-| `HEARTH_TOOL_OUTPUT_CHARS` | `6000` | most characters of a tool's output the model is shown. `hearth -p` takes twice as many of the text piped to it |
+| `HEARTH_TOOL_OUTPUT_CHARS` | `6000` | most characters of a tool's output the model is shown, and of the text piped to `hearth -p` |
 | `HEARTH_THINKING` | `off` | `on` lets a thinking model, such as Qwen3.5, think for as long as it likes before it answers. Off, it still thinks, but for less long: a benchmark task took 27.9 s against 34.5 s, with no fewer passed (20 runs each way) |
 | `HEARTH_KEEP_ALIVE` | `30m` | Ollama only: how long the model stays loaded after a request. A duration (`30m`, `2h`), seconds, `-1` for as long as Ollama runs, or `default` for Ollama's own 5 minutes. See [On a GPU with Ollama](Running-on-a-GPU) for what it costs |
 | `HEARTH_SAVE_SESSIONS` | `on` | `off` stops saving conversations for `hearth -c` and `--resume`. Saved ones can still be resumed. See [Using Hearth](Using-Hearth#picking-a-conversation-up-again) for what they hold |
