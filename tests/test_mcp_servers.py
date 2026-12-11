@@ -82,6 +82,87 @@ def test_only_the_tools_listed_are_offered(home: Path) -> None:
         assert set(bridge.list_tools()) == {"t_add", "t_echo"}
 
 
+def test_a_tool_is_made_with_the_unless_of_its_entry(home: Path) -> None:
+    entry = stdio(always_ask=["unlock", {"tool": "echo", "unless": {"text": ["hi"]}}])
+    with bridge_for(entry, home=home) as bridge:
+        tools = bridge.list_tools()
+        echo, unlock = tools["t_echo"], tools["t_unlock"]
+        assert echo.always_ask and unlock.always_ask
+        assert not echo.asks_always({"text": "hi"}) and echo.asks_always({"text": "x"})
+        assert unlock.asks_always({"door": "hi"})
+        assert bridge.take_notices() == []
+
+
+def test_an_unless_for_an_argument_the_tool_does_not_take_is_said_once(
+    home: Path,
+) -> None:
+    """No call can give such an argument, so the tool asks every time: safe,
+    but not what the entry meant."""
+    entry = stdio(always_ask=[
+        {"tool": "echo", "unless": {"texts": ["hi"], "text": ["hi"]}},
+        {"tool": "ech", "unless": {"text": ["hi"]}},
+    ])  # fmt: skip
+    with bridge_for(entry, home=home) as bridge:
+        tools = bridge.list_tools()
+        assert tools["t_echo"].asks_always({"text": "hi"})
+        said = bridge.take_notices()
+        assert said == [
+            (
+                "MCP server t: `always_ask` in its entry names 'ech', which is "
+                "not one of its tools, so no tool is held back for it in auto "
+                "mode. Did you mean 'echo'? `hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `unless` for 'echo' names the argument 'texts', "
+                "which that tool does not take, so it asks every time."
+            ),
+        ]
+        bridge.list_tools()
+        assert bridge.take_notices() == []
+
+
+def test_the_unless_notice_reads_the_schema_as_the_tool_does() -> None:
+    """A schema whose top level is a reference, as pydantic writes them: the
+    tool takes `domain`, so there is nothing to say, and lights are spared."""
+    referenced = {
+        "$ref": "#/$defs/Args",
+        "$defs": {
+            "Args": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "domain": {"type": "array", "items": {"type": "string"}},
+                },
+            }
+        },
+    }
+    config = parse_server(
+        "home",
+        {
+            "command": "x",
+            "always_ask": [
+                {"tool": "off", "unless": {"domain": ["light"], "floor": ["Up"]}}
+            ],
+        },
+        {},
+    )
+    assert mcp_client.unknown_arguments(config, {"off": referenced}) == [
+        "MCP server home: `unless` for 'off' names the argument 'floor', which "
+        "that tool does not take, so it asks every time."
+    ]
+    tool = mcp_client.McpTool(
+        None,  # type: ignore[arg-type]
+        "home",
+        "off",
+        "",
+        referenced,
+        always_ask=True,
+        unless={"domain": frozenset({"light"})},
+    )
+    assert tool.always_covers({"domain": ["light"]}) == "domain light"
+    assert tool.asks_always({"name": "Front Door"})
+
+
 def test_a_name_in_the_entry_that_is_no_tool_is_said_once(home: Path) -> None:
     """The lists match a server's names exactly. Home Assistant's changed, from
     HassTurnOn to intent__HassTurnOn, and an entry with the old one held
@@ -794,7 +875,10 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
         settings.home,
         {
             "t": {"command": sys.executable, "args": [SERVER], "read_only": ["add"],
-                  "always_ask": ["unlock"]},
+                  "always_ask": [
+                      "unlock",
+                      {"tool": "echo", "unless": {"text": ["hi", "bye"]}},
+                  ]},
             "gone": {"command": "no-such-program-hearth"},
         },
     )  # fmt: skip
@@ -804,7 +888,8 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "Extras: mcp installed" in text
     assert "MCP server t: running, 15 tools offered, about" in text
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
-    assert "t_unlock: always asks" in text and "destructiveHint=True" in text
+    assert "t_unlock: always asks, ~" in text and "destructiveHint=True" in text
+    assert "t_echo: always asks, unless text is bye or hi, ~" in text
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
 

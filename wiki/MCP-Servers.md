@@ -53,7 +53,7 @@ Hearth's own keys, per server:
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
 | `read_only` | tools that run without asking, in every mode |
-| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)) |
+| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
 | `auth` | `"oauth"` to sign in; see below |
@@ -106,6 +106,34 @@ The prompt names the server, the tool and the arguments. A server's own
 `readOnlyHint` is shown by `--doctor` to help you fill in `read_only`, but it
 is not trusted on its own: it comes from the server. `hearth serve` cannot ask
 anyone, so there a tool in `always_ask` is refused.
+
+### A tool that does two things
+
+Some servers do a harmless thing and a serious one with the same tool. Home
+Assistant's `intent__HassTurnOff` turns off a light and unlocks a door. In
+`always_ask` every light would ask too, so a tool there can say which calls
+need not:
+
+```json
+"always_ask": [
+  "unlock",
+  {"tool": "intent__HassTurnOff", "unless": {"domain": ["light", "fan"]}}
+]
+```
+
+A call is let through when it gives each argument the `unless` names, with
+no value but the ones listed. A string counts as one value and a list as
+several, and values match exactly. Such a call is treated as any other
+tool's in the table above, and an "always" answer covers the tool with those
+values only: after "always" for `domain light`, a call for `fan` asks once
+more. Every other call of the tool asks every time, one that leaves the
+argument out among them.
+
+This is only as good as the server: it holds if the server never acts
+outside what the argument says. Home Assistant looks at `domain` first,
+which was checked on a test instance. For another server, try it before
+relying on it. An `unless` naming an argument the tool does not take lets
+nothing through, and Hearth says so when it starts.
 
 ### Sending a message
 

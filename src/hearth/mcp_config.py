@@ -54,6 +54,9 @@ class ServerConfig:
     read_only: frozenset[str] = frozenset()
     # Tools that ask even in auto mode, and that "always" does not cover.
     always_ask: frozenset[str] = frozenset()
+    # For some of those, the calls that need not: by tool, the values an
+    # argument may have, as {tool: {argument: values}}. See `McpTool.spared`.
+    ask_unless: dict[str, dict[str, frozenset[str]]] = field(default_factory=dict)
     enabled: bool = True
     # "oauth" to sign in with `hearth mcp login NAME`.
     auth: str | None = None
@@ -167,7 +170,7 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
     if "tools" in entry:
         server.tools = _strings(entry, "tools")
     server.read_only = frozenset(_strings(entry, "read_only"))
-    server.always_ask = frozenset(_strings(entry, "always_ask"))
+    server.always_ask, server.ask_unless = _always_ask(entry)
     if both := server.read_only & server.always_ask:
         raise ConfigError(f"{sorted(both)[0]!r} is in both read_only and always_ask")
     auth = entry.get("auth")
@@ -228,6 +231,52 @@ def _strings(entry: dict[str, Any], key: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ConfigError(f"{key} must be a list of strings")
     return list(value)
+
+
+def _always_ask(
+    entry: dict[str, Any],
+) -> tuple[frozenset[str], dict[str, dict[str, frozenset[str]]]]:
+    """The tools of `always_ask`, and what `unless` says for those given as
+    {"tool": name, "unless": {argument: [values]}}."""
+    value = entry.get("always_ask", [])
+    wrong = ConfigError(
+        "always_ask must be a list of tool names, or of "
+        '{"tool": name, "unless": {argument: [values]}}'
+    )
+    if not isinstance(value, list):
+        raise wrong
+    names: list[str] = []
+    unless: dict[str, dict[str, frozenset[str]]] = {}
+    for item in value:
+        if isinstance(item, str):
+            names.append(item)
+            continue
+        if not isinstance(item, dict) or set(item) != {"tool", "unless"}:
+            raise wrong
+        tool, rule = item["tool"], item["unless"]
+        if not isinstance(tool, str) or not tool:
+            raise wrong
+        if (
+            not isinstance(rule, dict)
+            or not rule
+            or not all(
+                isinstance(values, list)
+                and values
+                and all(isinstance(v, str) for v in values)
+                for values in rule.values()
+            )
+        ):
+            raise ConfigError(
+                f"unless for {tool!r} must give the values an argument may "
+                "have, as {argument: [values]}"
+            )
+        if tool in unless:
+            raise ConfigError(f"{tool!r} is in always_ask twice")
+        unless[tool] = {str(k): frozenset(v) for k, v in rule.items()}
+        names.append(tool)
+    if twice := sorted(t for t in unless if names.count(t) > 1):
+        raise ConfigError(f"{twice[0]!r} is in always_ask twice")
+    return frozenset(names), unless
 
 
 def _string_map(entry: dict[str, Any], key: str) -> dict[str, str]:

@@ -9,7 +9,10 @@ Modes:
 A tool from an MCP server is "external": it asks in ask mode, runs in auto
 and is refused in readonly, unless the user listed it as read_only. One the
 user listed as always_ask asks in every mode but readonly, and "always" does
-not cover it: unlocking a door is the case in mind (#159, #160).
+not cover it: unlocking a door is the case in mind (#159, #160). Where the
+user also said which calls of such a tool need not ask every time (`unless`),
+those are treated as any other external tool's, and "always" covers that
+much only: the tool with those values.
 """
 
 from __future__ import annotations
@@ -122,7 +125,8 @@ class Decision:
 class PermissionPolicy:
     mode: str = "ask"
     confirm: Confirm | None = None
-    # Keys the user answered "always" to: a tool name, or "bash:<program>"
+    # Keys the user answered "always" to: a tool name (with the values an
+    # "always" was limited to, as "home_x: domain light"), or "bash:<program>"
     # ("bash:git push" for programs with subcommands, "bash:gh pr view" for a
     # subcommand that is a group, "bash:uv run pytest" for a subcommand that
     # runs a program).
@@ -138,11 +142,12 @@ class PermissionPolicy:
         if reason := tool.blocked_reason(args):
             return Decision(False, f"Blocked: {reason}.")
         kind = tool.kind(args)
-        if kind == "read" and not tool.always_ask:
+        always = tool.asks_always(args)
+        if kind == "read" and not always:
             return Decision(True)
         if self.mode == "readonly":
             return Decision(False, "Refused: the assistant is in read-only mode.")
-        if tool.always_ask:
+        if always:
             return self._ask(tool, args, None)
         if self.mode == "auto":
             return Decision(True)
@@ -170,7 +175,8 @@ class PermissionPolicy:
     def _key(tool: Tool, args: dict[str, Any]) -> str | None:
         """What an "always" answer covers, or None if it can cover nothing more."""
         if tool.name != "bash":
-            return tool.name
+            covers = tool.always_covers(args)
+            return tool.name if covers is None else f"{tool.name}: {covers}"
         command = str(args.get("command", ""))
         if _COMPOUND.search(command):
             return None
