@@ -244,6 +244,11 @@ is the area Kitchen and the kind `light`, not a device named "kitchen lights".
 Names and areas match whole, whatever their case. An area works only once
 your devices are assigned to areas in Home Assistant.
 
+A model may turn a light off by setting its brightness to 0 with
+`light__HassLightSet`, not with `intent__HassTurnOff`. Home Assistant takes
+0 as off: the light goes off and keeps the brightness it had, so turning it
+on again lights it as before.
+
 What Home Assistant says when it cannot, which the model should pass on:
 
 | Asked for | Answer |
@@ -279,6 +284,9 @@ tools, answers and refuses in the words recorded from the test instance.
   through its API, with the same options. The names of the screens are from
   Home Assistant's own page for the integration.
 - **An older Home Assistant.** Tool names and answers are 2026.12.2's.
+- **Brightness 0.** That it turns a light off is read from 2026.12.2's
+  source and the tool's own description ("0 is off"), not tried on the test
+  instance.
 - **The Home Assistant set** and sets other integrations add: only their
   count was seen (55 tools on the main address as installed).
 - **Scripts you expose**, which Home Assistant offers as tools of their own.

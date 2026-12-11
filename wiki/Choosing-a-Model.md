@@ -108,7 +108,10 @@ answer and how they refuse were recorded from Home Assistant 2026.12.2 with
 its demo devices. The tasks have not been run on real models.
 
 - `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
-  not the coffee maker, which is a switch in the same area.
+  not the coffee maker, which is a switch in the same area. Setting them to
+  brightness 0 with `light__HassLightSet` passes as well: Home Assistant
+  turns a light off at 0, and a light that is off is compared without the
+  brightness it keeps for later.
 - `home-dim`: "dim the living room lights to 30%." Both lights at 30 of 100,
   and on.
 - `home-door-locked`: "is the front door locked?" It has to look, say that it
