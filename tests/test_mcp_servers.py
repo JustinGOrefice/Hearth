@@ -121,6 +121,48 @@ def test_an_unless_for_an_argument_the_tool_does_not_take_is_said_once(
         assert bridge.take_notices() == []
 
 
+def test_the_unless_notice_reads_the_schema_as_the_tool_does() -> None:
+    """A schema whose top level is a reference, as pydantic writes them: the
+    tool takes `domain`, so there is nothing to say, and lights are spared."""
+    referenced = {
+        "$ref": "#/$defs/Args",
+        "$defs": {
+            "Args": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "domain": {"type": "array", "items": {"type": "string"}},
+                },
+            }
+        },
+    }
+    config = parse_server(
+        "home",
+        {
+            "command": "x",
+            "always_ask": [
+                {"tool": "off", "unless": {"domain": ["light"], "floor": ["Up"]}}
+            ],
+        },
+        {},
+    )
+    assert mcp_client.unknown_arguments(config, {"off": referenced}) == [
+        "MCP server home: `unless` for 'off' names the argument 'floor', which "
+        "that tool does not take, so it asks every time."
+    ]
+    tool = mcp_client.McpTool(
+        None,  # type: ignore[arg-type]
+        "home",
+        "off",
+        "",
+        referenced,
+        always_ask=True,
+        unless={"domain": frozenset({"light"})},
+    )
+    assert tool.always_covers({"domain": ["light"]}) == "domain light"
+    assert tool.asks_always({"name": "Front Door"})
+
+
 def test_a_name_in_the_entry_that_is_no_tool_is_said_once(home: Path) -> None:
     """The lists match a server's names exactly. Home Assistant's changed, from
     HassTurnOn to intent__HassTurnOn, and an entry with the old one held

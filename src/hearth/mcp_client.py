@@ -49,6 +49,7 @@ from .mcp_tools import (
     FormError,
     McpTool,
     parse_form,
+    prepare_schema,
     result_text,
     unique_names,
 )
@@ -635,12 +636,15 @@ def unknown_arguments(
     config: ServerConfig, schemas: Mapping[str, Mapping[str, Any]]
 ) -> list[str]:
     """One notice for each argument an `unless` names that its tool does not
-    take: no call can give it, so the tool goes on asking every time."""
+    take: no call can give it, so the tool goes on asking every time.
+
+    The schema is read as `McpTool.spared` reads it, with its references put
+    in place, so the notice says what the tool does."""
     notices: list[str] = []
     for tool, rule in sorted(config.ask_unless.items()):
         if tool not in schemas:
             continue  # `unknown_names` has said so
-        takes = schemas[tool].get("properties")
+        takes = prepare_schema(dict(schemas[tool])).get("properties")
         for argument in sorted(
             set(rule) - set(takes if isinstance(takes, dict) else {})
         ):
