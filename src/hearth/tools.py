@@ -2517,6 +2517,11 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
     old one, without replaces (#186). It acts on a hint in a tool's result
     (#178), so this is one; better none than one that points at an unrelated
     fact, which the model may then remove (#219).
+
+    The words matter. Told only that the old fact "may say otherwise", with
+    replaces or forget to choose from, Qwen3.5 took it out in 2 of the 4
+    corrections where the hint fired. Told also that both stay in its memory
+    unless it is removed, and to call forget, it took it out in all 4 (#219).
     """
     # Facts that another call of the same reply takes out, or has.
     going: set[int] = set()
@@ -2527,17 +2532,18 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
         if found and memory.same(facts, found):
             going.update(found)
     texts = [memory.text_of(facts[i]) for i in memory.alike(facts, fact, 2, going)]
+    quoted = " and ".join(f'"{text}"' for text in texts)
     if len(texts) == 1:
         return [
-            f'An older fact may say otherwise: "{texts[0]}". If the new one corrects '
-            "it, call remember again with that text as replaces, or remove it with "
-            "forget."
+            f"An older fact is still saved and may say otherwise: {quoted}. Unless "
+            "it is removed, both stay in your memory. If the new one corrects it, "
+            "call forget with that text."
         ]
     if texts:
-        quoted = " and ".join(f'"{text}"' for text in texts)
         return [
-            f"Older facts may say otherwise: {quoted}. If the new one corrects "
-            "them, remove those it corrects with forget."
+            f"Older facts are still saved and may say otherwise: {quoted}. Unless "
+            "they are removed, all stay in your memory. If the new one corrects "
+            "them, call forget with the text of each it corrects."
         ]
     return []
 

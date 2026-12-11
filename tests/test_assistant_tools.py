@@ -2225,37 +2225,35 @@ def test_remember_points_at_an_older_fact_the_new_one_may_correct(
     out = RememberTool().run({"fact": "Uses pnpm for JavaScript projects"}, old_facts)
     assert out == (
         "Remembered: Uses pnpm for JavaScript projects\n"
-        'An older fact may say otherwise: "Uses npm for JavaScript projects". If '
-        "the new one corrects it, call remember again with that text as replaces, "
-        "or remove it with forget."
+        'An older fact is still saved and may say otherwise: "Uses npm for '
+        'JavaScript projects". Unless it is removed, both stay in your memory. If '
+        "the new one corrects it, call forget with that text."
     )
     out = RememberTool().run({"fact": "User works at Globex"}, old_facts)
     assert out.splitlines()[1].startswith(
-        'An older fact may say otherwise: "Works at Acme". If the new one'
+        'An older fact is still saved and may say otherwise: "Works at Acme".'
     )
     # Nothing is taken out: whether it is a correction is the model's to say.
     assert remembered(old_facts)[:4] == OLD_FACTS
-    # Called again as the result says, the old fact goes.
-    out = RememberTool().run(
-        {"fact": "Uses pnpm for JavaScript projects", "replaces": OLD_FACTS[0][2:-13]},
-        old_facts,
-    )
-    assert out.startswith("Already remembered: Uses pnpm for JavaScript projects (")
-    assert out.splitlines()[1] == f"Forgot: {OLD_FACTS[0][2:]}"
+    # Given to forget as the result says, the old fact goes.
+    out = ForgetTool().run({"fact": "Uses npm for JavaScript projects"}, old_facts)
+    assert out == f"Forgot: {OLD_FACTS[0][2:]}"
 
 
 def test_remember_names_two_older_facts_at_most(old_facts: ToolContext) -> None:
     out = RememberTool().run({"fact": "Prefers tabs in Rust"}, old_facts)
     assert out == (
         "Remembered: Prefers tabs in Rust\n"
-        'Older facts may say otherwise: "Prefers tabs in Python" and "Prefers tabs '
-        'in Go". If the new one corrects them, remove those it corrects with forget.'
+        'Older facts are still saved and may say otherwise: "Prefers tabs in '
+        'Python" and "Prefers tabs in Go". Unless they are removed, all stay in '
+        "your memory. If the new one corrects them, call forget with the text of "
+        "each it corrects."
     )
     # Now three are alike, and the first two are named.
     out = RememberTool().run({"fact": "Prefers tabs in C"}, old_facts)
     assert out.splitlines()[1].startswith(
-        'Older facts may say otherwise: "Prefers tabs in Python" and "Prefers tabs '
-        'in Go".'
+        'Older facts are still saved and may say otherwise: "Prefers tabs in '
+        'Python" and "Prefers tabs in Go".'
     )
 
 

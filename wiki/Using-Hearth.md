@@ -202,9 +202,9 @@ asks first in `ask` mode, and so does removing one.
   again.
 - **When the old fact is not named.** Small models sometimes save the new fact
   beside the old one. So when `remember` saves a fact like one already saved,
-  without `replaces`, it names the old fact (two at most) and says how to
-  replace or remove it if the new one corrects it. Nothing is removed unless
-  the model does it. Two facts are alike when they read the same but for a
+  without `replaces`, it names the old fact (two at most), says that both
+  stay unless it is removed, and that `forget` removes it if the new one
+  corrects it. Nothing is removed unless the model does it. Two facts are alike when they read the same but for a
   word or two ("Works at Globex" and "Works at Acme"), or when the new one
   names what the old one is about ("Left Acme last month" and "Works at
   Acme"). One word in common is not enough: "Uses Python for work" is not
