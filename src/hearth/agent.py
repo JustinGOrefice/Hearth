@@ -699,6 +699,9 @@ class Agent:
                         )
                         continue
                     return completion.content
+                self.ctx.reply_calls = [
+                    (c.name, c.arguments) for c in completion.tool_calls
+                ]
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
