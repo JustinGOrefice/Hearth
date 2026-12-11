@@ -2491,6 +2491,9 @@ def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
 
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
+    # Nothing of the call came, and no token count with it: it is not asked
+    # for again with a bigger limit (#125).
+    assert agent.last_stats.longer_replies == 0
 
 
 def _cut_write(call_id: str, text: str | None) -> Completion:
