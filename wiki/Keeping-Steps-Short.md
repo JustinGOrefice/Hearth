@@ -149,10 +149,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
-  third run of failed calls ends the request with a note. The message is
-  written from the recorded runs and has not been run on a model yet. It
-  does nothing about a call the server accepts: a turn-on that reaches a
-  real lock or garage door is what `always_ask` is for (see [Home
+  third run of failed calls ends the request with a note. The message was
+  written from the recorded runs. Run on the GPU since, it took
+  `ornith-1.5:9b` from 1 pass in 10 runs of the two questions about the
+  house to 7: in each of the 7 its next call read the house (#212).
+  `bonsai-2:27b` never got the message in its 25 runs: no more than two of
+  its calls failed in a row. The message does nothing about a call the
+  server accepts: a turn-on that reaches a real lock or garage door is what
+  `always_ask` is for (see [Home
   Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)).
 - **The wrong Python.** Models type `python` and `python3` as if both
   always existed. Run from PowerShell, `bash` is often WSL's, where only

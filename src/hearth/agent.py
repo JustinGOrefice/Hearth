@@ -168,7 +168,9 @@ UNFOUND_NOTE = (
 #
 # The message names the tools of those servers that only read, where the
 # entry in mcp.json marks any (`read_only`), as what to call instead. It is
-# written from those recorded runs and has not been tried on a model yet.
+# written from those recorded runs. Tried on the GPU after (main at dbcda33),
+# it took ornith-1.5:9b from 1 pass in 10 runs of the two questions to 7: in
+# each of the 7, the call after the message read the house.
 FAILURES_BEFORE_NUDGE = 3
 _FAILING_NUDGE = re.compile(r"Your last \d+ calls to .+ tools failed:\n")
 FAILING_NUDGE_GUESS = "Guessing the arguments again will not work. "

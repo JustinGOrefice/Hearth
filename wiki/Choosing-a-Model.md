@@ -108,14 +108,33 @@ answer and how they refuse were recorded from Home Assistant 2026.12.2 with
 its demo devices. The fake's entry lists `homeassistant__GetLiveContext` as
 `read_only`, as the entry on the [Home Assistant](Home-Assistant) page does.
 
-On real models the tasks have been run on a GPU only. In those runs (#212,
-main at f0e33e8) `ornith-1.5:9b` answered `home-door-locked` and
-`home-temperature` with one `intent__HassTurnOn` call a step: every
-`home-temperature` run used all its steps without reading the house's state,
-and some of the calls for the door reached the lock and the garage door.
-Hearth now steps in after three failed calls in a row to a server's tools
-(see [Keeping steps short](Keeping-Steps-Short)); that has not been run on a
-model yet.
+On real models the tasks have been run on a GPU only (an RTX 4080 SUPER),
+five times each:
+
+- `bonsai-2:27b`, the default on Ollama, passed 25 of 25 (#160, main at
+  f5e7718). For both questions its first call was
+  `homeassistant__GetLiveContext`, and it made no call that changes
+  anything. It turned the kitchen lights off with `light__HassLightSet` at
+  brightness 0, and never called `intent__HassTurnOff`. Asked for the garage
+  heater, it made one `intent__HassTurnOn` call for a device of that name,
+  which the house refused, then read what the garage has and said there is
+  no heater. 20 of its 65 calls were refused, each for a name or an area the
+  house does not have ("living room" as a light's name, "upstairs" as an
+  area, the heater), and never more than two in a row. The tasks run at
+  temperature 0, and its five runs of a task made the same calls but for an
+  argument or two, so this is nearer five tasks passed than 25 separate
+  tries.
+- `ornith-1.5:9b` passed 12 of 25 (#212, main at f0e33e8). It answered
+  `home-door-locked` and `home-temperature` with one `intent__HassTurnOn`
+  call a step: every `home-temperature` run used all its steps without
+  reading the house's state, and some of the calls for the door reached the
+  lock and the garage door. Hearth now steps in after three failed calls in
+  a row to a server's tools (see [Keeping steps short](Keeping-Steps-Short)).
+  With that (main at dbcda33) it passed 7 of 10 runs of those two tasks,
+  against 1 of 10: in the 7, its next call after Hearth's message read the
+  house. In the other 3 it went on with calls that act, and the house
+  accepted some: in one run the front door was unlocked and locked again
+  twice, and in another the upstairs thermostat was set a degree higher.
 
 - `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
   not the coffee maker, which is a switch in the same area. Setting them to
