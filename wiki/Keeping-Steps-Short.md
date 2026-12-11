@@ -69,7 +69,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   of them used every step, over an hour each). With it, all 3 runs wrote
   the file in one call, in 13 to 41 minutes. Only one of those files
   parses: the other two each have a line of made-up syntax, a mistake in
-  the model's code that asking again cannot fix.
+  the model's code that asking again cannot fix. The second ask has a
+  cost: in 2 runs of 10, the model wrote on far past what was asked (501
+  functions for thirty) until the window was full. That one reply took
+  about 25 minutes on the NPU and was cut off too. Each time, the model
+  then sent less.
   When the window has no room for a longer reply, or the longer reply is
   cut off too, the model is told that its reply was cut off and to send less
   at once. A call stuck repeating itself is not asked for again. When
