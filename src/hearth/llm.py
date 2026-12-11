@@ -17,7 +17,10 @@ smooths over:
   ``<function=name><parameter=key>value</parameter></function>``, where a
   value is text unless the tool declares another type for it. It sometimes
   opens a parameter with its bare name (``<path>``), which the server's
-  parser drops; a call with no ``<parameter=`` reads those instead.
+  parser drops; a call with no ``<parameter=`` reads those instead. It has
+  also written each parameter as an attribute (``<parameter=path="a.py"``),
+  and a whole call as Python (``edit_file(path="a.py", ...)``); both are
+  read when nothing in them can be read two ways (#224).
 * A reply that runs out of tokens in the middle of a call still reads as a
   call, with whatever arguments it got to. Such a call is marked ``cut_off``
   and not run. The backend ends such a reply with ``"stop"``, not
@@ -42,10 +45,15 @@ smooths over:
 
 from __future__ import annotations
 
+import ast
+import io
 import json
+import math
 import re
 import time
+import tokenize
 import uuid
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +81,28 @@ _XML_PARAMETER_OPEN = re.compile(r"<parameter=([^>\s]+)>")
 _XML_VALUE_CLOSED = re.compile(r"(.*?)</parameter>(?=\s*(?:<parameter=|\Z))", re.DOTALL)
 # Without its closing tag, a value ends where the next parameter opens.
 _XML_VALUE_OPEN = re.compile(r"(.*?)(?=<parameter=|\Z)", re.DOTALL)
+# A parameter written as an attribute, as Qwen3.5 wrote edit_file's (#224):
+# <parameter=file_path="inventory.py", then perhaps > and </parameter>. The
+# value is read only when it is in double quotes with no quote mark or
+# backslash inside: then there is one way to read it.
+_XML_ATTRIBUTE = re.compile(
+    r'<parameter=([A-Za-z_]\w*)[ \t]*=[ \t]*"([^"\\]*)"[ \t]*>?\s*(?:</parameter>\s*)?'
+)
+# The same, with backslash escapes in the value: only to say why it was not
+# read.
+_XML_ATTRIBUTE_ESCAPED = re.compile(
+    r'<parameter=([A-Za-z_]\w*)[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"[ \t]*>?\s*'
+    r"(?:</parameter>\s*)?",
+    re.DOTALL,
+)
+_XML_ATTRIBUTE_OPEN = re.compile(r'<parameter=[A-Za-z_]\w*[ \t]*=[ \t]*"')
+_XML_NAMED_OPEN = re.compile(r"<parameter=[A-Za-z_]\w*>")
+# A Python-style call, as Qwen3.5 wrote one in a <tool_call> (#224):
+# edit_file(file_path="inventory.py", old_text="...", new_text="...").
+_PYTHON_CALL = re.compile(r"[A-Za-z_]\w*\s*\(")
+# ToolCall.form for the calls read from those two (#224).
+ATTRIBUTES = "attributes"
+PYTHON = "python"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 HARMONY_MESSAGE = "<|message|>"
@@ -104,6 +134,10 @@ class ToolCall:
     cut_off: bool = False
     # For the model, when its arguments were read only after a repair (#115).
     note: str = ""
+    # How the call was written, when Hearth read it from a form other than
+    # JSON or <parameter=name>value</parameter> pairs: ATTRIBUTES or PYTHON
+    # (#224). Empty otherwise.
+    form: str = ""
 
     def to_message(self) -> dict[str, Any]:
         return {
@@ -139,6 +173,10 @@ class Completion:
     usage: dict[str, Any] = field(default_factory=dict)
     # None when the reply had no generated text to time.
     timing: Timing | None = None
+    # The text of a <tool_call> block the reply held when no call could be
+    # read from the reply (#224). content no longer shows it, so a reply of
+    # only such a block looks empty, and is not.
+    unread_call: str = ""
 
 
 def new_call_id() -> str:
@@ -263,8 +301,9 @@ def parse_text_tool_calls(
 
     The body is JSON (``{"name": ..., "arguments": {...}}``) for most models,
     or XML-style ``<function=name><parameter=key>value</parameter></function>``.
-    tools are the schemas the model was given, which say what type each
-    XML-style value has.
+    A body that is one Python-style call of one of the tools is read too
+    (see :func:`_parse_python_call`). tools are the schemas the model was
+    given, which say what type each XML-style value has.
 
     cut_short says that the reply ran out of tokens. A call it stopped in
     the middle of is then marked ``cut_off``. JSON that stops in the middle
@@ -282,6 +321,10 @@ def parse_text_tool_calls(
         open_ended = cut_short and not match.group(0).endswith(TOOL_CALL_CLOSE)
         if body.startswith("<function="):
             calls.extend(_parse_xml_calls(body, tools, open_ended))
+        # Before broken JSON, whose name is looked for anywhere in the text:
+        # in a Python call, that is in a value, such as a JSON file's content.
+        elif python := _parse_python_call(body, tools):
+            calls.append(python)
         elif call := _parse_json_call(body, repair=not open_ended):
             if open_ended and call.parse_error:
                 _mark_cut_off(call)
@@ -336,6 +379,127 @@ def _parse_json_call(body: str, repair: bool = True) -> ToolCall | None:
     )
 
 
+def _parse_python_call(
+    body: str, tools: Sequence[dict[str, Any]] | None
+) -> ToolCall | None:
+    """A call written as Python, ``name(key=value, ...)``; None if it is not one.
+
+    Qwen3.5 wrote ``edit_file(file_path="inventory.py", old_text="...",
+    new_text="...")`` in a ``<tool_call>``, which was read as no call at all
+    (#224). Only text that parses as one call and nothing else, of a tool
+    among tools, is read: code with a call in it is not such text, and a name
+    that is not a tool's leaves it unread. Its arguments are then read as
+    they would be from JSON, with a model's usual names for parameters read
+    as Hearth's (rename_aliases).
+
+    Each argument must be a keyword argument whose value is written out: a
+    string, number, True, False, None, or a list or dict of those. A string
+    must have no backslash in it, since a model may or may not mean ``\\n``
+    as a new line, and a write_file of a whole file read the wrong way would
+    be written wrong. Nor may two strings run together, as ``"a" "b"`` does:
+    that is how one value with quote marks in it parses. A call of a tool
+    whose arguments are not all such is a call with a parse error that says
+    which is not, so that it is sent back, not run.
+    """
+    if not _PYTHON_CALL.match(body):
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # "invalid escape sequence"
+            tree = ast.parse(body, mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    node = tree.body
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+        return None
+    name = node.func.id
+    declared = _declared_parameters(tools, name)
+    if declared is None:
+        return None
+    pairs: list[tuple[str, Any]] = []
+    problem = ""
+    if node.args or any(keyword.arg is None for keyword in node.keywords):
+        problem = "an argument is given without its name"
+    elif _strings_run_together(body):
+        problem = (
+            "two strings run together in it, which is how one value with quote "
+            "marks in it is read"
+        )
+    for keyword in node.keywords:
+        if problem or keyword.arg is None:
+            break
+        value, problem = _python_value(body, keyword.arg, keyword.value)
+        pairs.append((keyword.arg, value))
+    if problem:
+        return ToolCall(
+            id=new_call_id(),
+            name=name,
+            arguments={},
+            raw_arguments="{}",
+            parse_error=f"it was written as a Python call, {name}(...), and {problem}",
+            form=PYTHON,
+        )
+    pairs, renamed = rename_aliases(pairs, declared)
+    arguments = dict(pairs)
+    return ToolCall(
+        id=new_call_id(),
+        name=name,
+        arguments=arguments,
+        raw_arguments=json.dumps(arguments),
+        note=alias_note(name, renamed),
+        form=PYTHON,
+    )
+
+
+def _python_value(source: str, key: str, node: ast.expr) -> tuple[Any, str]:
+    """A Python call's argument as (value, ""), or (None, what is wrong with it)."""
+    if "\\" in (ast.get_source_segment(source, node) or "\\"):
+        return None, (
+            f"the value of {key} holds a backslash, which can be read more than one way"
+        )
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        value = ...  # not written out: a name, a call, a sum
+    if not _plain(value):
+        return None, (
+            f"the value of {key} is not a string, number, True, False, None, or a "
+            "list or dict of those"
+        )
+    return value, ""
+
+
+def _plain(value: Any) -> bool:
+    """Whether value is one that JSON can hold as it is."""
+    if value is None or isinstance(value, (str, int)):  # bool is an int
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(map(_plain, value))
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _plain(v) for k, v in value.items())
+    return False  # a tuple, a set, bytes, a complex number
+
+
+def _strings_run_together(source: str) -> bool:
+    """Whether two string literals in source follow each other with nothing
+    between them but space or comments (``"a" "b"``)."""
+    skip = {tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT}
+    previous = None
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type in skip:
+                continue
+            if token.type == tokenize.STRING and previous == tokenize.STRING:
+                return True
+            previous = token.type
+    except (tokenize.TokenError, SyntaxError):
+        # Not expected of text ast has parsed; refused rather than guessed.
+        return True
+    return False
+
+
 def _parse_xml_calls(
     body: str,
     tools: Sequence[dict[str, Any]] | None = None,
@@ -346,7 +510,12 @@ def _parse_xml_calls(
     unclear = False
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
-        pairs, last_closed, stray = _xml_parameters(function.group(2))
+        attributes, unread = _attribute_parameters(function.group(2))
+        if attributes is not None:
+            # Each value's closing quote was seen, and nothing is left over.
+            pairs, last_closed, stray = attributes, True, False
+        else:
+            pairs, last_closed, stray = _xml_parameters(function.group(2))
         # A name the tool does not declare: a value may have held
         # "</parameter>\n<parameter=offset>", which write_file would ignore
         # and write the part before it. Only XML-style calls are read so;
@@ -377,7 +546,11 @@ def _parse_xml_calls(
             pairs = list(first.items())
             stray = stray and not pairs
         arguments = {
-            key: _xml_value(value, is_text=_is_text_parameter(tools, name, key))
+            key: _xml_value(
+                value,
+                is_text=_is_text_parameter(tools, name, key),
+                quoted=attributes is not None,
+            )
             for key, value in pairs
         }
         call = ToolCall(
@@ -386,6 +559,7 @@ def _parse_xml_calls(
             arguments=arguments,
             raw_arguments=json.dumps(arguments),
             note=alias_note(name, renamed),
+            form=ATTRIBUTES if attributes is not None else "",
         )
         calls.append(call)
         # Text outside the parameters: a value held a closing tag where it
@@ -400,7 +574,16 @@ def _parse_xml_calls(
         # Told only that a value may hold a closing tag, Qwen3.5 sent the
         # same edit_file, with old_content for old_text, five times (#58).
         if unknown and call.parse_error == UNCLEAR_XML and declared is not None:
-            call.parse_error = unknown_parameters(name, unknown, declared)
+            call.parse_error = (
+                unknown_names(name, unknown, declared)
+                if attributes is not None
+                else unknown_parameters(name, unknown, declared)
+            )
+        # Written as attributes but not readable so: that is what went
+        # wrong, not a closing tag in a value (#224).
+        if unread and (call.parse_error or "").startswith(UNCLEAR_XML):
+            call.parse_error = ATTRIBUTES_UNREAD.format(reason=unread)
+            call.form = ATTRIBUTES
         # From the first call that stops short, nothing in the block can be
         # trusted: what looks like a later call may be text in its content.
         if open_ended and (
@@ -433,10 +616,66 @@ UNCLEAR_XML = (
 
 def unknown_parameters(tool: str, unknown: Sequence[str], declared: set[str]) -> str:
     """UNCLEAR_XML for a call that gives names its tool does not have."""
+    return f"{UNCLEAR_XML}, or {unknown_names(tool, unknown, declared)}"
+
+
+def unknown_names(tool: str, unknown: Sequence[str], declared: set[str]) -> str:
+    """The parse_error of a call whose only fault is names its tool lacks."""
     return (
-        f"{UNCLEAR_XML}, or a parameter has a name {tool} does not have "
-        f"({', '.join(unknown)}): its parameters are {', '.join(sorted(declared))}"
+        f"a parameter has a name {tool} does not have ({', '.join(unknown)}): "
+        f"its parameters are {', '.join(sorted(declared))}"
     )
+
+
+# The parse_error of a call whose parameters were written as attributes
+# (<parameter=name="value") and could not all be read so, with the reason.
+ATTRIBUTES_UNREAD = (
+    'its parameters were written as <parameter=name="value", and {reason}'
+)
+ATTRIBUTE_ESCAPED = "a value holds a backslash, which can be read more than one way"
+ATTRIBUTE_TWICE = "a parameter is given twice"
+ATTRIBUTE_LEFT_OVER = "not all of its text could be read that way"
+
+
+def _attribute_parameters(text: str) -> tuple[list[tuple[str, str]] | None, str]:
+    """A call's parameters written as attributes, ``<parameter=name="value"``.
+
+    Qwen3.5 wrote edit_file so, with no closing tags but one at the end, and
+    it was read as a call with no arguments, refused as a value that may
+    hold a closing tag (#224). Returns (pairs, "") when the text is such
+    parameters and nothing else; (None, why) when it is written so but
+    cannot be read that way; and (None, "") when it is not written so, or
+    has ``<parameter=name>`` in it too.
+
+    Each value must be in double quotes with no quote mark or backslash in
+    it, and may be followed by ``>`` and ``</parameter>``: then there is one
+    way to read it. A value with ``\\"`` or ``\\n`` in it could be meant as
+    written or as escapes, so it is not read, nor is a name given twice.
+    Anything else between the parameters leaves them all unread: a value
+    with a quote mark in it ends early, and the text after it is left over.
+    """
+    if not _XML_ATTRIBUTE_OPEN.search(text) or _XML_NAMED_OPEN.search(text):
+        return None, ""
+    pairs = _attributes(text, _XML_ATTRIBUTE)
+    if pairs is None:
+        escaped = _attributes(text, _XML_ATTRIBUTE_ESCAPED) is not None
+        return None, ATTRIBUTE_ESCAPED if escaped else ATTRIBUTE_LEFT_OVER
+    if len({key for key, _ in pairs}) < len(pairs):
+        return None, ATTRIBUTE_TWICE
+    return pairs, ""
+
+
+def _attributes(text: str, pattern: re.Pattern[str]) -> list[tuple[str, str]] | None:
+    """The attribute-style parameters that make up all of text, or None."""
+    pairs: list[tuple[str, str]] = []
+    position = len(text) - len(text.lstrip())
+    while position < len(text):
+        match = pattern.match(text, position)
+        if match is None:
+            return None
+        pairs.append((match.group(1), match.group(2)))
+        position = match.end()
+    return pairs or None
 
 
 # Names models give Hearth's parameters. Qwen3.5 wrote file_path for path,
@@ -583,14 +822,16 @@ def _stops_short(
     return not last.group(0).endswith(("</parameter>", f"</{last.group(1)}>"))
 
 
-def _xml_value(text: str, is_text: bool = False) -> Any:
+def _xml_value(text: str, is_text: bool = False, quoted: bool = False) -> Any:
     """A parameter's value: JSON when it parses as a number, list and so on.
 
     Not when the tool takes text there. The content of a file can be JSON
     too: read as JSON, `{"debug": true}` reached write_file as a dict and was
     written as `{'debug': True}`, and a new_text of `null` as `None` (#83).
+    A value written in quotes (quoted) keeps the new lines at its ends: the
+    quotes, not the tags' lines, say where it starts and ends.
     """
-    value = text.removeprefix("\n").removesuffix("\n")
+    value = text if quoted else text.removeprefix("\n").removesuffix("\n")
     if is_text:
         return value
     try:
@@ -1836,6 +2077,9 @@ def _collect_stream(
         for call in calls:
             if call.cut_off:
                 call.parse_error = LOOPED_CALL
+    # A <tool_call> no call could be read from is taken out of the text all
+    # the same, so it is kept here: a reply of only that is not empty (#224).
+    unread = "" if calls else _unread_call(text)
     if calls or TOOL_CALL_OPEN in text:
         text = strip_tool_call_text(text)
     text = strip_leaked_turns(text)
@@ -1845,7 +2089,14 @@ def _collect_stream(
         reasoning="".join(reasoning),
         finish_reason=finish_reason,
         usage=usage,
+        unread_call=unread,
     )
+
+
+def _unread_call(text: str) -> str:
+    """The text of the first ``<tool_call>`` block in text that is not empty."""
+    blocks = (block.strip() for block in _TOOL_CALL_BLOCK.findall(text))
+    return next((block for block in blocks if block), "")
 
 
 def _used_up(usage: dict[str, Any], max_tokens: int | None) -> bool:

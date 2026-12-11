@@ -12,10 +12,12 @@ from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
 from .llm import (
+    ATTRIBUTES,
     CUT_OFF,
     LOOPED_CALL,
     NAME_KEYS,
     PARAMETER_ALIASES,
+    PYTHON,
     REPETITION,
     ChatClient,
     Completion,
@@ -93,6 +95,18 @@ EMPTY_NUDGE = (
     "finished, give the final answer."
 )
 EMPTY_NOTE = "(The model gave an empty reply. Try asking again in other words.)"
+# A reply of only a <tool_call> that no call could be read from. The text is
+# taken out of the reply, so it looked empty, and Qwen3.5, told that it was,
+# went on to write its edit as JSON in the reply (#224).
+UNREAD_CALL_NUDGE = (
+    "Your reply held a tool call that could not be read, so nothing was run. "
+    "Make the call again in the tool call format you were given, or, if the "
+    "task is finished, give the final answer."
+)
+UNREAD_CALL_NOTE = (
+    "(The model wrote a tool call that could not be read. Try asking again in "
+    "other words.)"
+)
 # An empty reply that ended at the token limit. Ollama drops a tool call the
 # limit cut short, so the reply has no call and no text: bonsai-2:27b's long
 # write_file came back this way three times in a row, was told each time that
@@ -278,7 +292,8 @@ _MENTIONS_JSON = re.compile(
     r"(?<![\w.])json\b|\b(tool|function)[ _-]?calls?\b", re.IGNORECASE
 )
 NUDGES = (
-    NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE
+    NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
+    UNREAD_CALL_NUDGE,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -286,7 +301,7 @@ NUDGES = (
 # after one of these nudges is run as the bash call it stands for. So is the
 # next one, straight after the result: when its command failed, the model
 # wrote the corrected command as text again.
-ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE)
+ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE, UNREAD_CALL_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
@@ -419,6 +434,16 @@ LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
     "part at a time."
 )
+# Said after the error of a call that could not be read, by how it was
+# written (ToolCall.form, #224).
+CALL_AGAIN = {
+    "": "Call {name} again with valid JSON.",
+    ATTRIBUTES: (
+        "Call {name} again with each parameter written as "
+        "<parameter=name>value</parameter>."
+    ),
+    PYTHON: "Call {name} again in the tool call format you were given.",
+}
 
 
 @dataclass
@@ -449,6 +474,12 @@ class TurnStats:
     # that an edit they wrote as JSON is text, not a call (#218).
     json_calls: int = 0
     json_edit_nudges: int = 0
+    # Calls read from parameters written as attributes and from a call
+    # written as Python, and replies told that their tool call could not be
+    # read where they looked empty (#224).
+    attribute_calls: int = 0
+    python_calls: int = 0
+    unread_call_nudges: int = 0
 
 
 @dataclass
@@ -657,15 +688,20 @@ class Agent:
                     # Empty because the token limit cut it short: "try again"
                     # would bring the same reply.
                     cut_off = empty and completion.finish_reason == "length"
+                    # Empty but for a tool call that could not be read.
+                    unread = empty and not cut_off and bool(completion.unread_call)
                     stalled = empty or (
                         stats.tool_calls > 0 and announces_step(completion.content)
                     )
                     if stalled and nudges < MAX_NUDGES:
                         nudges += 1
                         stats.nudges += 1
+                        stats.unread_call_nudges += unread
                         nudge = (
                             CUT_OFF_NUDGE
                             if cut_off
+                            else UNREAD_CALL_NUDGE
+                            if unread
                             else EMPTY_NUDGE
                             if empty
                             else NUDGE
@@ -673,7 +709,13 @@ class Agent:
                         self.messages.append({"role": "user", "content": nudge})
                         continue
                     if empty:
-                        note = CUT_OFF_NOTE if cut_off else EMPTY_NOTE
+                        note = (
+                            CUT_OFF_NOTE
+                            if cut_off
+                            else UNREAD_CALL_NOTE
+                            if unread
+                            else EMPTY_NOTE
+                        )
                         self.ui.notice(note)
                         return note
                     # On the last step there is none left for what a nudge
@@ -706,6 +748,9 @@ class Agent:
                 ]
                 for call in completion.tool_calls:
                     stats.tool_calls += 1
+                    if not call.parse_error:
+                        stats.attribute_calls += call.form == ATTRIBUTES
+                        stats.python_calls += call.form == PYTHON
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
                     message["content"] = self._run_tool(call, message)
                     if call is written:
@@ -885,11 +930,8 @@ class Agent:
                 ),
             )
         if call.parse_error:
-            return self._fail(
-                call,
-                "bad-json",
-                f"Error: {call.parse_error}. Call {call.name} again with valid JSON.",
-            )
+            again = CALL_AGAIN.get(call.form, CALL_AGAIN[""]).format(name=call.name)
+            return self._fail(call, "bad-json", f"Error: {call.parse_error}. {again}")
         try:
             tool.check_args(args)
         except ToolError as exc:

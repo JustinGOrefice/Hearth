@@ -37,6 +37,8 @@ from hearth.agent import (
     TEST_EDIT_REFUSED,
     TEST_NUDGE_START,
     UNFOUND_NOTE,
+    UNREAD_CALL_NOTE,
+    UNREAD_CALL_NUDGE,
     WRITTEN_CALL_NOTE,
     WRITTEN_COMMAND_NOTE,
     Agent,
@@ -73,6 +75,7 @@ from hearth.llm import (
     ServerError,
     Timing,
     ToolCall,
+    _collect_stream,
 )
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
@@ -3231,3 +3234,212 @@ def test_a_command_written_after_the_edit_nudge_is_run(
     assert agent.run("Restock perishables at 5.") == "Done."
     assert (tmp_path / "out.txt").read_text().strip() == "made"
     assert agent.messages[-2]["content"].startswith(WRITTEN_COMMAND_NOTE)
+
+
+# -- Calls written as attributes or as Python, and unread calls (#224) ---------
+
+
+class RawModel(FakeModel):
+    """FakeModel whose str replies are text as the NPU streamed it, read by
+    the client's own parser with the tools of the request."""
+
+    def chat(self, messages, *, model, tools=None, on_text=None, **kwargs):
+        if self.replies and isinstance(self.replies[0], str):
+            text = self.replies.pop(0)
+            events = iter(
+                [
+                    {"choices": [{"index": 0, "delta": {"content": text}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            )
+            self.replies.insert(
+                0, _collect_stream(events, None, None, thinks_first=True, tools=tools)
+            )
+        return super().chat(messages, model=model, tools=tools, on_text=on_text,
+                            **kwargs)  # fmt: skip
+
+
+# Qwen3.5-4B-NPU's replies in #218's resumed drop8k-run06 and drop8k-run10,
+# after the replace_in_files refusal, as streamed: edit_file with each
+# parameter written as an attribute; then, told that it could not be read, a
+# Python-style call in a <tool_call> that is never closed.
+RAW_ATTRIBUTES = (
+    "I need to use edit_file to change only the PERISHABLE_RESTOCK_AT value "
+    "from 10 to 5, while leaving FROZEN_RESTOCK_AT alone.\n</think>\n\n"
+    "<tool_call>\n<function=edit_file>\n"
+    '<parameter=file_path="inventory.py"\n'
+    '<parameter=old_text="PERISHABLE_RESTOCK_AT = 10"\n'
+    '<parameter=new_text="PERISHABLE_RESTOCK_AT = 5"\n'
+    "</parameter>\n</function>\n</tool_call>\n\n"
+)
+RAW_PYTHON = (
+    "Okay, I see the issue. Let me craft the correct `old_text` and "
+    "`new_text` for just that line.\n</think>\n\n<tool_call>\nedit_file(\n"
+    '    file_path="inventory.py",\n'
+    '    old_text="PERISHABLE_RESTOCK_AT = 10",\n'
+    '    new_text="PERISHABLE_RESTOCK_AT = 5"\n'
+    ")\n\n"
+)
+# A reply Qwen3.5 gave in one of #218's injected histories, from which no
+# call can be read.
+RAW_UNREADABLE = (
+    "</think>\n\n<tool_call>\n<tool_calls>\n<tool_name>edit_file</tool_name>\n"
+    "<parameter=file_path>inventory.py</parameter>\n"
+    "<parameter=old_text>PERISHABLE_RESTOCK_AT = 10</parameter>\n"
+    "<parameter=new_text>PERISHABLE_RESTOCK_AT = 5</parameter>\n</parameter>\n"
+    "</function>\n</tool_call>\n\n"
+)
+RESTOCKED = "FROZEN_RESTOCK_AT = 10\nPERISHABLE_RESTOCK_AT = 5\n"
+
+
+@pytest.mark.parametrize(
+    ("raw", "attribute_calls", "python_calls"),
+    [(RAW_ATTRIBUTES, 1, 0), (RAW_PYTHON, 0, 1)],
+)
+def test_a_call_written_as_attributes_or_python_runs(
+    raw: str, attribute_calls: int, python_calls: int, settings: Settings,
+    tmp_path: Path,
+) -> None:  # fmt: skip
+    # Both held the whole edit, and were read as edit_file {} and as no call
+    # (#224): the edit came only later, if at all.
+    path = inventory(tmp_path)
+    model = RawModel(
+        Completion("", tool_calls=[call("read_file", path="inventory.py")]),
+        raw,
+        Completion("PERISHABLE_RESTOCK_AT is 5 now."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("Restock perishables at 5.") == "PERISHABLE_RESTOCK_AT is 5 now."
+
+    assert path.read_text() == RESTOCKED
+    reply = agent.messages[3]
+    assert reply["content"] == ""
+    sent = reply["tool_calls"][0]["function"]
+    assert (sent["name"], json.loads(sent["arguments"])) == ("edit_file", EDIT_ARGS)
+    assert tool_results(agent)[1].startswith(
+        "(edit_file has no file_path: read as path.)\nEdited "
+    )
+    stats = agent.last_stats
+    assert (stats.attribute_calls, stats.python_calls) == (
+        attribute_calls,
+        python_calls,
+    )
+    assert (stats.nudges, stats.unread_call_nudges, stats.json_calls) == (0, 0, 0)
+
+
+def test_a_call_written_as_python_needs_permission_like_any_call(
+    settings: Settings, tmp_path: Path
+) -> None:
+    path = inventory(tmp_path)
+    asked: list[tuple[str, dict[str, Any]]] = []
+
+    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+        asked.append((tool.name, args))
+        return "n"
+
+    model = RawModel(RAW_PYTHON, Completion("You said no, so nothing changed."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.policy = PermissionPolicy("ask", confirm=refuse)
+    assert agent.run("Restock perishables at 5.") == "You said no, so nothing changed."
+    assert asked == [("edit_file", EDIT_ARGS)]
+    assert ("failed", "edit_file", "denied") in agent.ui.events
+
+    model = RawModel(RAW_ATTRIBUTES, Completion("I can't change files here."))
+    agent = make_agent(model, settings, tmp_path, mode="readonly")
+    agent.run("Restock perishables at 5.")
+    assert ("failed", "edit_file", "denied") in agent.ui.events
+    assert "PERISHABLE_RESTOCK_AT = 10" in path.read_text()
+
+
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        (RAW_ATTRIBUTES.replace("= 5", "= 5\\n"),
+         'Error: its parameters were written as <parameter=name="value", and a '
+         "value holds a backslash, which can be read more than one way. Call "
+         "edit_file again with each parameter written as "
+         "<parameter=name>value</parameter>."),
+        (RAW_PYTHON.replace('file_path="inventory.py"', '"inventory.py"'),
+         "Error: it was written as a Python call, edit_file(...), and an "
+         "argument is given without its name. Call edit_file again in the tool "
+         "call format you were given."),
+    ],
+)  # fmt: skip
+def test_a_call_written_so_that_cannot_be_read_is_told_what_was_seen(
+    raw: str, error: str, settings: Settings, tmp_path: Path
+) -> None:
+    path = inventory(tmp_path)
+    model = RawModel(raw, Completion("I could not make the edit."))
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("Restock perishables at 5.")
+
+    assert tool_results(agent) == [error]
+    assert "PERISHABLE_RESTOCK_AT = 10" in path.read_text()
+    assert ("failed", "edit_file", "bad-json") in agent.ui.events
+    assert (agent.last_stats.attribute_calls, agent.last_stats.python_calls) == (0, 0)
+
+
+def test_a_reply_of_only_an_unread_call_is_not_called_empty(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Hearth hid the <tool_call> and said "Your reply was empty" (#224).
+    inventory(tmp_path)
+    model = RawModel(
+        Completion("", tool_calls=[call("read_file", path="inventory.py")]),
+        RAW_UNREADABLE,
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("Restock perishables at 5.") == "Done."
+
+    assert model.requests[2][-1] == {"role": "user", "content": UNREAD_CALL_NUDGE}
+    assert {"role": "user", "content": EMPTY_NUDGE} not in agent.messages
+    assert not is_turn_start(model.requests[2][-1])
+    stats = agent.last_stats
+    assert (stats.nudges, stats.unread_call_nudges) == (1, 1)
+
+    # When nudging does not help, the note says what happened.
+    agent = make_agent(RawModel(*[RAW_UNREADABLE] * (MAX_NUDGES + 1)), settings,
+                       tmp_path)  # fmt: skip
+    assert agent.run("Restock perishables at 5.") == UNREAD_CALL_NOTE
+    assert agent.ui.events[-1] == ("notice", UNREAD_CALL_NOTE)
+    assert agent.last_stats.unread_call_nudges == MAX_NUDGES
+
+
+def test_an_unread_call_with_text_beside_it_is_left_as_before(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The text alone decides: an answer that also quoted a <tool_call> is
+    # not told it held a call.
+    inventory(tmp_path)
+    raw = RAW_UNREADABLE.replace("</think>\n\n", "</think>\n\nIt is 5 now.\n")
+    agent = make_agent(RawModel(raw), settings, tmp_path)
+    assert agent.run("Restock perishables at 5.") == "It is 5 now."
+    assert agent.last_stats.unread_call_nudges == 0
+
+
+def test_a_call_written_as_json_after_the_unread_call_nudge_is_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # #218's recovery still follows: the nudge asks for a call, as the empty
+    # reply's did, so JSON or a command written as text after it runs.
+    path = inventory(tmp_path)
+    model = RawModel(RAW_UNREADABLE, Completion(EDIT_CALL), Completion("Done."))
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("Restock perishables at 5.") == "Done."
+
+    assert path.read_text() == RESTOCKED
+    assert tool_results(agent)[0].startswith(f"{WRITTEN_CALL_NOTE}\nEdited ")
+    assert (agent.last_stats.json_calls, agent.last_stats.unread_call_nudges) == (1, 1)
+
+    model = RawModel(
+        RAW_UNREADABLE, Completion("```bash\necho made > out.txt\n```"),
+        Completion("Done."),
+    )  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("Write out.txt.") == "Done."
+    assert (tmp_path / "out.txt").read_text().strip() == "made"
