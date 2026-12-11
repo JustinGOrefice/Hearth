@@ -4,7 +4,9 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -644,6 +646,130 @@ def test_repl_exits_on_eof(
 
     monkeypatch.setattr("builtins.input", eof)
     assert cli.repl(agent, client, ui) == 0
+
+
+# The prompt and the line editor (#231)
+
+BOLD_PROMPT = "\x01\x1b[1m\x02›\x01\x1b[0m\x02 "
+DIM_MORE = "\x01\x1b[2m\x02…\x01\x1b[0m\x02 "
+
+
+def test_for_line_editor_marks_each_colour_code() -> None:
+    assert cli.for_line_editor("\x1b[1m›\x1b[0m ") == BOLD_PROMPT
+    assert cli.for_line_editor("\x1b[1;31mred\x1b[0m!") == (
+        "\x01\x1b[1;31m\x02red\x01\x1b[0m\x02!"
+    )
+    assert cli.for_line_editor("› ") == "› "
+
+
+@pytest.mark.parametrize(
+    ("color", "marks", "prompts"),
+    [
+        (True, True, (BOLD_PROMPT, DIM_MORE)),
+        # Without a line editor that takes them, the marks would be printed.
+        (True, False, ("\x1b[1m›\x1b[0m ", "\x1b[2m…\x1b[0m ")),
+        (False, True, ("› ", "… ")),
+    ],
+)
+def test_repl_prompts(color: bool, marks: bool, prompts: tuple[str, str]) -> None:
+    got = cli.repl_prompts(cli.Style(color), marks)
+    assert got == prompts
+    for prompt in got:
+        # libedit counts a newline in a prompt as a column, and leaves out a
+        # marked code at its end: there, the reset that ends the bold.
+        assert "\n" not in prompt and prompt.endswith(" ")
+
+
+def test_repl_writes_the_blank_line_before_the_prompt(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=True)
+    agent, client = make_agent(settings, tmp_path, ui)
+    seen: list[tuple[str, str]] = []
+
+    def eof(prompt: str = "") -> str:
+        seen.append((prompt, output(ui)))
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    monkeypatch.setattr(cli, "_setup_readline", lambda history: True)
+    assert cli.repl(agent, client, ui) == 0
+    [(prompt, before)] = seen
+    assert prompt == BOLD_PROMPT
+    assert before.endswith("/help for commands\x1b[0m\n\n")
+
+
+PROMPT_SCRIPT = """
+import sys
+from pathlib import Path
+
+from hearth import cli
+
+marks = cli._setup_readline(Path(sys.argv[1]))
+ui = cli.TerminalUI(color=True)
+prompt, more = cli.repl_prompts(ui.style, marks)
+ui.blank_line()
+print("GOT", repr(cli.read_message(prompt, more)[0]), flush=True)
+"""
+
+
+def read_until(fd: int, end: bytes, seconds: float = 10.0) -> bytes:
+    """What the pseudo-terminal gives until `end` has come, or time is up."""
+    import select
+
+    got = b""
+    stop = time.monotonic() + seconds
+    while end not in got and time.monotonic() < stop:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:  # the other side has closed
+                break
+            if not chunk:
+                break
+            got += chunk
+    return got
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+def test_backspace_at_the_prompt_redraws_where_the_text_is(tmp_path: Path) -> None:
+    # Typed at Hearth's prompt in WSL, "sfkhebw", two backspaces and "WDQWd"
+    # showed as "› sfkhebw         WDQWd": libedit counted the prompt's colour
+    # codes as columns, so each backspace moved the cursor to column 18 or
+    # 17 and cleared from there (#231).
+    readline = pytest.importorskip("readline")
+    if getattr(readline, "backend", "") != "editline":
+        pytest.skip("libedit only: GNU readline steps back a column at a time")
+    import pty
+
+    script = tmp_path / "prompt.py"
+    script.write_text(PROMPT_SCRIPT, encoding="utf-8")
+    main, side = pty.openpty()
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(tmp_path / "history")],
+        stdin=side,
+        stdout=side,
+        stderr=side,
+        start_new_session=True,
+    )
+    os.close(side)
+    try:
+        # Typed before the prompt is drawn, the keys could reach the terminal
+        # before libedit takes it over, and the terminal would do the editing.
+        shown = read_until(main, "\x1b[1m›\x1b[0m ".encode())
+        assert shown.endswith("\x1b[1m›\x1b[0m ".encode())
+        os.write(main, b"sfkhebw\x7f\x7fWDQWd\r")
+        shown += read_until(main, b"GOT")
+        shown += read_until(main, b"\n")
+    finally:
+        os.close(main)
+        child.wait(timeout=10)
+    assert b"GOT 'sfkheWDQWd'" in shown
+    # The bold and its reset go out (above), the marks do not.
+    assert b"\x01" not in shown and b"\x02" not in shown
+    # "› sfkhebw" ends at column 9: libedit never moves past column 10.
+    columns = [int(n) for n in re.findall(rb"\x1b\[(\d+)G", shown)]
+    assert columns and max(columns) <= 10
 
 
 def test_run_turn_handles_interrupt_and_errors(ui: cli.TerminalUI) -> None:
