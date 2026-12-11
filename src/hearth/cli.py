@@ -1866,7 +1866,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         if args.prompt:
             piped = piped_input(sys.stdin)
-            limit = settings.tool_output_chars * 2
+            # As much as a tool's output. At twice that, Qwen3.5-4B-NPU
+            # answered wrongly in 3 of the 9 logs whose error was in the text it
+            # got. At this limit it was right in all 7 such logs, and said so
+            # when the error was in the part left out (#185).
+            limit = settings.tool_output_chars
             if len(piped) > limit:
                 ui.info(
                     f"(The piped input is {len(piped):,} characters long. The model "

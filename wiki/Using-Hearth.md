@@ -76,9 +76,13 @@ git diff | hearth -p "write a commit message for this"
 ```
 
 The model gets the text in a fenced block, then the request, so that the
-request is the last thing it reads. Of more than 12,000 characters (twice
-`HEARTH_TOOL_OUTPUT_CHARS`), the middle is left out, and Hearth says so. The
-text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+request is the last thing it reads. Of more than 6,000 characters
+(`HEARTH_TOOL_OUTPUT_CHARS`), the middle is left out, and Hearth says so.
+The first 4,000 and the last 2,000 are kept. Twice as much was tried: with
+it, Qwen3.5-4B-NPU answered wrongly in 3 of the 9 logs whose error was in
+the text it got. At 6,000 it was right in all 7 such logs. When the error
+was in the part left out, it said so (#185).
+The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 
 - **Permissions.** With the input piped in, nobody can answer a permission
   prompt, so in `ask` mode whatever would ask is refused. `--mode auto` or
