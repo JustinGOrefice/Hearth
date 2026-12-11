@@ -2521,7 +2521,8 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
     The words matter. Told only that the old fact "may say otherwise", with
     replaces or forget to choose from, Qwen3.5 took it out in 2 of the 4
     corrections where the hint fired. Told also that both stay in its memory
-    unless it is removed, and to call forget, it took it out in all 4 (#219).
+    unless it is removed, and to call forget, it took it out in all 4: the
+    points this wording was chosen on (#219).
     """
     # Facts that another call of the same reply takes out, or has.
     going: set[int] = set()

@@ -204,11 +204,11 @@ asks first in `ask` mode, and so does removing one.
   beside the old one. So when `remember` saves a fact like one already saved,
   without `replaces`, it names the old fact (two at most), says that both
   stay unless it is removed, and that `forget` removes it if the new one
-  corrects it. Nothing is removed unless the model does it. Two facts are alike when they read the same but for a
-  word or two ("Works at Globex" and "Works at Acme"), or when the new one
-  names what the old one is about ("Left Acme last month" and "Works at
-  Acme"). One word in common is not enough: "Uses Python for work" is not
-  about "Prefers tabs in Python".
+  corrects it. Nothing is removed unless the model does it. Two facts are
+  alike when they read the same but for a word or two ("Works at Globex" and
+  "Works at Acme"), or when the new one names what the old one is about
+  ("Left Acme last month" and "Works at Acme"). One word in common is not
+  enough: "Uses Python for work" is not about "Prefers tabs in Python".
 - **Doing it yourself.** `/memory` numbers the facts and names the file,
   `/forget 3` removes fact 3, and `/memory edit` opens the file in your
   editor: `$VISUAL` or `$EDITOR` if set, otherwise Notepad on Windows and
