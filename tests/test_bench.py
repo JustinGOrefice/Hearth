@@ -45,7 +45,7 @@ from hearth.bench.run import (
 from hearth.bench.tasks import TASKS, Task, numbers_in
 from hearth.bench.web import SEARCH_URL
 from hearth.config import Settings
-from hearth.llm import Completion, ServerError, Timing, ToolCall
+from hearth.llm import CUT_OFF, Completion, ServerError, Timing, ToolCall
 
 BY_NAME = {task.name: task for task in TASKS}
 
@@ -730,6 +730,23 @@ def test_run_task_records_names_read_without_a_space_after_an_underscore(
     result = run_task(model, "m", BY_NAME["long-file-edit"])
     assert result.passed and result.failures == []
     assert result.loose_edits == [f"read PERISHABLE_ RESTOCK_ AT as {read}"]
+
+
+def test_run_task_records_replies_asked_for_again_with_a_bigger_limit() -> None:
+    content = "__pycache__/\n.env\nbuild/\n"
+    cut = ToolCall("1", "write_file", {"path": ".gitignore", "content": content[:9]},
+                   parse_error=CUT_OFF, cut_off=True)  # fmt: skip
+    whole = ToolCall("2", "write_file", {"path": ".gitignore", "content": content})
+    model = ScriptedModel(
+        Completion(
+            "", tool_calls=[cut], finish_reason="length", usage={"prompt_tokens": 2000}
+        ),  # fmt: skip
+        Completion("", tool_calls=[whole]),
+        Completion("Done."),
+    )
+    result = run_task(model, "m", BY_NAME["create-gitignore"])
+    assert result.passed and result.failures == []
+    assert result.longer_replies == 1
 
 
 def test_run_task_records_each_steps_timing() -> None:

@@ -77,6 +77,8 @@ class TaskResult:
     nudges: int = 0
     # Steps whose conversation was cut to fit the budget (#137).
     trimmed_steps: int = 0
+    # Steps asked again with a bigger reply limit after a cut-off call (#125).
+    longer_replies: int = 0
     hit_step_limit: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -361,6 +363,7 @@ def _run_and_check(
     result.tool_calls = stats.tool_calls
     result.nudges = stats.nudges
     result.trimmed_steps = stats.trimmed
+    result.longer_replies = stats.longer_replies
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
     result.step_timings = [

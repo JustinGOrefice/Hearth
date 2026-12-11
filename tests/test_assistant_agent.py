@@ -80,9 +80,11 @@ class FakeModel:
     def __init__(self, *replies: Completion | BaseException) -> None:
         self.replies = list(replies)
         self.requests: list[list[dict[str, Any]]] = []
+        self.max_tokens: list[int | None] = []
 
     def chat(self, messages, *, model, tools=None, on_text=None, **kwargs):
         self.requests.append([dict(m) for m in messages])
+        self.max_tokens.append(kwargs.get("max_tokens"))
         reply = self.replies.pop(0)
         if isinstance(reply, BaseException):
             raise reply
@@ -239,6 +241,101 @@ def test_a_call_cut_off_by_the_token_limit_is_not_run(
     assert (tmp_path / "big.py").read_text() == "def a():\n    return 1\n"
     assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
     assert ("failed", "write_file", "cut-off") in agent.ui.events
+
+
+def cut_write(lines: int, prompt: int, parse_error: str = CUT_OFF) -> Completion:
+    """A reply that the token limit stopped in the middle of a write_file."""
+    content = "def f():\n    pass\n" * (lines // 2)
+    cut = ToolCall("c1", "write_file", {"path": "long.py", "content": content},
+                   parse_error=parse_error, cut_off=True)  # fmt: skip
+    return Completion("", tool_calls=[cut], finish_reason="length",
+                      usage={"prompt_tokens": prompt, "completion_tokens": 600})  # fmt: skip
+
+
+def test_a_cut_off_call_is_asked_for_again_with_a_bigger_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Told to send less, Qwen3.5 sent the whole file again until its steps ran
+    # out (#125). The same request with more room writes the whole call.
+    settings.max_tokens = 600
+    whole = call("write_file", path="long.py", content="def f():\n    pass\n" * 60)
+    model = FakeModel(
+        cut_write(80, prompt=3000),
+        Completion("", tool_calls=[whole], usage={"completion_tokens": 1500}),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20096
+
+    assert agent.run("write long.py with sixty small functions") == "Done."
+
+    # All the window has room for: 20,096 - 3,000 - 256.
+    assert model.max_tokens == [600, 16840, 600]
+    assert (tmp_path / "long.py").read_text() == "def f():\n    pass\n" * 60
+    # The cut-off reply is not kept: only the whole call is.
+    assert agent.messages[1]["tool_calls"][0]["id"] == whole.id
+    assert agent.last_stats.longer_replies == 1
+    assert agent.last_stats.steps == 2
+    assert agent.last_stats.completion_tokens == 600 + 1500
+    assert (
+        "notice",
+        "(The reply reached its limit of 600 tokens in the middle of a write_file "
+        "call: asking again with room for 16840.)",
+    ) in agent.ui.events
+
+
+@pytest.mark.parametrize(
+    ("prompt", "asked"),
+    [
+        (19_000, [600, 840]),  # only what the window has room for
+        (19_500, [600]),  # no more room than the limit: not asked again
+    ],
+)
+def test_a_cut_off_call_is_asked_again_only_with_room_in_the_window(
+    settings: Settings, tmp_path: Path, prompt: int, asked: list[int]
+) -> None:
+    settings.max_tokens = 600
+    model = FakeModel(*[cut_write(80, prompt)] * len(asked), Completion("ok"))
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20096
+
+    agent.run("write long.py")
+
+    assert model.max_tokens == [*asked, 600]
+    # Cut off again, or not asked again: refused as before, and asked once only.
+    assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    assert not (tmp_path / "long.py").exists()
+
+
+def test_a_call_stuck_repeating_itself_is_not_asked_for_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # More room would only repeat it for longer.
+    model = FakeModel(cut_write(80, 3000, parse_error=LOOPED_CALL), Completion("ok"))
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("write long.py")
+
+    assert model.max_tokens == [settings.max_tokens] * 2
+    assert agent.last_stats.longer_replies == 0
+
+
+def test_a_longer_reply_cut_off_too_counts_once_toward_the_stop(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Each step asks once more, and both replies are cut off: the step counts
+    # once among the cut-off calls in a row that end the request (#211).
+    settings.max_tokens = 600
+    steps = CUT_OFF_CALLS_BEFORE_STOP
+    model = FakeModel(*[cut_write(80, 3000)] * (2 * steps), Completion("unused"))
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20096
+
+    assert agent.run("write long.py") == CUT_OFF_NOTE
+
+    assert model.max_tokens == [600, 16840] * steps
+    assert agent.last_stats.longer_replies == steps
+    assert agent.last_stats.steps == steps
 
 
 def test_a_call_cut_off_by_a_loop_is_not_run_and_said_so(
@@ -2412,6 +2509,9 @@ def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
 
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
+    # Nothing of the call came, and no token count with it: it is not asked
+    # for again with a bigger limit (#125).
+    assert agent.last_stats.longer_replies == 0
 
 
 def _cut_write(call_id: str, text: str | None) -> Completion:

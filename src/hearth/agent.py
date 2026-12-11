@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
 from .llm import (
+    CUT_OFF,
     LOOPED_CALL,
     REPETITION,
     ChatClient,
@@ -376,6 +377,9 @@ CUT_OFF_ADVICE = (
     "only the lines that need it with edit_file, or write a long new file a "
     "part at a time."
 )
+# Kept free in the window besides the prompt the server counted, when a
+# request is sent again with all the room left for its reply (#125).
+LONGER_REPLY_MARGIN = 256
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
     "part at a time."
@@ -404,6 +408,8 @@ class TurnStats:
     trimmed: int = 0
     # One per step whose reply the client timed.
     timings: list[StepTiming] = field(default_factory=list)
+    # Steps asked again with a bigger reply limit after a cut-off call (#125).
+    longer_replies: int = 0
 
 
 @dataclass
@@ -552,19 +558,18 @@ class Agent:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
                 completion = self._complete(schemas)
-                prompt_tokens = int(completion.usage.get("prompt_tokens", 0))
-                completion_tokens = int(completion.usage.get("completion_tokens", 0))
-                stats.prompt_tokens += prompt_tokens
-                stats.completion_tokens += completion_tokens
-                if timing := completion.timing:
-                    stats.timings.append(
-                        StepTiming(
-                            prompt_tokens,
-                            completion_tokens,
-                            timing.first_token,
-                            timing.decoding,
-                        )
+                _count(completion, stats)
+                if longer := self._longer_reply(completion):
+                    # The same request with room for the whole call (#125).
+                    cut_call = next(c for c in completion.tool_calls if c.cut_off)
+                    self.ui.notice(
+                        f"(The reply reached its limit of {self.settings.max_tokens} "
+                        f"tokens in the middle of a {cut_call.name} call: asking again "
+                        f"with room for {longer}.)"
                     )
+                    completion = self._complete(schemas, max_tokens=longer)
+                    _count(completion, stats)
+                    stats.longer_replies += 1
                 self.messages.append(_assistant_message(completion))
                 looped = completion.finish_reason == REPETITION
                 written = None
@@ -685,7 +690,35 @@ class Agent:
 
     # -- internals -------------------------------------------------------------
 
-    def _complete(self, schemas: list[dict[str, Any]]) -> Completion:
+    def _longer_reply(self, completion: Completion) -> int | None:
+        """A bigger reply limit to ask again with, if a call was cut off.
+
+        A call the limit cut off is not run (#124). Told to send less,
+        Qwen3.5 said it would write the file a part at a time, then sent a
+        call as long as the first, until its steps ran out (#125): it does
+        not stop a call early. Replies at temperature 0 repeat, so the same
+        request with a bigger limit writes the same call, and further.
+
+        Asked once, with all the room the window has left. Four times the
+        limit was too little: 30 small functions took Qwen3.5 about 2,400
+        tokens, and 100 about 9,000, so the bigger reply was cut off too and
+        the whole round came again. The model stops when the call is done, so
+        more room costs nothing then. A call stuck repeating itself is not
+        asked again (LOOPED_CALL): more room would only repeat it longer.
+        """
+        if not any(
+            c.cut_off and c.parse_error == CUT_OFF for c in completion.tool_calls
+        ):
+            return None
+        prompt = int(completion.usage.get("prompt_tokens", 0))
+        if not prompt:  # without the server's count, the room is not known
+            return None
+        room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
+        return room if room > self.settings.max_tokens else None
+
+    def _complete(
+        self, schemas: list[dict[str, Any]], max_tokens: int | None = None
+    ) -> Completion:
         system = build_system_prompt(
             self.ctx.cwd,
             self.settings.memory_path,
@@ -708,7 +741,7 @@ class Agent:
                 messages,
                 model=self.settings.model,
                 tools=schemas,
-                max_tokens=self.settings.max_tokens,
+                max_tokens=max_tokens or self.settings.max_tokens,
                 temperature=self.settings.temperature,
                 on_text=self.ui.text,
                 on_reasoning=self.ui.reasoning,
@@ -1225,6 +1258,20 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
         if shortened == arguments:
             return call  # long only in total, or in a list: nothing to take out
     return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
+
+
+def _count(completion: Completion, stats: TurnStats) -> None:
+    """Add a reply's tokens and timing to the turn's."""
+    prompt_tokens = int(completion.usage.get("prompt_tokens", 0))
+    completion_tokens = int(completion.usage.get("completion_tokens", 0))
+    stats.prompt_tokens += prompt_tokens
+    stats.completion_tokens += completion_tokens
+    if timing := completion.timing:
+        stats.timings.append(
+            StepTiming(
+                prompt_tokens, completion_tokens, timing.first_token, timing.decoding
+            )
+        )
 
 
 def _assistant_message(completion: Completion) -> dict[str, Any]:
