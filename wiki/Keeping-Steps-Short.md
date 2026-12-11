@@ -56,17 +56,30 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the file over the whole of it and reported success. Such a call is not run.
   The NPU backend ends such a reply with `stop`, not `length`, so a reply
   whose token count reaches the limit counts as cut off whatever it ends
-  with (#107). The model is told that its reply was cut off and to send less
-  at once, and
-  `hearth serve` leaves the call out, so an editor sees a reply that ended at
-  its length limit. Ollama does not pass a cut-off call on at all: the reply
-  comes back empty, or the request ends with an error. Hearth answers both
-  the same way (see [Running on a GPU](Running-on-a-GPU)). After three
-  empty replies in a row at the limit, or five cut-off calls in a row, the
-  request ends with a note that says so and names `HEARTH_MAX_TOKENS`. The
-  calls need their own count: the repeat check misses them, since each one
-  stops at a different place, and one that came in Ollama's error has no
-  text to compare (#211). A call that is not cut off starts the count again.
+  with (#107). Hearth then asks for that reply once more, with a limit of
+  all the room left in the model's window after the prompt, less 256 tokens,
+  and shows a note that it did (#125). Telling the model to send less does
+  not help on its own: it writes the whole file again each time. Asked for a
+  file of thirty functions with a limit of 600 tokens, Hearth without the
+  second ask was cut off 11 to 25 times and wrote no file in 5 runs of 5.
+  With it, all 5 runs wrote a whole file that Python reads, in 2 or 3
+  steps, with no call cut off (two had 28 and 26 functions, the model's
+  own miscount).
+  When the window has no room for a longer reply, or the longer reply is
+  cut off too, the model is told that its reply was cut off and to send less
+  at once. A call stuck repeating itself is not asked for again. When
+  `hearth serve` passes a model's reply on to an editor, it leaves the call
+  out, so the editor sees a reply that ended at its length limit.
+  Ollama does not pass a cut-off call on at all: the reply comes back
+  empty, or the request ends with an error. Hearth answers both as a
+  cut-off call, but does not ask again, since none of the call arrived
+  (see [Running on a GPU](Running-on-a-GPU)). After three empty replies in
+  a row at the limit, or five cut-off calls in a row, the request ends with
+  a note that says so and names `HEARTH_MAX_TOKENS`. The calls need their
+  own count: the repeat check misses them, since each one stops at a
+  different place, and one that came in Ollama's error has no text to
+  compare (#211). A call that is not cut off starts the count again. A
+  longer reply that is cut off too counts once.
 - **Replies stuck in a loop.** A small model sometimes writes one piece
   over and over ("user\n\nuser\n\n...") until the token limit. When a
   streamed reply ends in a piece repeated across 600 characters, it is cut
