@@ -751,6 +751,10 @@ def test_backspace_at_the_prompt_redraws_where_the_text_is(tmp_path: Path) -> No
         stdout=side,
         stderr=side,
         start_new_session=True,
+        # Where TERM is unset or dumb, as in CI, libedit draws the whole line
+        # again at each key and never moves to a column, so the count of the
+        # prompt does not show. Terminals people type in move to columns.
+        env={**os.environ, "TERM": "xterm-256color"},
     )
     os.close(side)
     try:
