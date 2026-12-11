@@ -76,12 +76,17 @@ class McpTool(Tool):
         for lights is asked about like any other tool's, and every other call
         still asks each time. The call has to name each argument itself, with
         nothing but the values listed: one that leaves `domain` out could
-        reach anything, and so could one that adds a second domain.
+        reach anything, and so could one that adds a second domain. An
+        argument the tool does not take spares nothing either: the server
+        would not read it, and would act on the rest of the call.
         """
         if not self.unless:
             return None
+        takes = self.parameters.get("properties")
         parts = []
         for argument, allowed in self.unless.items():
+            if not isinstance(takes, dict) or argument not in takes:
+                return None
             named = _named(args.get(argument))
             if not named or not named <= allowed:
                 return None

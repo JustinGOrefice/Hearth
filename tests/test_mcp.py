@@ -424,7 +424,28 @@ def turn_off(**kwargs: Any) -> McpTool:
     """Home Assistant's tool for lights and locks alike, as an entry holds it
     back: it asks every time, unless the call says it is for lights."""
     kwargs.setdefault("unless", {"domain": frozenset({"light", "switch"})})
-    return mcp_tool(tool="intent__HassTurnOff", always_ask=True, **kwargs)
+    return McpTool(
+        Host(),
+        "home",
+        "intent__HassTurnOff",
+        "Turn off.",
+        HASS_SCHEMA,
+        always_ask=True,
+        **kwargs,
+    )
+
+
+# The arguments Home Assistant 2026.12's HassTurnOff takes.
+HASS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "area": {"type": "string"},
+        "floor": {"type": "string"},
+        "domain": {"type": "array", "items": {"type": "string"}},
+        "device_class": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 
 LIGHTS = {"area": "Kitchen", "domain": ["light"]}
@@ -519,6 +540,37 @@ def test_every_argument_an_unless_names_has_to_be_given() -> None:
     assert tool.asks_always({"device_class": ["blind"]})
     assert tool.asks_always({"domain": ["cover"], "device_class": ["garage"]})
     assert tool.asks_always({"domain": ["cover"], "device_class": ["blind", "garage"]})
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {**HASS_SCHEMA, "properties": {"name": {"type": "string"}}},  # no domain
+        {"type": "object"},
+        {},
+    ],
+)
+def test_an_argument_the_tool_does_not_take_spares_nothing(
+    schema: dict[str, Any],
+) -> None:
+    # Another version of Home Assistant, or another server, without `domain`:
+    # the server would not read it, and would act on the front door.
+    tool = McpTool(
+        Host(),
+        "home",
+        "intent__HassTurnOff",
+        "Turn off.",
+        schema,
+        always_ask=True,
+        unless={"domain": frozenset({"light"})},
+    )
+    call = {"name": "Front Door", "domain": ["light"]}
+    assert tool.asks_always(call) and tool.always_covers(call) is None
+    assert not PermissionPolicy("auto").check(tool, call).allowed
+    asked: list[str] = []
+    policy = PermissionPolicy("ask", confirm=answering("a", asked))
+    assert policy.check(tool, call).allowed and policy.check(tool, call).allowed
+    assert asked == [NAME, NAME] and not policy.always_allow
 
 
 def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
