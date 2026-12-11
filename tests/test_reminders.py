@@ -181,9 +181,12 @@ def test_an_iso_time_with_an_offset_is_kept() -> None:
 def test_reads_against_the_system_clock_without_a_zone() -> None:
     at = datetime.now().astimezone()
     assert parse_when("in 20 minutes", at) - at == timedelta(minutes=20)
-    found = parse_when("tomorrow 10:15", at)
+    # From midday, whatever hour this runs at: before SMALL_HOURS_END
+    # "tomorrow" is the day that has just begun, not the one after it.
+    midday = at.replace(hour=12, minute=0, second=0, microsecond=0)
+    found = parse_when("tomorrow 10:15", midday)
     assert (found.date(), found.hour, found.minute) == (
-        at.date() + timedelta(days=1), 10, 15,
+        midday.date() + timedelta(days=1), 10, 15,
     )  # fmt: skip
 
 
