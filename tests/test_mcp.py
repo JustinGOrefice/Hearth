@@ -13,6 +13,7 @@ from hearth.agent import (
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
+    LOOK_ABOVE,
     LOOK_FIRST,
     LOOKED_INSTEAD,
     Agent,
@@ -1336,6 +1337,74 @@ def test_after_a_refused_call_that_acts_the_next_is_answered_with_a_look(
         ("home", "HassTurnOn", {"name": "lamp"}),
     ]
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (1, 0)
+
+
+def turn_ons(*names: str) -> Completion:
+    calls = [ToolCall(f"c{name}", "home_HassTurnOn", {"name": name}) for name in names]
+    return Completion("", tool_calls=calls)
+
+
+def test_calls_that_act_beside_a_look_wait_for_the_next_reply(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The model wrote the calls after the first before it saw the look made
+    # in its place: run, they would be as blind as it was.
+    host = Garage()
+    model = Model(
+        turn_on(1, "garage heater"),
+        turn_ons("heater", "garage", "garage door"),
+        turn_on(5, "lamp"),  # the reply after the look runs
+        Completion("There is no garage heater. I turned on the lamp."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+
+    agent.run("Turn on the garage heater.")
+
+    waited = LOOK_ABOVE.format(server="home")
+    assert waited == (
+        "Not run: home refused a call that changes things, and this one was "
+        "written before the look at home above. Act on what the look shows."
+    )
+    assert results(agent)[2:] == [waited, waited, "ok"]
+    assert [c for c in host.calls if c[1] == "HassTurnOn"] == [
+        ("home", "HassTurnOn", {"name": "garage heater"}),
+        ("home", "HassTurnOn", {"name": "lamp"}),
+    ]
+    # One look, and the calls that waited are not failed calls: with the
+    # refusal, two more would have made three in a row.
+    assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (1, 0)
+
+
+def test_a_call_that_acts_beside_the_models_own_look_waits_too(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Garage()
+    look_and_act = Completion(
+        "",
+        tool_calls=[
+            ToolCall("c2", "home_GetLiveContext", {}),
+            ToolCall("c3", "home_HassTurnOn", {"name": "garage"}),
+        ],
+    )
+    model = Model(
+        turn_on(1, "garage heater"),
+        look_and_act,
+        turn_on(4, "lamp"),
+        Completion("There is no garage heater. I turned on the lamp."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+
+    agent.run("Turn on the garage heater.")
+
+    assert results(agent)[2:] == [LOOK_ABOVE.format(server="home"), "ok"]
+    assert host.calls == [
+        ("home", "HassTurnOn", {"name": "garage heater"}),
+        ("home", "GetLiveContext", {}),
+        ("home", "HassTurnOn", {"name": "lamp"}),
+    ]
+    assert agent.last_stats.looks_instead == 0
 
 
 def test_a_look_refused_with_the_calls_arguments_is_made_with_none(

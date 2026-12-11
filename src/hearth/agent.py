@@ -218,10 +218,17 @@ FAILING_NOTE = (
 # area), or none when a look with them is refused. With that it passed 24 of
 # 25, and opened no garage door; bonsai-2:27b passed 25 of 25 every time.
 # LOOK_FIRST is said only when no look works.
+#
+# The model sees a look only in its next reply, so a call that acts written
+# in the same reply as one was written blind too, and waits (LOOK_ABOVE).
 LOOKED_INSTEAD = (
     "(Not run: {server} refused a call that changes things, so this one waits "
     "until you have looked. Here is what {reader} shows, called with {given}. "
     "Act on what it shows.)"
+)
+LOOK_ABOVE = (
+    "Not run: {server} refused a call that changes things, and this one was "
+    "written before the look at {server} above. Act on what the look shows."
 )
 LOOK_FIRST = (
     "Not run: {server} refused a call that changes things, so its tools that "
@@ -577,9 +584,13 @@ class Agent:
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
-    # that only reads, until one of those has worked: their tools that act
-    # wait until then (LOOKED_INSTEAD).
+    # that only reads, until the reply after one of those has worked: their
+    # tools that act wait until then (LOOKED_INSTEAD). And the servers
+    # looked at in the reply whose calls are running, by Hearth or by the
+    # model: a server leaves _look_first only when that reply's calls are
+    # done (LOOK_ABOVE).
     _look_first: set[str] = field(default_factory=set, init=False, repr=False)
+    _looked: set[str] = field(default_factory=set, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
     # The tool the user said no to this turn, which ends the turn (#230).
@@ -670,6 +681,7 @@ class Agent:
         self._unfound.clear()
         self._failing.clear()
         self._look_first.clear()
+        self._looked.clear()
         self._written.clear()
         self._declined = None
         self._json_asked = self._asked_for_json()
@@ -811,6 +823,9 @@ class Agent:
                         if call is written:
                             message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
+                # The next reply is the first to see this one's looks.
+                self._look_first -= self._looked
+                self._looked.clear()
                 if self._declined:
                     note = DECLINED_NOTE.format(tool=self._declined)
                     self.messages.append({"role": "assistant", "content": note})
@@ -1009,6 +1024,8 @@ class Agent:
             and not tool.read_only
             and tool.server in self._look_first
         ):
+            if tool.server in self._looked:
+                return self._wait_for_look(tool)
             return self._look_instead(call, tool, args)
         try:
             decision = self.policy.check(tool, args)
@@ -1027,7 +1044,7 @@ class Agent:
             )
         self._failing.clear()
         if isinstance(tool, McpTool) and tool.read_only:
-            self._look_first.discard(tool.server)
+            self._looked.add(tool.server)
         if tool.kind(args) == "write":
             path = str(args.get("path") or "")
             # replace_in_files can name a folder: any file in it may have changed.
@@ -1326,8 +1343,9 @@ class Agent:
         ]
 
     def _hold_acts(self, server: str) -> None:
-        """Hold back the server's tools that act until one of its tools that
-        only read has worked, if it has any (LOOKED_INSTEAD)."""
+        """Hold back the server's tools that act, if it has tools that only
+        read, until the reply after one of those has worked (LOOKED_INSTEAD,
+        LOOK_ABOVE)."""
         if self._readers(server):
             self._look_first.add(server)
 
@@ -1362,7 +1380,7 @@ class Agent:
             except Exception:  # noqa: BLE001 - a look that breaks did not work
                 continue
             self.last_stats.looks_instead += 1
-            self._look_first.discard(tool.server)
+            self._looked.add(tool.server)
             # Hearth's look, not the model's: it neither ends the run of
             # failed calls nor counts in it, so a model that goes on guessing
             # after it is still stopped.
@@ -1380,6 +1398,17 @@ class Agent:
             readers=" or ".join(r.name for r in readers[:READERS_NAMED]),
         )
         return self._fail(call, "look-first", look, tool)
+
+    def _wait_for_look(self, tool: McpTool) -> str:
+        """Answer a call held back that was written in the same reply as a
+        look at its server, before the model saw it (LOOK_ABOVE).
+
+        Not a failed call, as a call answered with a look is not: the model
+        could not have known better when it wrote it."""
+        self._last_call, self._in_a_row = None, 0
+        text = LOOK_ABOVE.format(server=tool.server)
+        self.ui.tool_end(tool.name, text, ok=False)
+        return text
 
     def _fail(
         self, call: ToolCall, kind: str, result: str, tool: Tool | None = None

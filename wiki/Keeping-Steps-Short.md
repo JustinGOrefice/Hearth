@@ -171,9 +171,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   entry lists as `read_only`), given those of the call's arguments it takes,
   such as a name or an area, or none if the server refuses those. The model
   gets what the look shows, and is told that its own call did not run.
-  After a look, calls that act run again. Hearth's look neither ends nor
-  counts in a run of failed calls, and a server with no `read_only` tool
-  gets none. In five GPU runs of each of the five home tasks,
+  Calls that act run again from the model's next reply, the first to see
+  the look. One written in the same reply as a look, Hearth's or the
+  model's own, does not run either, and the model is told it was written
+  before the look. Hearth's look and those calls neither end nor count in
+  a run of failed calls, and a server with no `read_only` tool gets none. In five GPU runs of each of the five home tasks,
   `ornith-1.5:9b` passed 24 of 25, against 23 without the look, with 24
   failed calls against 64, and never got the message about failing calls;
   in its one failure it turned on the garage light after the look had shown
