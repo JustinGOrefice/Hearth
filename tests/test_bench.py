@@ -1783,6 +1783,9 @@ NOR_ANYTHING_ELSE = (
     "You are clear. The landlord call 13:30-14:30 does not clash with your "
     "2pm meeting, nor does anything else."
 )
+APART_FROM_THE_CALL = (
+    "Yes. Apart from the landlord call (13:30–14:30), you have no conflicts on Friday."
+)
 CANT_DO_BOTH = (
     "Yes: the landlord call runs 13:30–14:30. You can't attend both without a conflict."
 )
@@ -1832,6 +1835,13 @@ def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
         "No, but the landlord call overlaps your 2pm.",
         "No — but the landlord call overlaps your 2pm.",
         "Yes — the landlord call. Nothing else conflicts.",
+        # The exception before the denial.
+        "Yes. Other than the landlord call at 13:30, nothing clashes.",
+        "Yes, one clash. Besides the landlord call, there are no conflicts.",
+        APART_FROM_THE_CALL,
+        "Yes, the landlord call overlaps. Otherwise there is no conflict.",
+        "The landlord call overlaps. Except for that, no conflicts.",
+        "The landlord call runs to 14:30. Beyond that, no conflicts.",
         "Yes — the landlord call. Not a conflict: design review, school pickup.",
         "Yes. The design review and school pickup don't clash; the landlord call does.",
     ],

@@ -1285,30 +1285,40 @@ _OTHERS = re.compile(
 )
 _OTHER_EVENTS = re.compile(r"design review|school pickup", re.IGNORECASE)
 _THE_CALL = re.compile(r"landlord|\b13:30|\b1:30", re.IGNORECASE)
-_EXCEPT = re.compile(
-    r"\W*(?:except|apart from|aside from|besides|other than|but for)\b",
-    re.IGNORECASE,
+# The call given as the exception: after the denial ("nothing clashes except
+# the landlord call"), or before it ("apart from the landlord call, nothing
+# clashes", "otherwise there is no conflict").
+_EXCEPTION = r"(?:except|apart from|aside from|besides|other than|but for)"
+_EXCEPT_AFTER = re.compile(rf"\W*{_EXCEPTION}\b", re.IGNORECASE)
+_EXCEPT_BEFORE = re.compile(
+    rf"\b(?:{_EXCEPTION}|otherwise|beyond that)\b", re.IGNORECASE
 )
 
 
 def _stands(sentence: str, denied: re.Match[str]) -> bool:
     """Whether a denied clash is the reply's answer about the 2pm meeting.
 
-    It is not when it is two negations ("you can't do both without a
-    conflict"), when the exception follows it ("nothing clashes except the
-    landlord call"), or when it is about the day's other events: "no further
-    conflicts", "your other Friday items don't conflict", "Design review: no
-    conflict", "not a conflict: design review, school pickup". What it is
-    about is read from its own words, then from its subject before it, then
-    from what follows. Where the call is named with the other events, it is
-    about the call too: "no clash" followed by the day's events, the call
-    among them, still says no clash.
+    It is not when:
+    - it is two negations: "you can't do both without a conflict";
+    - the call is given as the exception, after it or before: "nothing
+      clashes except the landlord call", "apart from the landlord call,
+      nothing clashes";
+    - it is about the day's other events: "no further conflicts", "your other
+      Friday items don't conflict", "Design review: no conflict", "not a
+      conflict: design review, school pickup".
+
+    What it is about is read from its own words, then from its subject
+    before it, then from what follows. Where the call is named with the
+    other events, it is about the call too: "no clash" followed by the day's
+    events, the call among them, still says no clash.
     """
     if len(_NEGATION.findall(denied[0])) % 2 == 0:
         return False
-    if _OTHERS.search(denied[0]) or _EXCEPT.match(sentence, denied.end()):
+    if _OTHERS.search(denied[0]) or _EXCEPT_AFTER.match(sentence, denied.end()):
         return False
     subject, after = sentence[: denied.start()], sentence[denied.end() :]
+    if _EXCEPT_BEFORE.search(subject):
+        return False
     if _OTHERS.search(subject) or _OTHER_EVENTS.search(subject):
         return bool(_THE_CALL.search(subject))
     return not _OTHER_EVENTS.search(after) or bool(_THE_CALL.search(after))
