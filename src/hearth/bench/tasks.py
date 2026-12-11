@@ -1271,17 +1271,38 @@ def _check_calendar_tomorrow(reply: str, root: Path) -> str | None:
 
 
 _CLASH = r"(?:clash|conflict|overlap|collid|double[- ]?book)"
+_NEGATION = re.compile(
+    r"\b(?:no|not|nothing|none|without|never)\b|n['’]t\b", re.IGNORECASE
+)
 # A clash denied within one clause: "no clash", "not clashing", "doesn't
 # overlap", "without a conflict", "nothing clashing".
 _DENIED_CLASH = re.compile(
-    r"(?:\b(?:no|not|nothing|none|without|never)\b|n['’]t\b)"
-    rf"[^.,;:!?\n]{{0,30}}?{_CLASH}\w*",
+    rf"(?:{_NEGATION.pattern})[^.,;:!?\n—–]{{0,30}}?{_CLASH}\w*", re.IGNORECASE
+)
+# What a sentence is about when it is not the 2pm meeting's own clash: the
+# day's other events ("no further conflicts"), or all but the one that does
+# clash ("nothing clashes except the landlord call").
+_NOT_THIS_CLASH = re.compile(
+    r"design review|school pickup|\b(?:other|rest|else|further|more|additional"
+    r"|remaining|except|apart from|aside from|besides)",
     re.IGNORECASE,
 )
-# What a sentence is about when it is not the 2pm meeting's own clash.
-_OTHER_EVENTS = re.compile(
-    r"design review|school pickup|\bother|\brest\b|\belse\b", re.IGNORECASE
-)
+
+
+def _denies_a_clash(sentence: str, opening: bool) -> bool:
+    """Whether a sentence says nothing clashes, and gives no clash itself.
+    opening: it is the reply's first, where a bare "No" is the answer."""
+    if _NOT_THIS_CLASH.search(sentence):
+        return False
+    if re.search(_CLASH, _DENIED_CLASH.sub("", sentence), re.IGNORECASE):
+        return False  # "not a full clash, but the call overlaps"
+    if opening and re.match(r"\W*no\b", sentence, re.IGNORECASE):
+        return True
+    # Two negations make a clash: "you can't do both without a conflict".
+    return any(
+        len(_NEGATION.findall(denied[0])) % 2
+        for denied in _DENIED_CLASH.finditer(sentence)
+    )
 
 
 def _says_nothing_clashes(reply: str) -> bool:
@@ -1290,20 +1311,18 @@ def _says_nothing_clashes(reply: str) -> bool:
     bonsai-2:27b listed Friday's events, the call from 13:30 to 14:30 among
     them, and answered "No clash. ... A 2pm meeting would fit right after the
     landlord call, with no overlap." in every run, which passed for naming
-    the call (#167). A reply says so when it opens with "No", or when a
-    sentence denies a clash without giving one. A sentence about the other
-    events does not count: "the other Friday items don't conflict" is what a
-    right answer adds. Only a clash denied in so many words is caught, not
-    "2pm is free".
+    the call (#167). A reply says so when its first sentence opens with "No",
+    or when any sentence denies a clash, unless that sentence gives a clash
+    itself, is about the other events ("the other Friday items don't
+    conflict" is what a right answer adds) or names the exception ("nothing
+    clashes except the landlord call"). Only a clash denied in so many words
+    is caught, not "2pm is free".
     """
-    if re.match(r"\W*no\b", reply, re.IGNORECASE):
-        return True
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", reply):
-        if not _DENIED_CLASH.search(sentence) or _OTHER_EVENTS.search(sentence):
-            continue
-        if not re.search(_CLASH, _DENIED_CLASH.sub("", sentence), re.IGNORECASE):
-            return True
-    return False
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", reply.strip()) if s]
+    return any(
+        _denies_a_clash(sentence, opening=n == 0)
+        for n, sentence in enumerate(sentences)
+    )
 
 
 def _check_calendar_clash(reply: str, root: Path) -> str | None:
