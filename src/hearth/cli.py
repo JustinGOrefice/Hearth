@@ -300,6 +300,9 @@ class TerminalUI(AgentUI):
     def info(self, text: str) -> None:
         self._write(self.style.dim(_plain(text)) + "\n")
 
+    def blank_line(self) -> None:
+        self._write("\n")
+
     def warn(self, text: str) -> None:
         self._write(self.style.yellow(_plain(text)) + "\n")
 
@@ -1565,7 +1568,11 @@ def edit_memory(path: Path, ui: TerminalUI) -> None:
         ui.warn(f"{note} Make room with /forget N or /memory edit.")
 
 
-def _setup_readline(history: Path) -> None:
+def _setup_readline(history: Path) -> bool:
+    """Load the line editor, and the history. Returns whether the prompt's
+    colour codes are to be marked for it (for_line_editor): with GNU
+    readline or libedit, not with none or with pyreadline3 on Windows,
+    where the marks were not tried."""
     try:
         if sys.platform == "win32":
             # typeshed declares readline's functions only off Windows, so
@@ -1576,7 +1583,7 @@ def _setup_readline(history: Path) -> None:
         else:
             import readline
     except ImportError:  # pragma: no cover - Windows without pyreadline
-        return
+        return False
     history.parent.mkdir(parents=True, exist_ok=True)
     try:
         readline.read_history_file(history)
@@ -1586,6 +1593,34 @@ def _setup_readline(history: Path) -> None:
     import atexit
 
     atexit.register(readline.write_history_file, history)
+    return sys.platform != "win32"
+
+
+# A colour or style code, such as Style.bold's.
+_STYLE_CODE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def for_line_editor(prompt: str) -> str:
+    """The prompt with each colour code between \\001 and \\002, which tell
+    the line editor that it takes no room on screen.
+
+    Unmarked, libedit counts each character of a code as a column: the
+    eight of the prompt's bold and reset put its cursor eight columns right
+    of where it was. A backspace cleared the line from there, so the letter
+    it took out stayed on screen, and what was typed next came after a gap
+    (#231). GNU readline's manual asks for the marks too, though in the
+    same tries it stepped back a column at a time and drew the line right.
+
+    Two things libedit does that the REPL's prompts allow for (tried on a
+    pseudo-terminal, as Python 3.13 from uv has it):
+
+    - It counts a newline in the prompt as a column too, so the blank line
+      before the prompt is written on its own.
+    - It leaves out a marked code at the very end of the prompt. The reset
+      would not be sent, and what is typed would be bold, so each prompt
+      ends with a space after its codes.
+    """
+    return _STYLE_CODE.sub(lambda code: f"\001{code[0]}\002", prompt)
 
 
 def lines_waiting(windows: bool = os.name == "nt") -> bool:
@@ -1743,13 +1778,22 @@ def small_window_note(agent: Agent) -> str | None:
     )
 
 
+def repl_prompts(style: Style, marks: bool) -> tuple[str, str]:
+    """The REPL's prompt and its prompt for a message's later lines, with
+    their codes marked for the line editor where it takes the marks."""
+    prompts = (style.bold("›") + " ", style.dim("…") + " ")
+    if not marks:
+        return prompts
+    return for_line_editor(prompts[0]), for_line_editor(prompts[1])
+
+
 def repl(
     agent: Agent,
     client: ChatClient,
     ui: TerminalUI,
     recorder: Recorder | None = None,
 ) -> int:
-    _setup_readline(agent.settings.history_path)
+    marks = _setup_readline(agent.settings.history_path)
     ui.info(
         f"Hearth {__version__} · {agent.settings.model} · {client.base_url}\n"
         f"Working in {agent.ctx.cwd} · permissions: {agent.policy.mode} · /help for commands"
@@ -1759,9 +1803,9 @@ def repl(
     if note := past_limit_note(agent.settings.memory_path):
         ui.info(f"Note: {note} /memory lists them.")
     show_due(agent.settings.reminders_path, ui)
-    prompt = ui.style.bold("\n› ")
-    more = ui.style.dim("… ")
+    prompt, more = repl_prompts(ui.style, marks)
     while True:
+        ui.blank_line()
         try:
             line, as_typed = read_message(prompt, more)
         except EOFError:
