@@ -2473,6 +2473,25 @@ def test_a_call_that_is_not_cut_off_starts_the_count_again(
     assert (tmp_path / "big.py").read_text() == "a = 1\n"
 
 
+def test_a_reply_whose_first_calls_ran_is_not_counted_as_cut_off(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # On the NPU the calls before a cut-off one run: each reply here adds a
+    # part, as the advice says, and only its last call is cut.
+    def part(i: int) -> Completion:
+        whole = call("bash", f"w{i}", command=f"echo 'x{i} = {i}' >> big.py")
+        cut = _cut_write(f"c{i}", None).tool_calls[0]
+        return Completion("", tool_calls=[whole, cut], finish_reason="length")
+
+    stop = CUT_OFF_CALLS_BEFORE_STOP
+    model = FakeModel(*[part(i) for i in range(stop)], Completion("big.py is written."))
+    settings.max_steps = stop + 1
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write big.py") == "big.py is written."
+    assert len((tmp_path / "big.py").read_text().splitlines()) == stop
+
+
 def test_calls_cut_in_a_loop_are_not_counted_as_cut_off(
     settings: Settings, tmp_path: Path
 ) -> None:

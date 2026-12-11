@@ -574,16 +574,15 @@ class Agent:
                         self._written.add(written.id)
                         completion.tool_calls = [written]
                         self.messages[-1] = _assistant_message(completion)
-                # A call cut in a loop is told to leave the repeated part out
-                # instead, and is not counted.
-                cut_offs = (
-                    cut_offs + 1
-                    if any(
-                        c.cut_off and c.parse_error != LOOPED_CALL
-                        for c in completion.tool_calls
-                    )
-                    else 0
-                )
+                # Counted only when none of the reply's calls was whole: on the
+                # NPU the calls before a cut-off one run, and a model writing
+                # a file in parts gets further each time. A call cut in a loop
+                # is told to leave the repeated part out instead.
+                cut = [
+                    c.cut_off and c.parse_error != LOOPED_CALL
+                    for c in completion.tool_calls
+                ]
+                cut_offs = cut_offs + 1 if cut and all(cut) else 0
                 if not completion.tool_calls:
                     if looped and nudges < MAX_NUDGES:
                         nudges += 1
