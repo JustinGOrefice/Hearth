@@ -14,6 +14,8 @@ from .config import CONTEXT_MARGIN, Settings
 from .llm import (
     CUT_OFF,
     LOOPED_CALL,
+    NAME_KEYS,
+    PARAMETER_ALIASES,
     REPETITION,
     ChatClient,
     Completion,
@@ -244,14 +246,37 @@ _WRITES_FILES = re.compile(
     r"|\b(tee|cp|mv|patch|truncate)\s|\bgit\s+(apply|checkout|restore)\b"
     r"|\bopen\([^)]*,\s*(mode\s*=\s*)?['\"][wax]|\.write_(text|bytes)\("
 )
-NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE)
+# Told after an empty reply to make the call, Qwen3.5-4B-NPU wrote its edit as
+# JSON in a ```json block instead, and the text was taken as its answer, with
+# nothing changed: in 2 of 9 runs resumed after a refusal (#218). In one it
+# was a call ({"tool_name": "edit_file", "arguments": {...}}) with a
+# parameter edit_file does not have, and in the other not a call at all
+# ({"file": ..., "changes": [{"old_text": ..., "new_text": ...}]}). A reply
+# that is only a call of one of the tools, written so with arguments that
+# are a whole call of it, is run as that call (written_call). An edit
+# written as JSON that is not such a call gets this, once a request.
+EDIT_AS_TEXT_NUDGE = (
+    "That is text, not a call, so nothing was changed. Make the edit_file call."
+)
+WRITTEN_CALL_NOTE = "(Your reply was this call as text, so it was run.)"
+# The names a tool's arguments are given under in a call written as JSON.
+_ARGUMENT_KEYS = ("arguments", "parameters")
+# A request that speaks of JSON or of tool calls may want one written out as
+# the answer, so then no JSON in a reply is taken for a call. A file name
+# such as config.json does not count.
+_MENTIONS_JSON = re.compile(
+    r"(?<![\w.])json\b|\b(tool|function)[ _-]?calls?\b", re.IGNORECASE
+)
+NUDGES = (
+    NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE
+)  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
 # Rewording the nudge did not change that (#58). A reply like this straight
 # after one of these nudges is run as the bash call it stands for. So is the
 # next one, straight after the result: when its command failed, the model
 # wrote the corrected command as text again.
-ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE)
+ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
@@ -410,6 +435,10 @@ class TurnStats:
     timings: list[StepTiming] = field(default_factory=list)
     # Steps asked again with a bigger reply limit after a cut-off call (#125).
     longer_replies: int = 0
+    # Calls run from a reply that wrote them as JSON text, and replies told
+    # that an edit they wrote as JSON is text, not a call (#218).
+    json_calls: int = 0
+    json_edit_nudges: int = 0
 
 
 @dataclass
@@ -464,6 +493,10 @@ class Agent:
     )
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
+    # Whether the request speaks of JSON or tool calls, so that no JSON in a
+    # reply is taken for a call; and whether EDIT_AS_TEXT_NUDGE was sent.
+    _json_asked: bool = field(default=False, init=False, repr=False)
+    _edit_nudged: bool = field(default=False, init=False, repr=False)
     # The suffixes of files changed this turn since tests last ran ("*" when
     # the tool does not say which file), and whether run_tests_nudge was sent.
     _untested: set[str] = field(default_factory=set, init=False, repr=False)
@@ -545,6 +578,8 @@ class Agent:
         self._unfound.clear()
         self._failing.clear()
         self._written.clear()
+        self._json_asked = bool(_MENTIONS_JSON.search(user_text))
+        self._edit_nudged = False
         self._untested.clear()
         self._test_nudged = False
         self._tests_asked = bool(_MENTIONS_TESTS.search(user_text))
@@ -573,10 +608,18 @@ class Agent:
                 self.messages.append(_assistant_message(completion))
                 looped = completion.finish_reason == REPETITION
                 written = None
-                if not (completion.tool_calls or looped) and self._asked_for_a_call():
-                    if command := written_command(completion.content):
+                written_note = WRITTEN_COMMAND_NOTE
+                asked = self._asked_for_a_call()
+                if not (completion.tool_calls or looped):
+                    if asked and (command := written_command(completion.content)):
                         written = ToolCall(new_call_id(), "bash", {"command": command})
                         self._written.add(written.id)
+                    elif self._may_be_a_call(stats, asked) and (
+                        written := self._call_in_text(completion.content)
+                    ):
+                        written_note = WRITTEN_CALL_NOTE
+                        stats.json_calls += 1
+                    if written:
                         completion.tool_calls = [written]
                         self.messages[-1] = _assistant_message(completion)
                 # Counted only when none of the reply's calls was whole: on the
@@ -622,9 +665,23 @@ class Agent:
                         note = CUT_OFF_NOTE if cut_off else EMPTY_NOTE
                         self.ui.notice(note)
                         return note
-                    # On the last step there is none left to run them in, and
-                    # asking would throw the answer away.
+                    # On the last step there is none left for what a nudge
+                    # asks for, and asking would throw the answer away.
                     last = step == self.settings.max_steps - 1
+                    # An edit written as JSON that is not a call (#218).
+                    if (
+                        not (last or self._edit_nudged)
+                        and self._may_be_a_call(stats, asked)
+                        and "edit_file" in self.tools
+                        and holds_edit(json_reply(completion.content))
+                    ):
+                        self._edit_nudged = True
+                        stats.nudges += 1
+                        stats.json_edit_nudges += 1
+                        self.messages.append(
+                            {"role": "user", "content": EDIT_AS_TEXT_NUDGE}
+                        )
+                        continue
                     if not last and (tests := self._tests_not_run()):
                         self._test_nudged = True
                         stats.nudges += 1
@@ -638,9 +695,7 @@ class Agent:
                     message = {"role": "tool", "tool_call_id": call.id, "content": ""}
                     message["content"] = self._run_tool(call, message)
                     if call is written:
-                        message["content"] = (
-                            f"{WRITTEN_COMMAND_NOTE}\n{message['content']}"
-                        )
+                        message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
                 if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
                     self.messages.append({"role": "assistant", "content": CUT_OFF_NOTE})
@@ -1008,6 +1063,25 @@ class Agent:
             content in ASKED_FOR_A_CALL
             or (isinstance(content, str) and content.startswith(TEST_NUDGE_START))
         )
+
+    def _may_be_a_call(self, stats: TurnStats, asked: bool) -> bool:
+        """Whether JSON in a reply without calls may be read as a call (#218):
+        once work has begun this turn, or when the model was just asked for
+        a call, and not when the request speaks of JSON or tool calls."""
+        return not self._json_asked and (stats.tool_calls > 0 or asked)
+
+    def _call_in_text(self, text: str) -> ToolCall | None:
+        """The call a reply wrote as JSON, to run as one, when the reply is
+        only that (written_call), it names one of the tools and its arguments
+        are a whole call of that tool and nothing else, as `_stand_in` asks."""
+        found = written_call(text)
+        if found is None:
+            return None
+        name, arguments = found
+        tool = self.tools.get(name)
+        if tool is None or not tool.fits(tool.adapt(arguments)[0]):
+            return None
+        return ToolCall(new_call_id(), name, arguments)
 
     def _stand_in(self, call: ToolCall) -> Tool | None:
         """The real tool to run for a made-up name, when there is no doubt.
@@ -1394,6 +1468,63 @@ def written_command(text: str) -> str | None:
     ):
         return None
     return command
+
+
+def json_reply(text: str) -> Any:
+    """The JSON value a reply consists of, or None.
+
+    Bare, or in a ```json or unlabelled block. The block may follow a few
+    words, as long as it is the only block and ends the reply.
+    """
+    text = text.strip()
+    if "```" in text:
+        if text.count("```") != 2 or not text.endswith("```"):
+            return None
+        block = _FENCED.match(text[text.index("```") :])
+        if not block or block[1].lower() not in ("", "json"):
+            return None
+        text = block[2]
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def written_call(text: str) -> tuple[str, dict[str, Any]] | None:
+    """The tool call a reply consists of, if that is all it is: the name and
+    the arguments it gives.
+
+    A JSON object (see json_reply) of two things: a name, under "tool_name",
+    "name", "function" or "tool", and an object of arguments, under
+    "arguments" or "parameters". Whether the name is a tool's and the
+    arguments fit it is for the agent to say.
+    """
+    data = json_reply(text)
+    if not isinstance(data, dict) or len(data) != 2:
+        return None
+    name = next((data[k] for k in NAME_KEYS if k in data), None)
+    arguments = next((data[k] for k in _ARGUMENT_KEYS if k in data), None)
+    if not isinstance(name, str) or not isinstance(arguments, dict):
+        return None
+    return name, arguments
+
+
+def holds_edit(value: Any) -> bool:
+    """Whether a JSON value holds an edit: an object, at any depth, with both
+    edit_file's old_text and new_text, under those names or names models use
+    for them (old_string and new_string, say).
+
+    Only edit_file's: the parameters of the other tools have names that JSON
+    of every kind uses (path, content, command, pattern, old and new).
+    """
+    if isinstance(value, dict):
+        names = {PARAMETER_ALIASES.get(key, key) for key in value}
+        if {"old_text", "new_text"} <= names:
+            return True
+        return any(holds_edit(item) for item in value.values())
+    if isinstance(value, list):
+        return any(holds_edit(item) for item in value)
+    return False
 
 
 def schema_tokens(tools: Iterable[Tool]) -> int:

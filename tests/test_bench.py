@@ -749,6 +749,25 @@ def test_run_task_records_replies_asked_for_again_with_a_bigger_limit() -> None:
     assert result.longer_replies == 1
 
 
+def test_run_task_records_calls_and_edits_written_as_json() -> None:
+    edit = {
+        "path": "inventory.py",
+        "old_text": "PERISHABLE_RESTOCK_AT = 10",
+        "new_text": "PERISHABLE_RESTOCK_AT = 5",
+    }
+    read = ToolCall("1", "read_file", {"path": "inventory.py"})
+    model = ScriptedModel(
+        Completion("", tool_calls=[read]),
+        Completion(f"```json\n{json.dumps({'changes': [edit]})}\n```"),
+        Completion(json.dumps({"tool_name": "edit_file", "arguments": edit})),
+        Completion("Done."),
+    )
+    result = run_task(model, "m", BY_NAME["long-file-edit"])
+    assert result.passed and result.failures == []
+    assert (result.json_calls, result.json_edit_nudges) == (1, 1)
+    assert result.tools_used == ["read_file", "edit_file"]
+
+
 def test_run_task_records_each_steps_timing() -> None:
     model = ScriptedModel(
         Completion(

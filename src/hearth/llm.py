@@ -294,7 +294,7 @@ def _mark_cut_off(call: ToolCall) -> None:
 
 
 # Keys models use for the tool's name: Qwen3-4B sometimes writes "function".
-_NAME_KEYS = ("name", "function", "tool", "tool_name")
+NAME_KEYS = ("name", "function", "tool", "tool_name")
 _NAME_IN_TEXT = re.compile(r'"(?:name|function|tool|tool_name)"\s*:\s*"([\w.-]+)"')
 
 
@@ -321,7 +321,7 @@ def _parse_json_call(body: str, repair: bool = True) -> ToolCall | None:
         return None
     if isinstance(data.get("function"), dict):  # OpenAI's nested shape
         data = data["function"]
-    name = next((data[k] for k in _NAME_KEYS if isinstance(data.get(k), str)), None)
+    name = next((data[k] for k in NAME_KEYS if isinstance(data.get(k), str)), None)
     if not name:
         return None
     raw = data.get("arguments", data.get("parameters", {}))
