@@ -198,8 +198,15 @@ asks first in `ask` mode, and so does removing one.
   simply no longer true, it uses `forget`. Both find the old fact by its text,
   whatever the case and spacing. When the text fits several facts, none is
   removed and the model is shown them, to say which it means; when it fits
-  none, it is shown the closest. A fact that is already saved is not saved
-  again.
+  none, it is shown the closest.
+- **Saying a fact again.** A fact that is already saved is not saved again,
+  even in other words: in another case, spacing or punctuation, with or
+  without "a", "an" or "the", or "User" in front ("User works as a product
+  manager" and "Works as a product manager"), or with one word for liking
+  something in place of another ("likes dark mode" and "prefers dark mode").
+  The model is told which fact is saved. Any other word, or a plural's s,
+  makes a different fact, which is saved: "Prefers tabs in Go" beside
+  "Prefers tabs in Python", "Has cats" beside "Has a cat".
 - **When the old fact is not named.** Small models sometimes save the new fact
   beside the old one. So when `remember` saves a fact like one already saved,
   without `replaces`, it names the old fact (two at most), says that both

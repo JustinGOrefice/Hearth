@@ -2488,8 +2488,11 @@ class RememberTool(Tool):
             raise ToolError("fact is empty")
         facts = memory.read_facts(ctx.memory_path)
         # Small models save the same preference again in a later session, and
-        # each copy pushes an older fact out of the prompt.
-        already = memory.known(facts, fact)
+        # each copy pushes an older fact out of the prompt. They also save it
+        # again in other words, in the same turn (#225). Not a fact that a
+        # forget beside this call takes out: the two would leave neither.
+        forgotten = _taken_out(facts, ctx, ("forget",))
+        already = [i for i in memory.known(facts, fact) if i not in forgotten]
         replaces = " ".join(str(args.get("replaces") or "").split())
         # A fact does not replace itself: saved already, it would be lost.
         found = [i for i in memory.find(facts, replaces) if i not in already]
@@ -2524,14 +2527,7 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
     unless it is removed, and to call forget, it took it out in all 4: the
     points this wording was chosen on (#219).
     """
-    # Facts that another call of the same reply takes out, or has.
-    going: set[int] = set()
-    for name, args in ctx.reply_calls:
-        key = {"forget": "fact", "remember": "replaces"}.get(name)
-        text = " ".join(str(args.get(key) or "").split()) if key else ""
-        found = memory.find(facts, text)
-        if found and memory.same(facts, found):
-            going.update(found)
+    going = _taken_out(facts, ctx)
     texts = [memory.text_of(facts[i]) for i in memory.alike(facts, fact, 2, going)]
     quoted = " and ".join(f'"{text}"' for text in texts)
     if len(texts) == 1:
@@ -2547,6 +2543,24 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
             "them, call forget with the text of each it corrects."
         ]
     return []
+
+
+def _taken_out(
+    facts: list[str], ctx: ToolContext, by: Sequence[str] = ("forget", "remember")
+) -> set[int]:
+    """The facts that a call of the reply being run takes out, or has.
+
+    A forget takes out the one fact its text names, and so does a remember's
+    replaces. by: the tools whose calls count.
+    """
+    going: set[int] = set()
+    for name, args in ctx.reply_calls:
+        key = {"forget": "fact", "remember": "replaces"}.get(name)
+        text = " ".join(str(args.get(key) or "").split()) if name in by and key else ""
+        found = memory.find(facts, text)
+        if found and memory.same(facts, found):
+            going.update(found)
+    return going
 
 
 class ForgetTool(Tool):

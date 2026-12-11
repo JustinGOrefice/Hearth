@@ -30,7 +30,12 @@ _CLOSE = 0.6
 _ALIKE = 0.65
 _WORD = re.compile(r"[\w+#]+(?:['.\-][\w+#]+)*")
 # Words left out before facts are compared.
-_SKIPPED = frozenset({"a", "an", "the", "user"})
+_ARTICLES = frozenset({"a", "an", "the"})
+_SKIPPED = _ARTICLES | {"user"}
+# Words for liking something. A fact that says the same as another but for
+# one of them says the same thing: Qwen3.5 saved "User likes dark mode in VS
+# Code" beside "User prefers dark mode in VS Code" (#225).
+_LIKING = frozenset("like likes prefer prefers love loves enjoy enjoys".split())
 # Words that say nothing of what a fact is about, even in common with another
 # fact. A fact's other words are its subject: npm, javascript and project in
 # "Uses npm for JavaScript projects".
@@ -155,18 +160,20 @@ def alike(
     JavaScript projects" and "Uses npm for JavaScript projects"), or its only
     one ("Left Acme last month" and "Works at Acme"). One word in common is
     not enough: "Uses Python for work" is not about "Prefers tabs in Python".
-    Copies of one fact count once; facts that say what fact says, none.
+    Copies of one fact count once; facts that say what fact says, as known
+    tells, none.
     apart_from: facts that are not looked at.
     """
     words, subject = _words(fact)
     if not words:
         return []
     skip = set(apart_from)
+    said = _said(fact)
     matcher = difflib.SequenceMatcher(None, b=words)
     scored = []
     for i, old in enumerate(facts):
         old_words, old_subject = _words(old)
-        if i in skip or old_words == words:
+        if i in skip or _same(_said(old), said):
             continue
         matcher.set_seq1(old_words)
         ratio = matcher.ratio()
@@ -175,19 +182,58 @@ def alike(
         if ratio >= _ALIKE or (named and shared >= named):
             scored.append((-ratio, -shared, i))
     found: list[int] = []
-    texts: set[str] = set()
     for _, _, i in sorted(scored):
-        text = _plain(text_of(facts[i]))
-        if text not in texts and len(found) < most:
-            texts.add(text)
+        copy = any(_same(_said(facts[i]), _said(facts[j])) for j in found)
+        if not copy and len(found) < most:
             found.append(i)
     return found
 
 
+def _said(fact: str) -> tuple[str, ...]:
+    """What a fact says, to tell whether another says the same.
+
+    Its words in lower case, without punctuation, a "'s", "a", "an" or "the",
+    or "User" in front: Qwen3.5 saved "User switched from VS Code to Neovim as
+    their primary editor" beside "Switched from VS Code to Neovim as their
+    primary editor" (#225). A plural's s still counts: "Has cats" says more
+    than "Has a cat". Elsewhere "user" counts too: "Works in user research" is
+    not "Works in research". A fact with no words is its plain text.
+    """
+    words = [
+        word.removesuffix("'s") for word in _WORD.findall(text_of(fact).casefold())
+    ]
+    words = [word for word in words if word not in _ARTICLES]
+    if words[:1] == ["user"]:
+        words = words[1:]
+    return tuple(words) or (_plain(text_of(fact)),)
+
+
+def _same(said: tuple[str, ...], other: tuple[str, ...]) -> bool:
+    """Whether two facts, as _said gives them, say the same thing.
+
+    They do when their words are the same, or are but for one word for liking
+    something ("prefers" and "likes"), in the same place. One word that is
+    not one of those is enough to differ: "Prefers tabs in Go" is not
+    "Prefers tabs in Python".
+    """
+    if said == other:
+        return True
+    if len(said) != len(other):
+        return False
+    differ = [{one, two} for one, two in zip(said, other, strict=True) if one != two]
+    return len(differ) == 1 and differ[0] <= _LIKING
+
+
 def known(facts: list[str], fact: str) -> list[int]:
-    """Which facts already say exactly this, dates aside."""
-    wanted = _plain(text_of(fact))
-    return [i for i, old in enumerate(facts) if _plain(text_of(old)) == wanted]
+    """Which facts already say this, dates aside.
+
+    In other case, spacing or punctuation, with or without "a", "an" or
+    "the", or "User" in front, or with one word for liking something for
+    another ("likes" for "prefers"), a fact says the same: see _said and
+    _same.
+    """
+    said = _said(fact)
+    return [i for i, old in enumerate(facts) if _same(_said(old), said)]
 
 
 def add(path: Path, fact: str, date: str) -> None:

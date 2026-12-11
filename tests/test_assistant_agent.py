@@ -2264,6 +2264,47 @@ def test_remember_points_at_an_old_fact_only_when_no_call_takes_it_out(
     ]
 
 
+def test_remember_keeps_a_new_wording_when_a_forget_takes_out_the_old(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The same fact in other words is already remembered (#225), unless a
+    # forget in the same reply takes the saved wording out: then neither
+    # would be left.
+    settings.memory_path.parent.mkdir(parents=True)
+    settings.memory_path.write_text(
+        "- User prefers dark mode in VS Code (2026-12-01)\n", encoding="utf-8"
+    )
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("remember", "c1", fact="User likes dark mode in VS Code"),
+                call("forget", "c2", fact="prefers dark mode"),
+            ],
+        ),
+        Completion(
+            "", tool_calls=[call("remember", "c3", fact="Prefers dark mode in VS Code")]
+        ),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("I like dark mode in VS Code.") == "Done."
+
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results[:2] == [
+        "Remembered: User likes dark mode in VS Code",
+        "Forgot: User prefers dark mode in VS Code (2026-12-01)",
+    ]
+    assert results[2].startswith(
+        "Already remembered: User likes dark mode in VS Code ("
+    )
+    facts = settings.memory_path.read_text(encoding="utf-8").splitlines()
+    assert len(facts) == 1 and facts[0].startswith(
+        "- User likes dark mode in VS Code ("
+    )
+
+
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
     # A backend that reuses a repeated prompt prefix loses it all when the
     # system prompt changes, so it must not change from minute to minute.

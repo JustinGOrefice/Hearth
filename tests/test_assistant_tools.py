@@ -2311,6 +2311,89 @@ def test_remember_names_no_older_fact_that_is_taken_out(old_facts: ToolContext) 
     assert len(out.splitlines()) == 1
 
 
+# Facts Qwen3.5 saved, then saved again in other words in the same turn (#225).
+SAID_FACTS = [
+    "- Switched from VS Code to Neovim as their primary editor (2026-12-11)",
+    "- User prefers dark mode in VS Code (2026-12-11)",
+    "- Prefers tabs in Python (2026-12-01)",
+    "- Has a cat (2026-12-01)",
+]
+
+
+@pytest.fixture
+def said_facts(ctx: ToolContext) -> ToolContext:
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_text("".join(f"{fact}\n" for fact in SAID_FACTS), "utf-8")
+    return ctx
+
+
+def test_remember_does_not_save_a_fact_again_in_other_words(
+    said_facts: ToolContext,
+) -> None:
+    # Each copy is one more line in every prompt (#225).
+    out = RememberTool().run(
+        {"fact": "User switched from VS Code to Neovim as their primary editor"},
+        said_facts,
+    )
+    assert out == f"Already remembered: {SAID_FACTS[0][2:]}"
+    out = RememberTool().run({"fact": "User likes dark mode in VS Code"}, said_facts)
+    assert out == f"Already remembered: {SAID_FACTS[1][2:]}"
+    assert remembered(said_facts) == SAID_FACTS
+    # A fact a word from one saved is saved, and the saved one named.
+    out = RememberTool().run({"fact": "Prefers tabs in Go"}, said_facts)
+    assert out.splitlines() == [
+        "Remembered: Prefers tabs in Go",
+        (
+            'An older fact is still saved and may say otherwise: "Prefers tabs in '
+            'Python". Unless it is removed, both stay in your memory. If the new one '
+            "corrects it, call forget with that text."
+        ),
+    ]
+    out = RememberTool().run({"fact": "User has cats"}, said_facts)
+    assert out.splitlines()[0] == "Remembered: User has cats"
+    assert 'may say otherwise: "Has a cat"' in out
+    assert remembered(said_facts)[:4] == SAID_FACTS and len(remembered(said_facts)) == 6
+
+
+def test_remember_in_other_words_with_a_forget_or_replaces(
+    said_facts: ToolContext,
+) -> None:
+    # Given as replaces, the saved wording stays: a fact does not replace itself.
+    out = RememberTool().run(
+        {"fact": "User likes dark mode in VS Code", "replaces": "prefers dark mode"},
+        said_facts,
+    )
+    assert out == (
+        f"Already remembered: {SAID_FACTS[1][2:]}\n"
+        "Nothing was replaced: no other remembered fact matches prefers dark mode"
+    )
+    # Another fact given as replaces still goes.
+    out = RememberTool().run(
+        {"fact": "User likes dark mode in VS Code", "replaces": "Has a cat"},
+        said_facts,
+    )
+    assert out == (
+        f"Already remembered: {SAID_FACTS[1][2:]}\nForgot: {SAID_FACTS[3][2:]}"
+    )
+    assert remembered(said_facts) == SAID_FACTS[:3]
+    # With a forget of the saved wording in the same reply, the new one is
+    # saved: refused, the two calls would leave neither.
+    said_facts.reply_calls = [
+        ("remember", {"fact": "User likes dark mode in VS Code"}),
+        ("forget", {"fact": "User prefers dark mode in VS Code"}),
+    ]
+    out = RememberTool().run({"fact": "User likes dark mode in VS Code"}, said_facts)
+    assert out.splitlines()[0] == "Remembered: User likes dark mode in VS Code"
+    assert "prefers" not in out  # nor named as an older fact
+    out = ForgetTool().run({"fact": "User prefers dark mode in VS Code"}, said_facts)
+    assert out == f"Forgot: {SAID_FACTS[1][2:]}"
+    lines = remembered(said_facts)
+    assert lines[:2] == SAID_FACTS[::2]
+    assert (
+        lines[2].startswith("- User likes dark mode in VS Code (") and len(lines) == 3
+    )
+
+
 def test_memory_tools_leave_a_file_that_is_not_utf8_as_it_is(ctx: ToolContext) -> None:
     # Saved by hand in Windows' own encoding: written back as it was read,
     # the é would be lost.
