@@ -22,9 +22,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   as JSON that is not such a call, such as `old_text` and `new_text` in a
   list of `changes`, gets "That is text, not a call", naming `edit_file`'s
   parameters, once per request and not on the last step. Neither happens
-  when the request speaks of JSON or of tool calls, since it may want one
-  written out as the answer. A file name such as `settings.json` does not
-  count. In 9 `long-file-edit` runs on the NPU, resumed with Qwen3.5's own
+  when the request, or an earlier one in the conversation, speaks of JSON or
+  of tool calls, since it may want one written out as the answer: a
+  follow-up such as "Now the same for b.py" need not say it again. A file
+  name such as `settings.json` does not count. In 9 `long-file-edit` runs on the NPU, resumed with Qwen3.5's own
   JSON put in, the edit was made in all 9 when the JSON was a call, and in 4
   of 9 after the nudge when it was not. Before, it was made in none.
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when

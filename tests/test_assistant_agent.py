@@ -3000,6 +3000,29 @@ def test_json_given_as_the_answer_is_not_run(
     assert agent.last_stats.nudges == 0
 
 
+@pytest.mark.parametrize("answer", [EDIT_CALL, RUN10])
+def test_json_asked_for_earlier_in_the_conversation_is_not_run(
+    answer: str, settings: Settings, tmp_path: Path
+) -> None:
+    # The follow-up does not say JSON again, but still wants it written out.
+    path = inventory(tmp_path)
+
+    def replies() -> list[Completion]:
+        read = call("read_file", path="inventory.py")
+        return [Completion("", tool_calls=[read]), Completion(answer)]
+
+    agent = make_agent(FakeModel(*replies(), *replies()), settings, tmp_path)
+
+    assert agent.run("Read inventory.py and show me the tool call JSON that "
+                     "would restock perishables at 5.") == answer  # fmt: skip
+    assert agent.run("Now the same, please.") == answer
+
+    assert "PERISHABLE_RESTOCK_AT = 10" in path.read_text()
+    assert agent.last_stats.json_calls == 0
+    assert agent.last_stats.json_edit_nudges == 0
+    assert agent.last_stats.nudges == 0
+
+
 def test_a_parameter_the_tool_does_not_have_is_left_out_and_said(
     settings: Settings, tmp_path: Path
 ) -> None:

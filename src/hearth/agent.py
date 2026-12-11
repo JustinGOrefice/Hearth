@@ -270,8 +270,8 @@ _TEXT_NAME_KEYS = (*NAME_KEYS, "tool_call")
 # The names a tool's arguments are given under in a call written as JSON.
 _ARGUMENT_KEYS = ("arguments", "parameters")
 # A request that speaks of JSON or of tool calls may want one written out as
-# the answer, so then no JSON in a reply is taken for a call. A file name
-# such as config.json does not count.
+# the answer, so then no JSON in a reply is taken for a call, for the rest of
+# the conversation. A file name such as config.json does not count.
 _MENTIONS_JSON = re.compile(
     r"(?<![\w.])json\b|\b(tool|function)[ _-]?calls?\b", re.IGNORECASE
 )
@@ -501,8 +501,9 @@ class Agent:
     )
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
-    # Whether the request speaks of JSON or tool calls, so that no JSON in a
-    # reply is taken for a call; and whether EDIT_AS_TEXT_NUDGE was sent.
+    # Whether a request in the conversation speaks of JSON or tool calls, so
+    # that no JSON in a reply is taken for a call; and whether
+    # EDIT_AS_TEXT_NUDGE was sent this turn.
     _json_asked: bool = field(default=False, init=False, repr=False)
     _edit_nudged: bool = field(default=False, init=False, repr=False)
     # The suffixes of files changed this turn since tests last ran ("*" when
@@ -586,7 +587,7 @@ class Agent:
         self._unfound.clear()
         self._failing.clear()
         self._written.clear()
-        self._json_asked = bool(_MENTIONS_JSON.search(user_text))
+        self._json_asked = self._asked_for_json()
         self._edit_nudged = False
         self._untested.clear()
         self._test_nudged = False
@@ -1070,6 +1071,17 @@ class Agent:
         return before["role"] == "user" and (
             content in ASKED_FOR_A_CALL
             or (isinstance(content, str) and content.startswith(TEST_NUDGE_START))
+        )
+
+    def _asked_for_json(self) -> bool:
+        """Whether any request in the conversation speaks of JSON or tool
+        calls. A follow-up ("Now the same for b.py") need not say it again.
+        Nudges do not count: they ask for "the next tool call" themselves."""
+        return any(
+            is_turn_start(message)
+            and isinstance(message.get("content"), str)
+            and _MENTIONS_JSON.search(message["content"]) is not None
+            for message in self.messages
         )
 
     def _may_be_a_call(self, stats: TurnStats, asked: bool) -> bool:
