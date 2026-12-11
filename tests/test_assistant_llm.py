@@ -11,6 +11,7 @@ from hearth.llm import (
     ATTRIBUTE_LEFT_OVER,
     ATTRIBUTE_TWICE,
     ATTRIBUTES,
+    ATTRIBUTES_MIXED,
     ATTRIBUTES_UNENDED,
     ATTRIBUTES_UNREAD,
     CUT_OFF,
@@ -1820,21 +1821,33 @@ def test_attribute_values_that_can_be_read_two_ways_are_not_read(
     assert call.form == ATTRIBUTES
 
 
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        # Single quotes, which text holds as apostrophes.
-        ["<parameter=path='a.py'", "<parameter=old_text='x = 1'"],
-        # Mixed with <parameter=name>: read as an XML-style call, as before.
-        ['<parameter=path="a.py"', "<parameter=old_text>\nx = 1\n</parameter>"],
-        # A value holding <parameter=name> is unclear in the same way.
-        ['<parameter=path="a.py"', '<parameter=new_text="<parameter=x>"'],
-    ],
-)
-def test_other_text_like_attributes_is_unclear_as_before(parameters: list[str]) -> None:
+def test_other_text_like_attributes_is_unclear_as_before() -> None:
+    # Single quotes, which text holds as apostrophes.
+    parameters = ["<parameter=path='a.py'", "<parameter=old_text='x = 1'"]
     (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
     assert (call.arguments, call.form) == ({}, "")
     assert (call.parse_error or "").startswith(UNCLEAR_XML)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        # As Qwen3.5 wrote it after its attribute call was refused on main.
+        ['<parameter=file_path="inventory.py"',
+         "<parameter=old_text>\nPERISHABLE_RESTOCK_AT = 10\n</parameter>",
+         "<parameter=new_text>\nPERISHABLE_RESTOCK_AT = 5\n</parameter>"],
+        # A value holding <parameter=name>.
+        ['<parameter=path="a.py"', '<parameter=new_text="<parameter=x>"'],
+    ],
+)  # fmt: skip
+def test_attributes_mixed_with_named_parameters_are_named(
+    parameters: list[str],
+) -> None:
+    # Read as an XML-style call, as before, which they cannot be; the error
+    # said a value may hold </parameter>, which is not what went wrong.
+    (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
+    assert (call.arguments, call.form) == ({}, ATTRIBUTES)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_MIXED)
 
 
 def test_an_attribute_the_tool_lacks_is_named() -> None:

@@ -53,7 +53,8 @@ handles:
   as no call at all, so the reply looked empty (#224). Both are read now
   where they can be read only one way. An attribute's value must be in double
   quotes, with no quote mark or backslash inside, and the call must end with
-  `</function>`. A Python call must be the whole block and name one of the
+  `</function>`; a call that writes some parameters so and some as
+  `<parameter=name>value</parameter>` is not read. A Python call must be the whole block and name one of the
   tools, with every argument given once, by a name the tool has, as a
   string, number, `True`, `False`, `None`, or a list or dict of those. Its
   strings may not hold a backslash or run together (`"a" "b"`). A value with

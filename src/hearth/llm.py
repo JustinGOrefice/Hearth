@@ -661,6 +661,7 @@ ATTRIBUTES_UNREAD = (
 ATTRIBUTE_ESCAPED = "a value holds a backslash, which can be read more than one way"
 ATTRIBUTE_TWICE = "a parameter is given twice"
 ATTRIBUTE_LEFT_OVER = "not all of its text could be read that way"
+ATTRIBUTES_MIXED = "some as <parameter=name>value</parameter> too"
 ATTRIBUTES_UNENDED = (
     "no </function> follows them, so the last value may go on past where it seems "
     "to end"
@@ -674,8 +675,9 @@ def _attribute_parameters(text: str) -> tuple[list[tuple[str, str]] | None, str]
     it was read as a call with no arguments, refused as a value that may
     hold a closing tag (#224). Returns (pairs, "") when the text is such
     parameters and nothing else; (None, why) when it is written so but
-    cannot be read that way; and (None, "") when it is not written so, or
-    has ``<parameter=name>`` in it too.
+    cannot be read that way, as when it has ``<parameter=name>`` in it too
+    (the why is used only if the call cannot be read as XML either); and
+    (None, "") when it is not written so.
 
     Each value must be in double quotes with no quote mark or backslash in
     it, and may be followed by ``>`` and ``</parameter>``: then there is one
@@ -687,8 +689,12 @@ def _attribute_parameters(text: str) -> tuple[list[tuple[str, str]] | None, str]
     with ``"</tool_call>`` in it ends the block there, and what is left
     before it can look like whole parameters.
     """
-    if not _XML_ATTRIBUTE_OPEN.search(text) or _XML_NAMED_OPEN.search(text):
+    if not _XML_ATTRIBUTE_OPEN.search(text):
         return None, ""
+    if _XML_NAMED_OPEN.search(text):
+        # Read as an XML-style call, which a value may hold such text in;
+        # if it cannot be read so, this is what was seen.
+        return None, ATTRIBUTES_MIXED
     pairs = _attributes(text, _XML_ATTRIBUTE)
     if pairs is None:
         escaped = _attributes(text, _XML_ATTRIBUTE_ESCAPED) is not None
