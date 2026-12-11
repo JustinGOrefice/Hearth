@@ -2502,9 +2502,11 @@ def test_calls_cut_in_a_loop_are_not_counted_as_cut_off(
         )
         return Completion("", tool_calls=[cut], finish_reason=REPETITION)
 
+    stop = CUT_OFF_CALLS_BEFORE_STOP
     model = FakeModel(
-        looped("c1", 5), looped("c2", 6), looped("c3", 7), Completion("Gave up.")
+        *[looped(f"c{i}", 5 + i) for i in range(stop)], Completion("Gave up.")
     )
+    settings.max_steps = stop + 1
     agent = make_agent(model, settings, tmp_path)
 
     assert agent.run("fill x.csv") == "Gave up."
