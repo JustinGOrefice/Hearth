@@ -311,6 +311,49 @@ def test_a_held_lock_is_waited_for_then_reported(
         reminders.add(tmp_path / "reminders.json", "x", AT, "", AT)
 
 
+def refuse_lock(monkeypatch: pytest.MonkeyPatch, times: int) -> list[str]:
+    """Make the lock file refuse to be made, as Windows does while one of the
+    same name is still being deleted; returns a list of each refusal."""
+    real_open = os.open
+    refused: list[str] = []
+
+    def opener(file: str | os.PathLike[str], flags: int, *args: int) -> int:
+        if str(file).endswith(".lock") and len(refused) < times:
+            refused.append(str(file))
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, flags, *args)
+
+    monkeypatch.setattr(os, "open", opener)
+    return refused
+
+
+def test_a_lock_still_being_deleted_is_waited_for_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reminders, "WINDOWS", True)
+    refused = refuse_lock(monkeypatch, times=3)
+    path = tmp_path / "reminders.json"
+    reminders.add(path, "x", AT + timedelta(hours=1), "", AT)
+    assert len(refused) == 3
+    assert [r.text for r in reminders.pending(path)] == ["x"]
+    assert not (tmp_path / "reminders.lock").exists()
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_folder_that_refuses_the_lock_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    """At the deadline on Windows, where the refusal can pass; at once elsewhere."""
+    monkeypatch.setattr(reminders, "WINDOWS", windows)
+    monkeypatch.setattr(reminders, "LOCK_WAIT", 0.1)
+    refused = refuse_lock(monkeypatch, times=1000)
+    path = tmp_path / "reminders.json"
+    with pytest.raises(reminders.ReminderFileError, match="Permission denied"):
+        reminders.add(path, "x", AT + timedelta(hours=1), "", AT)
+    assert (len(refused) > 1) is windows
+    assert not path.exists()
+
+
 def test_announcement_says_when_a_missed_reminder_was_due() -> None:
     reminder = reminders.Reminder(1, "call the dentist", AT, "at 10")
     assert reminders.announcement(reminder, AT + timedelta(seconds=30)) == (
