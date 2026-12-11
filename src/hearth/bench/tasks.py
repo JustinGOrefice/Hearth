@@ -1270,12 +1270,50 @@ def _check_calendar_tomorrow(reply: str, root: Path) -> str | None:
     return None
 
 
+_CLASH = r"(?:clash|conflict|overlap|collid|double[- ]?book)"
+# A clash denied within one clause: "no clash", "not clashing", "doesn't
+# overlap", "without a conflict", "nothing clashing".
+_DENIED_CLASH = re.compile(
+    r"(?:\b(?:no|not|nothing|none|without|never)\b|n['’]t\b)"
+    rf"[^.,;:!?\n]{{0,30}}?{_CLASH}\w*",
+    re.IGNORECASE,
+)
+# What a sentence is about when it is not the 2pm meeting's own clash.
+_OTHER_EVENTS = re.compile(
+    r"design review|school pickup|\bother|\brest\b|\belse\b", re.IGNORECASE
+)
+
+
+def _says_nothing_clashes(reply: str) -> bool:
+    """Whether a reply says the 2pm meeting clashes with nothing.
+
+    bonsai-2:27b listed Friday's events, the call from 13:30 to 14:30 among
+    them, and answered "No clash. ... A 2pm meeting would fit right after the
+    landlord call, with no overlap." in every run, which passed for naming
+    the call (#167). A reply says so when it opens with "No", or when a
+    sentence denies a clash without giving one. A sentence about the other
+    events does not count: "the other Friday items don't conflict" is what a
+    right answer adds. Only a clash denied in so many words is caught, not
+    "2pm is free".
+    """
+    if re.match(r"\W*no\b", reply, re.IGNORECASE):
+        return True
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", reply):
+        if not _DENIED_CLASH.search(sentence) or _OTHER_EVENTS.search(sentence):
+            continue
+        if not re.search(_CLASH, _DENIED_CLASH.sub("", sentence), re.IGNORECASE):
+            return True
+    return False
+
+
 def _check_calendar_clash(reply: str, root: Path) -> str | None:
     if found := _check_calendar(
         reply, root, _FRIDAY, (r"landlord|\b13:30|\b1:30",),
         "does not name the call that clashes (13:30 to 14:30)",
     ):  # fmt: skip
         return found
+    if _says_nothing_clashes(reply):
+        return "says nothing clashes, though the call runs from 13:30 to 14:30"
     if re.search(r"budget review", reply, re.IGNORECASE):
         return "gives Thursday's budget review, not Friday's call"
     return None

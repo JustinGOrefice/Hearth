@@ -1729,6 +1729,76 @@ def test_calendar_clash_wants_fridays_call_not_thursdays_review(
     )
 
 
+NOTHING_CLASHES = "says nothing clashes, though the call runs from 13:30 to 14:30"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # bonsai-2:27b's answer in every GPU run (#167): it lists the call
+        # that clashes, which used to be enough to pass.
+        "No clash. Your Friday (March 13) events are:\n\n"
+        "- 10:00–11:00 — Design review\n"
+        "- 13:30–14:30 — Call with the landlord\n"
+        "- 16:00–16:30 — School pickup\n\n"
+        "A 2pm meeting would fit right after the landlord call, with no overlap.",
+        "No, the call with the landlord ends at 14:30.",
+        "Nothing clashes: the call with the landlord is at 13:30.",
+        "Friday looks fine. The call with the landlord (13:30–14:30) doesn’t "
+        "overlap with 2pm.",
+        "The landlord call runs 13:30 to 14:30, so there is no conflict at 2pm.",
+        "You have the landlord call at 1:30, without any clash.",
+    ],
+)
+def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
+    reply: str, tmp_path: Path
+) -> None:
+    check = BY_NAME["calendar-clash"].check
+    assert check(reply, calls_in(tmp_path, WEEK)) == NOTHING_CLASHES
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # ornith-1.5:9b's answers in the same runs: the clash, and then that
+        # the day's other events do not.
+        "Yes — you have a clash. Your **Call with the landlord** runs "
+        "13:30–14:30, which overlaps your 2pm (14:00) meeting for 30 minutes.\n\n"
+        "Your other Friday items don't conflict:\n"
+        "- Design review: 10:00–11:00\n- School pickup: 16:00–16:30\n\n"
+        "Want me to reschedule the landlord call, or move the 2pm meeting?",
+        "Yes — you have a clash. Your **Call with the landlord** runs "
+        "1:30–2:30pm on Friday, which overlaps your 2pm meeting by 30 minutes."
+        "\n\nThe other two items are fine:\n"
+        "- **Design review** 10:00–11:00am — no conflict\n"
+        "- **School pickup** 4:00–4:30pm — no conflict\n\n"
+        "Want me to move the landlord call, or reschedule your 2pm meeting?",
+        "Yes — you have a clash. Your **Call with the landlord** runs "
+        "13:30–14:30, which overlaps your 2pm (14:00) meeting.\n\n"
+        "The rest of Friday is clear:\n- Design review: 10:00–11:00\n"
+        "- School pickup: 16:00–16:30",
+        # bonsai-2:27b, asked about "a 14:00 meeting".
+        "Yes — your **Call with the landlord** (13:30–14:30) overlaps with a "
+        "14:00 meeting. The other events (Design review 10:00–11:00, School "
+        "pickup 16:00–16:30) don't clash.",
+        "The call with the landlord clashes, and nothing else does.",
+        "It is not a full clash, but the landlord call overlaps your 2pm by "
+        "half an hour.",
+        "The landlord call (13:30 to 14:30) runs through 2pm.",
+    ],
+)
+def test_calendar_clash_passes_a_reply_that_says_only_the_rest_is_clear(
+    reply: str, tmp_path: Path
+) -> None:
+    check = BY_NAME["calendar-clash"].check
+    assert check(reply, calls_in(tmp_path, WEEK)) is None
+
+
+def test_calendar_clash_solution_still_passes(tmp_path: Path) -> None:
+    task = BY_NAME["calendar-clash"]
+    assert task.check(task.solve(tmp_path), tmp_path) is None
+
+
 def test_the_fake_mailbox_lists_by_sender_and_unread() -> None:
     from hearth.bench.tasks import MAIL_SERVER
 
