@@ -196,6 +196,45 @@ FAILING_NOTE = (
     "(Stopped: the model kept making calls that failed. Try asking again in "
     "other words.)"
 )
+# Once a server has refused a call that acts, its tools that act wait until
+# one of its tools that only read has worked. After a call that acts was
+# refused for matching no device, ornith-1.5:9b went on guessing with tools
+# that act, and took the devices an accepted call matched for a look at the
+# house (GPU runs for #212):
+# - asked to dim the living room lights, it turned off every light in the
+#   room to see which there were (2 of 5 runs);
+# - asked to turn on a garage heater there is none of, it turned on the
+#   whole garage, which opened the garage door (2 of 5);
+# - told to read the house after three refused calls, it unlocked the front
+#   door and locked it again, and set a thermostat a degree higher (3 of 10,
+#   at dbcda33).
+# Without a look, any guess after a refusal is blind: Home Assistant's errors
+# do not name the devices there are.
+#
+# Told so, and to call the tool that reads, ornith-1.5:9b wrote that it would
+# and sent the same call again, until it was stopped: 12 of 25 home runs
+# passed, against 23 on main. So a call held back is answered with a look:
+# the tool that reads, given the call's arguments that it takes (a name, an
+# area), or none when a look with them is refused. With that it passed 24 of
+# 25, and opened no garage door; bonsai-2:27b passed 25 of 25 every time.
+# LOOK_FIRST is said only when no look works.
+#
+# The model sees a look only in its next reply, so a call that acts written
+# in the same reply as one was written blind too, and waits (LOOK_ABOVE).
+LOOKED_INSTEAD = (
+    "(Not run: {server} refused a call that changes things, so this one waits "
+    "until you have looked. Here is what {reader} shows, called with {given}. "
+    "Act on what it shows.)"
+)
+LOOK_ABOVE = (
+    "Not run: {server} refused a call that changes things, and this one was "
+    "written before the look at {server} above. Act on what the look shows."
+)
+LOOK_FIRST = (
+    "Not run: {server} refused a call that changes things, so its tools that "
+    "change things wait until you have looked. Call {readers} to see what is "
+    "there and what state it is in, then act on what it shows."
+)
 # A "no" to a permission question ends the turn. Told only that the user had
 # declined and to ask them how to proceed, a model sent the same bash command
 # three more times, to be asked about each, until the user stopped it (#230).
@@ -416,10 +455,12 @@ SAME_RESULT = (
 SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has changed."
 
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
-# a call the reply's token limit cut short, missing arguments, refused by the
-# permission policy, the tool reported an error, or the tool crashed.
-FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "denied",
-                 "tool-error", "crash")  # fmt: skip
+# a call the reply's token limit cut short, missing arguments, an edit to a
+# test held back (TEST_EDIT_REFUSED), a call that acts held back until the
+# model looks (LOOK_FIRST), refused by the permission policy, the tool
+# reported an error, or the tool crashed.
+FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "test-edit",
+                 "look-first", "denied", "tool-error", "crash")  # fmt: skip
 # A file larger than this is not searched for the note (see _holds_note).
 NOTE_SEARCH_BYTES = 5 * 1024 * 1024
 # The answer to a call that sends ARGUMENT_REMOVED as an argument.
@@ -487,6 +528,9 @@ class TurnStats:
     attribute_calls: int = 0
     python_calls: int = 0
     unread_call_nudges: int = 0
+    # Calls that act, held back after their server refused one, answered
+    # with a look at the server instead (LOOKED_INSTEAD, #212).
+    looks_instead: int = 0
 
 
 @dataclass
@@ -539,6 +583,14 @@ class Agent:
     _failing: list[tuple[McpTool, str]] = field(
         default_factory=list, init=False, repr=False
     )
+    # The servers that refused a call that acts this turn and have a tool
+    # that only reads, until the reply after one of those has worked: their
+    # tools that act wait until then (LOOKED_INSTEAD). And the servers
+    # looked at in the reply whose calls are running, by Hearth or by the
+    # model: a server leaves _look_first only when that reply's calls are
+    # done (LOOK_ABOVE).
+    _look_first: set[str] = field(default_factory=set, init=False, repr=False)
+    _looked: set[str] = field(default_factory=set, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
     # The tool the user said no to this turn, which ends the turn (#230).
@@ -628,6 +680,8 @@ class Agent:
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
         self._failing.clear()
+        self._look_first.clear()
+        self._looked.clear()
         self._written.clear()
         self._declined = None
         self._json_asked = self._asked_for_json()
@@ -769,6 +823,9 @@ class Agent:
                         if call is written:
                             message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
+                # The next reply is the first to see this one's looks.
+                self._look_first -= self._looked
+                self._looked.clear()
                 if self._declined:
                     note = DECLINED_NOTE.format(tool=self._declined)
                     self.messages.append({"role": "assistant", "content": note})
@@ -962,6 +1019,14 @@ class Agent:
             return self._fail(
                 call, "test-edit", TEST_EDIT_REFUSED.format(name=test.name)
             )
+        if (
+            isinstance(tool, McpTool)
+            and not tool.read_only
+            and tool.server in self._look_first
+        ):
+            if tool.server in self._looked:
+                return self._wait_for_look(tool)
+            return self._look_instead(call, tool, args)
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
@@ -970,12 +1035,16 @@ class Agent:
                 return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
+            if isinstance(tool, McpTool) and not tool.read_only:
+                self._hold_acts(tool.server)
             return self._fail(call, "tool-error", f"Error: {exc}", tool)
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(
                 call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
             )
         self._failing.clear()
+        if isinstance(tool, McpTool) and tool.read_only:
+            self._looked.add(tool.server)
         if tool.kind(args) == "write":
             path = str(args.get("path") or "")
             # replace_in_files can name a folder: any file in it may have changed.
@@ -1264,6 +1333,82 @@ class Agent:
             and tool not in failed
         ]
         return failing_nudge([text for _, text in self._failing], servers, readers)
+
+    def _readers(self, server: str) -> list[McpTool]:
+        """The server's tools that its entry in mcp.json lists as read_only."""
+        return [
+            tool
+            for tool in self.tools.values()
+            if isinstance(tool, McpTool) and tool.read_only and tool.server == server
+        ]
+
+    def _hold_acts(self, server: str) -> None:
+        """Hold back the server's tools that act, if it has tools that only
+        read, until the reply after one of those has worked (LOOKED_INSTEAD,
+        LOOK_ABOVE)."""
+        if self._readers(server):
+            self._look_first.add(server)
+
+    def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
+        """Answer a call held back until the model has looked with a look:
+        the server's tool that only reads and takes the most of the call's
+        arguments, given those, or nothing if a look with them is refused.
+        LOOK_FIRST, as a failed call, if no look works.
+
+        The look runs without asking, as a tool listed as read_only does."""
+        readers = self._readers(tool.server)
+
+        def taken(reader: McpTool) -> dict[str, Any]:
+            takes = reader.parameters.get("properties")
+            if not isinstance(takes, dict):
+                return {}
+            return {
+                key: value
+                for key, value in args.items()
+                if key in takes and value not in ("", [], None)
+            }
+
+        reader = max(readers, key=lambda r: len(taken(r)))
+        tries = [taken(reader), {}] if taken(reader) else [{}]
+        for given in tries:
+            try:
+                result = reader.run(given, self.ctx)
+            # Any error, as a call the model makes is caught: a look Hearth
+            # makes must not end the turn where the model's own call would
+            # not. The MCP client lets some through as they are, such as a
+            # time limit inside the SDK.
+            except Exception:  # noqa: BLE001 - a look that breaks did not work
+                continue
+            self.last_stats.looks_instead += 1
+            self._looked.add(tool.server)
+            # Hearth's look, not the model's: it neither ends the run of
+            # failed calls nor counts in it, so a model that goes on guessing
+            # after it is still stopped.
+            self._last_call, self._in_a_row = None, 0
+            note = LOOKED_INSTEAD.format(
+                server=tool.server,
+                reader=reader.name,
+                given=json.dumps(given, ensure_ascii=False) if given else "nothing",
+            )
+            text = f"{note}\n{result}"
+            self.ui.tool_end(tool.name, text, ok=True)
+            return text
+        look = LOOK_FIRST.format(
+            server=tool.server,
+            readers=" or ".join(r.name for r in readers[:READERS_NAMED]),
+        )
+        return self._fail(call, "look-first", look, tool)
+
+    def _wait_for_look(self, tool: McpTool) -> str:
+        """Answer a call held back that was written in the same reply as a
+        look at its server, before the model saw it (LOOK_ABOVE).
+
+        Not a failed call, as a call answered with a look is not: the model
+        could not have known better when it wrote it."""
+        self._last_call, self._in_a_row = None, 0
+        text = LOOK_ABOVE.format(server=tool.server)
+        self.ui.tool_end(tool.name, text, ok=False)
+        return text
 
     def _fail(
         self, call: ToolCall, kind: str, result: str, tool: Tool | None = None

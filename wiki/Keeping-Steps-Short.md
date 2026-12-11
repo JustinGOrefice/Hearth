@@ -161,6 +161,28 @@ Small models waste steps in a few regular ways, and the agent handles each:
   server accepts: a turn-on that reaches a real lock or garage door is what
   `always_ask` is for (see [Home
   Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)).
+- **A call that acts, used to look.** An accepted turn-on answers with the
+  devices it matched, and a small model uses that to look. After a turn-on
+  was refused, `ornith-1.5:9b` turned on the whole garage to see what was
+  there, which opened the garage door (2 of 5 runs), and, asked to dim the
+  living room lights, turned them all off to see which there were (#212).
+  So once a server refuses a call that acts, Hearth runs the next call that
+  acts on it as a look instead: the server's tool that only reads (one its
+  entry lists as `read_only`), given those of the call's arguments it takes,
+  such as a name or an area, or none if the server refuses those. The model
+  gets what the look shows, and is told that its own call did not run.
+  Calls that act run again from the model's next reply, the first to see
+  the look. One written in the same reply as a look, Hearth's or the
+  model's own, does not run either, and the model is told it was written
+  before the look. Hearth's look and those calls neither end nor count in
+  a run of failed calls, and a server with no `read_only` tool gets none. In five GPU runs of each of the five home tasks,
+  `ornith-1.5:9b` passed 24 of 25, against 23 without the look, with 24
+  failed calls against 64, and never got the message about failing calls;
+  in its one failure it turned on the garage light after the look had shown
+  there is no heater, and said so. `bonsai-2:27b` passed 25 of 25 either
+  way. Telling the model instead that its call was held back, and to call
+  the tool that reads, did not work: `ornith-1.5:9b` wrote that it would,
+  and sent the same call again until it was stopped, passing 12 of 25.
 - **The wrong Python.** Models type `python` and `python3` as if both
   always existed. Run from PowerShell, `bash` is often WSL's, where only
   `python3` exists; in Git Bash, `python3` can be the Microsoft Store stub.

@@ -89,6 +89,8 @@ class TaskResult:
     attribute_calls: int = 0
     python_calls: int = 0
     unread_call_nudges: int = 0
+    # Calls that act answered with a look at their server instead (#212).
+    looks_instead: int = 0
     hit_step_limit: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -379,6 +381,7 @@ def _run_and_check(
     result.attribute_calls = stats.attribute_calls
     result.python_calls = stats.python_calls
     result.unread_call_nudges = stats.unread_call_nudges
+    result.looks_instead = stats.looks_instead
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
     result.step_timings = [
