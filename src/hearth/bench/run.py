@@ -79,6 +79,10 @@ class TaskResult:
     trimmed_steps: int = 0
     # Steps asked again with a bigger reply limit after a cut-off call (#125).
     longer_replies: int = 0
+    # Calls run from a reply that wrote them as JSON text, and replies told
+    # that an edit they wrote as JSON is text, not a call (#218).
+    json_calls: int = 0
+    json_edit_nudges: int = 0
     hit_step_limit: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -364,6 +368,8 @@ def _run_and_check(
     result.nudges = stats.nudges
     result.trimmed_steps = stats.trimmed
     result.longer_replies = stats.longer_replies
+    result.json_calls = stats.json_calls
+    result.json_edit_nudges = stats.json_edit_nudges
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
     result.step_timings = [
