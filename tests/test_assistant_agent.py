@@ -17,6 +17,7 @@ from hearth.agent import (
     CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
+    DECLINED_NOTE,
     DROPPED_OUTPUT,
     EDIT_AS_TEXT_NUDGE,
     EMPTY_NOTE,
@@ -26,6 +27,7 @@ from hearth.agent import (
     LOOP_NUDGE,
     LOOPED_CALL_ADVICE,
     MAX_NUDGES,
+    NOT_RUN,
     NUDGE,
     REPEAT_NOTE,
     REPEAT_NUDGE,
@@ -77,7 +79,7 @@ from hearth.llm import (
     ToolCall,
     _collect_stream,
 )
-from hearth.permissions import PermissionPolicy
+from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
 from hearth.tools import EditFileTool, Tool, ToolContext
 
@@ -1243,6 +1245,111 @@ def test_the_user_is_asked_about_the_corrected_path(
     )
 
 
+BRANCH = "git checkout -b fix/tab-display main"
+
+
+def test_a_no_ends_the_turn_instead_of_the_model_asking_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Told that the user had declined and to ask them how to proceed, a model
+    # sent the same command three more times, and the user was asked about
+    # each (#230). The second reply here is never asked for.
+    asked: list[str] = []
+
+    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+        asked.append(args["command"])
+        return "n"
+
+    model = FakeModel(
+        Completion("", tool_calls=[call("bash", "c1", command=BRANCH)]),
+        Completion("", tool_calls=[call("bash", "c2", command=BRANCH)]),
+    )
+    agent = make_agent(model, settings, tmp_path, mode="ask")
+    agent.policy.confirm = refuse
+
+    note = DECLINED_NOTE.format(tool="bash")
+    assert agent.run("start a branch for the fix") == note
+    assert asked == [BRANCH]
+    assert len(model.requests) == 1
+    declined = {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "content": "The user declined this action.",
+    }
+    assert agent.messages[-2:] == [declined, {"role": "assistant", "content": note}]
+    assert ("failed", "bash", "denied") in agent.ui.events
+    assert agent.ui.events[-1] == ("notice", note)
+
+    # The next message goes on from there, with the no in the conversation.
+    model.replies = [Completion("Which name would you like for the branch?")]
+    assert agent.run("call it something else") == (
+        "Which name would you like for the branch?"
+    )
+    assert model.requests[1][-3:] == [
+        declined,
+        {"role": "assistant", "content": note},
+        {"role": "user", "content": "call it something else"},
+    ]
+    assert asked == [BRANCH]
+
+
+def test_calls_after_a_no_in_the_same_reply_are_not_asked_about_or_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "notes.txt").write_text("buy milk\n")
+    asked: list[str] = []
+
+    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+        asked.append(tool.name)
+        return "n"
+
+    model = FakeModel(
+        Completion(
+            "",
+            tool_calls=[
+                call("read_file", "c1", path="notes.txt"),
+                call("write_file", "c2", path="list.txt", content="buy bread\n"),
+                call("bash", "c3", command="touch done.txt"),
+            ],
+        )
+    )
+    agent = make_agent(model, settings, tmp_path, mode="ask")
+    agent.policy.confirm = refuse
+
+    assert agent.run("add bread to my list") == DECLINED_NOTE.format(tool="write_file")
+    assert asked == ["write_file"]
+    read, declined, not_run = tool_results(agent)
+    assert "buy milk" in read
+    assert (declined, not_run) == ("The user declined this action.", NOT_RUN)
+    assert not (tmp_path / "list.txt").exists()
+    assert not (tmp_path / "done.txt").exists()
+    # Each call has its result, so the conversation can go on.
+    assert [m.get("tool_call_id") for m in agent.messages[-4:-1]] == [
+        "c1",
+        "c2",
+        "c3",
+    ]
+    assert not [e for e in agent.ui.events if e[:2] == ("start", "bash")]
+    assert agent.last_stats.tool_calls == 3
+
+
+def test_with_nobody_to_answer_a_call_is_refused_and_the_turn_goes_on(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # As with `cat log | hearth -p` in ask mode: the terminal's question gets
+    # no answer, which is not the user saying no.
+    model = FakeModel(
+        Completion("", tool_calls=[call("bash", command="make test")]),
+        Completion("I could not run the tests here."),
+    )
+    agent = make_agent(model, settings, tmp_path, mode="ask")
+    agent.policy.confirm = lambda tool, args: None
+
+    assert agent.run("run the tests") == "I could not run the tests here."
+    assert tool_results(agent) == [NO_WAY_TO_ASK]
+    assert len(model.requests) == 2
+
+
 def test_the_same_call_three_times_in_a_row_gets_a_word_from_the_user(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -2215,12 +2322,10 @@ def test_the_model_corrects_and_forgets_what_it_remembered(
 
     # In ask mode both ask first, and a no leaves the file as it is.
     before = settings.memory_path.read_text(encoding="utf-8")
-    model = FakeModel(
-        Completion("", tool_calls=[call("forget", fact="pnpm")]), Completion("Kept.")
-    )
+    model = FakeModel(Completion("", tool_calls=[call("forget", fact="pnpm")]))
     agent = make_agent(model, settings, tmp_path, mode="ask")
     agent.policy.confirm = lambda tool, args: "n"
-    assert agent.run("forget what I use") == "Kept."
+    assert agent.run("forget what I use") == DECLINED_NOTE.format(tool="forget")
     assert settings.memory_path.read_text(encoding="utf-8") == before
 
 
@@ -3019,12 +3124,13 @@ def test_a_call_written_as_json_needs_permission_like_any_call(
     model = FakeModel(
         Completion("", tool_calls=[call("read_file", path="inventory.py")]),
         Completion(EDIT_CALL),
-        Completion("You said no, so nothing changed."),
     )
     agent = make_agent(model, settings, tmp_path)
     agent.policy = PermissionPolicy("ask", confirm=refuse)
 
-    assert agent.run("Restock perishables at 5.") == "You said no, so nothing changed."
+    assert agent.run("Restock perishables at 5.") == DECLINED_NOTE.format(
+        tool="edit_file"
+    )
 
     assert asked == [("edit_file", EDIT_ARGS)]
     assert "PERISHABLE_RESTOCK_AT = 10" in path.read_text()
@@ -3338,10 +3444,12 @@ def test_a_call_written_as_python_needs_permission_like_any_call(
         asked.append((tool.name, args))
         return "n"
 
-    model = RawModel(RAW_PYTHON, Completion("You said no, so nothing changed."))
+    model = RawModel(RAW_PYTHON)
     agent = make_agent(model, settings, tmp_path)
     agent.policy = PermissionPolicy("ask", confirm=refuse)
-    assert agent.run("Restock perishables at 5.") == "You said no, so nothing changed."
+    assert agent.run("Restock perishables at 5.") == DECLINED_NOTE.format(
+        tool="edit_file"
+    )
     assert asked == [("edit_file", EDIT_ARGS)]
     assert ("failed", "edit_file", "denied") in agent.ui.events
 

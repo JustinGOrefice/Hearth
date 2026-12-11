@@ -15,7 +15,7 @@ from hearth import cli
 from hearth.agent import Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ServerError
-from hearth.permissions import PermissionPolicy
+from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.tools import BashTool, WebSearchTool, WriteFileTool, search_backend
 
 MODELS = {
@@ -821,11 +821,30 @@ def test_confirm_prompt(ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch) -> 
     assert ui.confirm(WriteFileTool(), {"path": "a", "content": "z" * 300}) == "y"
     assert '"path": "a"' in output(ui) and "..." in output(ui)
 
+
+def test_eof_at_the_confirm_prompt_is_a_no_only_from_a_terminal(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Ctrl-D at a terminal is the user saying no, which ends the turn (#230).
+    # Piped input that has run out, as with `cat log | hearth -p`, has nobody
+    # behind it: the call is refused, and the turn goes on.
     def eof(prompt: str = "") -> str:
         raise EOFError
 
     monkeypatch.setattr("builtins.input", eof)
-    assert ui.confirm(BashTool(), {"command": "x"}) == "n"
+    policy = PermissionPolicy("ask", confirm=ui.confirm)
+    command = {"command": "make test"}
+
+    monkeypatch.setattr(sys, "stdin", Terminal(""))
+    assert ui.confirm(BashTool(), command) == "n"
+    assert policy.check(BashTool(), command).declined
+
+    for piped in (as_stdin(b"error: no such file\n"), None):
+        monkeypatch.setattr(sys, "stdin", piped)
+        assert ui.confirm(BashTool(), command) is None
+        refused = policy.check(BashTool(), command)
+        assert (refused.allowed, refused.declined) == (False, False)
+        assert refused.reason == NO_WAY_TO_ASK
 
 
 def test_confirm_prompt_says_where_a_search_query_goes(

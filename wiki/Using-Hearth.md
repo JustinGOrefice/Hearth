@@ -85,8 +85,8 @@ was in the part left out, it said so (#185).
 The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 
 - **Permissions.** With the input piped in, nobody can answer a permission
-  prompt, so in `ask` mode whatever would ask is refused. `--mode auto` or
-  `--mode readonly` settles it beforehand.
+  prompt, so in `ask` mode whatever would ask is refused, and the model goes
+  on without it. `--mode auto` or `--mode readonly` settles it beforehand.
 - **In scripts.** With `-p`, Hearth reads standard input to its end unless
   it is a terminal. Where a script or a scheduler leaves it open and sends
   nothing, add `< /dev/null`, or Hearth waits.
@@ -96,7 +96,9 @@ The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
 `> file` is not. File writes, commands that can change things, web requests
 and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
-the rest of the session. The prompt shows characters a terminal would not, such
+the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
+`always`, ends the turn: nothing else the model asked for in that reply runs,
+and you get the prompt back to say what to do instead. The prompt shows characters a terminal would not, such
 as a carriage return, an escape sequence or a newline, as escapes like `\r`,
 `\x1b` or `\n`, so a command cannot hide part of itself; a command that has any
 also shows each backslash doubled. For `bash`, `a` covers one program (or one subcommand,

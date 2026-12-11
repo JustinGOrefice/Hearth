@@ -26,7 +26,10 @@ from typing import Any
 from .config import validate_mode
 from .tools import Tool
 
-Confirm = Callable[[Tool, dict[str, Any]], str]
+# Asks the user about a call and returns their answer, or None when nobody is
+# there to answer, such as standard input piped from a file that has run out.
+Confirm = Callable[[Tool, dict[str, Any]], str | None]
+NO_WAY_TO_ASK = "Refused: no way to ask the user for permission."
 
 # Programs whose first argument picks what they do (`git push` vs `git log`),
 # so "always" covers the program and that subcommand only.
@@ -119,6 +122,8 @@ def _program_name(word: str) -> str:
 class Decision:
     allowed: bool
     reason: str = ""
+    # The user was asked and said no. The agent ends the turn there (#230).
+    declined: bool = False
 
 
 @dataclass
@@ -159,17 +164,18 @@ class PermissionPolicy:
     def _ask(self, tool: Tool, args: dict[str, Any], key: str | None) -> Decision:
         """Ask the user. key: what an "always" answer covers, None for nothing."""
         if self.confirm is None:
-            return Decision(False, "Refused: no way to ask the user for permission.")
-        answer = self.confirm(tool, args).strip().lower()
+            return Decision(False, NO_WAY_TO_ASK)
+        reply = self.confirm(tool, args)
+        if reply is None:
+            return Decision(False, NO_WAY_TO_ASK)
+        answer = reply.strip().lower()
         if answer in {"a", "always"}:
             if key is not None:
                 self.always_allow.add(key)
             return Decision(True)
         if answer in {"y", "yes"}:
             return Decision(True)
-        return Decision(
-            False, "The user declined this action. Ask them how to proceed."
-        )
+        return Decision(False, "The user declined this action.", declined=True)
 
     @staticmethod
     def _key(tool: Tool, args: dict[str, Any]) -> str | None:

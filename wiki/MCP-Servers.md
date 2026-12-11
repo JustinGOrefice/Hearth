@@ -168,7 +168,9 @@ Allow mail_send_email (send_email, from the MCP server mail)?
   pass for it.
 
 Read the recipients before you answer: an address you did not ask for is the
-sign that something the model read is steering it.
+sign that something the model read is steering it. An `n` ends the turn, so
+the model cannot send the same call again, or one changed a little, until you
+write to it.
 
 ### When a server asks you something
 

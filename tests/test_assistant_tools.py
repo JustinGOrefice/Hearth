@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from hearth.permissions import PermissionPolicy
+from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.tools import (
     NO_FILES,
     NO_RESULTS,
@@ -2464,12 +2464,34 @@ def test_ask_mode_reads_freely_and_asks_for_writes_and_memory() -> None:
     assert policy.check(WriteFileTool(), {"path": "x", "content": ""}).allowed
     denied = policy.check(WriteFileTool(), {"path": "x", "content": ""})
     assert not denied.allowed and "declined" in denied.reason
+    assert denied.declined
     # Memory goes into every later system prompt, so text the model read (a web
     # page) must not be able to save to it, or take a fact out of it, without
     # the user saying yes.
     assert not policy.check(RememberTool(), {"fact": "x"}).allowed
     assert not policy.check(ForgetTool(), {"fact": "x"}).allowed
     assert asked == ["write_file", "write_file", "remember", "forget"]
+
+
+def test_only_a_no_from_the_user_counts_as_declined() -> None:
+    # A no ends the agent's turn (#230); a refusal Hearth makes without the
+    # user, or with nobody there to answer, does not.
+    write = (WriteFileTool(), {"path": "x", "content": ""})
+    nobody = PermissionPolicy("ask", lambda tool, args: None).check(*write)
+    assert (nobody.allowed, nobody.reason, nobody.declined) == (
+        False,
+        NO_WAY_TO_ASK,
+        False,
+    )
+    assert not PermissionPolicy("ask").check(*write).declined
+    assert not PermissionPolicy("readonly").check(*write).declined
+    blocked = PermissionPolicy("ask", lambda tool, args: "n").check(
+        BashTool(), {"command": "mkfs /dev/sda"}
+    )
+    assert not blocked.allowed and not blocked.declined
+    for answer in ("n", "no", "", "maybe"):
+        policy = PermissionPolicy("ask", lambda tool, args, a=answer: a)
+        assert policy.check(*write).declined
 
 
 def test_always_covers_a_program_and_its_subcommand() -> None:
