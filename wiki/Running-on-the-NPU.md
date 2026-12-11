@@ -52,12 +52,15 @@ handles:
   no arguments and refused as a value that may hold a closing tag; the second
   as no call at all, so the reply looked empty (#224). Both are read now
   where they can be read only one way. An attribute's value must be in double
-  quotes, with no quote mark or backslash inside. A Python call must be the
-  whole block and name one of the tools, with every argument given by name
-  as a string, number, `True`, `False`, `None`, or a list or dict of those.
-  Its strings may not hold a backslash or run together (`"a" "b"`). A value
-  with `\n` or `\"` in it may be meant as written or as an escape, so such a
-  call is sent back with an error that says what was seen. The error asks
+  quotes, with no quote mark or backslash inside, and the call must end with
+  `</function>`. A Python call must be the whole block and name one of the
+  tools, with every argument given once, by a name the tool has, as a
+  string, number, `True`, `False`, `None`, or a list or dict of those. Its
+  strings may not hold a backslash or run together (`"a" "b"`). A value with
+  `\n` or `\"` in it may be meant as written or as an escape, and one with a
+  quote mark in it can end early and leave the rest looking like another
+  parameter, so such a call is sent back with an error that says what was
+  seen. The error asks
   for `<parameter=name>value</parameter>` pairs (attributes) or for the call
   format the model was given (Python). The usual permission check applies,
   and `file_path` and the other usual names are read as Hearth's.

@@ -397,9 +397,12 @@ def _parse_python_call(
     must have no backslash in it, since a model may or may not mean ``\\n``
     as a new line, and a write_file of a whole file read the wrong way would
     be written wrong. Nor may two strings run together, as ``"a" "b"`` does:
-    that is how one value with quote marks in it parses. A call of a tool
-    whose arguments are not all such is a call with a parse error that says
-    which is not, so that it is sent back, not run.
+    that is how one value with quote marks in it parses. A value with a
+    quote mark in it can also end early and leave its rest read as another
+    argument, so a name given twice, or one the tool does not have, is not
+    read either. A call of a tool whose arguments are not all such is a call
+    with a parse error that says which is not, so that it is sent back, not
+    run.
     """
     if not _PYTHON_CALL.match(body):
         return None
@@ -418,8 +421,11 @@ def _parse_python_call(
         return None
     pairs: list[tuple[str, Any]] = []
     problem = ""
-    if node.args or any(keyword.arg is None for keyword in node.keywords):
+    names = [keyword.arg for keyword in node.keywords]
+    if node.args or None in names:
         problem = "an argument is given without its name"
+    elif len(set(names)) < len(names):
+        problem = "a parameter is given twice"
     elif _strings_run_together(body):
         problem = (
             "two strings run together in it, which is how one value with quote "
@@ -430,6 +436,13 @@ def _parse_python_call(
             break
         value, problem = _python_value(body, keyword.arg, keyword.value)
         pairs.append((keyword.arg, value))
+    if not problem:
+        pairs, renamed = rename_aliases(pairs, declared)
+        # A name the tool lacks: a value with a quote mark in it may have
+        # ended early, its text after the mark read as another argument.
+        readable = declared | line_range_names(declared)
+        if unknown := [key for key, _ in pairs if key not in readable]:
+            problem = unknown_names(name, unknown, declared)
     if problem:
         return ToolCall(
             id=new_call_id(),
@@ -439,7 +452,6 @@ def _parse_python_call(
             parse_error=f"it was written as a Python call, {name}(...), and {problem}",
             form=PYTHON,
         )
-    pairs, renamed = rename_aliases(pairs, declared)
     arguments = dict(pairs)
     return ToolCall(
         id=new_call_id(),
@@ -453,10 +465,14 @@ def _parse_python_call(
 
 def _python_value(source: str, key: str, node: ast.expr) -> tuple[Any, str]:
     """A Python call's argument as (value, ""), or (None, what is wrong with it)."""
-    if "\\" in (ast.get_source_segment(source, node) or "\\"):
+    segment = ast.get_source_segment(source, node) or "\\"
+    if "\\" in segment:
         return None, (
             f"the value of {key} holds a backslash, which can be read more than one way"
         )
+    if "\r" in segment:
+        # Python reads a carriage return in a string as a new line.
+        return None, f"the value of {key} holds a carriage return, which is not kept"
     try:
         value = ast.literal_eval(node)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
@@ -466,6 +482,10 @@ def _python_value(source: str, key: str, node: ast.expr) -> tuple[Any, str]:
             f"the value of {key} is not a string, number, True, False, None, or a "
             "list or dict of those"
         )
+    try:
+        json.dumps(value)
+    except (ValueError, RecursionError):  # a number too long to write out
+        return None, f"the value of {key} is too long a number"
     return value, ""
 
 
@@ -511,6 +531,10 @@ def _parse_xml_calls(
     for function in _XML_FUNCTION.finditer(body):
         name = function.group(1)
         attributes, unread = _attribute_parameters(function.group(2))
+        if attributes is not None and not function.group(0).endswith("</function>"):
+            # A value may hold "</tool_call>, which ends the block early and
+            # leaves what looks like whole parameters before it.
+            attributes, unread = None, ATTRIBUTES_UNENDED
         if attributes is not None:
             # Each value's closing quote was seen, and nothing is left over.
             pairs, last_closed, stray = attributes, True, False
@@ -538,7 +562,9 @@ def _parse_xml_calls(
         ):
             stray = True
         bare = None
-        if not pairs and (bare := _bare_parameter(tools, name)):
+        # Not in attribute text that could not be read: a value of it may
+        # hold <path>x</path>, and the call would be read from that.
+        if not pairs and not unread and (bare := _bare_parameter(tools, name)):
             # The first of each name: a later one may be a tag in a value.
             first: dict[str, str] = {}
             for key, value in bare.findall(function.group(2)):
@@ -635,6 +661,10 @@ ATTRIBUTES_UNREAD = (
 ATTRIBUTE_ESCAPED = "a value holds a backslash, which can be read more than one way"
 ATTRIBUTE_TWICE = "a parameter is given twice"
 ATTRIBUTE_LEFT_OVER = "not all of its text could be read that way"
+ATTRIBUTES_UNENDED = (
+    "no </function> follows them, so the last value may go on past where it seems "
+    "to end"
+)
 
 
 def _attribute_parameters(text: str) -> tuple[list[tuple[str, str]] | None, str]:
@@ -653,6 +683,9 @@ def _attribute_parameters(text: str) -> tuple[list[tuple[str, str]] | None, str]
     written or as escapes, so it is not read, nor is a name given twice.
     Anything else between the parameters leaves them all unread: a value
     with a quote mark in it ends early, and the text after it is left over.
+    The call must also end with ``</function>`` (_parse_xml_calls): a value
+    with ``"</tool_call>`` in it ends the block there, and what is left
+    before it can look like whole parameters.
     """
     if not _XML_ATTRIBUTE_OPEN.search(text) or _XML_NAMED_OPEN.search(text):
         return None, ""
@@ -836,7 +869,7 @@ def _xml_value(text: str, is_text: bool = False, quoted: bool = False) -> Any:
         return value
     try:
         decoded = json.loads(value)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # not JSON, or a number too long
         return value
     return value if isinstance(decoded, str) else decoded
 

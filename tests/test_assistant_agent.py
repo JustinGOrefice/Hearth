@@ -3356,14 +3356,14 @@ def test_a_call_written_as_python_needs_permission_like_any_call(
     ("raw", "error"),
     [
         (RAW_ATTRIBUTES.replace("= 5", "= 5\\n"),
-         'Error: its parameters were written as <parameter=name="value", and a '
-         "value holds a backslash, which can be read more than one way. Call "
-         "edit_file again with each parameter written as "
-         "<parameter=name>value</parameter>."),
+         ('Error: its parameters were written as <parameter=name="value", and '
+          "a value holds a backslash, which can be read more than one way. Call "
+          "edit_file again with each parameter written as "
+          "<parameter=name>value</parameter>.")),
         (RAW_PYTHON.replace('file_path="inventory.py"', '"inventory.py"'),
-         "Error: it was written as a Python call, edit_file(...), and an "
-         "argument is given without its name. Call edit_file again in the tool "
-         "call format you were given."),
+         ("Error: it was written as a Python call, edit_file(...), and an "
+          "argument is given without its name. Call edit_file again in the "
+          "tool call format you were given.")),
     ],
 )  # fmt: skip
 def test_a_call_written_so_that_cannot_be_read_is_told_what_was_seen(

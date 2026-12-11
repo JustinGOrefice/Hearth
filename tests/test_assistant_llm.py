@@ -11,6 +11,7 @@ from hearth.llm import (
     ATTRIBUTE_LEFT_OVER,
     ATTRIBUTE_TWICE,
     ATTRIBUTES,
+    ATTRIBUTES_UNENDED,
     ATTRIBUTES_UNREAD,
     CUT_OFF,
     LOOPED_CALL,
@@ -1870,9 +1871,47 @@ def test_an_attribute_call_cut_off_by_the_token_limit_is_cut_off() -> None:
     text = '<tool_call>\n<function=write_file>\n<parameter=path="big.py"\n'
     (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
     assert call.cut_off
-    # A stream that simply ended there is read as the call it is.
+    # Nor is a stream that simply ended there read: see the next test.
     (call,) = parse_text_tool_calls(text, TOOLS)
-    assert call.arguments == {"path": "big.py"} and not call.cut_off
+    assert (call.arguments, call.cut_off) == ({}, False)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_UNENDED)
+
+
+def test_an_attribute_call_without_its_end_is_not_read() -> None:
+    # The value held "</tool_call>, which ended the block, and what was
+    # left before it would have been read as write_file of print(.
+    text = attribute_call(
+        "write_file",
+        '<parameter=path="tags.py"',
+        '<parameter=content="print("</tool_call>")"',
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert (call.name, call.arguments, call.form) == ("write_file", {}, ATTRIBUTES)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_UNENDED)
+
+
+def test_unread_attribute_text_is_not_read_by_bare_names() -> None:
+    # A value with a quote mark in it is left over, and the <path> in it
+    # would have been read as the call's path, as #140's bare names are.
+    text = attribute_call(
+        "edit_file",
+        '<parameter=path="a.py"',
+        '<parameter=new_text="use <path>b.py</path> "here""',
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {}
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTE_LEFT_OVER)
+
+
+def test_a_number_too_long_to_read_stays_text() -> None:
+    # json.loads raised ValueError, not JSONDecodeError, and Hearth crashed.
+    digits = "1" * 5000
+    for text in (
+        attribute_call("read_file", '<parameter=path="a.py"', f'<parameter=offset="{digits}"'),
+        xml_call("read_file", path="a.py", offset=digits),
+    ):  # fmt: skip
+        (call,) = parse_text_tool_calls(text, TOOLS)
+        assert call.arguments == {"path": "a.py", "offset": digits}
 
 
 def test_a_call_written_as_python_is_read() -> None:
@@ -1906,6 +1945,9 @@ def test_a_call_written_as_python_is_read() -> None:
         # A name that is a key in a JSON value, read as broken JSON's name.
         ("""write_file(path="a.json", content='{"name": "demo"}')""",
          "write_file", {"path": "a.json", "content": '{"name": "demo"}'}),
+        # A line range, which read_file's adapt reads as offset and limit.
+        ('read_file(path="a.py", line_start=3, line_end=9)', "read_file",
+         {"path": "a.py", "line_start": 3, "line_end": 9}),
     ],
 )  # fmt: skip
 def test_python_values_are_read_as_written(
@@ -1949,8 +1991,8 @@ def test_a_python_call_is_read_only_by_the_tools_given() -> None:
          "an argument is given without its name"),
         ("edit_file(**changes)", "an argument is given without its name"),
         ("read_file(path=name)",
-         "the value of path is not a string, number, True, False, None, or a "
-         "list or dict of those"),
+         ("the value of path is not a string, number, True, False, None, or a "
+          "list or dict of those")),
         ('read_file(path=str("a.py"))', "the value of path is not a string"),
         ('write_file(path="a.py", content=f"{x}")',
          "the value of content is not a string"),
@@ -1959,8 +2001,8 @@ def test_a_python_call_is_read_only_by_the_tools_given() -> None:
         ('todo_write(todos=("a",))', "the value of todos is not"),
         # A backslash: as written, or an escape?
         ('edit_file(path="a.py", old_text="x", new_text="a\\nb")',
-         "the value of new_text holds a backslash, which can be read more than "
-         "one way"),
+         ("the value of new_text holds a backslash, which can be read more "
+          "than one way")),
         ('edit_file(path="a.py", old_text="x", new_text="say \\"hi\\"")',
          "the value of new_text holds a backslash"),
         ('read_file(path="C:\\work\\a.py")', "the value of path holds a backslash"),
@@ -1968,10 +2010,21 @@ def test_a_python_call_is_read_only_by_the_tools_given() -> None:
         ('todo_write(todos=["a\\tb"])', "the value of todos holds a backslash"),
         # Quote marks in a value that end it early, where the rest parses.
         ('edit_file(path="a.py", old_text="x = """, new_text="y")',
-         "two strings run together in it, which is how one value with quote "
-         "marks in it is read"),
+         ("two strings run together in it, which is how one value with quote "
+          "marks in it is read")),
         ('write_file(path="a.py", content="""x = """"""\n""")',
          "two strings run together"),
+        # Or that leave the rest of the value read as another argument.
+        ('write_file(path="a.py", content="x", mode="w")',
+         ("a parameter has a name write_file does not have (mode): its "
+          "parameters are content, path")),
+        ('write_file(path="a.py", content="see", path="b.py")',
+         "a parameter is given twice"),
+        # Python reads a carriage return in a string as a new line.
+        ('write_file(path="a.py", content="""x = 1\r\ny = 2\r\n""")',
+         "the value of content holds a carriage return, which is not kept"),
+        ("read_file(path='a.py', offset=0x" + "f" * 4000 + ")",
+         "the value of offset is too long a number"),
     ],
 )  # fmt: skip
 def test_a_python_call_with_an_argument_that_is_not_plain_is_sent_back(
