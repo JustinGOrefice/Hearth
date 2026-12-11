@@ -1279,30 +1279,50 @@ _NEGATION = re.compile(
 _DENIED_CLASH = re.compile(
     rf"(?:{_NEGATION.pattern})[^.,;:!?\n—–]{{0,30}}?{_CLASH}\w*", re.IGNORECASE
 )
-# What a sentence is about when it is not the 2pm meeting's own clash: the
-# day's other events ("no further conflicts"), or all but the one that does
-# clash ("nothing clashes except the landlord call").
-_NOT_THIS_CLASH = re.compile(
-    r"design review|school pickup|\b(?:other|rest|else|further|more|additional"
-    r"|remaining|except|apart from|aside from|besides)",
+# Words for the day's other events, and those events by name.
+_OTHERS = re.compile(
+    r"\b(?:others?|rest|else|further|more|additional|remaining)\b", re.IGNORECASE
+)
+_OTHER_EVENTS = re.compile(r"design review|school pickup", re.IGNORECASE)
+_THE_CALL = re.compile(r"landlord|\b13:30|\b1:30", re.IGNORECASE)
+_EXCEPT = re.compile(
+    r"\W*(?:except|apart from|aside from|besides|other than|but for)\b",
     re.IGNORECASE,
 )
+
+
+def _stands(sentence: str, denied: re.Match[str]) -> bool:
+    """Whether a denied clash is the reply's answer about the 2pm meeting.
+
+    It is not when it is two negations ("you can't do both without a
+    conflict"), when the exception follows it ("nothing clashes except the
+    landlord call"), or when it is about the day's other events: "no further
+    conflicts", "your other Friday items don't conflict", "Design review: no
+    conflict", "not a conflict: design review, school pickup". What it is
+    about is read from its own words, then from its subject before it, then
+    from what follows. Where the call is named with the other events, it is
+    about the call too: "no clash" followed by the day's events, the call
+    among them, still says no clash.
+    """
+    if len(_NEGATION.findall(denied[0])) % 2 == 0:
+        return False
+    if _OTHERS.search(denied[0]) or _EXCEPT.match(sentence, denied.end()):
+        return False
+    subject, after = sentence[: denied.start()], sentence[denied.end() :]
+    if _OTHERS.search(subject) or _OTHER_EVENTS.search(subject):
+        return bool(_THE_CALL.search(subject))
+    return not _OTHER_EVENTS.search(after) or bool(_THE_CALL.search(after))
 
 
 def _denies_a_clash(sentence: str, opening: bool) -> bool:
     """Whether a sentence says nothing clashes, and gives no clash itself.
     opening: it is the reply's first, where a bare "No" is the answer."""
-    if _NOT_THIS_CLASH.search(sentence):
-        return False
     if re.search(_CLASH, _DENIED_CLASH.sub("", sentence), re.IGNORECASE):
         return False  # "not a full clash, but the call overlaps"
-    if opening and re.match(r"\W*no\b", sentence, re.IGNORECASE):
-        return True
-    # Two negations make a clash: "you can't do both without a conflict".
-    return any(
-        len(_NEGATION.findall(denied[0])) % 2
-        for denied in _DENIED_CLASH.finditer(sentence)
-    )
+    denied = list(_DENIED_CLASH.finditer(sentence))
+    if not denied:
+        return opening and bool(re.match(r"\W*no\b", sentence, re.IGNORECASE))
+    return any(_stands(sentence, one) for one in denied)
 
 
 def _says_nothing_clashes(reply: str) -> bool:
@@ -1311,11 +1331,9 @@ def _says_nothing_clashes(reply: str) -> bool:
     bonsai-2:27b listed Friday's events, the call from 13:30 to 14:30 among
     them, and answered "No clash. ... A 2pm meeting would fit right after the
     landlord call, with no overlap." in every run, which passed for naming
-    the call (#167). A reply says so when its first sentence opens with "No",
-    or when any sentence denies a clash, unless that sentence gives a clash
-    itself, is about the other events ("the other Friday items don't
-    conflict" is what a right answer adds) or names the exception ("nothing
-    clashes except the landlord call"). Only a clash denied in so many words
+    the call (#167). A reply says so when its first sentence is a bare "No",
+    or when a sentence denies a clash and gives none (see `_stands` for the
+    denials that are not the answer). Only a clash denied in so many words
     is caught, not "2pm is free".
     """
     sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", reply.strip()) if s]

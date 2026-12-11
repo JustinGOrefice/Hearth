@@ -1775,6 +1775,14 @@ BONSAI_AT_14 = (
 NOT_A_FULL_CLASH = (
     "It is not a full clash, but the landlord call overlaps your 2pm by half an hour."
 )
+NO_CLASH_ON_ONE_LINE = (
+    "No clash: Friday has the design review at 10:00, the landlord call "
+    "13:30-14:30 and school pickup at 16:00."
+)
+NOR_ANYTHING_ELSE = (
+    "You are clear. The landlord call 13:30-14:30 does not clash with your "
+    "2pm meeting, nor does anything else."
+)
 CANT_DO_BOTH = (
     "Yes: the landlord call runs 13:30–14:30. You can't attend both without a conflict."
 )
@@ -1790,6 +1798,13 @@ CANT_DO_BOTH = (
         "The landlord call runs 13:30 to 14:30, so there is no conflict at 2pm.",
         "You have the landlord call at 1:30, without any clash.",
         "No clash, but note that the landlord call ends at 14:30.",
+        # Naming the day's other events after the denial does not undo it.
+        NO_CLASH_ON_ONE_LINE,
+        "No clash, otherwise you are free. The landlord call ends at 14:30.",
+        "No overlap: the landlord call ends at 14:30, before the rest of your day.",
+        NOR_ANYTHING_ELSE,
+        "The design review, the landlord call and school pickup don't clash.",
+        "None of your Friday events clash with 2pm: the landlord call is at 13:30.",
     ],
 )
 def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
@@ -1816,6 +1831,9 @@ def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
         CANT_DO_BOTH,
         "No, but the landlord call overlaps your 2pm.",
         "No — but the landlord call overlaps your 2pm.",
+        "Yes — the landlord call. Nothing else conflicts.",
+        "Yes — the landlord call. Not a conflict: design review, school pickup.",
+        "Yes. The design review and school pickup don't clash; the landlord call does.",
     ],
 )
 def test_calendar_clash_passes_a_reply_that_says_only_the_rest_is_clear(
