@@ -252,13 +252,18 @@ _WRITES_FILES = re.compile(
 # was a call ({"tool_name": "edit_file", "arguments": {...}}) with a
 # parameter edit_file does not have, and in the other not a call at all
 # ({"file": ..., "changes": [{"old_text": ..., "new_text": ...}]}). A reply
-# that is only a call of one of the tools, written so with arguments that
-# are a whole call of it, is run as that call (written_call). An edit
-# written as JSON that is not such a call gets this, once a request.
+# that is only a call of one of the tools, with every parameter the tool
+# requires, is run as that call (written_call). An edit written as JSON that
+# is not such a call gets this, once a request. Told only to make the call,
+# the model wrote the same file and changes again.
 EDIT_AS_TEXT_NUDGE = (
-    "That is text, not a call, so nothing was changed. Make the edit_file call."
+    "That is text, not a call, so nothing was changed. Make the edit_file "
+    "call, with path, old_text and new_text."
 )
 WRITTEN_CALL_NOTE = "(Your reply was this call as text, so it was run.)"
+# The names a call written as JSON gives its tool under: the ones read in
+# <tool_call> tags, and "tool_call", which Qwen3.5 wrote after that nudge.
+_TEXT_NAME_KEYS = (*NAME_KEYS, "tool_call")
 # The names a tool's arguments are given under in a call written as JSON.
 _ARGUMENT_KEYS = ("arguments", "parameters")
 # A request that speaks of JSON or of tool calls may want one written out as
@@ -1073,15 +1078,28 @@ class Agent:
     def _call_in_text(self, text: str) -> ToolCall | None:
         """The call a reply wrote as JSON, to run as one, when the reply is
         only that (written_call), it names one of the tools and its arguments
-        are a whole call of that tool and nothing else, as `_stand_in` asks."""
+        hold every parameter the tool requires.
+
+        A parameter the tool does not have is left out, and the model is
+        told, as a call made as one would have it ignored. Told that its edit
+        was text, Qwen3.5 wrote it as a call that was right but for an
+        `"operation": "replace"` that edit_file does not have (#218).
+        """
         found = written_call(text)
         if found is None:
             return None
         name, arguments = found
         tool = self.tools.get(name)
-        if tool is None or not tool.fits(tool.adapt(arguments)[0]):
+        if tool is None:
             return None
-        return ToolCall(new_call_id(), name, arguments)
+        adapted = tool.adapt(arguments)[0]
+        known = tool.parameters.get("properties") or {}
+        unknown = [key for key in adapted if known and key not in known]
+        if not tool.fits({k: v for k, v in adapted.items() if k not in unknown}):
+            return None
+        kept = {k: v for k, v in arguments.items() if k not in unknown}
+        note = f"({name} has no {', '.join(unknown)}: left out.)" if unknown else ""
+        return ToolCall(new_call_id(), name, kept, note=note)
 
     def _stand_in(self, call: ToolCall) -> Tool | None:
         """The real tool to run for a made-up name, when there is no doubt.
@@ -1495,14 +1513,14 @@ def written_call(text: str) -> tuple[str, dict[str, Any]] | None:
     the arguments it gives.
 
     A JSON object (see json_reply) of two things: a name, under "tool_name",
-    "name", "function" or "tool", and an object of arguments, under
-    "arguments" or "parameters". Whether the name is a tool's and the
+    "name", "function", "tool" or "tool_call", and an object of arguments,
+    under "arguments" or "parameters". Whether the name is a tool's and the
     arguments fit it is for the agent to say.
     """
     data = json_reply(text)
     if not isinstance(data, dict) or len(data) != 2:
         return None
-    name = next((data[k] for k in NAME_KEYS if k in data), None)
+    name = next((data[k] for k in _TEXT_NAME_KEYS if k in data), None)
     arguments = next((data[k] for k in _ARGUMENT_KEYS if k in data), None)
     if not isinstance(name, str) or not isinstance(arguments, dict):
         return None

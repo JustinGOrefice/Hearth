@@ -76,7 +76,7 @@ from hearth.llm import (
 )
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited
-from hearth.tools import Tool, ToolContext
+from hearth.tools import EditFileTool, Tool, ToolContext
 
 
 class FakeModel:
@@ -2783,30 +2783,35 @@ EDIT_ARGS = {
 # Qwen3.5-4B-NPU's replies in #187's resumed runs, after `edit_file {}` and an
 # empty reply (#218): a call with a parameter edit_file does not have, and an
 # edit that is not a call at all.
-RUN06 = json_block(
-    {
-        "tool_name": "edit_file",
-        "arguments": {
-            "path": "inventory.560",
-            "operation": "replace",
+RUN06_CALL = {
+    "tool_name": "edit_file",
+    "arguments": {
+        "path": "inventory.560",
+        "operation": "replace",
+        "old_text": "PERISHABLE_RESTOCK_AT = 10",
+        "new_text": "PERISHABLE_RESTOCK_AT = 5",
+    },
+}
+RUN10_EDIT = {
+    "file": "inventory.py",
+    "changes": [
+        {
+            "line": 560,
             "old_text": "PERISHABLE_RESTOCK_AT = 10",
             "new_text": "PERISHABLE_RESTOCK_AT = 5",
-        },
-    }
-)
+        }
+    ],
+}
+RUN06 = json_block(RUN06_CALL)
 RUN10 = json_block(
-    {
-        "file": "inventory.py",
-        "changes": [
-            {
-                "line": 560,
-                "old_text": "PERISHABLE_RESTOCK_AT = 10",
-                "new_text": "PERISHABLE_RESTOCK_AT = 5",
-            }
-        ],
-    },
-    "I'll use edit_file to change PERISHABLE_RESTOCK_AT from 10 to 5.\n\n",
+    RUN10_EDIT, "I'll use edit_file to change PERISHABLE_RESTOCK_AT from 10 to 5.\n\n"
 )
+# Their replies to EDIT_AS_TEXT_NUDGE as first worded: run06 put the path
+# right, and run10 wrapped the same changes as a call.
+RUN06_AFTER = json_block(
+    {"tool_name": "edit_file", "arguments": {**EDIT_ARGS, "operation": "replace"}}
+)
+RUN10_AFTER = json_block({"tool_call": "edit_file", "arguments": RUN10_EDIT})
 EDIT_CALL = json_block({"tool_name": "edit_file", "arguments": EDIT_ARGS})
 
 
@@ -2814,7 +2819,7 @@ EDIT_CALL = json_block({"tool_name": "edit_file", "arguments": EDIT_ARGS})
     ("text", "found"),
     [
         (EDIT_CALL, ("edit_file", EDIT_ARGS)),
-        (RUN06, ("edit_file", json.loads(RUN06[8:-4])["arguments"])),
+        (RUN06, ("edit_file", RUN06_CALL["arguments"])),
         # Bare, or after a few words; any of the names models give the parts.
         ('{"name": "read_file", "arguments": {"path": "a.py"}}',
          ("read_file", {"path": "a.py"})),
@@ -2823,6 +2828,7 @@ EDIT_CALL = json_block({"tool_name": "edit_file", "arguments": EDIT_ARGS})
          ("glob", {"pattern": "*.py"})),
         ('```\n{"tool": "read_file", "arguments": {"path": "a.py"}}\n```',
          ("read_file", {"path": "a.py"})),
+        (RUN10_AFTER, ("edit_file", RUN10_EDIT)),
         # Not only a call.
         (RUN10, None),
         (json_block({"name": "read_file", "arguments": {"path": "a.py"}, "id": 1}),
@@ -2842,10 +2848,28 @@ def test_written_call(text: str, found: tuple[str, dict[str, Any]] | None) -> No
 
 
 @pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (RUN10, RUN10_EDIT),
+        ('  {"a": [1, 2]}\n', {"a": [1, 2]}),
+        ('```\n["a"]\n```', ["a"]),
+        # More than one block, or text after it, or not JSON.
+        (RUN10 + "\nThat is the change.", None),
+        (RUN10 + "\n" + RUN10, None),
+        ('```js\n{"a": 1}\n```', None),
+        ('Set "a" to {"b": 1}.', None),
+        ('```json\n{"a": \n```', None),
+    ],
+)
+def test_json_reply(text: str, value: Any) -> None:
+    assert json_reply(text) == value
+
+
+@pytest.mark.parametrize(
     ("value", "edit"),
     [
-        (json_reply(RUN06), True),
-        (json_reply(RUN10), True),
+        (RUN06_CALL, True),
+        (RUN10_EDIT, True),
         ({"path": "a.py", "old_string": "a", "new_string": "b"}, True),
         ([{"edits": [{"old_content": "a", "new_content": "b"}]}], True),
         # JSON of other kinds.
@@ -2976,11 +3000,38 @@ def test_json_given_as_the_answer_is_not_run(
     assert agent.last_stats.nudges == 0
 
 
+def test_a_parameter_the_tool_does_not_have_is_left_out_and_said(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Run06's first try is run as the call it is, and its made-up path is
+    # answered as any call's would be: with the error alone, as notes are.
+    path = inventory(tmp_path)
+    model = FakeModel(
+        Completion("", tool_calls=[call("read_file", path="inventory.py")]),
+        Completion(RUN06),
+        Completion(RUN06_AFTER),
+        Completion("Done."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("Restock perishables at 5.") == "Done."
+
+    first, second = tool_results(agent)[1:]
+    note = "(edit_file has no operation: left out.)"
+    assert first.startswith(f"{WRITTEN_CALL_NOTE}\nError: no such file")
+    assert "inventory.560" in first
+    assert second.startswith(f"{WRITTEN_CALL_NOTE}\n{note}\nEdited ")
+    assert path.read_text() == "FROZEN_RESTOCK_AT = 10\nPERISHABLE_RESTOCK_AT = 5\n"
+    calls = [m["tool_calls"][0] for m in agent.messages if m.get("tool_calls")]
+    assert json.loads(calls[-1]["function"]["arguments"]) == EDIT_ARGS
+    assert agent.last_stats.json_calls == 2
+
+
 def test_an_edit_written_as_json_is_told_once_it_is_not_a_call(
     settings: Settings, tmp_path: Path
 ) -> None:
-    # As in #187's resumed runs: an unreadable call, an empty reply, then
-    # the edit as JSON.
+    # As in #187's resumed run10: an unreadable call, an empty reply, then
+    # the edit as JSON that is not a call.
     path = inventory(tmp_path)
     unreadable = ToolCall("c2", "edit_file", {}, raw_arguments="{}",
                           parse_error="its text could not be read")  # fmt: skip
@@ -2988,8 +3039,8 @@ def test_an_edit_written_as_json_is_told_once_it_is_not_a_call(
         Completion("", tool_calls=[call("read_file", path="inventory.py")]),
         Completion("", tool_calls=[unreadable]),
         Completion(""),
-        Completion(RUN06),
-        Completion(EDIT_CALL),
+        Completion(RUN10),
+        Completion(RUN06_AFTER),
         Completion("Done."),
     )
     settings.max_steps = 8
@@ -3005,6 +3056,11 @@ def test_an_edit_written_as_json_is_told_once_it_is_not_a_call(
     assert (stats.json_edit_nudges, stats.json_calls, stats.nudges) == (1, 1, 2)
 
 
+def test_the_edit_nudge_names_the_parameters_edit_file_requires() -> None:
+    required = EditFileTool.parameters["required"]
+    assert all(name in EDIT_AS_TEXT_NUDGE for name in required)
+
+
 def test_the_edit_nudge_comes_once_a_request(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -3012,17 +3068,22 @@ def test_the_edit_nudge_comes_once_a_request(
 
     def replies() -> list[Completion]:
         read = call("read_file", path="inventory.py")
-        return [Completion("", tool_calls=[read]), Completion(RUN10), Completion(RUN06)]
+        return [
+            Completion("", tool_calls=[read]),
+            Completion(RUN10),
+            Completion(RUN10_AFTER),  # not a whole call of edit_file either
+        ]
 
     model = FakeModel(*replies(), *replies())
     agent = make_agent(model, settings, tmp_path)
 
-    assert agent.run("Restock perishables at 5.") == RUN06
+    assert agent.run("Restock perishables at 5.") == RUN10_AFTER
     assert agent.last_stats.json_edit_nudges == 1
+    assert agent.last_stats.json_calls == 0
     assert "PERISHABLE_RESTOCK_AT = 10" in path.read_text()
 
     # And again for the next request.
-    assert agent.run("Restock perishables at 5, please.") == RUN06
+    assert agent.run("Restock perishables at 5, please.") == RUN10_AFTER
     assert agent.last_stats.json_edit_nudges == 1
 
 
