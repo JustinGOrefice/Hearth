@@ -420,9 +420,11 @@ def _house_addresses(app: Any, base: str) -> Any:
             path = scope["path"]
             if path == "/.well-known/oauth-authorization-server":
                 body = json.dumps(about).encode()
-                return await answer(send, 200, body, b"application/json")
+                await answer(send, 200, body, b"application/json")
+                return
             if path in {"/authorize", "/token", "/register"}:
-                return await answer(send, 404, b"404: Not Found", b"text/plain")
+                await answer(send, 404, b"404: Not Found", b"text/plain")
+                return
             if path in {"/auth/authorize", "/auth/token"}:
                 path = path.removeprefix("/auth")
                 scope = {**scope, "path": path, "raw_path": path.encode()}

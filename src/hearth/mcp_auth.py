@@ -225,11 +225,12 @@ class TokenStore:
             "tokens": tokens.model_dump(mode="json", exclude_none=True),
             "expires_at": self.expires_at,
         }
-        data = before = self._read_file()
+        before = self._read_file()
+        data = dict(before)  # a copy, so what changes below shows against it
         if self.server.client_id and is_this_machine(self.server.client_id):
             # Where this sign-in came back to: a later run reads it to send
             # the same client ID (see `client_id`). It is not a secret.
-            data = {**data, "client": {"redirect_uris": [self._redirect()]}}
+            data["client"] = {"redirect_uris": [self._redirect()]}
         if self.keyring is not None:
             try:
                 self.keyring.set_password(

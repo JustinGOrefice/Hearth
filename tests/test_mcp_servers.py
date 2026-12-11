@@ -93,19 +93,29 @@ def test_a_name_in_the_entry_that_is_no_tool_is_said_once(home: Path) -> None:
         assert set(tools) == {"t_add", "t_unlock"}
         assert not tools["t_unlock"].always_ask and not tools["t_add"].read_only
         said = bridge.take_notices()
+        # Each notice in brackets of its own: the code scan takes two strings
+        # side by side in a list for a missing comma.
         assert said == [
-            "MCP server t: `tools` in its entry names 'ech', which is not one of "
-            "its tools, so nothing is offered for it. Did you mean 'echo'? "
-            "`hearth --doctor` lists its tools.",
-            "MCP server t: `read_only` in its entry names 'Add', which is not one "
-            "of its tools, so no tool runs without asking for it. Did you mean "
-            "'add'? `hearth --doctor` lists its tools.",
-            "MCP server t: `read_only` in its entry names 'subtract', which is not "
-            "one of its tools, so no tool runs without asking for it. `hearth "
-            "--doctor` lists its tools.",
-            "MCP server t: `always_ask` in its entry names 'door__unlock', which "
-            "is not one of its tools, so no tool is held back for it in auto "
-            "mode. `hearth --doctor` lists its tools.",
+            (
+                "MCP server t: `tools` in its entry names 'ech', which is not one "
+                "of its tools, so nothing is offered for it. Did you mean 'echo'? "
+                "`hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `read_only` in its entry names 'Add', which is not "
+                "one of its tools, so no tool runs without asking for it. Did you "
+                "mean 'add'? `hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `read_only` in its entry names 'subtract', which is "
+                "not one of its tools, so no tool runs without asking for it. "
+                "`hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `always_ask` in its entry names 'door__unlock', "
+                "which is not one of its tools, so no tool is held back for it in "
+                "auto mode. `hearth --doctor` lists its tools."
+            ),
         ]
         bridge.list_tools()
         assert bridge.take_notices() == []  # said once
@@ -627,6 +637,18 @@ def test_a_keyring_that_refuses_falls_back_to_the_file(tmp_path: Path) -> None:
     assert "the keyring did not take its tokens (OSError)" in warned[0]
     assert store.read_tokens()["tokens"]["refresh_token"] == "r"  # type: ignore[index]
     assert store.where() == str(store.path)
+
+
+def test_tokens_leave_the_file_once_a_keyring_takes_them(tmp_path: Path) -> None:
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+    TokenStore(server, tmp_path).save_tokens(token())  # no keyring that day
+    ring = MemoryKeyring()
+    store = TokenStore(server, tmp_path, keyring=ring)
+    assert "tokens" in json.loads(store.path.read_text(encoding="utf-8"))
+    store.save_tokens(token())
+    assert "tokens" not in json.loads(store.path.read_text(encoding="utf-8"))
+    assert ("hearth-mcp", "mail") in ring.saved
+    assert store.where().startswith("the keyring (")
 
 
 def test_which_keyrings_count(monkeypatch: pytest.MonkeyPatch) -> None:
