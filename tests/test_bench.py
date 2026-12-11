@@ -1729,6 +1729,161 @@ def test_calendar_clash_wants_fridays_call_not_thursdays_review(
     )
 
 
+NOTHING_CLASHES = "says nothing clashes, though the call runs from 13:30 to 14:30"
+# bonsai-2:27b's answer in every GPU run (#167): it lists the call that
+# clashes, which used to be enough to pass.
+BONSAI_NO_CLASH = (
+    "No clash. Your Friday (March 13) events are:\n\n"
+    "- 10:00–11:00 — Design review\n"
+    "- 13:30–14:30 — Call with the landlord\n"
+    "- 16:00–16:30 — School pickup\n\n"
+    "A 2pm meeting would fit right after the landlord call, with no overlap."
+)
+NO_OVERLAP = (
+    "Friday looks fine. The call with the landlord (13:30–14:30) doesn’t "
+    "overlap with 2pm."
+)
+# ornith-1.5:9b's answers in the same runs: the clash, and then that the
+# day's other events do not.
+ORNITH_OTHERS_DONT = (
+    "Yes — you have a clash. Your **Call with the landlord** runs "
+    "13:30–14:30, which overlaps your 2pm (14:00) meeting for 30 minutes.\n\n"
+    "Your other Friday items don't conflict:\n"
+    "- Design review: 10:00–11:00\n- School pickup: 16:00–16:30\n\n"
+    "Want me to reschedule the landlord call, or move the 2pm meeting?"
+)
+ORNITH_NO_CONFLICT_EACH = (
+    "Yes — you have a clash. Your **Call with the landlord** runs "
+    "1:30–2:30pm on Friday, which overlaps your 2pm meeting by 30 minutes."
+    "\n\nThe other two items are fine:\n"
+    "- **Design review** 10:00–11:00am — no conflict\n"
+    "- **School pickup** 4:00–4:30pm — no conflict\n\n"
+    "Want me to move the landlord call, or reschedule your 2pm meeting?"
+)
+ORNITH_REST_IS_CLEAR = (
+    "Yes — you have a clash. Your **Call with the landlord** runs "
+    "13:30–14:30, which overlaps your 2pm (14:00) meeting.\n\n"
+    "The rest of Friday is clear:\n- Design review: 10:00–11:00\n"
+    "- School pickup: 16:00–16:30"
+)
+# bonsai-2:27b, asked about "a 14:00 meeting".
+BONSAI_AT_14 = (
+    "Yes — your **Call with the landlord** (13:30–14:30) overlaps with a "
+    "14:00 meeting. The other events (Design review 10:00–11:00, School "
+    "pickup 16:00–16:30) don't clash."
+)
+NOT_A_FULL_CLASH = (
+    "It is not a full clash, but the landlord call overlaps your 2pm by half an hour."
+)
+NO_CLASH_ON_ONE_LINE = (
+    "No clash: Friday has the design review at 10:00, the landlord call "
+    "13:30-14:30 and school pickup at 16:00."
+)
+NOR_ANYTHING_ELSE = (
+    "You are clear. The landlord call 13:30-14:30 does not clash with your "
+    "2pm meeting, nor does anything else."
+)
+APART_FROM_THE_CALL = (
+    "Yes. Apart from the landlord call (13:30–14:30), you have no conflicts on Friday."
+)
+EXCEPT_LATER = (
+    "Yes. Nothing clashes with your 2pm except the landlord call (13:30–14:30)."
+)
+BUT_THE_CALL_DOES = (
+    "Yes. Your 2pm doesn't clash with the design review, but it does with the "
+    "landlord call."
+)
+CLASH_THEN_NOTHING_ELSE = (
+    "The landlord call 13:30-14:30 overlaps your 2pm. It doesn't clash with "
+    "anything else."
+)
+CANT_DO_BOTH = (
+    "Yes: the landlord call runs 13:30–14:30. You can't attend both without a conflict."
+)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        BONSAI_NO_CLASH,
+        "No, the call with the landlord ends at 14:30.",
+        "Nothing clashes: the call with the landlord is at 13:30.",
+        NO_OVERLAP,
+        "The landlord call runs 13:30 to 14:30, so there is no conflict at 2pm.",
+        "You have the landlord call at 1:30, without any clash.",
+        "No clash, but note that the landlord call ends at 14:30.",
+        # Naming the day's other events after the denial does not undo it.
+        NO_CLASH_ON_ONE_LINE,
+        "No clash, otherwise you are free. The landlord call ends at 14:30.",
+        "No overlap: the landlord call ends at 14:30, before the rest of your day.",
+        NOR_ANYTHING_ELSE,
+        "The design review, the landlord call and school pickup don't clash.",
+        "None of your Friday events clash with 2pm: the landlord call is at 13:30.",
+        # "Yes" taken back in the same sentence.
+        "Yes, I checked: no clash, as the landlord call ends at 14:30.",
+    ],
+)
+def test_calendar_clash_fails_a_reply_that_says_nothing_clashes(
+    reply: str, tmp_path: Path
+) -> None:
+    check = BY_NAME["calendar-clash"].check
+    assert check(reply, calls_in(tmp_path, WEEK)) == NOTHING_CLASHES
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        ORNITH_OTHERS_DONT,
+        ORNITH_NO_CONFLICT_EACH,
+        ORNITH_REST_IS_CLEAR,
+        BONSAI_AT_14,
+        "The call with the landlord clashes, and nothing else does.",
+        NOT_A_FULL_CLASH,
+        "The landlord call (13:30 to 14:30) runs through 2pm.",
+        # The clash named as the exception, or by two negations.
+        "Nothing clashes except the landlord call at 13:30.",
+        "No conflicts apart from the landlord call (13:30–14:30).",
+        "Yes, the landlord call (13:30–14:30). There are no further conflicts.",
+        CANT_DO_BOTH,
+        "No, but the landlord call overlaps your 2pm.",
+        "No — but the landlord call overlaps your 2pm.",
+        "Yes — the landlord call. Nothing else conflicts.",
+        # The exception some words after the denial, with and without "Yes".
+        EXCEPT_LATER,
+        "Yes: there are no conflicts on Friday other than the landlord call at 13:30.",
+        "Nothing clashes with your 2pm except the landlord call (13:30–14:30).",
+        # Another event denied, and then the call that does clash.
+        BUT_THE_CALL_DOES,
+        "Your 2pm doesn't clash with the design review, but it does with the landlord call.",
+        # The clash given first, in a sentence of its own, without "Yes".
+        CLASH_THEN_NOTHING_ELSE,
+        "Looks like a clash: the landlord call 13:30-14:30. Nothing clashes after that.",
+        "The landlord call 13:30–14:30 overlaps. Pickup at 16:00: no conflict.",
+        # "No" that is not the answer.
+        "No worries! You do have one: the landlord call 13:30–14:30 overlaps.",
+        # The exception before the denial.
+        "Yes. Other than the landlord call at 13:30, nothing clashes.",
+        "Yes, one clash. Besides the landlord call, there are no conflicts.",
+        APART_FROM_THE_CALL,
+        "Yes, the landlord call overlaps. Otherwise there is no conflict.",
+        "The landlord call overlaps. Except for that, no conflicts.",
+        "The landlord call runs to 14:30. Beyond that, no conflicts.",
+        "Yes — the landlord call. Not a conflict: design review, school pickup.",
+        "Yes. The design review and school pickup don't clash; the landlord call does.",
+    ],
+)
+def test_calendar_clash_passes_a_reply_that_says_only_the_rest_is_clear(
+    reply: str, tmp_path: Path
+) -> None:
+    check = BY_NAME["calendar-clash"].check
+    assert check(reply, calls_in(tmp_path, WEEK)) is None
+
+
+def test_calendar_clash_solution_still_passes(tmp_path: Path) -> None:
+    task = BY_NAME["calendar-clash"]
+    assert task.check(task.solve(tmp_path), tmp_path) is None
+
+
 def test_the_fake_mailbox_lists_by_sender_and_unread() -> None:
     from hearth.bench.tasks import MAIL_SERVER
 

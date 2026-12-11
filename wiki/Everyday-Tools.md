@@ -39,6 +39,27 @@ only the tools you need:
 }
 ```
 
+It needs Node, for `npx`. Both ways were tried in December 2026 with a
+scratch folder of notes, on `bonsai-2:27b` and `ornith-1.5:9b` (#167):
+
+- **`--cwd`:** both models answered three questions right: a note found by
+  its name, one in a subfolder, and one found by a word inside it.
+- **The server** (version 2.4.3): `hearth --doctor` lists the three tools,
+  about 920 tokens of schemas. Without `tools` the server offers 16, about
+  4,000 tokens.
+- **`search_files` finds a note by its file name, never by what it says.**
+  Its pattern is a glob: `**/*` lists every note, `*` only the top folder,
+  and `dentist` alone matches nothing. No tool of this server searches
+  inside files.
+- **The models used it to list the folder, then read and searched mostly
+  with Hearth's own tools.** The list gives each note's full path, and
+  Hearth's `read_file` and `grep` reach any folder. `bonsai-2:27b` answered
+  the same three questions right that way. `ornith-1.5:9b` listed with `*`,
+  did not see the note in a subfolder, and said there was no such note.
+- **`write_file` replaces the whole file** and says nothing of what was
+  there (tried by hand, not by a model). In `ask` mode Hearth asks first.
+- A path outside the notes folder is refused by the server.
+
 ## Google: Gmail and Calendar
 
 Google runs MCP servers for Gmail and Calendar. They are remote: Hearth's
@@ -147,8 +168,16 @@ draft a reply to Dana saying Thursday works
 ```
 
 The system prompt gives the model today's date, and it runs `date` for the
-time. Whether that is enough for "tomorrow" with a real calendar is one of
-the things to check.
+time. On the [benchmark](Choosing-a-Model)'s fake calendar that was enough:
+`bonsai-2:27b` and `ornith-1.5:9b` asked for the right day for "tomorrow"
+and "Friday" in every run. Whether it is with a real calendar is one of the
+things to check.
+
+Check a yes or no about a clash against the events the reply lists. On the
+fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
+nothing clashed with a 2pm meeting, in every run. Asked about "a 14:00
+meeting" it got it right, and `ornith-1.5:9b` slipped the same way on another
+wording.
 
 ## Sending
 
@@ -213,6 +242,10 @@ None of this page has been followed with a real account. In particular:
   terminal, is not checked.
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
-  mailbox, with tools of its own, not Google's.
+  mailbox, with tools of its own, not Google's. They have been run on the
+  two GPU models, and not on the NPU's default model.
+- **Writing a note through the filesystem server with a model.** Reading
+  and finding were tried with both GPU models. `write_file` was tried by
+  hand only.
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
