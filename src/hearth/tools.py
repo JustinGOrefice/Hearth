@@ -288,6 +288,15 @@ class Tool(ABC):
     def kind(self, args: dict[str, Any]) -> Kind:
         return self.default_kind
 
+    def asks_always(self, args: dict[str, Any]) -> bool:
+        """Whether this call asks in every mode, with no "always" to answer."""
+        return self.always_ask
+
+    def always_covers(self, args: dict[str, Any]) -> str | None:
+        """What an "always" answer to this call covers when that is less than
+        the whole tool, in words for the prompt. None for the whole tool."""
+        return None
+
     def summary(self, args: dict[str, Any]) -> str:
         """One line for the terminal: what this call is about to do."""
         first = next(iter(self.parameters.get("required", [])), None)

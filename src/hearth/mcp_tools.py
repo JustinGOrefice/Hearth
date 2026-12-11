@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -40,6 +40,7 @@ class McpTool(Tool):
         name: str | None = None,
         read_only: bool = False,
         always_ask: bool = False,
+        unless: Mapping[str, frozenset[str]] | None = None,
         annotations: dict[str, Any] | None = None,
     ) -> None:
         self.host = host
@@ -50,6 +51,9 @@ class McpTool(Tool):
         self.parameters = prepare_schema(input_schema)
         self.read_only = read_only
         self.always_ask = always_ask
+        # For a tool in always_ask: the calls that need not ask every time,
+        # as {argument: the values it may have} from the entry's `unless`.
+        self.unless = dict(unless or {})
         # The server's own hints (readOnlyHint, destructiveHint): shown by
         # --doctor to help fill in read_only, but never trusted on their own.
         self.annotations = annotations or {}
@@ -57,12 +61,49 @@ class McpTool(Tool):
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if self.read_only else "external"
 
+    def asks_always(self, args: dict[str, Any]) -> bool:
+        return self.always_ask and self.spared(args) is None
+
+    def always_covers(self, args: dict[str, Any]) -> str | None:
+        return self.spared(args) if self.always_ask else None
+
+    def spared(self, args: dict[str, Any]) -> str | None:
+        """What a call names that the entry's `unless` lets through, in
+        words ("domain light"), or None for a call that asks every time.
+
+        Home Assistant turns a light off and unlocks a door with one tool
+        (#160). With `"unless": {"domain": ["light"]}` a call that says it is
+        for lights is asked about like any other tool's, and every other call
+        still asks each time. The call has to name each argument itself, with
+        nothing but the values listed: one that leaves `domain` out could
+        reach anything, and so could one that adds a second domain.
+        """
+        if not self.unless:
+            return None
+        parts = []
+        for argument, allowed in self.unless.items():
+            named = _named(args.get(argument))
+            if not named or not named <= allowed:
+                return None
+            parts.append(f"{argument} {', '.join(sorted(named))}")
+        return "; ".join(parts)
+
     def summary(self, args: dict[str, Any]) -> str:
         text = json.dumps(args, ensure_ascii=False)
         return text if len(text) <= 100 else text[:100] + "…"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         return self.host.call_tool(self.server, self.bare_name, args)
+
+
+def _named(value: Any) -> frozenset[str]:
+    """The values a call gives an argument: one string, or a list of them.
+    Empty for anything else, an empty list among them."""
+    if isinstance(value, str):
+        return frozenset({value})
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return frozenset(value)
+    return frozenset()
 
 
 def tool_name(server: str, tool: str) -> str:

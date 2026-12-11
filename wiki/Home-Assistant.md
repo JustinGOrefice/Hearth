@@ -91,11 +91,17 @@ Assistant at:
       "auth": "oauth",
       "client_id": "http://127.0.0.1",
       "read_only": ["homeassistant__GetLiveContext"],
-      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
+      "always_ask": [
+        {"tool": "intent__HassTurnOn", "unless": {"domain": ["light"]}},
+        {"tool": "intent__HassTurnOff", "unless": {"domain": ["light"]}}
+      ]
     }
   }
 }
 ```
+
+`always_ask` is for locks and garage doors, and the `unless` lets lights
+through: see [step 5](#5-locks-garage-doors-and-alarms).
 
 Then sign in, once:
 
@@ -195,21 +201,33 @@ instance:
   disarm it this way.
 
 The same two tools turn lights on and off. So the entry above puts both in
-`always_ask`:
+`always_ask`, with an `unless` for lights:
 
-- Every call to `intent__HassTurnOn` and `intent__HassTurnOff` asks, in every
+- A call to `intent__HassTurnOn` or `intent__HassTurnOff` asks, in every
   mode, and "always" is not offered. The prompt shows the arguments, so you
   can see which device it is for before you answer.
-- The cost is that lights ask every time too. If no lock, garage door or
-  gate is exposed (step 3), you can leave `always_ask` out.
+- **Unless the call says it is for lights.** A call whose `domain` is
+  `light` and nothing else is treated like any other tool's: it runs in
+  `auto` mode, and in `ask` mode it asks with "always" offered, for lights
+  only. Home Assistant looks at `domain` before the name or the area, so
+  such a call cannot reach a lock or a garage door, even one it names. On
+  the test instance, turning off "Front Door" with the domain `light` was
+  refused, and the door stayed locked.
+- A call that leaves `domain` out asks every time, lights too: "turn off
+  Bedside Lamp" by name alone could as well be "Front Door". So does a call
+  with a second domain beside `light`.
+- Add a domain to the `unless` only if nothing you would mind is in it. A
+  `switch` is whatever is plugged into it, and some garage door openers show
+  up as one. Never add `lock` or `cover`.
+- If no lock, garage door or gate is exposed (step 3), you can leave
+  `always_ask` out.
 - `intent__HassSetPosition` moves covers too. The demo's garage door refused
   it, as it has no position to set, but a door or gate that has one would
   take it: add it to `always_ask` if you expose one.
-- `hearth serve` cannot ask anyone, so there a tool in `always_ask` is
-  refused.
+- `hearth serve` cannot ask anyone, so there a call that would ask every
+  time is refused. One the `unless` lets through runs in `auto` mode.
 
-Letting "always" cover a tool and a target, so that lights can be allowed
-while locks keep asking, is open in #160.
+`hearth --doctor` shows it as `always asks, unless domain is light`.
 
 ## What to ask
 
@@ -254,7 +272,9 @@ tools, answers and refuses in the words recorded from the test instance.
 - **A model.** Every call here was made by hand or by Hearth's own checks.
   Whether a small model picks the right tool among these names, and finds
   "the kitchen lights" as an area and a kind, is what the benchmark's five
-  tasks are for, and they have not been run on real models.
+  tasks are for, and they have not been run on real models. That also
+  decides how much the `unless` in step 5 saves: a model that names a light
+  without its `domain` is asked about every time.
 - **Home Assistant's screens** in steps 1 to 3. The test instance was set up
   through its API, with the same options. The names of the screens are from
   Home Assistant's own page for the integration.

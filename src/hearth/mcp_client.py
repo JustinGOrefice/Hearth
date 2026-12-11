@@ -28,7 +28,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO, TypeVar
@@ -160,7 +160,11 @@ class McpBridge:
             for tool in state.tools:
                 if wanted is None or tool.name in wanted:
                     offered.append((state, tool))
-            for notice in unknown_names(state.config, [t.name for t in state.tools]):
+            notices = unknown_names(state.config, [t.name for t in state.tools])
+            notices += unknown_arguments(
+                state.config, {t.name: t.input_schema for t in state.tools}
+            )
+            for notice in notices:
                 if notice not in self._said:
                     self._said.add(notice)
                     self._warn(notice)
@@ -188,6 +192,7 @@ class McpBridge:
                 name=name,
                 read_only=tool.name in state.config.read_only,
                 always_ask=tool.name in state.config.always_ask,
+                unless=state.config.ask_unless.get(tool.name),
                 annotations=hints,
             )
         return tools
@@ -622,6 +627,27 @@ def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
                 f"which is not one of its tools, so {_LISTS[key]}."
                 + (f" Did you mean {close!r}?" if close else "")
                 + " `hearth --doctor` lists its tools."
+            )
+    return notices
+
+
+def unknown_arguments(
+    config: ServerConfig, schemas: Mapping[str, Mapping[str, Any]]
+) -> list[str]:
+    """One notice for each argument an `unless` names that its tool does not
+    take: no call can give it, so the tool goes on asking every time."""
+    notices: list[str] = []
+    for tool, rule in sorted(config.ask_unless.items()):
+        if tool not in schemas:
+            continue  # `unknown_names` has said so
+        takes = schemas[tool].get("properties")
+        for argument in sorted(
+            set(rule) - set(takes if isinstance(takes, dict) else {})
+        ):
+            notices.append(
+                f"MCP server {config.name}: `unless` for {tool!r} names the "
+                f"argument {argument!r}, which that tool does not take, so it "
+                "asks every time."
             )
     return notices
 

@@ -114,11 +114,81 @@ def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> 
             "'a' is in both read_only and always_ask",
         ),
         ("npx", "give the server as an object"),
+        ({"command": "x", "always_ask": "a"}, "always_ask must be a list of tool"),
+        ({"command": "x", "always_ask": [{"tool": "a"}]}, "always_ask must be a list"),
+        (
+            {"command": "x", "always_ask": [{"tool": "a", "unless": {}, "x": 1}]},
+            "always_ask must be a list",
+        ),
+        (
+            {"command": "x", "always_ask": [{"tool": "", "unless": {"d": ["l"]}}]},
+            "always_ask must be a list",
+        ),
+        # An `unless` that names nothing would let every call through.
+        (
+            {"command": "x", "always_ask": [{"tool": "a", "unless": {}}]},
+            "unless for 'a' must give the values an argument may have",
+        ),
+        (
+            {"command": "x", "always_ask": [{"tool": "a", "unless": {"d": []}}]},
+            "unless for 'a' must give the values",
+        ),
+        (
+            {"command": "x", "always_ask": [{"tool": "a", "unless": {"d": "light"}}]},
+            "unless for 'a' must give the values",
+        ),
+        (
+            {"command": "x", "always_ask": [{"tool": "a", "unless": {"d": [1]}}]},
+            "unless for 'a' must give the values",
+        ),
+        # Listed twice, which of the two holds would be a guess.
+        (
+            {
+                "command": "x",
+                "always_ask": ["a", {"tool": "a", "unless": {"d": ["l"]}}],
+            },
+            "'a' is in always_ask twice",
+        ),
+        (
+            {
+                "command": "x",
+                "always_ask": [
+                    {"tool": "a", "unless": {"d": ["l"]}},
+                    {"tool": "a", "unless": {"d": ["m"]}},
+                ],
+            },
+            "'a' is in always_ask twice",
+        ),
+        (
+            {
+                "command": "x",
+                "read_only": ["a"],
+                "always_ask": [{"tool": "a", "unless": {"d": ["l"]}}],
+            },
+            "'a' is in both read_only and always_ask",
+        ),
     ],
 )
 def test_a_bad_entry_names_the_key(entry: Any, error: str) -> None:
     with pytest.raises(ConfigError, match=error.replace("(", r"\(")):
         parse_server("s", entry, {})
+
+
+def test_always_ask_takes_names_and_tools_with_an_unless() -> None:
+    server = parse_server(
+        "home",
+        {
+            "url": "http://h/api/mcp",
+            "always_ask": [
+                "unlock",
+                {"tool": "turn_off", "unless": {"domain": ["light", "switch"]}},
+            ],
+        },
+        {},
+    )
+    assert server.always_ask == {"unlock", "turn_off"}
+    assert server.ask_unless == {"turn_off": {"domain": {"light", "switch"}}}
+    assert parse_server("s", {"command": "x", "always_ask": ["a", "a"]}, {}).always_ask
 
 
 @pytest.mark.parametrize("name", ["", "has space", "a.b", "_x", "x" * 33])
@@ -350,6 +420,120 @@ def test_always_ask_asks_in_auto_mode_and_always_does_not_cover_it() -> None:
     assert not refused.allowed and "no way to ask" in refused.reason
 
 
+def turn_off(**kwargs: Any) -> McpTool:
+    """Home Assistant's tool for lights and locks alike, as an entry holds it
+    back: it asks every time, unless the call says it is for lights."""
+    kwargs.setdefault("unless", {"domain": frozenset({"light", "switch"})})
+    return mcp_tool(tool="intent__HassTurnOff", always_ask=True, **kwargs)
+
+
+LIGHTS = {"area": "Kitchen", "domain": ["light"]}
+NAME = "home_intent__HassTurnOff"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"name": "Front Door"},  # no domain: it could be the lock
+        {"area": "Kitchen"},
+        {},
+        {"name": "Front Door", "domain": ["lock"]},
+        {"domain": ["light", "lock"]},  # one too many
+        {"domain": []},  # no filter at all
+        {"domain": None},
+        {"domain": ["Light"]},  # matched exactly, as the entry has it
+        {"domain": [["light"]]},
+        {"domain": {"light": True}},
+        {"domain": ["light", 3]},
+        {"domains": ["light"]},
+        {"device_class": ["light"]},
+    ],
+)
+def test_a_call_the_unless_does_not_cover_asks_every_time(
+    args: dict[str, Any],
+) -> None:
+    tool = turn_off()
+    assert tool.asks_always(args) and tool.spared(args) is None
+    asked: list[str] = []
+    policy = PermissionPolicy("auto", confirm=answering("a", asked))
+    assert policy.check(tool, args).allowed and policy.check(tool, args).allowed
+    assert asked == [NAME, NAME] and not policy.always_allow
+    # ... and with nobody to ask (hearth serve), it is refused.
+    assert not PermissionPolicy("auto").check(tool, args).allowed
+    assert not PermissionPolicy("readonly").check(tool, args).allowed
+
+
+@pytest.mark.parametrize(
+    ("args", "covers"),
+    [
+        (LIGHTS, "domain light"),
+        ({"name": "Lamp", "domain": "light"}, "domain light"),  # one, as a string
+        ({"domain": ["switch", "light"]}, "domain light, switch"),
+        ({"domain": ["light", "light"], "floor": "Upstairs"}, "domain light"),
+    ],
+)
+def test_a_call_the_unless_covers_is_asked_about_like_any_other_tools(
+    args: dict[str, Any], covers: str
+) -> None:
+    tool = turn_off()
+    assert not tool.asks_always(args) and tool.always_covers(args) == covers
+    # auto mode: it runs, and hearth serve can run it too.
+    assert PermissionPolicy("auto").check(tool, args).allowed
+    # ask mode: it asks, and readonly refuses it, as for any external tool.
+    asked: list[str] = []
+    assert (
+        PermissionPolicy("ask", confirm=answering("y", asked)).check(tool, args).allowed
+    )
+    assert asked == [NAME]
+    assert not PermissionPolicy("readonly").check(tool, args).allowed
+    assert not PermissionPolicy("ask").check(tool, args).allowed  # nobody to ask
+
+
+def test_always_for_lights_covers_lights_and_nothing_else() -> None:
+    asked: list[str] = []
+    tool = turn_off()
+    policy = PermissionPolicy("ask", confirm=answering("a", asked))
+    assert policy.check(tool, LIGHTS).allowed
+    assert policy.always_allow == {f"{NAME}: domain light"}
+    # Lights anywhere are covered now ...
+    assert policy.check(tool, {"name": "Bedside Lamp", "domain": ["light"]}).allowed
+    assert asked == [NAME]
+    # ... and nothing else is: switches ask once more, a lock every time.
+    assert policy.check(tool, {"domain": ["switch"]}).allowed
+    assert policy.check(tool, {"name": "Front Door"}).allowed
+    assert policy.check(tool, {"name": "Front Door"}).allowed
+    assert policy.check(tool, {"name": "Front Door", "domain": ["lock"]}).allowed
+    assert asked == [NAME] * 5
+    assert policy.always_allow == {f"{NAME}: domain light", f"{NAME}: domain switch"}
+
+
+def test_every_argument_an_unless_names_has_to_be_given() -> None:
+    # Blinds, not garage doors: both the domain and the device class.
+    tool = turn_off(
+        unless={"domain": frozenset({"cover"}), "device_class": frozenset({"blind"})}
+    )
+    blinds = {"domain": ["cover"], "device_class": ["blind"]}
+    assert tool.always_covers(blinds) == "domain cover; device_class blind"
+    assert not tool.asks_always(blinds)
+    assert tool.asks_always({"domain": ["cover"]})
+    assert tool.asks_always({"device_class": ["blind"]})
+    assert tool.asks_always({"domain": ["cover"], "device_class": ["garage"]})
+    assert tool.asks_always({"domain": ["cover"], "device_class": ["blind", "garage"]})
+
+
+def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
+    tool = mcp_tool(unless={"name": frozenset({"x"})})
+    assert (
+        not tool.asks_always({"name": "x"})
+        and tool.always_covers({"name": "x"}) is None
+    )
+    asked: list[str] = []
+    policy = PermissionPolicy("ask", confirm=answering("a", asked))
+    assert policy.check(tool, {"name": "x"}).allowed
+    assert policy.check(tool, {"name": "y"}).allowed  # the whole tool, as before
+    assert asked == ["home_HassTurnOn"]
+
+
 def test_always_covers_an_external_tool_for_the_session() -> None:
     asked: list[str] = []
     policy = PermissionPolicy("ask", confirm=answering("a", asked))
@@ -372,6 +556,16 @@ def test_the_prompt_names_the_server_and_escapes_it(
     assert "[a]lways" in shown[0]
     ui.confirm(mcp_tool(always_ask=True), {})
     assert shown[1] == "  [y]es / [n]o: "
+    # With an `unless`, the prompt says how much an "always" covers, and
+    # offers none for a call that asks every time.
+    ui.confirm(turn_off(), {"area": "Kitchen", "domain": ["light"]})
+    assert shown[2] == "  [y]es / [n]o / [a]lways for this session, for domain light: "
+    ui.confirm(turn_off(), {"name": "Front Door"})
+    assert shown[3] == "  [y]es / [n]o: "
+    # What the model put in the argument is its own text: shown escaped.
+    ui.confirm(turn_off(unless={"domain": frozenset({"li\x1b[2Jght"})}),
+               {"domain": "li\x1b[2Jght"})  # fmt: skip
+    assert shown[4].endswith("for domain li\\x1b[2Jght: ")
 
 
 def confirmed(args: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> str:

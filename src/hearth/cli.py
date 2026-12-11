@@ -191,11 +191,15 @@ class TerminalUI(AgentUI):
                 f"{_visible(tool.server)})"
             )
         self._write(self.style.yellow(f"\nAllow {what}?") + f"\n  {detail}\n")
-        choices = (
-            "  [y]es / [n]o: "
-            if tool.always_ask
-            else ("  [y]es / [n]o / [a]lways for this session: ")
-        )
+        if tool.asks_always(args):
+            choices = "  [y]es / [n]o: "
+        elif covers := tool.always_covers(args):
+            # Less than the whole tool: say how much, in the entry's words.
+            choices = (
+                f"  [y]es / [n]o / [a]lways for this session, for {_visible(covers)}: "
+            )
+        else:
+            choices = "  [y]es / [n]o / [a]lways for this session: "
         try:
             return input(choices)
         except EOFError:
@@ -405,6 +409,19 @@ def _plain(text: str) -> str:
     if not _CONTROLS.search(text):
         return text
     return _CONTROLS.sub(lambda m: repr(m[0])[1:-1], text.replace("\r\n", "\n"))
+
+
+def _always_asks(tool: Tool) -> str:
+    """The mark for a tool in always_ask, with the calls its entry's `unless`
+    lets through: "always asks, unless domain is light"."""
+    unless = getattr(tool, "unless", None)
+    if not unless:
+        return "always asks"
+    spared = " and ".join(
+        f"{_visible(argument)} is {_visible(' or '.join(sorted(values)))}"
+        for argument, values in unless.items()
+    )
+    return f"always asks, unless {spared}"
 
 
 def _describe_args(args: dict[str, Any]) -> str:
@@ -894,7 +911,7 @@ def show_mcp(agent: Agent, ui: TerminalUI) -> None:
                 mark
                 for mark, on in (
                     ("read-only", tool.read_only),
-                    ("always asks", tool.always_ask),
+                    (_always_asks(tool), tool.always_ask),
                 )
                 if on
             ]
@@ -1010,7 +1027,7 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                 kind = (
                     "read-only"
                     if tool.read_only
-                    else ("always asks" if tool.always_ask else "asks in ask mode")
+                    else (_always_asks(tool) if tool.always_ask else "asks in ask mode")
                 )
                 ui.info(
                     f"  {tool.name}: {kind}, ~{schema_tokens([tool])} tokens"
