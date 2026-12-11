@@ -14,6 +14,7 @@ from hearth.agent import (
     COMPACT_OVER,
     COPIED_NOTE,
     CUT_OFF_ADVICE,
+    CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
     DROPPED_OUTPUT,
@@ -2411,6 +2412,105 @@ def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
 
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
+
+
+def _cut_write(call_id: str, text: str | None) -> Completion:
+    """A write_file the token limit cut short: with the text it got to, as on
+    the NPU, or with none, as from Ollama's error."""
+    if text is None:
+        cut = ToolCall(call_id, "write_file", {}, parse_error=CUT_OFF, cut_off=True)
+    else:
+        args = {"path": "big.py", "content": text}
+        cut = ToolCall(
+            call_id,
+            "write_file",
+            args,
+            raw_arguments=json.dumps(args)[:-2],
+            parse_error=CUT_OFF,
+            cut_off=True,
+        )
+    return Completion("", tool_calls=[cut], finish_reason="length")
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_cut_off_calls_in_a_row_end_the_request(
+    seen: bool, settings: Settings, tmp_path: Path
+) -> None:
+    # ornith-1.5:9b sent 23 in a row at 200 tokens, until the step limit (#211).
+    texts = [f"def f{i}():\n    return {i}\n" * (i + 3) for i in range(10)]
+    model = FakeModel(
+        *[_cut_write(f"c{i}", t if seen else None) for i, t in enumerate(texts)]
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write big.py with thirty functions") == CUT_OFF_NOTE
+
+    assert len(model.requests) == CUT_OFF_CALLS_BEFORE_STOP
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results[0] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    assert len(results) == CUT_OFF_CALLS_BEFORE_STOP
+    assert agent.messages[-1] == {"role": "assistant", "content": CUT_OFF_NOTE}
+    assert agent.ui.events[-1] == ("notice", CUT_OFF_NOTE)
+    assert not (tmp_path / "big.py").exists()
+
+
+def test_a_call_that_is_not_cut_off_starts_the_count_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Written a part at a time, as the advice says: the parts that fit run.
+    short = CUT_OFF_CALLS_BEFORE_STOP - 1
+    write = call("write_file", "w1", path="big.py", content="a = 1\n")
+    model = FakeModel(
+        *[_cut_write(f"c{i}", None) for i in range(short)],
+        Completion("", tool_calls=[write]),
+        *[_cut_write(f"d{i}", None) for i in range(short)],
+        Completion("big.py is written."),
+    )
+    settings.max_steps = 2 * short + 2
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write big.py") == "big.py is written."
+    assert (tmp_path / "big.py").read_text() == "a = 1\n"
+
+
+def test_a_reply_whose_first_calls_ran_is_not_counted_as_cut_off(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # On the NPU the calls before a cut-off one run: each reply here adds a
+    # part, as the advice says, and only its last call is cut.
+    def part(i: int) -> Completion:
+        whole = call("bash", f"w{i}", command=f"echo 'x{i} = {i}' >> big.py")
+        cut = _cut_write(f"c{i}", None).tool_calls[0]
+        return Completion("", tool_calls=[whole, cut], finish_reason="length")
+
+    stop = CUT_OFF_CALLS_BEFORE_STOP
+    model = FakeModel(*[part(i) for i in range(stop)], Completion("big.py is written."))
+    settings.max_steps = stop + 1
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("write big.py") == "big.py is written."
+    assert len((tmp_path / "big.py").read_text().splitlines()) == stop
+
+
+def test_calls_cut_in_a_loop_are_not_counted_as_cut_off(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def looped(call_id: str, rows: int) -> Completion:
+        args = {"path": "x.csv", "content": "id\n" + "0,0\n" * rows}
+        cut = ToolCall(
+            call_id, "write_file", args, parse_error=LOOPED_CALL, cut_off=True
+        )
+        return Completion("", tool_calls=[cut], finish_reason=REPETITION)
+
+    stop = CUT_OFF_CALLS_BEFORE_STOP
+    model = FakeModel(
+        *[looped(f"c{i}", 5 + i) for i in range(stop)], Completion("Gave up.")
+    )
+    settings.max_steps = stop + 1
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("fill x.csv") == "Gave up."
+    assert {"role": "assistant", "content": CUT_OFF_NOTE} not in agent.messages
 
 
 def test_a_looping_reply_gets_a_nudge_then_a_note(
