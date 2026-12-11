@@ -7,8 +7,16 @@ import httpx
 import pytest
 
 from hearth.llm import (
+    ATTRIBUTE_ESCAPED,
+    ATTRIBUTE_LEFT_OVER,
+    ATTRIBUTE_TWICE,
+    ATTRIBUTES,
+    ATTRIBUTES_MIXED,
+    ATTRIBUTES_UNENDED,
+    ATTRIBUTES_UNREAD,
     CUT_OFF,
     LOOPED_CALL,
+    PYTHON,
     REPETITION,
     UNCLEAR_XML,
     LemonadeClient,
@@ -1698,3 +1706,391 @@ def test_harmony_reply_with_a_stray_role_prefix() -> None:
         [], model="gpt-oss-20b-NPU", on_text=shown.append
     )
     assert result.content == "8417" and "".join(shown) == "8417"
+
+
+# -- Parameters written as attributes, and calls written as Python (#224) ------
+
+# Qwen3.5-4B-NPU's reply in #218's resumed drop8k-run06 and drop8k-run10, as
+# streamed after the thinking: each parameter written as an attribute, with
+# no closing tags but one.
+RUN06_ATTRIBUTES = (
+    "<tool_call>\n<function=edit_file>\n"
+    '<parameter=file_path="inventory.py"\n'
+    '<parameter=old_text="PERISHABLE_RESTOCK_AT = 10"\n'
+    '<parameter=new_text="PERISHABLE_RESTOCK_AT = 5"\n'
+    "</parameter>\n</function>\n</tool_call>\n\n"
+)
+# Its next reply in run10: a Python-style call in a <tool_call> never closed.
+RUN10_PYTHON = (
+    "<tool_call>\nedit_file(\n"
+    '    file_path="inventory.py",\n'
+    '    old_text="PERISHABLE_RESTOCK_AT = 10",\n'
+    '    new_text="PERISHABLE_RESTOCK_AT = 5"\n'
+    ")\n\n"
+)
+RESTOCK = {
+    "path": "inventory.py",
+    "old_text": "PERISHABLE_RESTOCK_AT = 10",
+    "new_text": "PERISHABLE_RESTOCK_AT = 5",
+}
+
+
+def attribute_call(name: str, *parameters: str) -> str:
+    body = "\n".join(parameters)
+    return f"<tool_call>\n<function={name}>\n{body}\n</function>\n</tool_call>"
+
+
+def python_call(text: str) -> str:
+    return f"<tool_call>\n{text}\n</tool_call>"
+
+
+def test_parameters_written_as_attributes_are_read() -> None:
+    # Read as edit_file {}, the call was refused as one whose value may hold
+    # a closing tag, which is not what went wrong (#224).
+    (call,) = parse_text_tool_calls(RUN06_ATTRIBUTES, TOOLS)
+    assert (call.name, call.arguments, call.parse_error) == ("edit_file", RESTOCK, None)
+    assert call.form == ATTRIBUTES
+    assert call.note == "(edit_file has no file_path: read as path.)"
+    assert json.loads(call.raw_arguments) == RESTOCK
+    assert strip_tool_call_text("Editing." + RUN06_ATTRIBUTES) == "Editing."
+
+
+@pytest.mark.parametrize(
+    ("parameters", "arguments"),
+    [
+        # With > after each value, or </parameter>, or spaces round the =.
+        (['<parameter=path="a.py">', '<parameter=old_text="x = 1">'],
+         {"path": "a.py", "old_text": "x = 1"}),
+        (['<parameter=path="a.py"></parameter>',
+          '<parameter=old_text="x = 1">\n</parameter>'],
+         {"path": "a.py", "old_text": "x = 1"}),
+        (['<parameter=path = "a.py"', '<parameter=old_text= "x = 1"'],
+         {"path": "a.py", "old_text": "x = 1"}),
+        # Between its quotes, a value is text as written: =, < and >, a
+        # closing tag, new lines (kept at its ends too), or nothing.
+        (['<parameter=path="a.py"', '<parameter=old_text="if a < b > c: x = 1"',
+          '<parameter=new_text="ends </parameter> and </function> here"'],
+         {"path": "a.py", "old_text": "if a < b > c: x = 1",
+          "new_text": "ends </parameter> and </function> here"}),
+        (['<parameter=path="a.py"', '<parameter=old_text="\nx = 1\ny = 2\n"',
+          '<parameter=new_text=""'],
+         {"path": "a.py", "old_text": "\nx = 1\ny = 2\n", "new_text": ""}),
+        # Of another type than text, read as an XML-style value is.
+        (['<parameter=path="a.py"', '<parameter=replace_all="true"'],
+         {"path": "a.py", "replace_all": True}),
+    ],
+)  # fmt: skip
+def test_attribute_values_are_read_as_written(
+    parameters: list[str], arguments: dict[str, Any]
+) -> None:
+    (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
+    assert (call.arguments, call.parse_error, call.form) == (
+        arguments,
+        None,
+        ATTRIBUTES,
+    )
+    text = attribute_call("read_file", '<parameter=path="7"', '<parameter=offset="20"')
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "7", "offset": 20}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "reason"),
+    [
+        # An escape could be meant as written or as an escape.
+        (['<parameter=path="a.py"', r'<parameter=new_text="say \"hi\""'],
+         ATTRIBUTE_ESCAPED),
+        (['<parameter=path="a.py"', r'<parameter=new_text="x = 1\ny = 2"'],
+         ATTRIBUTE_ESCAPED),
+        ([r'<parameter=path="C:\work\notes.txt"'], ATTRIBUTE_ESCAPED),
+        # A quote mark in a value ends it early, and the rest is left over.
+        (['<parameter=path="a.py"', '<parameter=new_text="say "hi" now"'],
+         ATTRIBUTE_LEFT_OVER),
+        (['<parameter=path="a.py"', '<parameter=old_text="x"', "I will edit it."],
+         ATTRIBUTE_LEFT_OVER),
+        (['<parameter=path="a.py">a.py</parameter>'], ATTRIBUTE_LEFT_OVER),
+        (['<parameter=path="a.py"', '<parameter=path="b.py"'], ATTRIBUTE_TWICE),
+    ],
+)  # fmt: skip
+def test_attribute_values_that_can_be_read_two_ways_are_not_read(
+    parameters: list[str], reason: str
+) -> None:
+    (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
+    assert call.arguments == {}
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=reason)
+    assert call.form == ATTRIBUTES
+
+
+def test_other_text_like_attributes_is_unclear_as_before() -> None:
+    # Single quotes, which text holds as apostrophes.
+    parameters = ["<parameter=path='a.py'", "<parameter=old_text='x = 1'"]
+    (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
+    assert (call.arguments, call.form) == ({}, "")
+    assert (call.parse_error or "").startswith(UNCLEAR_XML)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        # As Qwen3.5 wrote it after its attribute call was refused on main.
+        ['<parameter=file_path="inventory.py"',
+         "<parameter=old_text>\nPERISHABLE_RESTOCK_AT = 10\n</parameter>",
+         "<parameter=new_text>\nPERISHABLE_RESTOCK_AT = 5\n</parameter>"],
+        # A value holding <parameter=name>.
+        ['<parameter=path="a.py"', '<parameter=new_text="<parameter=x>"'],
+    ],
+)  # fmt: skip
+def test_attributes_mixed_with_named_parameters_are_named(
+    parameters: list[str],
+) -> None:
+    # Read as an XML-style call, as before, which they cannot be; the error
+    # said a value may hold </parameter>, which is not what went wrong.
+    (call,) = parse_text_tool_calls(attribute_call("edit_file", *parameters), TOOLS)
+    assert (call.arguments, call.form) == ({}, ATTRIBUTES)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_MIXED)
+
+
+def test_an_attribute_the_tool_lacks_is_named() -> None:
+    text = attribute_call(
+        "edit_file", '<parameter=path="a.py"', '<parameter=changes="x = 2"'
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {}
+    assert call.parse_error == (
+        "a parameter has a name edit_file does not have (changes): its "
+        "parameters are new_text, old_text, path, replace_all"
+    )
+
+
+def test_attribute_text_in_a_value_of_a_well_formed_call_stays_text() -> None:
+    # Hearth's own tests hold such text.
+    content = "TEXT = '<parameter=file_path=\"inventory.py\"'"
+    (call,) = parse_text_tool_calls(
+        xml_call("write_file", path="t.py", content=content), TOOLS
+    )
+    assert call.arguments == {"path": "t.py", "content": content}
+    assert (call.parse_error, call.form) == (None, "")
+
+
+def test_an_attribute_call_cut_off_by_the_token_limit_is_cut_off() -> None:
+    # In a value: its closing quote never came.
+    text = (
+        '<tool_call>\n<function=write_file>\n<parameter=path="big.py"\n'
+        '<parameter=content="def a():\n    return 1\n\n\ndef b():\n    retu'
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
+    assert call.cut_off and call.parse_error == CUT_OFF
+    # After a whole value, more parameters may have been to come.
+    text = '<tool_call>\n<function=write_file>\n<parameter=path="big.py"\n'
+    (call,) = parse_text_tool_calls(text, TOOLS, cut_short=True)
+    assert call.cut_off
+    # Nor is a stream that simply ended there read: see the next test.
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert (call.arguments, call.cut_off) == ({}, False)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_UNENDED)
+
+
+def test_an_attribute_call_without_its_end_is_not_read() -> None:
+    # The value held "</tool_call>, which ended the block, and what was
+    # left before it would have been read as write_file of print(.
+    text = attribute_call(
+        "write_file",
+        '<parameter=path="tags.py"',
+        '<parameter=content="print("</tool_call>")"',
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert (call.name, call.arguments, call.form) == ("write_file", {}, ATTRIBUTES)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_UNENDED)
+
+
+def test_unread_attribute_text_is_not_read_by_bare_names() -> None:
+    # A value with a quote mark in it is left over, and the <path> in it
+    # would have been read as the call's path, as #140's bare names are.
+    text = attribute_call(
+        "edit_file",
+        '<parameter=path="a.py"',
+        '<parameter=new_text="use <path>b.py</path> "here""',
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {}
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTE_LEFT_OVER)
+
+
+def test_a_number_too_long_to_read_stays_text() -> None:
+    # json.loads raised ValueError, not JSONDecodeError, and Hearth crashed.
+    digits = "1" * 5000
+    for text in (
+        attribute_call("read_file", '<parameter=path="a.py"', f'<parameter=offset="{digits}"'),
+        xml_call("read_file", path="a.py", offset=digits),
+    ):  # fmt: skip
+        (call,) = parse_text_tool_calls(text, TOOLS)
+        assert call.arguments == {"path": "a.py", "offset": digits}
+
+
+def test_a_call_written_as_python_is_read() -> None:
+    # Hearth read no call from it and hid it, so the reply looked empty, and
+    # the model was told "Your reply was empty" (#224).
+    (call,) = parse_text_tool_calls(RUN10_PYTHON, TOOLS)
+    assert (call.name, call.arguments, call.parse_error) == ("edit_file", RESTOCK, None)
+    assert call.form == PYTHON
+    assert call.note == "(edit_file has no file_path: read as path.)"
+    assert json.loads(call.raw_arguments) == RESTOCK
+    (closed,) = parse_text_tool_calls(RUN10_PYTHON + "</tool_call>", TOOLS)
+    assert closed.arguments == RESTOCK
+    assert strip_tool_call_text("Editing." + RUN10_PYTHON) == "Editing."
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "arguments"),
+    [
+        ("read_file(path='a.py', offset=20)", "read_file",
+         {"path": "a.py", "offset": 20}),
+        # New lines in a triple-quoted value are as written.
+        ('write_file(path="a.py", content="""x = 1\nprint("y")\n""")',
+         "write_file", {"path": "a.py", "content": 'x = 1\nprint("y")\n'}),
+        ('edit_file(path="a.py", old_text="a", new_text="b", replace_all=True)',
+         "edit_file",
+         {"path": "a.py", "old_text": "a", "new_text": "b", "replace_all": True}),
+        ('todo_write(todos=[{"content": "read it", "status": "pending"}])',
+         "todo_write", {"todos": [{"content": "read it", "status": "pending"}]}),
+        ('read_file(\n    path="a.py",  # the file\n    offset=None,\n)',
+         "read_file", {"path": "a.py", "offset": None}),
+        # A name that is a key in a JSON value, read as broken JSON's name.
+        ("""write_file(path="a.json", content='{"name": "demo"}')""",
+         "write_file", {"path": "a.json", "content": '{"name": "demo"}'}),
+        # A line range, which read_file's adapt reads as offset and limit.
+        ('read_file(path="a.py", line_start=3, line_end=9)', "read_file",
+         {"path": "a.py", "line_start": 3, "line_end": 9}),
+    ],
+)  # fmt: skip
+def test_python_values_are_read_as_written(
+    text: str, name: str, arguments: dict[str, Any]
+) -> None:
+    (call,) = parse_text_tool_calls(python_call(text), TOOLS)
+    assert (call.name, call.arguments, call.parse_error) == (name, arguments, None)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Not a tool's name.
+        'print(path="a.py")',
+        'delete_file(path="a.py")',
+        'os.remove(path="a.py")',
+        'tools.read_file(path="a.py")',
+        # More than one call, or more than a call.
+        'read_file(path="a.py")\nThat reads it.',
+        'read_file(path="a.py")\nread_file(path="b.py")',
+        'x = read_file(path="a.py")',
+        'read_file(path="a.py").strip()',
+        'read_file(path="a.py") or read_file(path="b.py")',
+        "[read_file(path=p) for p in paths]",
+        'read_file(path="a.py"',
+        "read_file",
+    ],
+)
+def test_text_that_is_not_one_call_of_a_tool_is_not_read(text: str) -> None:
+    assert parse_text_tool_calls(python_call(text), TOOLS) == []
+
+
+def test_a_python_call_is_read_only_by_the_tools_given() -> None:
+    assert parse_text_tool_calls(RUN10_PYTHON) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ('edit_file("a.py", "x = 1", "x = 2")',
+         "an argument is given without its name"),
+        ("edit_file(**changes)", "an argument is given without its name"),
+        ("read_file(path=name)",
+         ("the value of path is not a string, number, True, False, None, or a "
+          "list or dict of those")),
+        ('read_file(path=str("a.py"))', "the value of path is not a string"),
+        ('write_file(path="a.py", content=f"{x}")',
+         "the value of content is not a string"),
+        ('write_file(path="a.py", content=b"x")', "the value of content is not"),
+        ('todo_write(todos={"a"})', "the value of todos is not"),
+        ('todo_write(todos=("a",))', "the value of todos is not"),
+        # A backslash: as written, or an escape?
+        ('edit_file(path="a.py", old_text="x", new_text="a\\nb")',
+         ("the value of new_text holds a backslash, which can be read more "
+          "than one way")),
+        ('edit_file(path="a.py", old_text="x", new_text="say \\"hi\\"")',
+         "the value of new_text holds a backslash"),
+        ('read_file(path="C:\\work\\a.py")', "the value of path holds a backslash"),
+        ('read_file(path=r"C:\\work\\a.py")', "the value of path holds a backslash"),
+        ('todo_write(todos=["a\\tb"])', "the value of todos holds a backslash"),
+        # Quote marks in a value that end it early, where the rest parses.
+        ('edit_file(path="a.py", old_text="x = """, new_text="y")',
+         ("two strings run together in it, which is how one value with quote "
+          "marks in it is read")),
+        ('write_file(path="a.py", content="""x = """"""\n""")',
+         "two strings run together"),
+        # Or that leave the rest of the value read as another argument.
+        ('write_file(path="a.py", content="x", mode="w")',
+         ("a parameter has a name write_file does not have (mode): its "
+          "parameters are content, path")),
+        ('write_file(path="a.py", content="see", path="b.py")',
+         "a parameter is given twice"),
+        # Python reads a carriage return in a string as a new line.
+        ('write_file(path="a.py", content="""x = 1\r\ny = 2\r\n""")',
+         "the value of content holds a carriage return, which is not kept"),
+        ("read_file(path='a.py', offset=0x" + "f" * 4000 + ")",
+         "the value of offset is too long a number"),
+    ],
+)  # fmt: skip
+def test_a_python_call_with_an_argument_that_is_not_plain_is_sent_back(
+    text: str, problem: str
+) -> None:
+    (call,) = parse_text_tool_calls(python_call(text), TOOLS)
+    name = text.split("(")[0]
+    assert (call.name, call.arguments, call.form) == (name, {}, PYTHON)
+    assert call.parse_error is not None
+    assert call.parse_error.startswith(
+        f"it was written as a Python call, {name}(...), and {problem}"
+    )
+
+
+def test_a_python_call_cut_off_by_the_token_limit_is_not_read() -> None:
+    text = '<tool_call>\nwrite_file(path="big.py", content="""def a():\n    retu'
+    assert parse_text_tool_calls(text, TOOLS, cut_short=True) == []
+    result = chat_reply(delta(content=text), delta(finish_reason="length"))
+    assert (result.tool_calls, result.content) == ([], "")
+
+
+def test_a_streamed_python_call_becomes_a_tool_call() -> None:
+    text = "I'll make the edit.\n</think>\n\n" + RUN10_PYTHON
+    chunks = [text[i : i + 7] for i in range(0, len(text), 7)]
+    shown: list[str] = []
+    result = make_client(
+        stream_response(sse(*(delta(content=c) for c in chunks), "[DONE]"))
+    ).chat([], model="Qwen3.5-4B-NPU", tools=TOOLS, on_text=shown.append)
+    (call,) = result.tool_calls
+    assert (call.name, call.arguments) == ("edit_file", RESTOCK)
+    assert result.content == "" and "".join(shown).strip() == ""
+    assert result.unread_call == ""
+
+
+# Qwen3.5-4B-NPU's reply in one of #218's injected histories: neither JSON nor
+# <function=name>, so no call is read from it.
+UNREADABLE = (
+    "</think>\n\n<tool_call>\n<tool_calls>\n<tool_name>edit_file</tool_name>\n"
+    "<parameter=file_path>inventory.py</parameter>\n"
+    "<parameter=old_text>PERISHABLE_RESTOCK_AT = 10</parameter>\n"
+    "<parameter=new_text>PERISHABLE_RESTOCK_AT = 5</parameter>\n</parameter>\n"
+    "</function>\n</tool_call>\n\n"
+)
+
+
+def test_a_reply_of_only_an_unread_call_keeps_its_text() -> None:
+    result = chat_reply(delta(content=UNREADABLE), delta(finish_reason="stop"))
+    assert (result.tool_calls, result.content) == ([], "")
+    assert result.unread_call.startswith("<tool_calls>\n<tool_name>edit_file")
+    # Not when a call was read, nor when there was no <tool_call>.
+    read = chat_reply(delta(content=RUN06_ATTRIBUTES), delta(finish_reason="stop"))
+    assert read.tool_calls and read.unread_call == ""
+    plain = chat_reply(delta(content="All done."), delta(finish_reason="stop"))
+    assert plain.unread_call == ""
+    empty = chat_reply(delta(content="<tool_call>\n</tool_call>"), delta())
+    assert empty.unread_call == ""

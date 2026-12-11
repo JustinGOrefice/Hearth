@@ -83,6 +83,12 @@ class TaskResult:
     # that an edit they wrote as JSON is text, not a call (#218).
     json_calls: int = 0
     json_edit_nudges: int = 0
+    # Calls read from parameters written as attributes and from a call
+    # written as Python, and replies told that their tool call could not be
+    # read where they looked empty (#224).
+    attribute_calls: int = 0
+    python_calls: int = 0
+    unread_call_nudges: int = 0
     hit_step_limit: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -370,6 +376,9 @@ def _run_and_check(
     result.longer_replies = stats.longer_replies
     result.json_calls = stats.json_calls
     result.json_edit_nudges = stats.json_edit_nudges
+    result.attribute_calls = stats.attribute_calls
+    result.python_calls = stats.python_calls
+    result.unread_call_nudges = stats.unread_call_nudges
     result.prompt_tokens = stats.prompt_tokens
     result.completion_tokens = stats.completion_tokens
     result.step_timings = [

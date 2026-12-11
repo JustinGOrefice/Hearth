@@ -45,6 +45,26 @@ handles:
   path. A call with no `<parameter=` is read by the names the tool declares
   instead, and each value ends only at its closing tag, so tags in a file's
   content stay text.
+- Qwen3.5 has also written each parameter as an attribute with no closing
+  tag (`<parameter=file_path="inventory.py"`), and a whole call as Python in
+  a `<tool_call>` it never closed (`edit_file(file_path="inventory.py",
+  old_text="...", new_text="...")`). The first was read as `edit_file` with
+  no arguments and refused as a value that may hold a closing tag; the second
+  as no call at all, so the reply looked empty (#224). Both are read now
+  where they can be read only one way. An attribute's value must be in double
+  quotes, with no quote mark or backslash inside, and the call must end with
+  `</function>`; a call that writes some parameters so and some as
+  `<parameter=name>value</parameter>` is not read. A Python call must be the whole block and name one of the
+  tools, with every argument given once, by a name the tool has, as a
+  string, number, `True`, `False`, `None`, or a list or dict of those. Its
+  strings may not hold a backslash or run together (`"a" "b"`). A value with
+  `\n` or `\"` in it may be meant as written or as an escape, and one with a
+  quote mark in it can end early and leave the rest looking like another
+  parameter, so such a call is sent back with an error that says what was
+  seen. The error asks
+  for `<parameter=name>value</parameter>` pairs (attributes) or for the call
+  format the model was given (Python). The usual permission check applies,
+  and `file_path` and the other usual names are read as Hearth's.
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
