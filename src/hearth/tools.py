@@ -2462,6 +2462,10 @@ def format_todos(todos: list[dict[str, str]]) -> str:
     return "\n".join(f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in todos)
 
 
+# How a line of remember's or forget's result about a fact taken out begins.
+FORGOT = "Forgot: "
+
+
 class RememberTool(Tool):
     name = "remember"
     description = (
@@ -2471,7 +2475,12 @@ class RememberTool(Tool):
     parameters = _obj(
         ["fact"],
         fact=_str("The fact, in one sentence"),
-        replaces=_str("An old fact that this one corrects"),
+        # Told only that it corrects, Qwen3.5 named facts that were still
+        # true: Luna for "I also have a cat named Milo", and a Python fact
+        # for "I'm a backend developer who mostly writes Go" (#229).
+        replaces=_str(
+            "An old fact that this one makes untrue. Never a fact that is still true."
+        ),
     )
     default_kind = "memory"
 
@@ -2504,7 +2513,7 @@ class RememberTool(Tool):
         else:
             memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
             result = [f"Remembered: {fact}"]
-        result += [f"Forgot: {memory.shown(old)}" for old in gone]
+        result += [f"{FORGOT}{memory.shown(old)}" for old in gone]
         if replaces and not gone:
             which = _which_fact(facts, found, replaces, apart_from=already)
             result.append(f"Nothing was replaced: {which}")
@@ -2526,6 +2535,12 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
     corrections where the hint fired. Told also that both stay in its memory
     unless it is removed, and to call forget, it took it out in all 4: the
     points this wording was chosen on (#219).
+
+    It also took out a fact that was still true. Told that "Uses a MacBook Pro
+    for work" might say otherwise than "User prefers the keyboard on their
+    MacBook Pro", and to call forget if the new one corrected it, it called
+    the old fact redundant and took it out. So the hint asks whether the new
+    fact makes the old one untrue, and says to leave it if both are (#229).
     """
     going = _taken_out(facts, ctx)
     texts = [memory.text_of(facts[i]) for i in memory.alike(facts, fact, 2, going)]
@@ -2533,14 +2548,15 @@ def _older_facts(facts: list[str], fact: str, ctx: ToolContext) -> list[str]:
     if len(texts) == 1:
         return [
             f"An older fact is still saved and may say otherwise: {quoted}. Unless "
-            "it is removed, both stay in your memory. If the new one corrects it, "
-            "call forget with that text."
+            "it is removed, both stay in your memory. If the new one makes it "
+            "untrue, call forget with that text. If both are true, leave it."
         ]
     if texts:
         return [
             f"Older facts are still saved and may say otherwise: {quoted}. Unless "
-            "they are removed, all stay in your memory. If the new one corrects "
-            "them, call forget with the text of each it corrects."
+            "they are removed, all stay in your memory. If the new one makes any "
+            "of them untrue, call forget with the text of each it makes untrue. "
+            "Leave those that are still true."
         ]
     return []
 
@@ -2580,7 +2596,7 @@ class ForgetTool(Tool):
         if not found or not memory.same(facts, found):
             raise ToolError(_which_fact(facts, found, text))
         gone = _forget(ctx.memory_path, found)
-        return "\n".join(f"Forgot: {memory.shown(old)}" for old in gone)
+        return "\n".join(f"{FORGOT}{memory.shown(old)}" for old in gone)
 
 
 def _forget(path: Path, numbers: list[int]) -> list[str]:
