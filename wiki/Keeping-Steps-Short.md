@@ -13,15 +13,20 @@ Small models waste steps in a few regular ways, and the agent handles each:
   reply, often in a ```` ```json ```` block:
   `{"tool_name": "edit_file", "arguments": {...}}` (#218). A reply that is
   only such a call, or some words and then the block, is run as that call
-  when it names one of the tools under `tool_name`, `name`, `function` or
-  `tool`, and its `arguments` (or `parameters`) are a whole call of that tool
-  with nothing else. That is once work has begun in the request, or straight
-  after a nudge to make a call. The usual permission check applies, and the
-  model is told. An edit written as JSON that is not such a call, such as
-  `old_text` and `new_text` in a list of `changes`, gets "That is text, not a
-  call", once per request and not on the last step. Neither happens when the
-  request speaks of JSON or of tool calls, since it may want one written out
-  as the answer. A file name such as `settings.json` does not count.
+  when it names one of the tools under `tool_name`, `name`, `function`,
+  `tool` or `tool_call`, and its `arguments` (or `parameters`) hold every
+  parameter that tool requires. A parameter the tool does not have, such as
+  `"operation": "replace"`, is left out, and the model is told. That is once
+  work has begun in the request, or straight after a nudge to make a call.
+  The usual permission check applies, and the model is told. An edit written
+  as JSON that is not such a call, such as `old_text` and `new_text` in a
+  list of `changes`, gets "That is text, not a call", naming `edit_file`'s
+  parameters, once per request and not on the last step. Neither happens
+  when the request speaks of JSON or of tool calls, since it may want one
+  written out as the answer. A file name such as `settings.json` does not
+  count. In 9 `long-file-edit` runs on the NPU, resumed with Qwen3.5's own
+  JSON put in, the edit was made in all 9 when the JSON was a call, and in 4
+  of 9 after the nudge when it was not. Before, it was made in none.
 - **Made-up tool names.** `read_function` or `open_file` runs `read_file` when
   the arguments are a complete call of it. Permissions apply to the real tool.
   gpt-oss asks for its own `open_file` with `line_start` and `line_end`, which

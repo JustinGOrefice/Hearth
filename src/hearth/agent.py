@@ -249,13 +249,16 @@ _WRITES_FILES = re.compile(
 # Told after an empty reply to make the call, Qwen3.5-4B-NPU wrote its edit as
 # JSON in a ```json block instead, and the text was taken as its answer, with
 # nothing changed: in 2 of 9 runs resumed after a refusal (#218). In one it
-# was a call ({"tool_name": "edit_file", "arguments": {...}}) with a
-# parameter edit_file does not have, and in the other not a call at all
-# ({"file": ..., "changes": [{"old_text": ..., "new_text": ...}]}). A reply
-# that is only a call of one of the tools, with every parameter the tool
-# requires, is run as that call (written_call). An edit written as JSON that
-# is not such a call gets this, once a request. Told only to make the call,
-# the model wrote the same file and changes again.
+# was a call ({"tool_name": "edit_file", "arguments": {...}}) with a made-up
+# path and a parameter edit_file does not have, and in the other not a call
+# at all ({"file": ..., "changes": [{"old_text": ..., "new_text": ...}]}).
+#
+# A reply that is only a call of one of the tools, with every parameter the
+# tool requires, is run as that call (written_call). Put into all 9 of those
+# runs, the first was run and failed on its path, and the model then made the
+# edit in all 9: in 7 as JSON again, run as a call. An edit written as JSON
+# that is not such a call gets this, once a request. Put into the 9, the edit
+# was made after it in 4, and in 5 the model wrote the changes as JSON again.
 EDIT_AS_TEXT_NUDGE = (
     "That is text, not a call, so nothing was changed. Make the edit_file "
     "call, with path, old_text and new_text."
@@ -1081,9 +1084,9 @@ class Agent:
         hold every parameter the tool requires.
 
         A parameter the tool does not have is left out, and the model is
-        told, as a call made as one would have it ignored. Told that its edit
-        was text, Qwen3.5 wrote it as a call that was right but for an
-        `"operation": "replace"` that edit_file does not have (#218).
+        told, as a call made as one would have it ignored. Qwen3.5 wrote its
+        edits as calls that were right but for an `"operation": "replace"`
+        that edit_file does not have: 7 of the 9 edits it made so (#218).
         """
         found = written_call(text)
         if found is None:
