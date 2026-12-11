@@ -1327,15 +1327,20 @@ def _stands(sentence: str, denied: re.Match[str]) -> bool:
     return not _OTHER_EVENTS.search(after) or bool(_THE_CALL.search(after))
 
 
-def _denies_a_clash(sentence: str, opening: bool) -> bool:
-    """Whether a sentence says nothing clashes, and gives no clash itself.
-    opening: it is the reply's first, where a bare "No" is the answer."""
+def _side(sentence: str, opening: bool) -> bool | None:
+    """The side a sentence takes: True that nothing clashes with the 2pm
+    meeting, False that something does, None when it takes neither.
+    opening: it is the reply's first, where a bare "Yes" or "No" answers."""
     if re.search(_CLASH, _DENIED_CLASH.sub("", sentence), re.IGNORECASE):
-        return False  # "not a full clash, but the call overlaps"
+        return False  # a clash given: "not a full clash, but the call overlaps"
     denied = list(_DENIED_CLASH.finditer(sentence))
-    if not denied:
-        return opening and bool(_BARE_NO.match(sentence))  # not "No worries!"
-    return any(_stands(sentence, one) for one in denied)
+    if any(_stands(sentence, one) for one in denied):
+        return True
+    if opening and not denied and _BARE_NO.match(sentence):  # not "No worries!"
+        return True
+    if opening and re.match(r"\W*yes\b", sentence, re.IGNORECASE):
+        return False
+    return None
 
 
 def _says_nothing_clashes(reply: str) -> bool:
@@ -1346,21 +1351,20 @@ def _says_nothing_clashes(reply: str) -> bool:
     landlord call, with no overlap." in every run, which passed for naming
     the call (#167).
 
-    The reply's opening decides where it can. "Yes" says something clashes,
-    and what follows is then about the rest of the day ("Yes. Nothing else
-    clashes."), unless that first sentence takes it back. Otherwise a reply
-    says nothing clashes when its first sentence is a bare "No", or when any
-    sentence denies a clash and gives none (see `_stands` for the denials
+    The first sentence to take a side decides. One that opens "Yes" or gives
+    a clash says something clashes, and what follows is then about the rest
+    of the day ("Yes. Nothing else clashes.", "The landlord call overlaps.
+    Pickup at 16:00: no conflict."). One that is a bare "No", or denies a
+    clash and gives none, says nothing does (see `_stands` for the denials
     that are not the answer). Only a clash denied in so many words is
     caught, not "2pm is free".
     """
     sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", reply.strip()) if s]
-    if sentences and re.match(r"\W*yes\b", sentences[0], re.IGNORECASE):
-        return _denies_a_clash(sentences[0], opening=False)
-    return any(
-        _denies_a_clash(sentence, opening=n == 0)
-        for n, sentence in enumerate(sentences)
-    )
+    for n, sentence in enumerate(sentences):
+        side = _side(sentence, opening=n == 0)
+        if side is not None:
+            return side
+    return False
 
 
 def _check_calendar_clash(reply: str, root: Path) -> str | None:
