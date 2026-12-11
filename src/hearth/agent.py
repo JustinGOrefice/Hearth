@@ -90,6 +90,23 @@ EMPTY_NUDGE = (
     "finished, give the final answer."
 )
 EMPTY_NOTE = "(The model gave an empty reply. Try asking again in other words.)"
+# An empty reply that ended at the token limit. Ollama drops a tool call the
+# limit cut short, so the reply has no call and no text: bonsai-2:27b's long
+# write_file came back this way three times in a row, was told each time that
+# its reply was empty, and never that it had been cut off (GPU runs for
+# #125). A reply that spent the limit on thinking looks the same, so the
+# words cover both.
+CUT_OFF_NUDGE = (
+    "Your reply reached its length limit before a tool call or an answer was "
+    "complete, so nothing of it arrived. A tool call as long as that one "
+    "would be cut off again. Send less at once: change only the lines that "
+    "need it with edit_file, or write a long new file a part at a time."
+)
+CUT_OFF_NOTE = (
+    "(The model's replies kept reaching the length limit before a tool call "
+    "or an answer was complete. Ask for less at once, or raise "
+    "HEARTH_MAX_TOKENS.)"
+)
 # Sent after the same call has been made three times in a row with the same
 # result. A remark in the tool result does not stop a small model: asked about
 # something that was not in the project, Qwen3.5 ran one search 25 times, each
@@ -194,7 +211,7 @@ _WRITES_FILES = re.compile(
     r"|\b(tee|cp|mv|patch|truncate)\s|\bgit\s+(apply|checkout|restore)\b"
     r"|\bopen\([^)]*,\s*(mode\s*=\s*)?['\"][wax]|\.write_(text|bytes)\("
 )
-NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, REPEAT_NUDGE)
+NUDGES = (NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE)
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
 # Rewording the nudge did not change that (#58). A reply like this straight
@@ -530,19 +547,28 @@ class Agent:
                     # An empty reply is never an answer. A reply that only
                     # promises a step is not one either, once work has begun.
                     empty = not completion.content.strip()
+                    # Empty because the token limit cut it short: "try again"
+                    # would bring the same reply.
+                    cut_off = empty and completion.finish_reason == "length"
                     stalled = empty or (
                         stats.tool_calls > 0 and announces_step(completion.content)
                     )
                     if stalled and nudges < MAX_NUDGES:
                         nudges += 1
                         stats.nudges += 1
-                        self.messages.append(
-                            {"role": "user", "content": EMPTY_NUDGE if empty else NUDGE}
+                        nudge = (
+                            CUT_OFF_NUDGE
+                            if cut_off
+                            else EMPTY_NUDGE
+                            if empty
+                            else NUDGE
                         )
+                        self.messages.append({"role": "user", "content": nudge})
                         continue
                     if empty:
-                        self.ui.notice(EMPTY_NOTE)
-                        return EMPTY_NOTE
+                        note = CUT_OFF_NOTE if cut_off else EMPTY_NOTE
+                        self.ui.notice(note)
+                        return note
                     # On the last step there is none left to run them in, and
                     # asking would throw the answer away.
                     last = step == self.settings.max_steps - 1
@@ -626,9 +652,14 @@ class Agent:
             )
         except ServerError as exc:
             # Ollama ends the request when a call is not valid JSON. Taken back
-            # as a call that did not parse, it is asked for again below.
+            # as a call that did not parse, it is asked for again below; one
+            # that stopped at the token limit is answered as cut off.
             if call := unparsed_call(str(exc), schemas):
-                return Completion(content="", tool_calls=[call], finish_reason="stop")
+                return Completion(
+                    content="",
+                    tool_calls=[call],
+                    finish_reason="length" if call.cut_off else "stop",
+                )
             raise
         finally:
             self.ui.end_message()
@@ -946,7 +977,10 @@ class Agent:
     def _fail(self, call: ToolCall, kind: str, result: str) -> str:
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
-        if key in self._failed_calls:
+        # A cut-off call that came with none of its text (Ollama's error names
+        # only the tool) cannot be told from the one before it.
+        unseen = call.cut_off and not (call.raw_arguments or call.arguments)
+        if key in self._failed_calls and not unseen:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
         # Something else happened: the next call is not one in a row.

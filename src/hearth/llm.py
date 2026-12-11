@@ -1260,6 +1260,11 @@ class OllamaClient(ChatClient):
     Hearth's window each time and the model is loaded once, with that window.
     Thinking comes apart from the answer and tool calls come whole, so none of
     the NPU stream's repairs are needed.
+
+    A call cut off at the token limit does not come at all. Ollama either
+    drops it, and the reply ends with ``done_reason: "length"`` and no call,
+    or ends the request with an error (see :func:`unparsed_call`). The agent
+    answers both as a cut-off call.
     """
 
     name = "Ollama"
@@ -1439,6 +1444,14 @@ _UNPARSED_CALL = re.compile(
     r"error parsing tool call: raw='(?P<raw>.*?)(?:', err=(?P<err>.*))?$", re.DOTALL
 )
 _JSON_KEY = re.compile(r'"([A-Za-z_]\w*)"\s*:')
+# As Ollama sent it for ornith-1.5:9b when a write_file call stopped at the
+# token limit, in runs for #125: the tool's name and the reason, without the
+# call's text.
+_INVALID_ARGUMENTS = re.compile(
+    r'invalid tool call arguments for "(?P<name>[^"]+)": (?P<err>.*)$', re.DOTALL
+)
+# What Go's JSON reader says of text that stops in the middle.
+_ENDS_EARLY = ("unexpected end of JSON input", "unexpected EOF")
 
 
 def unparsed_call(
@@ -1456,9 +1469,28 @@ def unparsed_call(
     The error gives the call's text but not its tool. The tool is the one
     whose parameters include every key in the text, needing the fewest it
     does not have; with no such tool, there is no call.
+
+    Its other error, "invalid tool call arguments", names the tool and gives
+    only the reason. Either way, arguments that stop in the middle are a call
+    cut off at the token limit: Ollama sends no token count with an error, so
+    the reason is what shows the cut. Such a call is marked ``cut_off``, and
+    the model is told to send less, not the same call again.
     """
+    if not tools:
+        return None
+    if named := _INVALID_ARGUMENTS.search(error):
+        reason = named["err"].strip() or "they are not valid JSON"
+        call = ToolCall(
+            id=new_call_id(),
+            name=named["name"],
+            arguments={},
+            parse_error=f"the arguments could not be read ({reason})",
+        )
+        if _ends_early(reason):
+            _mark_cut_off(call)
+        return call
     match = _UNPARSED_CALL.search(error)
-    if not match or not tools:
+    if not match:
         return None
     raw = match["raw"]
     # Without its reason, the error was cut short, and the call with it.
@@ -1486,13 +1518,21 @@ def unparsed_call(
             note=note,
         )
     reason = (match["err"] or "").strip() or "it is not valid JSON"
-    return ToolCall(
+    call = ToolCall(
         id=new_call_id(),
         name=best[1],
         arguments={},
         raw_arguments=raw,
         parse_error=f"the arguments could not be read ({reason})",
     )
+    if _ends_early(reason):
+        _mark_cut_off(call)
+    return call
+
+
+def _ends_early(reason: str) -> bool:
+    """Whether Ollama's reason says the arguments stopped in the middle."""
+    return any(reason.startswith(end) for end in _ENDS_EARLY)
 
 
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

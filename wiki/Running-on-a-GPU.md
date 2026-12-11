@@ -65,6 +65,26 @@ tool fits, the error stands. `hearth serve`
 passes the error on to the editor for its own model, as a guessed call could
 be run there; `hearth-agent` asks again like the terminal.
 
+A tool call that reaches `HEARTH_MAX_TOKENS` before it is complete never
+arrives as a call on Ollama. In GPU runs on 2026-12-10 it came back in two
+forms, and in neither was the model told that its reply had been cut off:
+
+- `bonsai-2:27b`: the reply ended with `done_reason: "length"`, with no text
+  and no call. Hearth said "Your reply was empty" twice and gave up.
+- `ornith-1.5:9b`: the request ended with `invalid tool call arguments for
+  "write_file": unexpected end of JSON input`, and Hearth stopped on the
+  error.
+
+Hearth now treats both as a call cut off at the token limit, as on the NPU
+(see [Keeping steps few and short](Keeping-Steps-Short)). An empty reply that
+ended at the limit is answered with the advice to send less at once, and
+after three in a row the request ends with a note that names
+`HEARTH_MAX_TOKENS`. The error is taken back as a `write_file` call that was
+not run, with the same advice; so is an `error parsing tool call` whose
+reason is `unexpected end of JSON input`. These have not been run against
+either model yet. A reply that says a few words before its call is cut off
+is not covered: it has text, so it reads as an answer.
+
 `hearth-bench` with `gpt-oss:20b` on an RTX 4080 SUPER (16 GB), Ollama
 0.40.19, each task three times with a 15-step limit, on 2026-12-08:
 

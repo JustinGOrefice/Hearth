@@ -10,10 +10,19 @@ import httpx
 import pytest
 
 from hearth import cli
-from hearth.agent import Agent, AgentUI
+from hearth.agent import (
+    CUT_OFF_ADVICE,
+    CUT_OFF_NOTE,
+    CUT_OFF_NUDGE,
+    EMPTY_NUDGE,
+    REPEATED_FAILURE,
+    Agent,
+    AgentUI,
+)
 from hearth.bench.run import pick_models, warm_up
 from hearth.config import Settings, parse_keep_alive
 from hearth.llm import (
+    CUT_OFF,
     LemonadeClient,
     OllamaClient,
     ServerError,
@@ -619,6 +628,18 @@ READ = {
     },
 }
 
+WRITE = {
+    "type": "function",
+    "function": {
+        "name": "write_file",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+    },
+}
+
 # As Ollama 0.40.19 sent them in hearth-bench runs with gpt-oss:20b.
 BAD_READ = (
     "error parsing tool call: "
@@ -809,6 +830,7 @@ def test_unparsed_call_picks_the_tool_its_keys_fit() -> None:
     "error",
     [
         "model runner has crashed",
+        "llama-server returned invalid tool call arguments",
         """error parsing tool call: raw='{"url":"https://example.com"}', err=x""",
         "error parsing tool call: raw='no keys at all', err=x",
     ],
@@ -820,6 +842,128 @@ def test_other_errors_are_still_errors(error: str) -> None:
         client_for(fake_ollama(stream)).chat(
             [{"role": "user", "content": "hi"}], model="gpt-oss:20b", tools=[BASH]
         )
+
+
+# -- calls cut off at the token limit (#125) -------------------------------------
+
+# As Ollama sent it for ornith-1.5:9b in hearth-bench runs, when a write_file
+# call stopped at the token limit: the tool and the reason, without the text.
+CUT_OFF_ERROR = (
+    'llama-server returned invalid tool call arguments for "write_file": '
+    "unexpected end of JSON input"
+)
+SHORT_WRITE = {
+    "function": {
+        "name": "write_file",
+        "arguments": {"path": "long.py", "content": "def f1():\n    return 1\n"},
+    }
+}
+
+
+def ollama_agent(tmp_path: Path, *chats: bytes) -> Agent:
+    return Agent(
+        client=client_for(replies(*chats)),
+        settings=Settings(home=tmp_path / "home", model="ornith-1.5:9b"),
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+
+
+def test_a_named_call_that_stops_early_is_cut_off() -> None:
+    call = unparsed_call(f"Ollama error: {CUT_OFF_ERROR}", [BASH, READ])
+    assert call is not None and call.name == "write_file"
+    assert call.cut_off and call.parse_error == CUT_OFF
+    assert call.arguments == {} and call.note == ""
+    # With no tools offered, the model cannot have made a call.
+    assert unparsed_call(CUT_OFF_ERROR, None) is None
+
+
+def test_a_named_call_that_is_not_json_is_asked_for_again() -> None:
+    error = (
+        'llama-server returned invalid tool call arguments for "read_file": '
+        "invalid character '}' looking for beginning of object key string"
+    )
+    call = unparsed_call(error, [BASH, READ])
+    assert call is not None and call.name == "read_file"
+    assert not call.cut_off
+    assert call.parse_error == (
+        "the arguments could not be read (invalid character '}' looking for "
+        "beginning of object key string)"
+    )
+
+
+def test_an_unparsed_call_that_stops_early_is_cut_off() -> None:
+    error = (
+        """error parsing tool call: raw='{"path":"long.py","content":"def f1():', """
+        "err=unexpected end of JSON input"
+    )
+    call = unparsed_call(error, [BASH, READ, WRITE])
+    assert call is not None and call.name == "write_file"
+    assert call.cut_off and call.parse_error == CUT_OFF
+
+
+def test_agent_answers_a_call_ollama_cut_off_with_the_advice(tmp_path: Path) -> None:
+    agent = ollama_agent(
+        tmp_path,
+        lines({"error": CUT_OFF_ERROR}),
+        lines({"error": CUT_OFF_ERROR}),
+        lines(end(tool_calls=[SHORT_WRITE])),
+        lines(message(content="It is written."), end()),
+    )
+    assert agent.run("Write long.py with thirty small functions") == "It is written."
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    # Nothing of the second call was seen, so it is not called a repeat.
+    assert results[:2] == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
+    assert REPEATED_FAILURE not in results[1]
+    assert (tmp_path / "long.py").read_text() == "def f1():\n    return 1\n"
+
+
+def test_agent_answers_a_cut_off_call_in_an_http_error(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": CUT_OFF_ERROR})
+
+    agent = Agent(
+        client=client_for(httpx.MockTransport(handler)),
+        settings=Settings(home=tmp_path / "home", model="ornith-1.5:9b", max_steps=2),
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    assert agent.run("Write long.py").startswith("(Stopped after 2 steps.")
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
+    assert not (tmp_path / "long.py").exists()
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        # As Ollama sent it for bonsai-2:27b: the unfinished call is dropped.
+        lines(end("length")),
+        lines(message(thinking="I will write all thirty at once."), end("length")),
+    ],
+)
+def test_agent_says_an_empty_reply_at_the_limit_was_cut_off(
+    cut: bytes, tmp_path: Path
+) -> None:
+    agent = ollama_agent(
+        tmp_path,
+        cut,
+        lines(end(tool_calls=[SHORT_WRITE])),
+        lines(message(content="It is written."), end()),
+    )
+    assert agent.run("Write long.py with thirty small functions") == "It is written."
+    asked = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert asked[1:] == [CUT_OFF_NUDGE]
+    assert EMPTY_NUDGE not in asked
+    assert (tmp_path / "long.py").exists()
+
+
+def test_agent_stops_with_a_note_when_every_reply_is_cut_off(tmp_path: Path) -> None:
+    agent = ollama_agent(tmp_path, *[lines(end("length"))] * 3)
+    assert agent.run("Write long.py with thirty small functions") == CUT_OFF_NOTE
+    assert not (tmp_path / "long.py").exists()
 
 
 # -- keeping the model loaded (#110) -------------------------------------------
