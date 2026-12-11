@@ -250,7 +250,10 @@ your devices are assigned to areas in Home Assistant.
 A model may turn a light off by setting its brightness to 0 with
 `light__HassLightSet`, not with `intent__HassTurnOff`. Home Assistant takes
 0 as off: the light goes off and keeps the brightness it had, so turning it
-on again lights it as before.
+on again lights it as before. `bonsai-2:27b` turned the lights off this way
+in every benchmark run. `light__HassLightSet` is not in `always_ask`, so
+with the entry in [step 4](#4-add-it-to-mcpjson) such a call does not ask in
+`auto` mode.
 
 What Home Assistant says when it cannot, which the model should pass on:
 
@@ -274,7 +277,12 @@ three calls in a row that fail, Hearth tells the model that guessing again
 will not work and to call `homeassistant__GetLiveContext`, if the entry
 lists it as `read_only`; after two such messages, a third run of failed
 calls ends the request (see [Keeping steps short](Keeping-Steps-Short)).
-Whether that turns `ornith-1.5:9b` to reading the state has not been run.
+With that message `ornith-1.5:9b` passed 7 of 10 runs of the two questions,
+against 1 of 10 without it: in the 7, its next call read the state. In the
+other 3 it went on with calls that act, and the house accepted some: the
+front door was unlocked and locked again, and a thermostat was set a degree
+higher. `bonsai-2:27b`, the default on Ollama, read the state with its first
+call in all 10 of its runs of the two questions, and made no call that acts.
 
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
@@ -295,10 +303,19 @@ tools, answers and refuses in the words recorded from the test instance.
   Hearth's own checks. Whether a small model picks the right tool among
   these names, and finds "the kitchen lights" as an area and a kind, is what
   the benchmark's five tasks are for. They have been run on GPU models
-  against the fake house only (#160, #212; see [What to ask](#what-to-ask)),
-  and no model has been run against a real Home Assistant. That also
-  decides how much the `unless` in step 5 saves: a model that names a light
-  without its `domain` is asked about every time.
+  against the fake house only (#160, #212; see [What to ask](#what-to-ask)
+  and [Choosing a model](Choosing-a-Model)). No model has been run against
+  a real Home Assistant, and the NPU's default model has not been run on
+  the tasks at all.
+- **How much the `unless` in step 5 saves.** A model that names a light
+  without its `domain` is asked about every time. On the fake house
+  `ornith-1.5:9b` turned the kitchen lights off with `intent__HassTurnOff`,
+  the area and the domain `light`, which the `unless` lets through.
+  `bonsai-2:27b` never came to it: it worked the lights with
+  `light__HassLightSet`, and its only `intent__HassTurnOn` calls were for
+  the garage heater by name, without a `domain`. Put through the entry in
+  step 4, those 5 of its 65 calls would have asked, and no other. A house
+  with other names and areas may get other calls.
 - **Home Assistant's screens** in steps 1 to 3. The test instance was set up
   through its API, with the same options. The names of the screens are from
   Home Assistant's own page for the integration.
