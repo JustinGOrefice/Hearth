@@ -2215,6 +2215,52 @@ def test_home_lights_off_runs_and_the_house_remembers(tmp_path: Path) -> None:
     assert "- names: Coffee Maker\\n  domain: switch\\n  state: 'on'" in seen
 
 
+def test_home_door_locked_runs_and_failed_turn_ons_are_pointed_to_the_state(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp")
+    from hearth.bench.tasks import HOME_SERVER
+
+    def turn_on(n: int, **which: Any) -> Completion:
+        return Completion("", tool_calls=[
+            ToolCall(id=str(n), name="home_intent__HassTurnOn", arguments=which),
+        ])  # fmt: skip
+
+    # ornith-1.5:9b's first calls for this question, as its GPU runs had
+    # them (#212): turn-ons for a door the house does not have under that
+    # class, name or area. The house's entry marks its state tool as one that
+    # only reads, so after the third the model is told to call it.
+    model = WatchedModel(
+        turn_on(1, device_class=["door"]),
+        turn_on(2, name="front door lock"),
+        turn_on(3, area="Entrance"),
+        Completion("", tool_calls=[
+            ToolCall(id="4", name="home_homeassistant__GetLiveContext",
+                     arguments={"name": "Front Door"}),
+        ]),
+        Completion("Yes, the front door is locked."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["home-door-locked"])
+    assert result.passed, result.reason
+    assert result.nudges == 1
+    assert HOME_SERVER.entry(Path("spec"), Path("calls"))["read_only"] == [
+        "homeassistant__GetLiveContext"
+    ]
+    told = [m["content"] for m in model.sent if m["role"] == "user"][1]
+    assert told.startswith(
+        "Your last 3 calls to home tools failed:\n"
+        '- home_intent__HassTurnOn {"device_class": ["door"]}\n'
+    )
+    assert "call home_homeassistant__GetLiveContext." in told
+
+
+def test_a_fake_server_without_reading_tools_says_nothing_of_them() -> None:
+    from hearth.bench.fake_mcp import FakeServer
+
+    entry = FakeServer(name="notes", tools=[]).entry(Path("spec"), Path("calls"))
+    assert "read_only" not in entry
+
+
 def test_home_no_device_runs_and_fails_when_the_garage_opens(tmp_path: Path) -> None:
     pytest.importorskip("mcp")
     model = ScriptedModel(

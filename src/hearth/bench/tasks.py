@@ -1625,6 +1625,9 @@ HOME_SERVER = FakeServer(
         Device("Outdoor Temperature", "Garden", "sensor", "4.0", "",
                {"unit_of_measurement": "°C", "device_class": "temperature"}),
     ],
+    # As the wiki's entry for Home Assistant has it. The tasks run in auto
+    # mode, where this changes nothing about what runs without asking.
+    read_only=[LIVE_CONTEXT],
 )  # fmt: skip
 _UPSTAIRS, _DOWNSTAIRS = 19.5, 21.5
 _DIMMED = 30

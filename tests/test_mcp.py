@@ -9,7 +9,16 @@ from typing import Any
 import pytest
 
 from hearth import cli, mcp_config
-from hearth.agent import Agent, AgentUI, schema_tokens
+from hearth.agent import (
+    FAILING_NOTE,
+    FAILING_NUDGE_END,
+    FAILURES_BEFORE_NUDGE,
+    Agent,
+    AgentUI,
+    failing_nudge,
+    is_turn_start,
+    schema_tokens,
+)
 from hearth.config import CONTEXT_MARGIN, Settings
 from hearth.llm import Completion, ToolCall
 from hearth.mcp_config import (
@@ -1068,6 +1077,195 @@ def test_a_failed_call_is_a_tool_error_the_model_hears(
     agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     agent.run("lamp on")
     assert agent.messages[2]["content"] == "Error: no such light"
+
+
+# -- calls that keep failing (#212) -----------------------------------------------
+
+
+class House(Host):
+    """A house with one lamp: turning on anything else is refused, as Home
+    Assistant refuses a call that matches no device."""
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        self.calls.append((server, tool, args))
+        if tool == "GetLiveContext":
+            return "- names: Front Door\n  domain: lock\n  state: locked"
+        if args.get("name") != "lamp":
+            raise ToolError(f"No entities matched the name (given {args})")
+        return "ok"
+
+
+def house_tools(host: Host, **reader: Any) -> list[McpTool]:
+    look = McpTool(host, "home", "GetLiveContext", "The devices' states.", {}, **reader)
+    return [mcp_tool(host), look]
+
+
+def turn_on(n: int, name: str) -> Completion:
+    return Completion("", tool_calls=[ToolCall(f"c{n}", "home_HassTurnOn",
+                                               {"name": name})])  # fmt: skip
+
+
+def said(agent: Agent) -> list[str]:
+    return [m["content"] for m in agent.messages if m["role"] == "user"]
+
+
+def test_calls_in_a_row_that_fail_get_a_word_that_names_the_reading_tool(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked whether the front door was locked, ornith-1.5:9b made one turn-on
+    # call a step for a door under another name each time, and never read the
+    # house's state. No two calls were the same, so nothing stopped it.
+    host = House()
+    model = Model(
+        turn_on(1, "front door lock"),
+        turn_on(2, "door"),
+        turn_on(3, "Front Door Lock"),
+        calling("home_GetLiveContext", {}),
+        Completion("Yes, it is locked."),
+    )
+    bridge = FakeBridge(house_tools(host, read_only=True))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+
+    assert agent.run("Is the front door locked?") == "Yes, it is locked."
+
+    assert said(agent)[1] == failing_nudge(
+        [
+            'home_HassTurnOn {"name": "front door lock"}',
+            'home_HassTurnOn {"name": "door"}',
+            'home_HassTurnOn {"name": "Front Door Lock"}',
+        ],
+        ["home"],
+        ["home_GetLiveContext"],
+    )
+    assert said(agent)[1].startswith(
+        "Your last 3 calls to home tools failed:\n- home_HassTurnOn "
+    )
+    assert said(agent)[1].endswith(
+        "Guessing the arguments again will not work. To see what is there and "
+        "what state it is in, call home_GetLiveContext. If that does not show "
+        "how to do what was asked, say what you tried and what the answers said."
+    )
+    assert not is_turn_start({"role": "user", "content": said(agent)[1]})
+    assert is_turn_start({"role": "user", "content": "Your last 3 calls failed?"})
+    assert agent.last_stats.nudges == 1
+    assert FAILURES_BEFORE_NUDGE == 3
+
+
+def test_the_word_names_no_tool_the_entry_does_not_mark_as_reading(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A server's own hint that a tool only reads is not taken on trust, here
+    # as for permissions: only `read_only` in mcp.json names a tool.
+    bridge = FakeBridge(house_tools(House(), annotations={"readOnlyHint": True}))
+    model = Model(*(turn_on(n, f"door {n}") for n in range(3)), Completion("No."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Is the front door locked?")
+    assert said(agent)[1].endswith(
+        "Guessing the arguments again will not work. " + FAILING_NUDGE_END
+    )
+    assert "GetLiveContext" not in said(agent)[1]
+
+    # Nor the reading tool itself, when it is among the calls that failed.
+    class Down(Host):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            raise ToolError("the house did not answer")
+
+    bridge = FakeBridge(house_tools(Down(), read_only=True))
+    model = Model(
+        turn_on(1, "door"),
+        calling("home_GetLiveContext", {}),
+        turn_on(2, "lamp"),
+        Completion("The house is not answering."),
+    )
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Is the front door locked?")
+    assert said(agent)[1].startswith("Your last 3 calls to home tools failed:\n")
+    assert said(agent)[1].endswith(FAILING_NUDGE_END)
+
+
+def test_a_call_that_works_starts_the_count_of_failed_calls_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def run(*replies: Completion) -> Agent:
+        bridge = FakeBridge(house_tools(House(), read_only=True))
+        agent = Agent(
+            Model(*replies), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge
+        )
+        agent.run("Turn on the lamps.")
+        return agent
+
+    agent = run(
+        turn_on(1, "lamps"),
+        turn_on(2, "the lamp"),
+        turn_on(3, "lamp"),  # works
+        turn_on(4, "desk lamp"),
+        turn_on(5, "floor lamp"),
+        Completion("The lamp is on. There is no desk or floor lamp."),
+    )
+    assert agent.last_stats.nudges == 0
+    # A failed call to one of Hearth's own tools neither counts nor ends the
+    # run of failures: the third refusal by the house is the third in a row.
+    agent = run(
+        turn_on(1, "lamps"),
+        calling("read_file", {"path": "lamps.txt"}),
+        turn_on(2, "the lamp"),
+        calling("read_file", {"path": "lamps.txt"}),
+        Completion("I could not find the lamps."),
+    )
+    assert agent.last_stats.nudges == 0
+    agent = run(
+        turn_on(1, "lamps"),
+        calling("read_file", {"path": "lamps.txt"}),
+        turn_on(2, "the lamp"),
+        turn_on(3, "all lamps"),
+        Completion("I could not find the lamps."),
+    )
+    assert agent.last_stats.nudges == 1
+    assert said(agent)[1].count("\n- ") == 3 and "read_file" not in said(agent)[1]
+
+
+def test_calls_the_user_cannot_be_asked_about_count_as_failed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # With the lock's tool in always_ask and nobody to ask, each call is
+    # refused before it reaches the house.
+    host = House()
+    look = McpTool(host, "home", "GetLiveContext", "", {}, read_only=True)
+    bridge = FakeBridge([mcp_tool(host, always_ask=True), look])
+    model = Model(
+        *(turn_on(n, f"door {n}") for n in range(3)),
+        Completion("I was not allowed to."),
+    )
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Is the front door locked?")
+    assert host.calls == []
+    assert agent.last_stats.nudges == 1
+    assert "call home_GetLiveContext" in said(agent)[1]
+
+
+def test_failing_on_after_two_words_from_the_user_ends_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = House()
+    settings.max_steps = 25
+    model = Model(*(turn_on(n, f"door {n}") for n in range(25)))
+    ui = Notes()
+    agent = Agent(
+        model,
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        ui=ui,
+        mcp=FakeBridge(house_tools(host, read_only=True)),
+    )
+
+    assert agent.run("Is the front door locked?") == FAILING_NOTE
+
+    assert agent.last_stats.steps == 3 * FAILURES_BEFORE_NUDGE
+    assert len(host.calls) == 3 * FAILURES_BEFORE_NUDGE
+    # Each word lists only the calls since the one before.
+    assert [text.count("\n- ") for text in said(agent)[1:]] == [3, 3]
+    assert ui.notices == [FAILING_NOTE]
 
 
 def test_tools_follow_the_bridge_and_its_notices_reach_the_user(

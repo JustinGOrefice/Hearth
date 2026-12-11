@@ -147,6 +147,9 @@ address (not checked).
 
 `homeassistant__GetLiveContext` only reads the state of the exposed devices,
 so `read_only` lets it run without asking. Leave the line out to be asked.
+The line also tells Hearth which tool reads the house: when a model's calls
+to Home Assistant keep failing, Hearth names it as the one to call (see
+[What to ask](#what-to-ask)).
 
 ### The tools
 
@@ -259,6 +262,20 @@ What Home Assistant says when it cannot, which the model should pass on:
 | an area with no such device | `No entities were in the area (given area 'Kitchen', domains switch)` |
 | a thermostat, when there are several and none is named | `Multiple entities matched, but a single target is required` |
 
+A small model may answer a question about the house by acting on it. Asked
+"is the front door locked?" and "what's the temperature upstairs?" on the
+benchmark's fake house, `ornith-1.5:9b` made one `intent__HassTurnOn` call a
+step, for a door or a sensor under one name, area or kind after another
+(GPU runs for #212). Most matched no device. Some reached the lock, which
+was locked again, and in one run the garage door, which opened: the benchmark
+runs without `always_ask`, and with the entry in [step
+4](#4-add-it-to-mcpjson) each of those calls would have asked first. After
+three calls in a row that fail, Hearth tells the model that guessing again
+will not work and to call `homeassistant__GetLiveContext`, if the entry
+lists it as `read_only`; after two such messages, a third run of failed
+calls ends the request (see [Keeping steps short](Keeping-Steps-Short)).
+Whether that turns `ornith-1.5:9b` to reading the state has not been run.
+
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
 tool's output at `HEARTH_TOOL_OUTPUT_CHARS` (6,000 by default; see
@@ -274,10 +291,12 @@ tools, answers and refuses in the words recorded from the test instance.
 
 - **Real hardware.** The demo devices are pretend: a real lock, garage door or
   thermostat may be slower, refuse, or report its state late.
-- **A model.** Every call here was made by hand or by Hearth's own checks.
-  Whether a small model picks the right tool among these names, and finds
-  "the kitchen lights" as an area and a kind, is what the benchmark's five
-  tasks are for, and they have not been run on real models. That also
+- **A model, on a real house.** Every call here was made by hand or by
+  Hearth's own checks. Whether a small model picks the right tool among
+  these names, and finds "the kitchen lights" as an area and a kind, is what
+  the benchmark's five tasks are for. They have been run on GPU models
+  against the fake house only (#160, #212; see [What to ask](#what-to-ask)),
+  and no model has been run against a real Home Assistant. That also
   decides how much the `unless` in step 5 saves: a model that names a light
   without its `domain` is asked about every time.
 - **Home Assistant's screens** in steps 1 to 3. The test instance was set up

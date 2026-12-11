@@ -89,6 +89,24 @@ Small models waste steps in a few regular ways, and the agent handles each:
   arguments, it gets a message like one from you that lists them and says to
   look for something different or say it did not find it. After two such
   messages, a third run of empty searches ends the request with a note.
+- **Calls to a server that keep failing.** A model can go on guessing at a
+  tool of an [MCP server](MCP-Servers) the same way. With a fake Home
+  Assistant house connected and asked "what's the temperature upstairs?",
+  `ornith-1.5:9b` made one turn-on call a step, each for another name, area
+  or kind of device, and used all 25 steps in every run without once reading
+  the house's state (GPU runs for #212). After three calls in a row to MCP
+  servers' tools that fail, whatever their arguments, it gets a message like
+  one from you that lists them and says that guessing again will not work.
+  Refused by the server, by you at the prompt, or for a missing argument all
+  count; a call that works, to any tool, starts the count again. If the
+  server's entry in `mcp.json` lists tools as `read_only`, the message names
+  them (three at most) as what to call to see what is there: for Home
+  Assistant, `homeassistant__GetLiveContext`. After two such messages, a
+  third run of failed calls ends the request with a note. The message is
+  written from the recorded runs and has not been run on a model yet. It
+  does nothing about a call the server accepts: a turn-on that reaches a
+  real lock or garage door is what `always_ask` is for (see [Home
+  Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)).
 - **The wrong Python.** Models type `python` and `python3` as if both
   always existed. Run from PowerShell, `bash` is often WSL's, where only
   `python3` exists; in Git Bash, `python3` can be the Microsoft Store stub.
