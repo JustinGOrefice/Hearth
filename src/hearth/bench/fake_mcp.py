@@ -362,6 +362,10 @@ class FakeServer:
     events: list[Event] = field(default_factory=list)
     # A house (#160): Home Assistant's tools read and change these devices.
     devices: list[Device] = field(default_factory=list)
+    # The tools its entry in mcp.json marks as only reading (`read_only`), as
+    # a user's entry would: Hearth names them to a model whose calls to the
+    # server keep failing (#212).
+    read_only: list[str] = field(default_factory=list)
 
     def answer(
         self, tool: str, args: dict[str, Any], home: Home | None = None
@@ -408,10 +412,13 @@ class FakeServer:
 
     def entry(self, spec: Path, calls: Path) -> dict[str, Any]:
         """Its entry in mcp.json."""
-        return {
+        entry: dict[str, Any] = {
             "command": sys.executable,
             "args": ["-m", "hearth.bench.fake_mcp", str(spec), str(calls)],
         }
+        if self.read_only:
+            entry["read_only"] = list(self.read_only)
+        return entry
 
 
 def asked_days(args: dict[str, Any]) -> tuple[date, date] | None:

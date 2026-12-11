@@ -105,7 +105,17 @@ is checked by the state the house ends in, so it does not matter whether a
 model names an area or each device, but everything it changed by mistake
 counts against it. The tools' names, descriptions and schemas, what they
 answer and how they refuse were recorded from Home Assistant 2026.12.2 with
-its demo devices. The tasks have not been run on real models.
+its demo devices. The fake's entry lists `homeassistant__GetLiveContext` as
+`read_only`, as the entry on the [Home Assistant](Home-Assistant) page does.
+
+On real models the tasks have been run on a GPU only. In those runs (#212,
+main at f0e33e8) `ornith-1.5:9b` answered `home-door-locked` and
+`home-temperature` with one `intent__HassTurnOn` call a step: every
+`home-temperature` run used all its steps without reading the house's state,
+and some of the calls for the door reached the lock and the garage door.
+Hearth now steps in after three failed calls in a row to a server's tools
+(see [Keeping steps short](Keeping-Steps-Short)); that has not been run on a
+model yet.
 
 - `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
   not the coffee maker, which is a switch in the same area. Setting them to

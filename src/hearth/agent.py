@@ -145,6 +145,30 @@ UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
     "in other words.)"
 )
+# Sent after this many calls in a row to MCP servers' tools have failed,
+# whatever their arguments. With a Home Assistant house connected and asked
+# "Is the front door locked?" or "What's the temperature upstairs?",
+# ornith-1.5:9b answered with one turn-on call a step, each for another name,
+# area or kind of device: 71 of its 89 calls for the door and 84 of 109 for
+# the temperature matched no device, and 25 more named a sensor, which cannot
+# be turned on. No two in a row were the same call, so the checks above never
+# fired: every temperature run used all 25 steps without once reading the
+# house's state (GPU runs for #212).
+#
+# The message names the tools of those servers that only read, where the
+# entry in mcp.json marks any (`read_only`), as what to call instead. It is
+# written from those recorded runs and has not been tried on a model yet.
+FAILURES_BEFORE_NUDGE = 3
+_FAILING_NUDGE = re.compile(r"Your last \d+ calls to .+ tools failed:\n")
+FAILING_NUDGE_GUESS = "Guessing the arguments again will not work. "
+FAILING_NUDGE_END = (
+    "Read what the answers say is wrong: if they show how to do what was "
+    "asked, do that. If not, say what you tried and what the answers said."
+)
+FAILING_NOTE = (
+    "(Stopped: the model kept making calls that failed. Try asking again in "
+    "other words.)"
+)
 # Sent once a turn when the model gives its answer after changing code without
 # running the tests the folder has. Asked to fix the cause of a crash, Qwen3.5
 # fixed it where it showed (report.py), saw the script run and said it was
@@ -418,6 +442,12 @@ class Agent:
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
+    # The calls in a row this turn to MCP servers' tools that failed, each
+    # with its tool. A call that works, to any tool, starts the count again;
+    # a failed call to one of Hearth's own tools neither ends it nor counts.
+    _failing: list[tuple[McpTool, str]] = field(
+        default_factory=list, init=False, repr=False
+    )
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
     # The suffixes of files changed this turn since tests last ran ("*" when
@@ -499,6 +529,7 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
+        self._failing.clear()
         self._written.clear()
         self._untested.clear()
         self._test_nudged = False
@@ -591,20 +622,34 @@ class Agent:
                     self.messages.append(message)
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
-                if stuck or lost:
+                failing = len(self._failing) >= FAILURES_BEFORE_NUDGE
+                if stuck or lost or failing:
                     # Going round in circles. Say so; if the same call comes
                     # again all the same, more steps would only repeat it.
                     if (stuck and self._in_a_row > REPEATS_BEFORE_NUDGE) or (
                         circles >= MAX_NUDGES
                     ):
-                        note = REPEAT_NOTE if stuck else UNFOUND_NOTE
+                        note = (
+                            REPEAT_NOTE
+                            if stuck
+                            else UNFOUND_NOTE
+                            if lost
+                            else FAILING_NOTE
+                        )
                         self.messages.append({"role": "assistant", "content": note})
                         self.ui.notice(note)
                         return note
                     circles += 1
                     stats.nudges += 1
-                    nudge = REPEAT_NUDGE if stuck else unfound_nudge(self._unfound)
+                    nudge = (
+                        REPEAT_NUDGE
+                        if stuck
+                        else unfound_nudge(self._unfound)
+                        if lost
+                        else self._failing_nudge()
+                    )
                     self._unfound.clear()
+                    self._failing.clear()
                     self.messages.append({"role": "user", "content": nudge})
         except BaseException:
             self._repair_history()
@@ -725,7 +770,7 @@ class Agent:
         try:
             tool.check_args(args)
         except ToolError as exc:
-            return self._fail(call, "bad-args", f"Error: {exc}")
+            return self._fail(call, "bad-args", f"Error: {exc}", tool)
         if self._copies_note(args):
             return self._fail(call, "bad-args", f"Error: {COPIED_NOTE}")
         if test := self._guarded_test(tool, args):
@@ -737,12 +782,15 @@ class Agent:
         try:
             decision = self.policy.check(tool, args)
             if not decision.allowed:
-                return self._fail(call, "denied", decision.reason)
+                return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
-            return self._fail(call, "tool-error", f"Error: {exc}")
+            return self._fail(call, "tool-error", f"Error: {exc}", tool)
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
-            return self._fail(call, "crash", f"Error: {type(exc).__name__}: {exc}")
+            return self._fail(
+                call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
+            )
+        self._failing.clear()
         if tool.kind(args) == "write":
             path = str(args.get("path") or "")
             # replace_in_files can name a folder: any file in it may have changed.
@@ -974,7 +1022,26 @@ class Agent:
                 args = {**args, "path": str(where)}
         return f"{tool.name} {json.dumps(args, sort_keys=True, default=str)}"
 
-    def _fail(self, call: ToolCall, kind: str, result: str) -> str:
+    def _failing_nudge(self) -> str:
+        """The message for the failed calls in `_failing`, with the tools of
+        their servers that only read, other than the ones that failed."""
+        failed = [tool for tool, _ in self._failing]
+        servers = list(dict.fromkeys(tool.server for tool in failed))
+        readers = [
+            tool.name
+            for tool in self.tools.values()
+            if isinstance(tool, McpTool)
+            and tool.read_only
+            and tool.server in servers
+            and tool not in failed
+        ]
+        return failing_nudge([text for _, text in self._failing], servers, readers)
+
+    def _fail(
+        self, call: ToolCall, kind: str, result: str, tool: Tool | None = None
+    ) -> str:
+        """tool: the tool the call was for, when the call got as far as its
+        arguments being checked, asked about or run."""
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
         # A cut-off call that came with none of its text (Ollama's error names
@@ -983,6 +1050,8 @@ class Agent:
         if key in self._failed_calls and not unseen:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
+        if isinstance(tool, McpTool):
+            self._failing.append((tool, f"{tool.name} {tool.summary(call.arguments)}"))
         # Something else happened: the next call is not one in a row.
         self._last_call, self._in_a_row = None, 0
         self.ui.tool_end(call.name, result, ok=False)
@@ -1153,6 +1222,30 @@ def unfound_nudge(searches: list[str]) -> str:
     )
 
 
+# No more of a server's reading tools than this are named: the message is
+# read again on every later step.
+READERS_NAMED = 3
+
+
+def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> str:
+    """The message sent when calls in a row to MCP servers' tools have failed.
+
+    readers: those servers' tools that only read. Named, they are what a
+    model that answered a question by acting is pointed to."""
+    listing = "\n".join(f"- {call}" for call in calls)
+    look = (
+        "To see what is there and what state it is in, call "
+        f"{' or '.join(readers[:READERS_NAMED])}. If that does not show how to "
+        "do what was asked, say what you tried and what the answers said."
+        if readers
+        else FAILING_NUDGE_END
+    )
+    return (
+        f"Your last {len(calls)} calls to {' and '.join(servers)} tools failed:\n"
+        f"{listing}\n{FAILING_NUDGE_GUESS}{look}"
+    )
+
+
 def run_tests_nudge(tests: list[str]) -> str:
     """The message sent when code changed and the folder's tests were not run."""
     names = ", ".join(tests[:3]) + (f" and {len(tests) - 3} more" * (len(tests) > 3))
@@ -1180,7 +1273,11 @@ def is_turn_start(message: dict[str, Any]) -> bool:
         and content not in NUDGES
         and not (
             isinstance(content, str)
-            and (_UNFOUND_NUDGE.match(content) or content.startswith(TEST_NUDGE_START))
+            and (
+                _UNFOUND_NUDGE.match(content)
+                or _FAILING_NUDGE.match(content)
+                or content.startswith(TEST_NUDGE_START)
+            )
         )
     )
 
