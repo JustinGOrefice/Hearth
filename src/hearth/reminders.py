@@ -47,6 +47,7 @@ SMALL_HOURS_END = 4
 # A lock older than this was left by a process that died while holding it.
 LOCK_STALE = 30.0
 LOCK_WAIT = 10.0
+WINDOWS = os.name == "nt"
 
 EXAMPLES = (
     "'in 20 minutes', 'at 15:00', 'at 3pm', 'tomorrow 9am', 'friday 14:30' or "
@@ -467,6 +468,13 @@ def _locked(path: Path) -> Iterator[None]:
         try:
             handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
+        except PermissionError:
+            # Windows will not make a file while one of the same name is still
+            # being deleted, as the lock is for a moment when it is let go
+            # while something else has it open. A folder Hearth may not write
+            # in gives the same error, so that is let through at the deadline.
+            if not WINDOWS or time.monotonic() > deadline:
+                raise
         except FileExistsError:
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE:
@@ -479,7 +487,7 @@ def _locked(path: Path) -> Iterator[None]:
                     f"{lock} has been held for over {LOCK_WAIT:g} seconds. If no "
                     "other Hearth is running, delete it."
                 ) from None
-            time.sleep(0.02)
+        time.sleep(0.02)
     try:
         os.write(handle, str(os.getpid()).encode())
         os.close(handle)
