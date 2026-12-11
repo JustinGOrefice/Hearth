@@ -81,9 +81,17 @@ ended at the limit is answered with the advice to send less at once, and
 after three in a row the request ends with a note that names
 `HEARTH_MAX_TOKENS`. The error is taken back as a `write_file` call that was
 not run, with the same advice; so is an `error parsing tool call` whose
-reason is `unexpected end of JSON input`. These have not been run against
-either model yet. A reply that says a few words before its call is cut off
-is not covered: it has text, so it reads as an answer.
+reason is `unexpected end of JSON input`. Five such calls in a row end the
+request with the same note. A reply that says a few words before its call is
+cut off is not covered: it has text, so it reads as an answer.
+
+Run on 2026-12-10 (main at ba31973, three runs per case), the advice reached
+both models in all 18 runs, and 12 of them ended with the file written,
+against 1 of 18 before (#211). At a 200-token limit neither model could write
+the file. `bonsai-2:27b` stopped after two messages, but `ornith-1.5:9b` sent
+23 cut-off calls in a row until the step limit, which is why five in a row
+now end the request. Five, not three: at 600 tokens `ornith-1.5:9b` wrote
+the file in all of 16 runs, after 1, 2 or 3 cut-off calls (5, 8 and 3 runs).
 
 `hearth-bench` with `gpt-oss:20b` on an RTX 4080 SUPER (16 GB), Ollama
 0.40.19, each task three times with a 15-step limit, on 2026-12-08:

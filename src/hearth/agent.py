@@ -107,6 +107,14 @@ CUT_OFF_NOTE = (
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
 )
+# Replies in a row whose tool call the token limit cut short, after which the
+# request ends with CUT_OFF_NOTE. The repeat check misses these, since each
+# call reaches a different place, and a call that came in Ollama's error
+# carries no text at all: ornith-1.5:9b sent 23 of them in a row at 200
+# tokens, until the step limit (#211). At 600 tokens it wrote the file in all
+# of 16 runs, after 1, 2 or 3 cut-off calls (5, 8 and 3 runs), so three would
+# stop too soon.
+CUT_OFF_CALLS_BEFORE_STOP = 5
 # Sent after the same call has been made three times in a row with the same
 # result. A remark in the tool result does not stop a small model: asked about
 # something that was not in the project, Qwen3.5 ran one search 25 times, each
@@ -539,7 +547,7 @@ class Agent:
         self._pages.clear()
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
-        nudges = circles = 0
+        nudges = circles = cut_offs = 0
         try:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
@@ -566,6 +574,16 @@ class Agent:
                         self._written.add(written.id)
                         completion.tool_calls = [written]
                         self.messages[-1] = _assistant_message(completion)
+                # A call cut in a loop is told to leave the repeated part out
+                # instead, and is not counted.
+                cut_offs = (
+                    cut_offs + 1
+                    if any(
+                        c.cut_off and c.parse_error != LOOPED_CALL
+                        for c in completion.tool_calls
+                    )
+                    else 0
+                )
                 if not completion.tool_calls:
                     if looped and nudges < MAX_NUDGES:
                         nudges += 1
@@ -620,6 +638,10 @@ class Agent:
                             f"{WRITTEN_COMMAND_NOTE}\n{message['content']}"
                         )
                     self.messages.append(message)
+                if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
+                    self.messages.append({"role": "assistant", "content": CUT_OFF_NOTE})
+                    self.ui.notice(CUT_OFF_NOTE)
+                    return CUT_OFF_NOTE
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
                 failing = len(self._failing) >= FAILURES_BEFORE_NUDGE

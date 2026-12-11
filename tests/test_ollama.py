@@ -12,6 +12,7 @@ import pytest
 from hearth import cli
 from hearth.agent import (
     CUT_OFF_ADVICE,
+    CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
     EMPTY_NUDGE,
@@ -963,6 +964,19 @@ def test_agent_says_an_empty_reply_at_the_limit_was_cut_off(
 def test_agent_stops_with_a_note_when_every_reply_is_cut_off(tmp_path: Path) -> None:
     agent = ollama_agent(tmp_path, *[lines(end("length"))] * 3)
     assert agent.run("Write long.py with thirty small functions") == CUT_OFF_NOTE
+    assert not (tmp_path / "long.py").exists()
+
+
+def test_agent_stops_with_a_note_when_every_call_is_cut_off_in_an_error(
+    tmp_path: Path,
+) -> None:
+    # ornith-1.5:9b at 200 tokens: 23 of these in a row, until the step
+    # limit (#211).
+    stop = CUT_OFF_CALLS_BEFORE_STOP
+    agent = ollama_agent(tmp_path, *[lines({"error": CUT_OFF_ERROR})] * (stop + 1))
+    assert agent.run("Write long.py with thirty small functions") == CUT_OFF_NOTE
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * stop
     assert not (tmp_path / "long.py").exists()
 
 
