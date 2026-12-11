@@ -127,14 +127,132 @@ def test_alike_gives_the_most_alike_first_and_each_fact_once() -> None:
     assert memory.alike(facts, "Prefers tabs in Rust", apart_from=[0, 1, 2]) == [3]
     # A fact that says what the new one says is not one it corrects.
     assert memory.alike(facts, "User works at  ACME.") == []
+    assert memory.alike(facts, "User likes tabs in Go") == []  # #225
     assert memory.alike(facts, "?!") == []
     assert memory.alike([], "Works at Globex") == []
+    # A copy in other words counts once too (#225).
+    facts[2] = "- User prefers tabs in Go (2026-12-05)"
+    assert memory.alike(facts, "Prefers tabs in Rust", apart_from=[0]) == [1, 3]
+
+
+def test_alike_names_a_fact_that_differs_by_a_plural() -> None:
+    # Not said again: "Has cats" says more than "Has a cat" (#225).
+    assert memory.known(["- Has a cat (2026-12-01)"], "User has cats") == []
+    assert memory.alike(["- Has a cat (2026-12-01)"], "User has cats") == [0]
 
 
 def test_known_finds_a_fact_whatever_its_date() -> None:
     assert memory.known(FACTS, "i use  NPM") == [1]
     assert memory.known(FACTS, "I use npm (2026-12-09)") == [1]
     assert memory.known(FACTS, "I use npm scripts") == []
+
+
+# Facts Qwen3.5 saved again in other words, in the same turn, beside the one
+# first saved (#225), and more like them.
+@pytest.mark.parametrize(
+    ("new", "old"),
+    [
+        ("User switched from VS Code to Neovim as their primary editor", "Switched from VS Code to Neovim as their primary editor"),
+        ("User works as a product manager", "Works as a product manager"),
+        ("User likes dark mode in VS Code", "User prefers dark mode in VS Code"),
+        ("The user's editor is Neovim.", "User's editor is Neovim"),
+        ("User: has a dog named Rex!", "Has dog named Rex"),
+        ("Loves hiking on the weekends", "Enjoys hiking on weekends"),
+        ("?!", "?!"),
+    ],
+)  # fmt: skip
+def test_known_finds_a_fact_said_again_in_other_words(new: str, old: str) -> None:
+    assert memory.known([*FACTS, f"- {old} (2026-12-01)"], new) == [3]
+
+
+# Facts that differ, though by a word or a letter. Refused, the new one would
+# be lost.
+@pytest.mark.parametrize(
+    ("new", "old"),
+    [
+        ("Prefers tabs in Go", "Prefers tabs in Python"),
+        ("User works at Globex", "Works at Acme"),
+        ("Has cats", "Has a cat"),
+        ("Works in user research", "Works in research"),
+        ("Does not like dark mode", "Likes dark mode"),
+        ("Liked dark mode", "Likes dark mode"),
+        ("Uses VS Code", "Prefers VS Code"),
+        ("Likes Go and prefers Python", "Prefers Go and likes Python"),
+        ("Likes Go", "Likes Go more than Python"),
+        ("Uses C++", "Uses C"),
+        ("User's wife works as a product manager", "Works as a product manager"),
+        ("!?", "?!"),
+    ],
+)  # fmt: skip
+def test_known_leaves_out_facts_that_differ(new: str, old: str) -> None:
+    assert memory.known([f"- {old} (2026-12-01)"], new) == []
+    assert memory.known([f"- {new} (2026-12-01)"], old) == []
+
+
+# Every pair #219 tried while choosing when to name an older fact, with
+# whether it is named: none of them says the same, and each is named or not
+# as it was before #225.
+@pytest.mark.parametrize(
+    ("new", "old", "named"),
+    [
+        ("User uses pnpm instead of npm for JavaScript projects.", "Uses npm for JavaScript projects", True),
+        ("Uses pnpm for JavaScript projects", "Uses npm for JavaScript projects", True),
+        ("User prefers yarn for JavaScript projects instead of npm.", "Uses npm for JavaScript projects", True),
+        ("User uses yarn for JavaScript projects instead of npm", "Uses npm for JavaScript projects", True),
+        ("User uses yarn instead of npm", "Uses npm for JavaScript projects", False),
+        ("Uses pnpm", "Uses npm for JavaScript projects", False),
+        ("User no longer works at Acme.", "Works at Acme", True),
+        ("User works at Globex", "Works at Acme", True),
+        ("User left Acme last month", "Works at Acme", True),
+        ("User prefers spaces instead of tabs in code, in every language.", "Prefers tabs in Python", False),
+        ("User prefers spaces over tabs in code formatting, in every language.", "Prefers tabs in Python", False),
+        ("Does not prefer tabs in Python or Go", "Prefers tabs in Python", True),
+        ("Prefers spaces in Go", "Prefers tabs in Go", True),
+        ("Prefers spaces in Go", "Prefers tabs in Python", False),
+        ("User uses Neovim instead of VS Code", "Uses VS Code as their editor", True),
+        ("Uses Neovim as their editor", "Uses VS Code as their editor", True),
+        ("Switched from VS Code to Neovim as their primary editor", "Uses VS Code as their editor", True),
+        ("User's editor is Neovim", "Uses VS Code as their editor", False),
+        ("User lives in Denver.", "Lives in Boston", True),
+        ("User moved to Denver", "Lives in Boston", False),
+        ("Has a dog named Max", "Has a dog named Rex", True),
+        ("User's dog is named Max, not Rex", "Has a dog named Rex", True),
+        ("User is a product manager", "Works as a backend developer", False),
+        ("Works as a product manager", "Works as a backend developer", False),
+        ("Uses Python for work", "Works at Acme", False),
+        ("Uses Python for work", "Prefers tabs in Python", False),
+        ("Uses Python for work", "Uses npm for JavaScript projects", False),
+        ("Uses Python for work", "Works as a backend developer", False),
+        ("User uses Python for data work.", "Prefers tabs in Python", False),
+        ("User uses Python for data work.", "Works at Acme", False),
+        ("User has a cat named Tom.", "Has a dog named Rex", False),
+        ("Prefers dark mode", "Prefers tabs in Python", False),
+        ("User prefers dark mode in VS Code", "Uses VS Code as their editor", True),
+        ("Prefers dark mode in VS Code", "Prefers tabs in Go", False),
+        ("Uses Vim", "Uses npm for JavaScript projects", False),
+        ("Uses Docker for local development", "Uses npm for JavaScript projects", False),
+        ("Uses TypeScript for frontend projects", "Uses npm for JavaScript projects", False),
+        ("Uses TypeScript for frontend work", "Uses npm for JavaScript projects", False),
+        ("Works from home on Fridays", "Works at Acme", False),
+        ("Lives with two cats", "Lives in Boston", False),
+        ("User's name is Sam", "Has a dog named Rex", False),
+        ("Prefers short answers", "Prefers tabs in Python", False),
+        ("Writes tests in Python", "Prefers tabs in Python", False),
+        ("Prefers pytest for Python tests", "Prefers tabs in Python", False),
+        ("Visits Boston often for work", "Lives in Boston", True),
+        ("User's sister also lives in Boston.", "Lives in Boston", True),
+        ("User is learning piano.", "Is learning Spanish", True),
+        ("Your brother has two kids.", "Has two kids", True),
+        ("User drinks tea both in the morning and in the evening.", "Drinks tea in the morning", True),
+        ("Uses Windows 11", "Uses VS Code as their editor", False),
+        ("Prefers tabs in Rust", "Prefers tabs in Go", True),
+        ("User prefers tabs in Rust code formatting", "Prefers tabs in Go", False),
+    ],
+)  # fmt: skip
+def test_no_pair_219_tried_says_the_same(new: str, old: str, named: bool) -> None:
+    facts = [f"- {old} (2026-12-01)"]
+    assert memory.known(facts, new) == []
+    assert memory.alike(facts, new) == ([0] if named else [])
 
 
 def test_add_and_remove_leave_the_other_lines_as_they_are(path: Path) -> None:
