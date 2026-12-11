@@ -936,6 +936,9 @@ class ChatClient:
     default_model = ""
     # The context budget when none was chosen; None keeps Settings' own.
     default_context_budget: int | None = None
+    # Whether a file's older pages are replaced by a note as the model reads
+    # on in it: Settings.replace_older_pages on this server.
+    replaces_older_pages = True
 
     def __init__(
         self,
@@ -1269,6 +1272,14 @@ class OllamaClient(ChatClient):
     # long tasks failed; at 32,000 they passed, and bonsai-2:27b took 542 s
     # for the 24 tasks three times against 841 s (#111). 60,000 did no better.
     default_context_budget = 32000
+    # With a file's older pages replaced once they pass 8,000 characters,
+    # which is any two whole pages, bonsai-2:27b never had more than one page
+    # of a long file in front of it. It read reports.py, and atom.py with
+    # legacy_atom.py, again and again until it was stopped: long-report-doc
+    # and long-compare fell from 2 of 2 to 0 of 2, and the largest prompt from
+    # about 25,000 tokens to 9,400 (#203). The 32,000 budget has room for the
+    # files whole, and these models answer from them.
+    replaces_older_pages = False
 
     def __init__(
         self,

@@ -243,16 +243,19 @@ def task_settings(
     *,
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
+    replace_older_pages: bool = True,
 ) -> Settings:
     """The settings every task runs with. HEARTH_ variables are not read, so
     that a run does not depend on the shell it was started from; the limits
-    on conversation size come from hearth-bench's own options (#137)."""
+    on conversation size come from hearth-bench's own options (#137), and
+    whether a file's older pages are replaced from the server found (#203)."""
     settings = Settings(
         model=model,
         temperature=0.0,
         permission_mode="auto",
         max_steps=max_steps,
         home=home,  # keeps the user's real memory out of it
+        replace_older_pages=replace_older_pages,
     )
     if context_budget is not None:
         settings.context_budget = context_budget
@@ -273,6 +276,7 @@ def run_task(
     keep: bool = False,
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
+    replace_older_pages: bool = True,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
     # In full, as tools give paths: the temporary folder can have a second
@@ -289,6 +293,7 @@ def run_task(
         root / "home",
         context_budget=context_budget,
         tool_output_chars=tool_output_chars,
+        replace_older_pages=replace_older_pages,
     )
     if task.web:
         settings.search_url = SEARCH_URL
@@ -773,6 +778,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
     context_budget = settings.context_budget
+    # The server's, as connect() left it: tasks run as Hearth does there.
+    replace_older_pages = settings.replace_older_pages
 
     out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     results: list[TaskResult] = []
@@ -784,6 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(),
             context_budget=context_budget,
             tool_output_chars=args.tool_output_chars,
+            replace_older_pages=replace_older_pages,
         )
         record: dict[str, Any] = {
             "date": datetime.now().isoformat(timespec="seconds"),
@@ -798,6 +806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
                 "tool_output_chars": used.tool_output_chars,
+                "replace_older_pages": used.replace_older_pages,
                 "thinking": used.thinking,
                 "max_steps": used.max_steps,
             },
@@ -853,6 +862,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             max_steps=args.max_steps, verbose=args.verbose,
                             keep=args.keep, context_budget=context_budget,
                             tool_output_chars=args.tool_output_chars,
+                            replace_older_pages=replace_older_pages,
                         )  # fmt: skip
                         results.append(result)
                         save()

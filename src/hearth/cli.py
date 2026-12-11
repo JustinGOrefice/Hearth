@@ -637,6 +637,7 @@ def connect(
     settings.backend becomes the server found. When no model was chosen and
     that server is not Lemonade, the model becomes the server's default; so
     does the context budget, if none was chosen and the server has one.
+    Whether a file's older pages are replaced is the server's choice too.
     """
     errors: list[str] = []
     tried: list[str] = []
@@ -650,6 +651,7 @@ def connect(
             errors.append(str(exc))
             continue
         settings.backend = client.backend
+        settings.replace_older_pages = client.replaces_older_pages
         if settings.model == DEFAULT_MODEL:
             settings.model = client.default_model
         if not settings.context_budget_set and client.default_context_budget:

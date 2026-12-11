@@ -450,6 +450,8 @@ def test_connect_finds_ollama_when_lemonade_is_not_running(
     assert (settings.backend, settings.model) == ("ollama", "bonsai-2:27b")
     assert settings.context_budget == 32000
     assert client.num_ctx == settings.context_window == 32000 + 2048 + 2048
+    # A long file stays in view whole: its older pages are not replaced (#203).
+    assert not settings.replace_older_pages
 
 
 def test_connect_keeps_a_chosen_budget_on_ollama(
@@ -490,6 +492,7 @@ def test_connect_prefers_lemonade(settings: Settings) -> None:
     assert isinstance(client, LemonadeClient)
     assert (settings.backend, settings.model) == ("lemonade", "Qwen3.5-4B-NPU")
     assert settings.context_budget == 16000  # a limit on waiting for the NPU
+    assert settings.replace_older_pages  # Qwen3.5 loses the request otherwise (#58)
 
 
 def test_connect_failure_names_both_servers(

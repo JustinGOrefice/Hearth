@@ -193,6 +193,17 @@ The window grows with the budget: `bonsai-2:27b` takes 8.5 GiB at 16,000, 9.5
 at 32,000 and 11.3 at 60,000. On a card with less memory, a smaller
 `HEARTH_CONTEXT_BUDGET` keeps the model off the CPU.
 
+On the NPU, a file's older pages are replaced by a note once its pages pass
+8,000 characters ([Keeping steps few and short](Keeping-Steps-Short)). On Ollama they
+are not. For the day they were (#177), `bonsai-2:27b` failed both `long-*`
+tasks in every run, where it had passed 2 of 2 just before
+(`hearth-bench -m bonsai-2:27b -t long-report-doc,long-compare --repeat 2`,
+RTX 4080 SUPER, Ollama 0.40.19, 2026-12-10, #203). Two whole pages are already
+more than 8,000 characters, so it only ever had the newest page of a file: its
+largest prompt fell from about 25,000 tokens to 9,400, and it read the same
+files again until it was stopped, 50 `read_file` calls in `long-compare`. The
+32,000 budget has room for these files whole, which is what it is for.
+
 More tool output did not help. With `HEARTH_TOOL_OUTPUT_CHARS` at 12,000
 instead of 6,000, `bonsai-2:27b` passed 69 at both 32,000 and 60,000, the same,
 and `ornith-1.5:9b` 66 and 67, against 67 and 69. `ornith-1.5:9b` read each
