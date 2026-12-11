@@ -1389,6 +1389,37 @@ def test_when_no_look_works_the_call_is_held_back_and_counts_as_failed(
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (0, 1)
 
 
+def test_a_look_that_breaks_does_not_end_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The MCP client lets some errors through as they are, such as a time
+    # limit inside the SDK. The model's own call is caught as a crash; a look
+    # Hearth makes in its place must not end the turn either.
+    class Broken(Garage):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            if tool == "GetLiveContext":
+                self.calls.append((server, tool, args))
+                raise RuntimeError("the stream closed")
+            return super().call_tool(server, tool, args)
+
+    host = Broken()
+    model = Model(
+        turn_on(1, "garage heater"),
+        turn_on(2, "garage"),
+        Completion("The house is not answering."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Turn on the garage heater.") == "The house is not answering."
+    assert results(agent)[1] == LOOK_FIRST.format(
+        server="home", readers="home_GetLiveContext"
+    )
+    assert host.calls[1:] == [
+        ("home", "GetLiveContext", {"name": "garage"}),
+        ("home", "GetLiveContext", {}),
+    ]
+
+
 def test_a_refused_look_holds_back_nothing(settings: Settings, tmp_path: Path) -> None:
     class Busy(House):
         def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:

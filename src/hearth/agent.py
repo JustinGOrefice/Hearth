@@ -1355,7 +1355,11 @@ class Agent:
         for given in tries:
             try:
                 result = reader.run(given, self.ctx)
-            except ToolError:
+            # Any error, as a call the model makes is caught: a look Hearth
+            # makes must not end the turn where the model's own call would
+            # not. The MCP client lets some through as they are, such as a
+            # time limit inside the SDK.
+            except Exception:  # noqa: BLE001 - a look that breaks did not work
                 continue
             self.last_stats.looks_instead += 1
             self._look_first.discard(tool.server)
