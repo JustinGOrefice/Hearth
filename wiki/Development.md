@@ -87,6 +87,10 @@ Run tests:
 uv run pytest
 ```
 
+On Windows, only an administrator, or an account with Developer Mode on, may
+make a symbolic link. For any other account, the tests that make one are
+skipped. CI's runner is an administrator, so CI runs them.
+
 Run tests with coverage:
 ```bash
 uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80

@@ -1564,7 +1564,14 @@ def edit_memory(path: Path, ui: TerminalUI) -> None:
 
 def _setup_readline(history: Path) -> None:
     try:
-        import readline
+        if sys.platform == "win32":
+            # typeshed declares readline's functions only off Windows, so
+            # mypy run there finds none, though pyreadline3 has them (#215).
+            import importlib
+
+            readline: Any = importlib.import_module("readline")
+        else:
+            import readline
     except ImportError:  # pragma: no cover - Windows without pyreadline
         return
     history.parent.mkdir(parents=True, exist_ok=True)

@@ -58,6 +58,23 @@ def ctx(tmp_path: Path) -> ToolContext:
     return ToolContext(cwd=work, memory_path=tmp_path / "home" / "memory.md")
 
 
+def make_symlink(
+    link: Path, target: Path, *, target_is_directory: bool = False
+) -> None:
+    """Make link point at target, or skip the test where Windows refuses.
+
+    Windows lets an account make a symbolic link only as an administrator or
+    with Developer Mode on (#215). CI's runner is an administrator, so CI
+    runs every test that makes one.
+    """
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
+            raise
+        pytest.skip("this account cannot make symlinks")
+
+
 # -- bash ----------------------------------------------------------------------
 
 
@@ -1360,18 +1377,27 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
     for name, data in untouched.items():
         (ctx.cwd / name).write_bytes(data)
     (ctx.cwd / "win.txt").write_bytes(b"old_name\r\nold_name\r\n")
-    outside = ctx.cwd.parent / "outside.txt"
-    outside.write_text("old_name\n")
-    (ctx.cwd / "link.txt").symlink_to(outside)
 
     assert replace(ctx, "old_name", "new_name") == [
         "Replaced old_name with new_name in 2 places in 1 file:",
         "win.txt: 2",
     ]
     assert (ctx.cwd / "win.txt").read_bytes() == b"new_name\r\nnew_name\r\n"
-    assert outside.read_text() == "old_name\n"
     for name, data in untouched.items():
         assert (ctx.cwd / name).read_bytes() == data
+
+
+def test_replace_in_files_leaves_a_link_alone(ctx: ToolContext) -> None:
+    (ctx.cwd / "a.txt").write_text("old_name\n")
+    outside = ctx.cwd.parent / "outside.txt"
+    outside.write_text("old_name\n")
+    make_symlink(ctx.cwd / "link.txt", outside)
+
+    assert replace(ctx, "old_name", "new_name") == [
+        "Replaced old_name with new_name in 1 place in 1 file:",
+        "a.txt: 1",
+    ]
+    assert outside.read_text() == "old_name\n"
 
 
 def test_replace_in_files_takes_one_file_and_text_that_is_not_a_name(
@@ -1828,7 +1854,6 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
     (ctx.cwd / ".claude" / "runs" / "fresh.jsonl").write_text(f"{article}\n" * 400)
     (ctx.cwd / ".claude" / "more.jsonl").write_text(f"{article}\n" * 400)
     make_tree(ctx.cwd, "src/.cache/x.py", ".github/ci.yml", "src/sources.py", "z.py")
-    (ctx.cwd / ".loop").symlink_to(ctx.cwd, target_is_directory=True)
 
     walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
     assert walked == [
@@ -1851,6 +1876,16 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
     )
     assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]
+
+
+def test_a_hidden_link_to_a_folder_is_not_walked(ctx: ToolContext) -> None:
+    # .loop leads back to the folder: followed, it would be walked over and
+    # over. Like os.walk, _walk_files does not follow links.
+    make_tree(ctx.cwd, "z.py", ".github/ci.yml")
+    make_symlink(ctx.cwd / ".loop", ctx.cwd, target_is_directory=True)
+
+    walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
+    assert walked == ["z.py", ".github/ci.yml"]
 
 
 def test_grep_and_glob_stay_within_the_output_limit(ctx: ToolContext) -> None:
@@ -1901,7 +1936,7 @@ def test_web_fetch_converts_html(ctx: ToolContext) -> None:
 
 def test_glob_survives_broken_symlinks(ctx: ToolContext) -> None:
     (ctx.cwd / "a.py").write_text("")
-    (ctx.cwd / "dangling.py").symlink_to(ctx.cwd / "missing.py")
+    make_symlink(ctx.cwd / "dangling.py", ctx.cwd / "missing.py")
     out = GlobTool().run({"pattern": "*.py"}, ctx)
     assert "a.py" in out.splitlines()
 
