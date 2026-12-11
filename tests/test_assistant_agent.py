@@ -320,6 +320,24 @@ def test_a_call_stuck_repeating_itself_is_not_asked_for_again(
     assert agent.last_stats.longer_replies == 0
 
 
+def test_a_longer_reply_cut_off_too_counts_once_toward_the_stop(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Each step asks once more, and both replies are cut off: the step counts
+    # once among the cut-off calls in a row that end the request (#211).
+    settings.max_tokens = 600
+    steps = CUT_OFF_CALLS_BEFORE_STOP
+    model = FakeModel(*[cut_write(80, 3000)] * (2 * steps), Completion("unused"))
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20096
+
+    assert agent.run("write long.py") == CUT_OFF_NOTE
+
+    assert model.max_tokens == [600, 16840] * steps
+    assert agent.last_stats.longer_replies == steps
+    assert agent.last_stats.steps == steps
+
+
 def test_a_call_cut_off_by_a_loop_is_not_run_and_said_so(
     settings: Settings, tmp_path: Path
 ) -> None:

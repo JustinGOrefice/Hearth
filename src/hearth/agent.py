@@ -561,10 +561,10 @@ class Agent:
                 _count(completion, stats)
                 if longer := self._longer_reply(completion):
                     # The same request with room for the whole call (#125).
-                    cut = next(c for c in completion.tool_calls if c.cut_off)
+                    cut_call = next(c for c in completion.tool_calls if c.cut_off)
                     self.ui.notice(
                         f"(The reply reached its limit of {self.settings.max_tokens} "
-                        f"tokens in the middle of a {cut.name} call: asking again "
+                        f"tokens in the middle of a {cut_call.name} call: asking again "
                         f"with room for {longer}.)"
                     )
                     completion = self._complete(schemas, max_tokens=longer)
