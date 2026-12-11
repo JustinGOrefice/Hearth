@@ -22,6 +22,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import contextvars
+import difflib
 import logging
 import os
 import queue
@@ -35,6 +36,7 @@ from typing import Any, TextIO, TypeVar
 import httpx2
 import mcp_types
 from mcp import Client, StdioServerParameters
+from mcp.client.auth import OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
@@ -127,6 +129,9 @@ class McpBridge:
         # Bumped when a server's tools change, so the agent fetches them again.
         self.version = 0
         self._notices: list[str] = []
+        # Notices about an entry's own names, said once however often the
+        # tools are listed.
+        self._said: set[str] = set()
         self._lock = threading.Lock()
         # A stdio server's stderr: the debug log, never the terminal.
         self._errlog: TextIO = _open_log(debug_log)
@@ -155,10 +160,15 @@ class McpBridge:
             for tool in state.tools:
                 if wanted is None or tool.name in wanted:
                     offered.append((state, tool))
+            for notice in unknown_names(state.config, [t.name for t in state.tools]):
+                if notice not in self._said:
+                    self._said.add(notice)
+                    self._warn(notice)
         names, notices = unique_names(
             [(s.config.name, t.name) for s, t in offered], taken
         )
-        self._notices.extend(n for n in notices if n not in self._notices)
+        for notice in notices:
+            self._warn(notice)
         tools: dict[str, Tool] = {}
         for state, tool in offered:
             name = names.get((state.config.name, tool.name))
@@ -581,6 +591,56 @@ def _quiet_libraries(errlog: TextIO) -> None:
         _LOG_HANDLERS[name] = handler
 
 
+# What each list of names in an entry does, for a name that matches no tool.
+_LISTS = {
+    "tools": "nothing is offered for it",
+    "read_only": "no tool runs without asking for it",
+    "always_ask": "no tool is held back for it in auto mode",
+}
+
+
+def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
+    """One notice for each name in an entry's `tools`, `read_only` or
+    `always_ask` that is not a tool the server has.
+
+    The names are matched exactly, so one that is off by a prefix does
+    nothing, and says nothing either: a tool the entry meant to hold back
+    would run in auto mode. Home Assistant's own names changed that way, from
+    HassTurnOn to intent__HassTurnOn.
+    """
+    notices: list[str] = []
+    lists: dict[str, Iterable[str]] = {
+        "tools": config.tools or [],
+        "read_only": config.read_only,
+        "always_ask": config.always_ask,
+    }
+    for key, names in lists.items():
+        for name in sorted(set(names) - set(offered)):
+            close = _closest(name, offered)
+            notices.append(
+                f"MCP server {config.name}: `{key}` in its entry names {name!r}, "
+                f"which is not one of its tools, so {_LISTS[key]}."
+                + (f" Did you mean {close!r}?" if close else "")
+                + " `hearth --doctor` lists its tools."
+            )
+    return notices
+
+
+def _closest(name: str, offered: list[str]) -> str | None:
+    """The server's tool a name most likely meant: the one that ends with it
+    after a prefix, else the nearest spelling."""
+    lower = name.lower()
+    ends = [
+        tool
+        for tool in offered
+        if tool.lower().endswith(lower) and not tool[: -len(name)][-1:].isalnum()
+    ]
+    if len(ends) == 1:
+        return ends[0]
+    near = difflib.get_close_matches(name, offered, n=1, cutoff=0.8)
+    return near[0] if near else None
+
+
 def describe(exc: BaseException) -> str:
     """One line for why a server failed, from inside the task groups that
     anyio wraps errors in. Never a header's or a token's value."""
@@ -594,5 +654,12 @@ def describe(exc: BaseException) -> str:
         return f"it answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
+    if isinstance(exc, OAuthRegistrationError):
+        # The SDK's words give the status, and never a token.
+        return (
+            f"it would not register Hearth as a client ({str(exc).strip()}). "
+            "Where a server registers no clients, its entry needs a "
+            '`client_id`: for Home Assistant, "http://127.0.0.1"'
+        )
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__

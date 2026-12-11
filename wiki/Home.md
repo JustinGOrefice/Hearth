@@ -25,7 +25,7 @@ these:
 - [Using Hearth](Using-Hearth): commands, permissions, the bash tool, project instructions and memory
 - [Configuration](Configuration): the `HEARTH_` settings and flags
 - [MCP servers](MCP-Servers): tools from other programs, and signing in to them
-- [Home Assistant](Home-Assistant): lights, switches and thermostats (a draft)
+- [Home Assistant](Home-Assistant): lights, switches and thermostats (tried on a test instance)
 - [Everyday tools](Everyday-Tools): notes, email and calendar (a draft)
 - [Running on the NPU](Running-on-the-NPU): Lemonade Server on a Ryzen AI NPU, and the stream fixes it needs
 - [Running on a GPU](Running-on-a-GPU): Ollama on an NVIDIA or AMD graphics card, and its results

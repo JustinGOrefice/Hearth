@@ -7,6 +7,7 @@ authorization server in front of it.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import socket
@@ -16,6 +17,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import mcp_types as types
 from mcp.server import MCPServer
@@ -28,9 +30,13 @@ from mcp.server.auth.provider import (
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import Context
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    OAuthClientInformationFull,
+    OAuthToken,
+)
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel
+from pydantic import AnyUrl, BaseModel
 
 
 class Point(BaseModel):
@@ -222,11 +228,28 @@ def _text(text: str, error: bool = False) -> types.CallToolResult:
 # -- a fake OAuth authorization server ------------------------------------------
 
 
-class OAuthServer:
-    """Signs in anyone at once: authorize redirects straight back with a code."""
+class HouseClient(OAuthClientInformationFull):
+    """A client as Home Assistant knows one: nobody registered it, its ID is an
+    address, and the browser is sent back only to that address, port included."""
 
-    def __init__(self, token_lifetime: int = 3600) -> None:
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        ours, theirs = urlsplit(self.client_id or ""), urlsplit(str(redirect_uri))
+        if redirect_uri is None or ours[:2] != theirs[:2]:
+            raise InvalidRedirectUriError("Invalid redirect URI")
+        return redirect_uri
+
+
+class OAuthServer:
+    """Signs in anyone at once: authorize redirects straight back with a code.
+
+    With `house`, it is laid out the way Home Assistant 2026.12 is: clients
+    are not registered (see HouseClient), and sign-in and tokens are under
+    /auth, which only its own description of itself says.
+    """
+
+    def __init__(self, token_lifetime: int = 3600, house: bool = False) -> None:
         self.token_lifetime = token_lifetime
+        self.house = house
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.access: dict[str, AccessToken] = {}
@@ -235,6 +258,15 @@ class OAuthServer:
         self.denied = False
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        if self.house:
+            parts = urlsplit(client_id)
+            if parts.scheme not in {"http", "https"} or not parts.netloc:
+                return None
+            return HouseClient(
+                client_id=client_id,
+                redirect_uris=[client_id],  # type: ignore[list-item]
+                token_endpoint_auth_method="none",
+            )
         return self.clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -344,7 +376,9 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
 
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    app = make_server(auth, base).streamable_http_app()
+    app: Any = make_server(auth, base).streamable_http_app()
+    if auth is not None and auth.house:
+        app = _house_addresses(app, base)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -359,6 +393,42 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(10)
+
+
+def _house_addresses(app: Any, base: str) -> Any:
+    """Home Assistant's addresses in front of the SDK's: sign-in and tokens
+    under /auth, nothing at the SDK's own places, and no registration."""
+    about = {
+        "issuer": base,
+        "authorization_endpoint": f"{base}/auth/authorize",
+        "token_endpoint": f"{base}/auth/token",
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "client_id_metadata_document_supported": True,
+        "code_challenge_methods_supported": ["S256"],
+        "response_types_supported": ["code"],
+    }
+
+    async def answer(send: Any, status: int, body: bytes, kind: bytes) -> None:
+        headers = [(b"content-type", kind), (b"content-length", b"%d" % len(body))]
+        await send({"type": "http.response.start", "status": status,
+                    "headers": headers})  # fmt: skip
+        await send({"type": "http.response.body", "body": body})
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path == "/.well-known/oauth-authorization-server":
+                body = json.dumps(about).encode()
+                return await answer(send, 200, body, b"application/json")
+            if path in {"/authorize", "/token", "/register"}:
+                return await answer(send, 404, b"404: Not Found", b"text/plain")
+            if path in {"/auth/authorize", "/auth/token"}:
+                path = path.removeprefix("/auth")
+                scope = {**scope, "path": path, "raw_path": path.encode()}
+        await app(scope, receive, send)
+
+    return wrapped
 
 
 if __name__ == "__main__":

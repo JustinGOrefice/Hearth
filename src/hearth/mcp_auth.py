@@ -35,6 +35,7 @@ from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
     OAuthClientMetadata,
+    OAuthMetadata,
     OAuthToken,
 )
 
@@ -148,12 +149,12 @@ class TokenStore:
         self.save_tokens(tokens)
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
-        if self.server.client_id:
+        if client_id := self.client_id():
             # A client the user registered themselves, as Google's and
             # Microsoft's sign-in services need. A loopback redirect may use
             # any port (RFC 8252).
             return OAuthClientInformationFull(
-                client_id=self.server.client_id,
+                client_id=client_id,
                 client_secret=self.server.client_secret,
                 redirect_uris=[self._redirect()],  # type: ignore[list-item]
                 token_endpoint_auth_method=(
@@ -168,9 +169,10 @@ class TokenStore:
         except ValueError:
             return None
         # A client registered for another redirect port cannot be sent back to
-        # this listener: register again.
+        # this listener: register again. So too for what `save_tokens` keeps
+        # for an entry that had a client ID and no longer has.
         uris = [str(uri) for uri in info.redirect_uris or []]
-        if self.redirect_uri and self.redirect_uri not in uris:
+        if not info.client_id or (self.redirect_uri and self.redirect_uri not in uris):
             return None
         return info
 
@@ -183,6 +185,22 @@ class TokenStore:
 
     def _redirect(self) -> str:
         return self.redirect_uri or f"http://127.0.0.1{CALLBACK_PATH}"
+
+    def client_id(self) -> str | None:
+        """The client ID to send: the entry's, or for `http://127.0.0.1` the
+        address the sign-in comes back to.
+
+        Home Assistant has no registered clients. It takes an address as the
+        client ID, and sends the browser back only to that same address, port
+        included. Hearth's listener picks its port at each sign-in, so the
+        entry cannot name it: the port is added here, and kept with the
+        tokens, since they can only be refreshed under the same client ID.
+        """
+        given = self.server.client_id
+        if given is None or not is_this_machine(given):
+            return given
+        parts = urlsplit(self._redirect())
+        return f"{parts.scheme}://{parts.netloc}/"
 
     def read_tokens(self) -> dict[str, Any] | None:
         """The saved tokens, from the keyring first and then the file."""
@@ -207,7 +225,11 @@ class TokenStore:
             "tokens": tokens.model_dump(mode="json", exclude_none=True),
             "expires_at": self.expires_at,
         }
-        data = self._read_file()
+        data = before = self._read_file()
+        if self.server.client_id and is_this_machine(self.server.client_id):
+            # Where this sign-in came back to: a later run reads it to send
+            # the same client ID (see `client_id`). It is not a secret.
+            data = {**data, "client": {"redirect_uris": [self._redirect()]}}
         if self.keyring is not None:
             try:
                 self.keyring.set_password(
@@ -220,11 +242,33 @@ class TokenStore:
                     f"{self.path}, readable by you only."
                 )
             else:
-                if data.pop("tokens", None) is not None:
+                data.pop("tokens", None)
+                if data != before:
                     self._write_file(data)
                 return
         data["tokens"] = saved
         self._write_file(data)
+
+    def read_endpoints(self) -> OAuthMetadata | None:
+        """What the sign-in service said about itself at the last sign-in."""
+        saved = self._read_file().get("endpoints")
+        if not isinstance(saved, dict):
+            return None
+        try:
+            return OAuthMetadata.model_validate(saved)
+        except ValueError:
+            return None
+
+    def save_endpoints(self, endpoints: OAuthMetadata | None) -> None:
+        """Keep the sign-in service's addresses with the tokens. They are not
+        secret, and a later run needs them to refresh the tokens."""
+        if endpoints is None:
+            return
+        data = self._read_file()
+        saved = endpoints.model_dump(mode="json", exclude_none=True)
+        if data.get("endpoints") != saved:
+            data["endpoints"] = saved
+            self._write_file(data)
 
     def where(self) -> str:
         """Where this server's tokens are kept, for --doctor."""
@@ -268,15 +312,40 @@ class TokenStore:
         os.replace(temporary, self.path)
 
 
+def is_this_machine(client_id: str) -> bool:
+    """Whether a client ID is `http://127.0.0.1` with no port: the entry's way
+    of saying "the address Hearth's sign-in comes back to"."""
+    try:
+        parts = urlsplit(client_id)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and parts.hostname == "127.0.0.1"
+        and port is None
+        and parts.path in {"", "/"}
+        and not parts.query
+        and not parts.fragment
+        and parts.username is None
+    )
+
+
 # -- the provider -----------------------------------------------------------------
 
 
 class _Provider(OAuthClientProvider):
-    """The SDK's provider, told when the saved access token runs out.
+    """The SDK's provider, told two things it does not keep between runs.
 
-    The SDK computes that only for tokens it receives, so a token saved by an
-    earlier run would be sent after it expired, and the 401 would start a
-    whole new sign-in instead of a refresh.
+    - When the saved access token runs out. The SDK computes that only for
+      tokens it receives, so a token saved by an earlier run would be sent
+      after it expired, and the 401 would start a whole new sign-in instead
+      of a refresh.
+    - Where the sign-in service takes a refresh. The SDK learns that during a
+      sign-in, and a later run that has not asked would send the refresh to
+      `/token` on the MCP server's own host. That is right for few services:
+      Home Assistant's is `/auth/token`, and Google's is on another host. So
+      the service's addresses are saved at sign-in and given back here.
     """
 
     store: TokenStore
@@ -284,6 +353,12 @@ class _Provider(OAuthClientProvider):
     async def _initialize(self) -> None:
         await super()._initialize()
         self.context.token_expiry_time = self.store.expires_at
+        if self.context.oauth_metadata is None:
+            self.context.oauth_metadata = self.store.read_endpoints()
+
+    async def _handle_token_response(self, response: Any) -> None:
+        await super()._handle_token_response(response)
+        self.store.save_endpoints(self.context.oauth_metadata)
 
 
 def oauth_provider(

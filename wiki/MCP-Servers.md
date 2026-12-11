@@ -27,7 +27,7 @@ server's README:
     "home": {
       "url": "http://192.168.1.20:8123/api/mcp",
       "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-      "always_ask": ["HassTurnOn", "HassTurnOff"]
+      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
     },
     "notes": {
       "command": "npx",
@@ -53,11 +53,15 @@ Hearth's own keys, per server:
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
 | `read_only` | tools that run without asking, in every mode |
-| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)) |
+| `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)) |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
 | `auth` | `"oauth"` to sign in; see below |
 | `client_id`, `client_secret`, `scopes` | for an OAuth server that does not let clients register themselves |
+
+`tools`, `read_only` and `always_ask` match a server's tool names exactly. A
+name the server does not have does nothing, so Hearth says so when it starts
+and in `--doctor`, with the tool it most likely meant.
 
 A bad entry names the server and the key, and Hearth starts without that
 server. Only your own file is read: a project's `.mcp.json` would let a cloned
@@ -65,9 +69,9 @@ repository start programs on your computer.
 
 ## Using them
 
-Each tool is offered as `<server>_<tool>`, such as `home_HassTurnOn`. A model
-that calls a tool by its bare name (`HassTurnOn`) gets the one it meant, if
-only one server has it. The system prompt names each connected server.
+Each tool is offered as `<server>_<tool>`, such as `home_intent__HassTurnOn`.
+A model that calls a tool by its bare name (`intent__HassTurnOn`) gets the one
+it meant, if only one server has it. The system prompt names each connected server.
 
 - Servers start in parallel when Hearth starts, each within 30 seconds, and
   stop when it exits. One that fails to start, or stops later, gets a notice,
@@ -202,6 +206,12 @@ server allows it. Google's and Microsoft's sign-in services do not: give the
 you made there, and the `scopes` it needs. [Everyday
 tools](Everyday-Tools#google-gmail-and-calendar) has the steps for Google.
 
+Home Assistant registers no clients at all: the client ID is the address of
+the app, and the browser is sent back only to that address, port included.
+For such a server give `"client_id": "http://127.0.0.1"`, and Hearth sends
+the address its listener took, port and all. A server that refuses to
+register Hearth gets an error that says its entry needs a `client_id`.
+
 `hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
 refresh them when they run out. They never wait on a browser: when there are no
 tokens, or they cannot be refreshed, the server's notice says which `login`
@@ -213,7 +223,8 @@ Linux desktop, under the service `hearth-mcp`. Otherwise, in
 `~/.hearth/mcp-auth/<server>.json`, readable by you only. WSL and Linux
 without a desktop usually have no Secret Service, so there it is the file. A
 plain-text keyring (from `keyrings.alt`) counts as none. The file always holds
-the client Hearth registered, which is not secret. If the keyring refuses the
+the client Hearth registered and the addresses of the sign-in service, which
+a later run needs to refresh the tokens. Neither is secret. If the keyring refuses the
 tokens, such as Windows Credential Manager with tokens over about 2.5 KB, they
 go to the file and Hearth says so once. `--doctor` says where each server's are
 kept. Tokens are never written to `HEARTH_DEBUG_LOG`.

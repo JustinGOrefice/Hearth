@@ -40,7 +40,7 @@ The documentation is in the [wiki](https://github.com/JustinGOrefice/Hearth/wiki
 - [Using Hearth](https://github.com/JustinGOrefice/Hearth/wiki/Using-Hearth): commands, permissions, the bash tool, project instructions and memory
 - [Configuration](https://github.com/JustinGOrefice/Hearth/wiki/Configuration): the `HEARTH_` settings and flags
 - [MCP servers](https://github.com/JustinGOrefice/Hearth/wiki/MCP-Servers): tools from other programs, and signing in to them
-- [Home Assistant](https://github.com/JustinGOrefice/Hearth/wiki/Home-Assistant): lights, switches and thermostats (a draft)
+- [Home Assistant](https://github.com/JustinGOrefice/Hearth/wiki/Home-Assistant): lights, switches and thermostats (tried on a test instance)
 - [Everyday tools](https://github.com/JustinGOrefice/Hearth/wiki/Everyday-Tools): notes, email and calendar (a draft)
 - [Running on the NPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-the-NPU): Lemonade Server on a Ryzen AI NPU, and the stream fixes it needs
 - [Running on a GPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-a-GPU): Ollama on an NVIDIA or AMD graphics card, and its results
