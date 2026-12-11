@@ -2255,10 +2255,12 @@ def test_remember_points_at_an_old_fact_only_when_no_call_takes_it_out(
     assert results == [
         "Remembered: Works at Globex",
         "Forgot: Works at Acme (2026-12-01)",
-        "Remembered: Uses pnpm for JavaScript projects\n"
-        'An older fact is still saved and may say otherwise: "Uses npm for '
-        'JavaScript projects". Unless it is removed, both stay in your memory. If '
-        "the new one corrects it, call forget with that text.",
+        (
+            "Remembered: Uses pnpm for JavaScript projects\n"
+            'An older fact is still saved and may say otherwise: "Uses npm for '
+            'JavaScript projects". Unless it is removed, both stay in your memory. '
+            "If the new one corrects it, call forget with that text."
+        ),
     ]
 
 

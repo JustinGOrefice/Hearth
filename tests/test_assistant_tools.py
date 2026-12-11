@@ -2297,8 +2297,10 @@ def test_remember_names_no_older_fact_that_is_taken_out(old_facts: ToolContext) 
     )
     assert out.splitlines()[:3] == [
         "Remembered: Works at Initech",
-        "Nothing was replaced: no remembered fact matches User works at Acme. The "
-        "closest:",
+        (
+            "Nothing was replaced: no remembered fact matches User works at Acme. "
+            "The closest:"
+        ),
         "- Works at Acme (2026-12-01)",
     ]
     assert out.splitlines()[-1] == "Call forget with the text of the one you mean."
