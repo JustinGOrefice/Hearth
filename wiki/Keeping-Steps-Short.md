@@ -64,7 +64,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   second ask was cut off 11 to 25 times and wrote no file in 5 runs of 5.
   With it, all 5 runs wrote a whole file that Python reads, in 2 or 3
   steps, with no call cut off (two had 28 and 26 functions, the model's
-  own miscount).
+  own miscount). At the default 2,048 tokens, asked for a hundred
+  functions, Hearth without it wrote the whole file in none of 3 runs (two
+  of them used every step, over an hour each). With it, all 3 runs wrote
+  the file in one call, in 13 to 41 minutes. Only one of those files
+  parses: the other two each have a line of made-up syntax, a mistake in
+  the model's code that asking again cannot fix.
   When the window has no room for a longer reply, or the longer reply is
   cut off too, the model is told that its reply was cut off and to send less
   at once. A call stuck repeating itself is not asked for again. When
