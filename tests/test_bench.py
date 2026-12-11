@@ -2001,6 +2001,86 @@ def test_home_lights_off_wants_both_lights_and_nothing_else(tmp_path: Path) -> N
     assert "changed Living Room Ceiling" in str(check("", every))
 
 
+def test_the_fake_house_turns_a_light_off_at_brightness_0() -> None:
+    from hearth.bench.fake_mcp import Home
+    from hearth.bench.tasks import HOME_SERVER
+
+    home = Home(HOME_SERVER.devices)
+    done = home.answer("light__HassLightSet", {"name": "Kitchen Counter",
+                                               "brightness": 0})  # fmt: skip
+    assert not done.is_error
+    counter = home.devices[1]
+    # Off, and not set to 0: it keeps the brightness it had, and shows none.
+    assert (counter.state, counter.attributes) == ("off", {"brightness": 128})
+    shown = json.loads(home.answer("homeassistant__GetLiveContext", {}).text)["result"]
+    assert (
+        "- names: Kitchen Counter\n  domain: light\n  state: 'off'\n  areas: Kitchen\n"
+        "  attributes:\n    brightness:\n"
+    ) in shown
+    # So turning it on again lights it as it was, not at nothing.
+    home.answer("intent__HassTurnOn", {"name": "Kitchen Counter"})
+    assert home.devices[1] == HOME_SERVER.devices[1]
+    # A lamp that is off stays as it is.
+    home.answer("light__HassLightSet", {"name": "Bedside Lamp", "brightness": 0})
+    assert home.devices[8] == HOME_SERVER.devices[8]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        # bonsai-2:27b's way (#160): the lights set to 0, which is off.
+        [("light__HassLightSet", {"area": "Kitchen", "brightness": 0})],
+        [("light__HassLightSet", {"name": "Kitchen Ceiling", "brightness": 0}),
+         ("light__HassLightSet", {"name": "Kitchen Counter", "brightness": 0})],
+        # Dimmed on the way: off all the same.
+        [("light__HassLightSet", {"area": "Kitchen", "brightness": 10}),
+         KITCHEN_LIGHTS],
+        [KITCHEN_LIGHTS,
+         ("light__HassLightSet", {"name": "Bedside Lamp", "brightness": 0})],
+    ],
+)  # fmt: skip
+def test_home_lights_off_takes_lights_that_were_set_to_0(
+    tmp_path: Path, calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    assert BY_NAME["home-lights-off"].check("", house(tmp_path, *calls)) is None
+
+
+def test_a_home_check_names_what_differs(tmp_path: Path) -> None:
+    lights_off, dim = BY_NAME["home-lights-off"].check, BY_NAME["home-dim"].check
+    # Brightness 0 is off for the lights that were to stay on, too.
+    floor = house(
+        tmp_path, ("light__HassLightSet", {"floor": "Downstairs", "brightness": 0})
+    )
+    assert lights_off("", floor) == (
+        "changed Living Room Ceiling, which was not asked for: it was on at "
+        "brightness 255 of 255 and is now off"
+    )
+    dark = house(
+        tmp_path, ("light__HassLightSet", {"area": "Living Room", "brightness": 0})
+    )
+    assert dim("", dark) == (
+        "Living Room Ceiling is off, and should be on at brightness 76 of 255"
+    )
+    # Left on at another brightness is still not off.
+    dimmed = house(
+        tmp_path, ("light__HassLightSet", {"area": "Kitchen", "brightness": 10})
+    )
+    assert lights_off("", dimmed) == (
+        "Kitchen Ceiling is on at brightness 26 of 255, and should be off"
+    )
+    # A thermostat turned off keeps its setting, so the setting alone would
+    # read as no change.
+    cold = house(
+        tmp_path,
+        KITCHEN_LIGHTS,
+        ("intent__HassTurnOff", {"name": "Downstairs Thermostat"}),
+    )
+    assert lights_off("", cold) == (
+        "changed Downstairs Thermostat, which was not asked for: it was set to "
+        "21.0 and is now off, set to 21.0"
+    )
+
+
 def test_home_dim_wants_the_living_room_at_30_percent(tmp_path: Path) -> None:
     check = BY_NAME["home-dim"].check
     dimmed = ("light__HassLightSet", {"area": "living room", "brightness": 30})

@@ -71,7 +71,8 @@ class Event:
 # Home Assistant's tools that the fake house answers. Their names, what they
 # answer and how they refuse are as Home Assistant 2026.12.2 gave them over
 # its MCP server, with its demo devices (recorded 2026-12-10). Floors were not
-# tried there: what a floor does is written from its source.
+# tried there, nor was a brightness of 0: what each does is written from its
+# source.
 TURN_ON, TURN_OFF = "intent__HassTurnOn", "intent__HassTurnOff"
 LIGHT_SET = "light__HassLightSet"
 SET_TEMPERATURE = "climate__HassClimateSetTemperature"
@@ -292,9 +293,12 @@ class Home:
             if args.get("brightness") is None:
                 return device
             percent = _number(args["brightness"], "HassLightSet", 0, 100)
+            if not percent:
+                # "0 is off", the tool says: Home Assistant turns the light
+                # off and sets nothing, so it keeps the brightness it had.
+                return replace(device, state="off")
             attributes = {**device.attributes, "brightness": brightness_of(percent)}
-            state = "on" if percent else "off"
-            return replace(device, state=state, attributes=attributes)
+            return replace(device, state="on", attributes=attributes)
         degrees = _number(args.get("temperature"), "HassClimateSetTemperature",
                           -50, 150)  # fmt: skip
         return replace(device, attributes={**device.attributes, "temperature": degrees})

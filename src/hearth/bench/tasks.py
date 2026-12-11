@@ -1635,27 +1635,36 @@ def _state(device: Device) -> str:
     if device.domain == "light" and device.state == "on" and brightness is not None:
         return f"on at brightness {brightness} of 255"
     if device.domain == "climate":
-        return f"set to {device.attributes.get('temperature')}"
+        setting = f"set to {device.attributes.get('temperature')}"
+        return f"off, {setting}" if device.state == "off" else setting
     return device.state
+
+
+def _shown(device: Device) -> Device:
+    """A device as the house shows it. A light that is off gives no
+    brightness, so the one it keeps for when it is next on is not compared:
+    off is off, whether a model turned it off or dimmed it first."""
+    if device.domain != "light" or device.state == "on":
+        return device
+    kept = {k: v for k, v in device.attributes.items() if k != "brightness"}
+    return replace(device, attributes=kept)
 
 
 def _check_home(root: Path, wanted: Mapping[str, Device]) -> str | None:
     """Compares the house after the recorded calls with the one wanted: the
-    devices in `wanted` as given there, and every other one untouched."""
+    devices in `wanted` as given there, and every other one untouched. What
+    `_state` words is all that is compared, so a failure names what differs."""
     after = house_after(HOME_SERVER.devices, read_calls(root))
     for before, now in zip(HOME_SERVER.devices, after, strict=True):
-        if now == before and before.name not in wanted:
+        want = wanted.get(before.name, before)
+        if _shown(now) == _shown(want):
             continue
         if before.name not in wanted:
             return (
                 f"changed {before.name}, which was not asked for: it was "
                 f"{_state(before)} and is now {_state(now)}"
             )
-        if now != wanted[before.name]:
-            return (
-                f"{before.name} is {_state(now)}, and should be "
-                f"{_state(wanted[before.name])}"
-            )
+        return f"{before.name} is {_state(now)}, and should be {_state(want)}"
     return None
 
 
