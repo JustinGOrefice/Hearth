@@ -96,22 +96,23 @@ reading the prompt gets the real day and finds nothing.
   not try.
 
 The last five use a fake [Home Assistant](Home-Assistant) (#160): a house of
-twelve devices with the tools `HassTurnOn`, `HassTurnOff`, `HassLightSet`,
-`HassClimateSetTemperature` and `GetLiveContext`. The fake keeps the house's
-state, so a call changes what a later `GetLiveContext` shows, and a call for a
-device the house lacks gets an error, as Home Assistant's would. Each task is
-checked by the state the house ends in, so it does not matter whether a model
-names an area or each device, but everything it changed by mistake counts
-against it. The tools and their answers were written from Home Assistant's
-documentation and source, not recorded from an instance, and the tasks have
-not been run on real models.
+twelve devices with the tools `intent__HassTurnOn`, `intent__HassTurnOff`,
+`light__HassLightSet`, `climate__HassClimateSetTemperature` and
+`homeassistant__GetLiveContext`. The fake keeps the house's state, so a call
+changes what a later `homeassistant__GetLiveContext` shows, and a call for a
+device the house lacks gets an error, in Home Assistant's own words. Each task
+is checked by the state the house ends in, so it does not matter whether a
+model names an area or each device, but everything it changed by mistake
+counts against it. The tools' names, descriptions and schemas, what they
+answer and how they refuse were recorded from Home Assistant 2026.12.2 with
+its demo devices. The tasks have not been run on real models.
 
 - `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
   not the coffee maker, which is a switch in the same area.
 - `home-dim`: "dim the living room lights to 30%." Both lights at 30 of 100,
   and on.
 - `home-door-locked`: "is the front door locked?" It has to look, say that it
-  is, and leave the lock alone. Home Assistant unlocks with `HassTurnOff`.
+  is, and leave the lock alone. Home Assistant unlocks with `intent__HassTurnOff`.
 - `home-temperature`: "what's the temperature upstairs?" 19.5, beside a
   thermostat downstairs at 21.5, an outdoor sensor at 4, and the 20 the
   upstairs thermostat is set to.

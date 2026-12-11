@@ -1,7 +1,9 @@
-> **Draft, not yet followed on a real Home Assistant.** This page was written
-> from Home Assistant's own page for the integration and from its source, with
-> no instance at hand (#160). The steps marked "not checked" below are guesses
-> until someone has followed them. Please correct the page when you do.
+> **Followed on a test instance, not yet in a real house.** The steps for
+> Hearth (4 and 5) and every tool named here were tried on Home Assistant
+> 2026.12.2 with its demo devices, in December 2026 (#160). No real hardware
+> was behind it, no model drove it, and Home Assistant's own screens (steps 1
+> to 3) were not opened: see [Not checked](#not-checked). Please correct the
+> page when you follow it at home.
 
 Hearth can work the lights, switches, thermostats and other devices of a
 [Home Assistant](https://www.home-assistant.io) house through Home Assistant's
@@ -33,7 +35,8 @@ first sign-in. Home Assistant groups its tools into sets:
 | others | integrations can add their own (KNX does) |
 
 The main address, `/api/mcp`, has four options, and as installed it opens
-**every** set to an administrator:
+**every** set to an administrator. On the test instance that was 55 tools,
+about 11,500 tokens with every step:
 
 | Option | As installed | What it does |
 |---|---|---|
@@ -52,7 +55,8 @@ For Hearth, the suggested setting is:
 - **Require an administrator account: off**, once only Device control is
   offered, so Hearth can sign in as a user who is not an administrator.
 - **Read-only: on** if you only want to ask about the house and never change
-  it.
+  it. Three tools are left: `homeassistant__GetLiveContext`,
+  `llm__GetDateTime` and `todo__get_items`.
 
 Each set also has its own address, which ignores these options:
 `/api/mcp/assist` is Device control only. The main address with the settings
@@ -67,14 +71,55 @@ If you do leave the Home Assistant set on, list its tools with `/mcp` or
 Device control reaches only what you expose: **Settings > Voice assistants >
 Expose**. This list is the real limit on what Hearth can do in the house.
 
-**Do not expose locks, garage doors or alarm panels unless you want Hearth
-able to work them.** If you do expose them, see step 5.
+As installed, Home Assistant exposes lights, switches, thermostats, fans,
+media players, vacuums, some sensors and **covers, which include garage doors
+and gates**. Locks and alarm panels are not exposed until you expose them.
+
+**Look through the list, and take off the garage door, the gate and anything
+else you do not want Hearth able to work.** For what you leave on, see step 5.
 
 ## 4. Add it to `mcp.json`
 
-Home Assistant's page describes signing in with OAuth. Hearth's sign-in has
-not been tried with Home Assistant and may not work as it is (see [Not
-checked](#not-checked)), so this entry uses a long-lived access token instead:
+Add the server to `~/.hearth/mcp.json`, with the address you reach Home
+Assistant at:
+
+```json
+{
+  "mcpServers": {
+    "home": {
+      "url": "http://192.168.1.20:8123/api/mcp",
+      "auth": "oauth",
+      "client_id": "http://127.0.0.1",
+      "read_only": ["homeassistant__GetLiveContext"],
+      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
+    }
+  }
+}
+```
+
+Then sign in, once:
+
+```bash
+uv run hearth mcp login home
+```
+
+The browser opens Home Assistant's own sign-in page. Sign in as the user
+Hearth should act as. If the page names the app as `http://127.0.0.1:` and a
+port, that is Hearth, listening on this computer for the answer. Hearth then
+keeps the tokens (see [where tokens are
+kept](MCP-Servers#signing-in-with-oauth)) and renews them itself: Home
+Assistant's last 30 minutes.
+
+Write `"client_id": "http://127.0.0.1"` exactly so. Home Assistant registers
+no apps: the client ID is the address of the app, and it sends the browser
+back only to that address, port included. Hearth's listener takes a free port
+at each sign-in, so Hearth adds the port itself. Without the `client_id`,
+`hearth mcp login` says that the entry needs one.
+
+`uv run hearth --doctor` starts the server and lists its tools and about how
+many tokens their schemas take. `/mcp` in a session does the same.
+
+**Without a browser.** A long-lived access token works on the same address:
 
 1. In Home Assistant, sign in as the user Hearth should act as. Open your
    profile, then **Security**, and under **Long-lived access tokens** create
@@ -85,45 +130,81 @@ checked](#not-checked)), so this entry uses a long-lived access token instead:
    export HA_TOKEN="..."
    ```
 
-3. Add the server to `~/.hearth/mcp.json`:
+3. In the entry, leave out `auth` and `client_id`, and add:
 
    ```json
-   {
-     "mcpServers": {
-       "home": {
-         "url": "http://192.168.1.20:8123/api/mcp",
-         "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-         "read_only": ["GetLiveContext"],
-         "always_ask": ["HassTurnOn", "HassTurnOff"]
-       }
-     }
-   }
+   "headers": {"Authorization": "Bearer ${HA_TOKEN}"}
    ```
 
-4. `uv run hearth --doctor` starts the server and lists its tools and about
-   how many tokens their schemas take. `/mcp` in a session does the same.
+From WSL, `homeassistant.local` may not resolve, so use Home Assistant's IP
+address (not checked).
 
-Use the address you reach Home Assistant at. From WSL, `homeassistant.local`
-may not resolve, so use its IP address (not checked).
+`homeassistant__GetLiveContext` only reads the state of the exposed devices,
+so `read_only` lets it run without asking. Leave the line out to be asked.
 
-`GetLiveContext` only reads the state of the exposed devices, so
-`read_only` lets it run without asking. Leave the line out to be asked.
+### The tools
+
+Home Assistant names each tool for its group, two underscores, and what it
+does. Hearth puts the server's name in front, so the model sees
+`home_intent__HassTurnOn`. In `tools`, `read_only` and `always_ask`, write the
+name as Home Assistant gives it, without `home_`. With the demo devices,
+Device control listed 28 tools, about 3,700 tokens:
+
+| Group | Tools |
+|---|---|
+| `intent__` | `HassTurnOn`, `HassTurnOff`, `HassSetPosition`, `HassStopMoving`, `HassCancelAllTimers` |
+| `light__` | `HassLightSet` |
+| `climate__` | `HassClimateSetTemperature` |
+| `homeassistant__` | `GetLiveContext` |
+| `llm__` | `GetDateTime` |
+| `fan__`, `humidifier__`, `vacuum__` | speed, humidity and mode, start, clean an area, return to base |
+| `media_player__` | pause, unpause, next, previous, volume, mute |
+| `todo__` | `get_items`, and add, complete and remove an item |
+| `assist_satellite__` | `broadcast` |
+
+Which ones are listed depends on the kinds of device you expose: with nothing
+exposed it was 10 tools, about 1,400 tokens. For a small model, name the few
+you need. These five cover lights, switches, locks, covers, thermostats and
+reading the house, and take about 1,000 tokens:
+
+```json
+"tools": ["intent__HassTurnOn", "intent__HassTurnOff", "light__HassLightSet",
+          "climate__HassClimateSetTemperature", "homeassistant__GetLiveContext"]
+```
+
+The names are matched exactly. Home Assistant's documentation gives them
+without the group (`HassTurnOn`), as this page did until it was tried, and an
+older version may too. If the entry names a tool the server does not have,
+Hearth says so when it starts, and names the one it thinks you meant: until
+then that line of the entry does nothing, and a tool you meant to hold back
+is not held back.
 
 ## 5. Locks, garage doors and alarms
 
 Hearth may work these, but it should ask every time, in `auto` mode too
-(decided for #160). Home Assistant has no separate tool for them. Its own
-instructions to a model say: "Use HassTurnOn to lock and HassTurnOff to unlock
-a lock." The same two tools turn lights on and off, and are expected to open
-and close a garage door (not checked).
+(decided for #160). Home Assistant has no separate tool for them. On the test
+instance:
 
-So the entry above puts both in `always_ask`:
+- **A lock:** `intent__HassTurnOn` locks it and `intent__HassTurnOff` unlocks
+  it. The tools' own descriptions say so.
+- **A garage door or gate:** `intent__HassTurnOn` opens it and
+  `intent__HassTurnOff` closes it. So does a call for a whole area, or for
+  every `cover`.
+- **An alarm panel:** neither tool works it, and no other tool in Device
+  control does. Hearth can read whether it is armed, and cannot arm or
+  disarm it this way.
 
-- Every call to `HassTurnOn` and `HassTurnOff` asks, in every mode, and
-  "always" is not offered. The prompt shows the arguments, so you can see
-  which device it is for before you answer.
+The same two tools turn lights on and off. So the entry above puts both in
+`always_ask`:
+
+- Every call to `intent__HassTurnOn` and `intent__HassTurnOff` asks, in every
+  mode, and "always" is not offered. The prompt shows the arguments, so you
+  can see which device it is for before you answer.
 - The cost is that lights ask every time too. If no lock, garage door or
-  alarm is exposed (step 3), you can leave `always_ask` out.
+  gate is exposed (step 3), you can leave `always_ask` out.
+- `intent__HassSetPosition` moves covers too. The demo's garage door refused
+  it, as it has no position to set, but a door or gate that has one would
+  take it: add it to `always_ask` if you expose one.
 - `hearth serve` cannot ask anyone, so there a tool in `always_ask` is
   refused.
 
@@ -142,37 +223,45 @@ what's the temperature upstairs?
 Home Assistant finds devices by name, by area, or by both with a kind of
 device (`light`, `switch`, `lock`, `climate`, `cover`). "The kitchen lights"
 is the area Kitchen and the kind `light`, not a device named "kitchen lights".
-A request for a device that is not exposed should get an error, which the
-model should pass on.
+Names and areas match whole, whatever their case. An area works only once
+your devices are assigned to areas in Home Assistant.
+
+What Home Assistant says when it cannot, which the model should pass on:
+
+| Asked for | Answer |
+|---|---|
+| a device that does not exist | `No entities matched the name (given name 'Toaster')` |
+| a device that is not exposed | `No matching entities are exposed to the assistant (given name 'Openable Lock')` |
+| an area that does not exist | `The area does not exist (given area 'Attic')` |
+| an area with no such device | `No entities were in the area (given area 'Kitchen', domains switch)` |
+| a thermostat, when there are several and none is named | `Multiple entities matched, but a single target is required` |
+
+`homeassistant__GetLiveContext` answers with every exposed device and its
+state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
+tool's output at `HEARTH_TOOL_OUTPUT_CHARS` (6,000 by default; see
+[Configuration](Configuration)), so a larger house is cut short unless you
+raise it. The tool also takes a `name`, a `domain` or an `area`, and then
+answers with that part only.
 
 The [benchmark](Choosing-a-Model) has five tasks on a fake house, which check
-that a model does these and touches nothing else.
+that a model does these and touches nothing else. The fake house lists its
+tools, answers and refuses in the words recorded from the test instance.
 
 ## Not checked
 
-None of this page has been followed on a real instance. In particular:
-
-- **Whether a long-lived access token works on `/api/mcp`.** Home Assistant's
-  API takes one as a `Bearer` header, but the integration's page speaks only
-  of OAuth.
-- **OAuth.** Home Assistant does not let a client register itself (RFC 7591),
-  which is how `hearth mcp login` sets itself up. Its page says the client ID
-  is the base address of the app, and that the redirect address must share
-  the client ID's scheme and domain. Hearth's redirect is
-  `http://127.0.0.1:<port>/callback`, at a port that changes each time. To
-  try: `"auth": "oauth"` with `"client_id": "http://127.0.0.1"`, then
-  `hearth mcp login home`. If the port has to match too, this needs a change
-  in Hearth.
-- **The tools.** The names, arguments and results here, and in the benchmark's
-  fake house, were written from Home Assistant's documentation and source,
-  not recorded from an instance: `HassTurnOn`, `HassTurnOff`, `HassLightSet`,
-  `HassClimateSetTemperature`, `GetLiveContext`. A real instance offers more
-  (one for each of its intents, and one for each exposed script). Record what
-  `--doctor` lists, and its token count: above about 2,000 tokens, name the
-  few you need under `tools`.
-- **How long `GetLiveContext`'s answer is** for a typical house. Hearth cuts a
-  tool's output at `HEARTH_TOOL_OUTPUT_CHARS` (6,000 by default; see
-  [Configuration](Configuration)).
-- **Locks, garage doors and alarm panels:** whether `HassTurnOn` and
-  `HassTurnOff` reach all three, and whether another tool does.
-- **WSL:** whether `homeassistant.local` resolves.
+- **Real hardware.** The demo devices are pretend: a real lock, garage door or
+  thermostat may be slower, refuse, or report its state late.
+- **A model.** Every call here was made by hand or by Hearth's own checks.
+  Whether a small model picks the right tool among these names, and finds
+  "the kitchen lights" as an area and a kind, is what the benchmark's five
+  tasks are for, and they have not been run on real models.
+- **Home Assistant's screens** in steps 1 to 3. The test instance was set up
+  through its API, with the same options. The names of the screens are from
+  Home Assistant's own page for the integration.
+- **An older Home Assistant.** Tool names and answers are 2026.12.2's.
+- **The Home Assistant set** and sets other integrations add: only their
+  count was seen (55 tools on the main address as installed).
+- **Scripts you expose**, which Home Assistant offers as tools of their own.
+- **`hearth serve`** with these tools.
+- **WSL:** whether `homeassistant.local` resolves, and whether the browser on
+  Windows gets back to Hearth's listener after the sign-in.

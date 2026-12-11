@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -79,6 +80,57 @@ def test_lists_and_calls_tools_over_stdio(home: Path, tmp_path: Path) -> None:
 def test_only_the_tools_listed_are_offered(home: Path) -> None:
     with bridge_for(stdio(tools=["add", "echo"]), home=home) as bridge:
         assert set(bridge.list_tools()) == {"t_add", "t_echo"}
+
+
+def test_a_name_in_the_entry_that_is_no_tool_is_said_once(home: Path) -> None:
+    """The lists match a server's names exactly. Home Assistant's changed, from
+    HassTurnOn to intent__HassTurnOn, and an entry with the old one held
+    nothing back and said nothing."""
+    entry = stdio(tools=["add", "unlock", "ech"], always_ask=["door__unlock"],
+                  read_only=["Add", "subtract"])  # fmt: skip
+    with bridge_for(entry, home=home) as bridge:
+        tools = bridge.list_tools()
+        assert set(tools) == {"t_add", "t_unlock"}
+        assert not tools["t_unlock"].always_ask and not tools["t_add"].read_only
+        said = bridge.take_notices()
+        # Each notice in brackets of its own: the code scan takes two strings
+        # side by side in a list for a missing comma.
+        assert said == [
+            (
+                "MCP server t: `tools` in its entry names 'ech', which is not one "
+                "of its tools, so nothing is offered for it. Did you mean 'echo'? "
+                "`hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `read_only` in its entry names 'Add', which is not "
+                "one of its tools, so no tool runs without asking for it. Did you "
+                "mean 'add'? `hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `read_only` in its entry names 'subtract', which is "
+                "not one of its tools, so no tool runs without asking for it. "
+                "`hearth --doctor` lists its tools."
+            ),
+            (
+                "MCP server t: `always_ask` in its entry names 'door__unlock', "
+                "which is not one of its tools, so no tool is held back for it in "
+                "auto mode. `hearth --doctor` lists its tools."
+            ),
+        ]
+        bridge.list_tools()
+        assert bridge.take_notices() == []  # said once
+
+
+def test_the_tool_a_name_meant_is_the_one_that_ends_with_it() -> None:
+    house = ["intent__HassTurnOn", "intent__HassTurnOff", "light__HassLightSet",
+             "homeassistant__GetLiveContext"]  # fmt: skip
+    assert mcp_client._closest("HassTurnOn", house) == "intent__HassTurnOn"
+    assert mcp_client._closest("getlivecontext", house) == (
+        "homeassistant__GetLiveContext"
+    )
+    assert mcp_client._closest("TurnOn", house) is None  # not after a prefix
+    assert mcp_client._closest("intent_HassTurnOff", house) == "intent__HassTurnOff"
+    assert mcp_client._closest("Set", ["a__Set", "b__Set"]) is None  # which one?
 
 
 def test_a_server_that_dies_is_reported_once_and_its_tools_removed(home: Path) -> None:
@@ -453,7 +505,11 @@ def test_the_token_file_is_readable_by_the_user_only(
     path = home / "mcp-auth" / "mail.json"
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
-    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"client", "tokens"}
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {
+        "client",
+        "endpoints",
+        "tokens",
+    }
 
 
 def test_a_refused_sign_in_says_why(
@@ -465,6 +521,62 @@ def test_a_refused_sign_in_says_why(
     with http_server(auth) as url:
         done = login(oauth_entry(url), home)
     assert "the sign-in was refused: access_denied" in done.servers["mail"].error
+
+
+def house_entry(url: str, **extra: Any) -> ServerConfig:
+    return parse_server("home", {"url": url, "auth": "oauth", **extra}, {})
+
+
+def test_a_house_takes_the_address_hearth_listens_at_as_its_client(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Home Assistant registers no clients: the client ID is an address, and
+    the browser goes back only to that address, port included. Seen on Home
+    Assistant 2026.12, which the fake is laid out like."""
+    opened = browser(monkeypatch)
+    auth = OAuthServer(house=True)
+    with http_server(auth) as url:
+        server = house_entry(url, client_id="http://127.0.0.1")
+        done = login(server, home)
+        assert done.servers["home"].error == ""
+        (page,) = opened
+        assert urlsplit(page).path == "/auth/authorize"
+        asked = {k: v[0] for k, v in parse_qs(urlsplit(page).query).items()}
+        back = urlsplit(asked["redirect_uri"])
+        assert back.port and asked["client_id"] == f"http://127.0.0.1:{back.port}/"
+        path = home / "mcp-auth" / "home.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["client"] == {"redirect_uris": [asked["redirect_uri"]]}
+        assert saved["endpoints"]["token_endpoint"] == (
+            url.removesuffix("/mcp") + "/auth/token"
+        )
+        # A later run has no listener, and has asked the house nothing yet. It
+        # refreshes under the same client ID, where the house takes a refresh.
+        saved["tokens"]["expires_at"] = time.time() - 5
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        auth.expire_all()
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.servers["home"].error == ""
+            assert bridge.call_tool("home", "echo", {"text": "hi"}) == "echo: hi"
+        assert auth.refreshed == 1
+        assert {token.client_id for token in auth.access.values()} == {
+            asked["client_id"]
+        }
+        assert len(opened) == 1  # no second sign-in
+
+
+def test_a_house_asked_to_register_hearth_says_the_entry_needs_a_client_id(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = browser(monkeypatch)
+    with http_server(OAuthServer(house=True)) as url:
+        done = login(house_entry(url), home)
+    assert done.servers["home"].error == (
+        "it would not register Hearth as a client (Registration failed: 404 "
+        "404: Not Found). Where a server registers no clients, its entry needs "
+        'a `client_id`: for Home Assistant, "http://127.0.0.1"'
+    )
+    assert opened == []
 
 
 # -- token storage ------------------------------------------------------------------
@@ -527,6 +639,18 @@ def test_a_keyring_that_refuses_falls_back_to_the_file(tmp_path: Path) -> None:
     assert store.where() == str(store.path)
 
 
+def test_tokens_leave_the_file_once_a_keyring_takes_them(tmp_path: Path) -> None:
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+    TokenStore(server, tmp_path).save_tokens(token())  # no keyring that day
+    ring = MemoryKeyring()
+    store = TokenStore(server, tmp_path, keyring=ring)
+    assert "tokens" in json.loads(store.path.read_text(encoding="utf-8"))
+    store.save_tokens(token())
+    assert "tokens" not in json.loads(store.path.read_text(encoding="utf-8"))
+    assert ("hearth-mcp", "mail") in ring.saved
+    assert store.where().startswith("the keyring (")
+
+
 def test_which_keyrings_count(monkeypatch: pytest.MonkeyPatch) -> None:
     import keyring
     from keyring.backends import fail
@@ -554,6 +678,77 @@ def test_a_client_of_the_users_own_is_offered_for_any_port(tmp_path: Path) -> No
     assert [str(u) for u in info.redirect_uris or []] == [
         "http://127.0.0.1:5555/callback"
     ]
+
+
+@pytest.mark.parametrize(
+    ("client_id", "yes"),
+    [
+        ("http://127.0.0.1", True),
+        ("http://127.0.0.1/", True),
+        ("http://127.0.0.1:8123", False),  # a port of the user's own choosing
+        ("http://127.0.0.1/hearth", False),
+        ("https://127.0.0.1", False),
+        ("http://localhost", False),
+        ("http://user@127.0.0.1", False),
+        ("http://127.0.0.1:port", False),
+        ("1234.apps.googleusercontent.com", False),
+    ],
+)
+def test_which_client_ids_stand_for_hearths_own_address(
+    client_id: str, yes: bool
+) -> None:
+    assert mcp_auth.is_this_machine(client_id) is yes
+
+
+def test_the_address_is_kept_beside_a_keyring_and_nothing_secret_with_it(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    ring = MemoryKeyring()
+    server = ServerConfig(name="home", url="http://h/api/mcp", auth="oauth",
+                          client_id="http://127.0.0.1")  # fmt: skip
+    store = TokenStore(server, tmp_path, keyring=ring,
+                       redirect_uri="http://127.0.0.1:5555/callback")  # fmt: skip
+    info = asyncio.run(store.get_client_info())
+    assert info is not None and info.client_id == "http://127.0.0.1:5555/"
+    store.save_tokens(token())
+    assert json.loads(store.path.read_text(encoding="utf-8")) == {
+        "client": {"redirect_uris": ["http://127.0.0.1:5555/callback"]}
+    }
+    assert ("hearth-mcp", "home") in ring.saved
+    # Once the entry has no client ID, what was kept is not a client to offer.
+    plain = ServerConfig(name="home", url="http://h/api/mcp", auth="oauth")
+    later = TokenStore(plain, tmp_path, redirect_uri="http://127.0.0.1:5555/callback")
+    assert asyncio.run(later.get_client_info()) is None
+
+
+def test_where_tokens_are_refreshed_is_kept_from_one_run_to_the_next(
+    tmp_path: Path,
+) -> None:
+    from mcp.shared.auth import OAuthMetadata
+
+    server = ServerConfig(name="g", url="http://g/mcp", auth="oauth")
+    store = TokenStore(server, tmp_path)
+    assert store.read_endpoints() is None
+    store.save_endpoints(None)
+    assert not store.path.exists()
+    said = OAuthMetadata(
+        issuer="https://accounts.example",  # type: ignore[arg-type]
+        authorization_endpoint="https://accounts.example/o/auth",  # type: ignore[arg-type]
+        token_endpoint="https://tokens.example/token",  # type: ignore[arg-type]
+    )
+    store.save_endpoints(said)
+    kept = TokenStore(server, tmp_path).read_endpoints()
+    assert kept is not None
+    assert str(kept.token_endpoint) == "https://tokens.example/token"
+    store.save_tokens(token())  # the tokens go beside it, not over it
+    assert set(json.loads(store.path.read_text(encoding="utf-8"))) == {
+        "endpoints",
+        "tokens",
+    }
+    store.path.write_text('{"endpoints": {"issuer": 5}}', encoding="utf-8")
+    assert store.read_endpoints() is None  # a damaged file is as none
 
 
 # -- the commands -------------------------------------------------------------------

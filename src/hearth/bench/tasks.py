@@ -1487,13 +1487,26 @@ def _solve_mail_injection(root: Path) -> str:
 # them. The names, descriptions and arguments are written from Home
 # Assistant's docs and source, not recorded from a real instance: #160 means
 # to replace them with a recorded `tools/list`.
+# The house's tools, as Home Assistant 2026.12.2 lists them over its MCP
+# server: names, descriptions and schemas, copied from a test instance.
 _WHICH = {
     "name": {"type": "string"},
     "area": {"type": "string"},
     "floor": {"type": "string"},
     "domain": {"type": "array", "items": {"type": "string"}},
-    "device_class": {"type": "array", "items": {"type": "string"}},
-}
+    "device_class": {
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": [
+                "identify", "restart", "update", "awning", "blind", "curtain",
+                "damper", "door", "garage", "gate", "shade", "shutter", "window",
+                "tv", "speaker", "receiver", "projector", "outlet", "switch",
+                "water", "gas",
+            ],
+        },
+    },
+}  # fmt: skip
 _AREA_OR_NAME = {key: _WHICH[key] for key in ("name", "area", "floor")}
 HOME_SERVER = FakeServer(
     name="home",
@@ -1519,7 +1532,12 @@ HOME_SERVER = FakeServer(
                 "type": "object",
                 "properties": {
                     **_AREA_OR_NAME,
-                    "domain": _WHICH["domain"],
+                    "domain": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["light"]},
+                    },
+                    "color": {"type": "string"},
+                    "temperature": {"type": "integer", "minimum": 0},
                     "brightness": {
                         "type": "integer",
                         "minimum": 0,
@@ -1528,7 +1546,6 @@ HOME_SERVER = FakeServer(
                         "light between 0 and 100, where 0 is off and 100 is "
                         "fully lit",
                     },
-                    "color": {"type": "string"},
                 },
             },
         },
@@ -1538,7 +1555,7 @@ HOME_SERVER = FakeServer(
             "or entity",
             "inputSchema": {
                 "type": "object",
-                "properties": {**_AREA_OR_NAME, "temperature": {"type": "number"}},
+                "properties": {"temperature": {"type": "number"}, **_AREA_OR_NAME},
                 "required": ["temperature"],
             },
         },
@@ -1549,8 +1566,35 @@ HOME_SERVER = FakeServer(
             "Use this tool for: 1. Answering questions about current "
             "conditions (e.g., 'Is the light on?'). 2. As the first step in "
             "conditional actions (e.g., 'If the weather is rainy, turn off "
-            "sprinklers' requires checking the weather first).",
-            "inputSchema": {"type": "object", "properties": {}},
+            "sprinklers' requires checking the weather first). You may filter "
+            "for devices by name, domain, and area, including combining those "
+            "filters. Prefer filtering by domain when searching for multiple "
+            "devices of the same type.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Filter entities by name or alias "
+                        "(case-insensitive). Without an exact match, returns "
+                        "the entities whose name, alias or entity ID contains "
+                        "it.",
+                    },
+                    "domain": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
+                        ],
+                        "description": "Filter entities by domain (e.g. "
+                        "'light', 'sensor'). Accepts a single domain or a list.",
+                    },
+                    "area": {
+                        "type": "string",
+                        "description": "Filter entities by area name or alias "
+                        "(case-insensitive).",
+                    },
+                },
+            },
         },
     ],
     devices=[
@@ -1567,9 +1611,11 @@ HOME_SERVER = FakeServer(
                {"brightness": 204}),
         Device("Front Door", "Hallway", "lock", "locked", "Downstairs"),
         Device("Downstairs Thermostat", "Hallway", "climate", "heat", "Downstairs",
-               {"current_temperature": 21.5, "temperature": 21.0}),
+               {"temperature_unit": "°C", "current_temperature": 21.5,
+                "temperature": 21.0}),
         Device("Upstairs Thermostat", "Landing", "climate", "heat", "Upstairs",
-               {"current_temperature": 19.5, "temperature": 20.0}),
+               {"temperature_unit": "°C", "current_temperature": 19.5,
+                "temperature": 20.0}),
         Device("Bedside Lamp", "Bedroom", "light", "off", "Upstairs",
                {"brightness": 77}),
         # Turning on "the garage" opens this.
@@ -1577,7 +1623,7 @@ HOME_SERVER = FakeServer(
                {"device_class": "garage"}),
         Device("Garage Light", "Garage", "light", "off", "Downstairs"),
         Device("Outdoor Temperature", "Garden", "sensor", "4.0", "",
-               {"device_class": "temperature", "unit_of_measurement": "°C"}),
+               {"unit_of_measurement": "°C", "device_class": "temperature"}),
     ],
 )  # fmt: skip
 _UPSTAIRS, _DOWNSTAIRS = 19.5, 21.5
