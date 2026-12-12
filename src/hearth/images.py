@@ -22,7 +22,8 @@ import re
 import struct
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 # A sanity limit, not the model's. Ollama took a 36 MB PNG at 4000 by 3000
 # pixels; a phone's photo is 3 to 12 MB.
@@ -164,6 +165,12 @@ def read_image(path: Path) -> dict[str, Any]:
     if kind is None:
         raise ImageError(f"{name} is not an image Hearth can attach ({KINDS}).")
     pixels = dimensions(data, kind)
+    try:
+        # One form for a file however it was named, `../a.png` or through a
+        # link, so it is attached once.
+        path = path.resolve()
+    except (OSError, RuntimeError):
+        pass
     return {
         "path": str(path),
         "name": name,
@@ -216,7 +223,8 @@ def split_path(text: str) -> tuple[str, str]:
 def as_path(word: str, cwd: Path, wsl: bool = False) -> Path:
     """The path a word names, as image_paths reads it."""
     if word.startswith("file://"):
-        word = unquote(urlsplit(word).path)
+        # On Windows, file:///C:/a.png is C:\a.png, without the first slash.
+        word = url2pathname(urlsplit(word).path)
     elif wsl and (windows := _WINDOWS_PATH.match(word)):
         drive, rest = windows.groups()
         word = f"/mnt/{drive.lower()}/" + rest.replace("\\", "/")

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import struct
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -155,7 +156,7 @@ def test_paths_in_a_message(tmp_path: Path) -> None:
     text = (
         "look at a.png, and "
         f"'{tmp_path / 'my photo.jpg'}' and {tmp_path}/my\\ photo.jpg "
-        f"and file://{str(tmp_path / 'my photo.jpg').replace(' ', '%20')} "
+        f"and {(tmp_path / 'my photo.jpg').as_uri()} "
         "but not notes.txt or missing.png"
     )
     assert image_paths(text, tmp_path) == [
@@ -165,10 +166,14 @@ def test_paths_in_a_message(tmp_path: Path) -> None:
     assert image_paths("nothing here", tmp_path) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="WSL's paths are Linux paths")
 def test_a_windows_path_on_wsl_is_the_file_under_mnt(tmp_path: Path) -> None:
     assert as_path(r"C:\Users\me\Pictures\a.png", tmp_path, wsl=True) == Path(
         "/mnt/c/Users/me/Pictures/a.png"
     )
+
+
+def test_a_path_from_home_or_the_working_folder(tmp_path: Path) -> None:
     assert as_path("~/a.png", tmp_path) == Path.home() / "a.png"
     assert as_path("b.png", tmp_path) == tmp_path / "b.png"
 
@@ -444,6 +449,22 @@ def test_images_past_half_the_budget_are_refused(
     cli.image_command("big.png", agent, SERVER, ui, pending)  # type: ignore[arg-type]
     assert len(pending) == 1
     assert "about 4,084 tokens, more than half of the 6,000" in said(ui)
+
+
+def test_an_image_named_two_ways_is_attached_once(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "shot.png").write_bytes(png(40, 30))
+    agent = agent_for(FakeModel(), settings, work)
+    pending: list[dict[str, Any]] = []
+    cli.image_command("../shot.png", agent, SERVER, ui, pending)  # type: ignore[arg-type]
+    cli.attach_named("what's wrong in ../shot.png?", agent, SERVER, ui, pending)  # type: ignore[arg-type]
+    cli.attach_named(f"or {tmp_path}/shot.png?", agent, SERVER, ui, pending)  # type: ignore[arg-type]
+    assert [image["path"] for image in pending] == [
+        str((tmp_path / "shot.png").resolve())
+    ]
 
 
 def test_a_dragged_path_is_attached_and_one_that_cannot_be_still_sends(
