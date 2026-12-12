@@ -28,7 +28,7 @@ from .llm import (
     new_call_id,
     unparsed_call,
 )
-from .mcp_tools import McpTool, bare_match
+from .mcp_tools import McpTool, bare_match, suggest_grouped_tool
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -996,7 +996,9 @@ class Agent:
             # HassTurnOn for home_HassTurnOn.
             tool = bare_match(call.name, self.tools) or self._stand_in(call)
             if tool is None:
-                guess = suggest_tool(call.name, self.tools)
+                guess = suggest_grouped_tool(call.name, self.tools) or suggest_tool(
+                    call.name, self.tools
+                )
                 hint = f" Did you mean {guess}?" if guess else ""
                 return self._fail(
                     call,
