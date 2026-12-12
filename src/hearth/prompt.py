@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import platform
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import memory
@@ -51,6 +51,20 @@ reading local files. A search query leaves the machine, so keep private \
 details out of it."""
 
 
+def time_zone(now: datetime) -> str:
+    """The zone `now` is in, as its offset from UTC and its name where it has
+    one: UTC-05:00 (EST). A time without a zone is the computer's own."""
+    local = now if now.tzinfo else now.astimezone()
+    minutes = int((local.utcoffset() or timedelta(0)).total_seconds()) // 60
+    hours, rest = divmod(abs(minutes), 60)
+    offset = f"UTC{'-' if minutes < 0 else '+'}{hours:02d}:{rest:02d}"
+    name = local.tzname() or ""
+    # Some zones have only a number for a name (+03), and UTC is the offset.
+    if not any(c.isalpha() for c in name) or name in ("UTC", offset):
+        return offset
+    return f"{offset} ({name})"
+
+
 def build_system_prompt(
     cwd: Path,
     memory_path: Path,
@@ -83,6 +97,10 @@ def build_system_prompt(
         # prompt prefix from reusing anything after it (#29). The model can
         # run date when it needs the time.
         f"- Date: {now:%A, %B %d, %Y}\n"
+        # A calendar server may give times in UTC and read them so, and the
+        # model then needs the zone to ask for the user's day (#167). It
+        # changes twice a year at most, so the prompt stays the same.
+        f"- Time zone: {time_zone(now)}\n"
         f"- Model: {model}{f' on {server}' if server else ''}"
     )
     if mcp_servers:

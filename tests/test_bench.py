@@ -1662,8 +1662,10 @@ def test_calendar_tomorrow_runs_on_the_day_the_task_gives() -> None:
     )  # fmt: skip
     result = run_task(model, "m", BY_NAME["calendar-tomorrow"])
     assert result.passed, result.reason
-    # Not the day the tests run on: tomorrow is March 11 on every run.
-    assert all("- Date: Tuesday, March 10, 2026\n" in p for p in model.prompts)
+    # Not the day or the zone the tests run in: tomorrow is March 11 on every
+    # run, in the same zone.
+    day = "- Date: Tuesday, March 10, 2026\n- Time zone: UTC-04:00 (EDT)\n"
+    assert all(day in p for p in model.prompts)
 
 
 def test_a_task_without_a_day_gets_todays_date() -> None:
