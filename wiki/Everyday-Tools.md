@@ -1,9 +1,8 @@
-> **Partly a draft.** The Google part was written from Google's own pages for
-> its MCP servers, with no Google account at hand, and has not been followed
-> yet (#167). The Outlook.com part has been followed with a personal account
-> as far as signing in, listing mail and reading the calendar. The steps
-> marked "not checked" below are guesses until someone has followed them.
-> Please correct the page when you do.
+> **Partly a draft.** The Google part and the Outlook.com part have each been
+> followed with a personal account (#167), as far as signing in, reading mail
+> and reading the calendar. Drafts and changing events have not been tried on
+> either. The steps marked "not checked" below are guesses until someone has
+> followed them. Please correct the page when you do.
 
 Calendar, email and notes are reached through [MCP servers](MCP-Servers), not
 built into Hearth: each service has its own login, and servers for them
@@ -12,8 +11,8 @@ already exist. This page has an `mcp.json` entry for each.
 | Job | With | State |
 |---|---|---|
 | Notes | a folder of Markdown files | works today |
-| Email | Google's Gmail MCP server | draft: reads mail and writes drafts. [Sending](#sending) is yours to turn on |
-| Calendar | Google's Calendar MCP server | draft: reads, creates and changes events |
+| Email | Google's Gmail MCP server | partly checked: reads mail. Writing drafts is in the entry, not yet tried. [Sending](#sending) is yours to turn on |
+| Calendar | Google's Calendar MCP server | partly checked: reads events. Creating and changing them is in the entry, not yet tried |
 | Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | partly checked: reads mail and writes drafts, reads events. [Changing events](#creating-and-changing-events) is yours to turn on |
 | Email and calendar, Microsoft 365 at work | | not covered: see [Outlook.com](#outlookcom-mail-and-calendar) |
 
@@ -91,8 +90,7 @@ once, in your own Google Cloud project:
    needs no app verification, and works only for your own account.
 2. For **Application type** choose **Desktop**. The default, Web application,
    wants one fixed address to come back to; Hearth listens on `127.0.0.1` at
-   a port that changes each time, which a Desktop client allows (not
-   checked).
+   a port that changes each time, which a Desktop client allows.
 3. Check that **Use this client for an AI-powered agent** is selected. Google
    says it is required: without it the server answers `invalid token`.
 4. Copy the client ID and the client secret. Put the secret in the
@@ -142,14 +140,19 @@ once, in your own Google Cloud project:
   server asks you something](MCP-Servers#when-a-server-asks-you-something)).
   `hearth serve` cannot show it: for a server used only there, Google has
   `/mcp/v1self`, which leaves out the tools that always need approval.
-- **`tools`.** Gmail's server has about thirty tools and Calendar's nine.
+- **`tools`.** Gmail's server has thirty tools and Calendar's nine.
   Every tool's schema is sent with every step (see [What each step
   costs](MCP-Servers#what-each-step-costs)), so the entries name the few a
-  day needs. Add others from [Google's
+  day needs: about 4,700 tokens for the three Gmail tools above, and 6,100
+  for the four Calendar ones, by `--doctor`'s count. Add others from [Google's
   list](https://developers.google.com/workspace/guides/mcp-server-tools) as
   you need them.
-- **`scopes`** are the least these tools need (not checked: Google's guide
-  lists more for each server, and the server may want them all).
+- **`scopes`** are what the sign-in asks for. Leave them out and it asks
+  for every scope the server lists: for Gmail that is twenty, full access
+  to your mail, sending and filters among them. Google grants just the ones
+  given, and reading mail and the calendar works with them. These are the
+  least these tools need; whether drafts and changing events work with them
+  is not checked.
 - Leave `create_filter` out. A mail filter can forward your mail to someone
   else, and the model reads mail that anyone can send you.
 
@@ -162,7 +165,9 @@ uv run hearth --doctor
 ```
 
 Each `login` opens the browser, and prints the address too: from WSL, paste
-it into a browser on Windows. `--doctor` then lists each server's tools.
+it into a browser on Windows, which Google sends back to `127.0.0.1` and so
+to Hearth in WSL (checked with WSL's default networking). `--doctor` then
+lists each server's tools, and says where each server's tokens are kept.
 [Signing in with OAuth](MCP-Servers#signing-in-with-oauth) says where the
 tokens are kept.
 
@@ -193,6 +198,12 @@ still gave times in UTC, and it turned them into New York's, all but one: a
 dinner at 7 pm, which is midnight in UTC, came out as 11 pm. With the server
 set to give New York's times instead (`MS365_MCP_DEFAULT_TIMEZONE`, under
 [Outlook.com](#outlookcom-mail-and-calendar)), it gave 7 pm in both runs.
+
+On Google, in December 2026, `bonsai-2:27b` answered all four (one run
+each). It asked Calendar for the right days, and found the mail by searching
+and then reading the thread; its first two searches for one person's mail
+found nothing, and it tried another wording. Hearth asked before the draft,
+and the answer was no, so writing a draft is not checked.
 
 Check a yes or no about a clash against the events the reply lists. On the
 fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
@@ -383,27 +394,28 @@ message](MCP-Servers#sending-a-message).
 
 Not yet followed with a real account:
 
-- **The sign-in.** Whether a Desktop client can have "Use this client for an
-  AI-powered agent", and whether Google sends the browser back to Hearth's
-  listener on `127.0.0.1`.
-- **How long a sign-in lasts.** Hearth asks for a refresh token where the
-  server offers one. Google says a refresh token for an app whose audience
+- **"Use this client for an AI-powered agent".** A Desktop client made in
+  personal mode signed in, and its calls worked. Whether that setting was
+  needed for it is not checked.
+- **How long a sign-in lasts.** Google gives Hearth a refresh token. Whether
+  Hearth uses it, after the hour an access token lasts, is not checked yet.
+  Google says a refresh token for an app whose audience
   is External and whose status is "Testing" expires after 7 days. Whether
   personal mode counts as that is not known: if it does, `login` has to be
   run again every week.
-- **The scopes** each server wants, and whether it works with fewer than
-  Google's guide lists.
-- **The tools:** what `--doctor` lists for each server, and how many tokens
-  their schemas take.
+- **The scopes** that drafts and changing events need: reading works with
+  those in the entries.
 - **Google's form.** Hearth's side is tested against a server of the tests'
   own that asks the way Google's pages describe: the call comes back as a
   question with one choice, and is made again with the answer. Whether
   Google's server asks exactly so, and what its form looks like in the
-  terminal, is not checked.
+  terminal, is not checked: none of the calls tried so far asked.
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's. They have been run on the
-  two GPU models, and not on the NPU's default model.
+  two GPU models, and not on the NPU's default model. On Google's and
+  Outlook.com's own servers, only `bonsai-2:27b` has been tried, once per
+  question.
 - **Writing a note through the filesystem server with a model.** Reading
   and finding were tried with both GPU models. `write_file` was tried by
   hand only.

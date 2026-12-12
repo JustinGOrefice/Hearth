@@ -248,14 +248,30 @@ class OAuthServer:
 
     With `open_list`, it answers anything but a tool call without a sign-in,
     as Google's Gmail and Calendar servers do (#167).
+
+    With `google`, it describes itself the way those servers do: the MCP
+    server lists every scope it has (GOOGLE_SCOPES), and names the sign-in
+    service with a slash after its address, which the service's own
+    description, and the `iss` its redirect carries, leave out.
+
+    With `offline`, the sign-in service lists `offline_access`, as services
+    built on OpenID Connect do.
     """
 
     def __init__(
-        self, token_lifetime: int = 3600, house: bool = False, open_list: bool = False
+        self,
+        token_lifetime: int = 3600,
+        house: bool = False,
+        open_list: bool = False,
+        google: bool = False,
+        offline: bool = False,
     ) -> None:
         self.token_lifetime = token_lifetime
         self.house = house
         self.open_list = open_list
+        self.google = google
+        self.offline = offline
+        self.issuer = ""
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.access: dict[str, AccessToken] = {}
@@ -298,8 +314,9 @@ class OAuthServer:
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
             resource=params.resource,
         )
+        iss = {"iss": self.issuer} if self.google else {}
         return construct_redirect_uri(
-            str(params.redirect_uri), code=code, state=params.state
+            str(params.redirect_uri), code=code, state=params.state, **iss
         )
 
     async def load_authorization_code(
@@ -387,6 +404,9 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
         app = _house_addresses(app, base)
     if auth is not None and auth.open_list:
         app = _open_list(app, auth, base)
+    if auth is not None and (auth.google or auth.offline):
+        auth.issuer = base
+        app = _descriptions(app, auth, base)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -432,6 +452,61 @@ def _open_list(app: Any, auth: OAuthServer, base: str) -> Any:
             return received.pop(0) if received else await receive()
 
         await app(scope, replay, send)
+
+    return wrapped
+
+
+GOOGLE_SCOPES = ["read", "write", "everything"]
+
+
+def _descriptions(app: Any, auth: OAuthServer, base: str) -> Any:
+    """The SDK's descriptions of the server and its sign-in, changed to be
+    laid out as Google's are, or to list `offline_access`."""
+
+    def resource(about: dict[str, Any]) -> dict[str, Any]:
+        if not auth.google:
+            return about
+        return {
+            **about,
+            "authorization_servers": [f"{base}/"],
+            "scopes_supported": GOOGLE_SCOPES,
+        }
+
+    def service(about: dict[str, Any]) -> dict[str, Any]:
+        assert about["issuer"] == base
+        if auth.offline:
+            about = {**about, "scopes_supported": ["offline_access"]}
+        if not auth.google:
+            return about
+        return {**about, "authorization_response_iss_parameter_supported": True}
+
+    changes = {
+        "/.well-known/oauth-protected-resource/mcp": resource,
+        "/.well-known/oauth-authorization-server": service,
+    }
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        change = changes.get(scope["path"]) if scope["type"] == "http" else None
+        if change is None:
+            await app(scope, receive, send)
+            return
+        start: dict[str, Any] = {}
+        body = b""
+
+        async def keep(message: Any) -> None:
+            nonlocal body
+            if message["type"] == "http.response.start":
+                start.update(message)
+            else:
+                body += message.get("body", b"")
+
+        await app(scope, receive, keep)
+        if start["status"] == 200:
+            body = json.dumps(change(json.loads(body))).encode()
+        headers = [(k, v) for k, v in start["headers"] if k != b"content-length"]
+        headers.append((b"content-length", b"%d" % len(body)))
+        await send({**start, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
     return wrapped
 

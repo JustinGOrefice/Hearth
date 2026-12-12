@@ -32,6 +32,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 from mcp.client.auth import OAuthClientProvider
+from mcp.client.auth.utils import (
+    build_oauth_authorization_server_metadata_discovery_urls,
+    issuers_match,
+)
 from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
@@ -337,7 +341,8 @@ def is_this_machine(client_id: str) -> bool:
 
 
 class _Provider(OAuthClientProvider):
-    """The SDK's provider, told two things it does not keep between runs.
+    """The SDK's provider, told what it does not keep between runs, and set
+    right where Google's sign-in is not what it expects.
 
     - When the saved access token runs out. The SDK computes that only for
       tokens it receives, so a token saved by an earlier run would be sent
@@ -349,10 +354,23 @@ class _Provider(OAuthClientProvider):
       Home Assistant's is `/auth/token`, and Google's is on another host. So
       the service's addresses are saved at sign-in and given back here.
     - For a login, to sign in even where the server answered without it.
+    - That a sign-in service named with and without the slash after its
+      address is one service. Google's MCP servers name theirs
+      `https://accounts.google.com/`, and it names itself, in its own
+      description and in the `iss` its redirect carries, without the slash.
+      The SDK says the two are the same server only where the MCP server
+      does not describe itself, and otherwise refused the sign-in (#167).
+    - The entry's `scopes`, which the SDK replaces with every scope the
+      server lists: for Gmail that is all mail, sending and filters too. The
+      `offline_access` the SDK adds, for a refresh token, is kept. A call
+      refused for want of a scope the entry leaves out is not signed in
+      again for it: a sign-in happens only at `hearth mcp login`, which
+      makes no calls, and elsewhere the SDK's step-up stops at LoginNeeded.
     """
 
     store: TokenStore
     sign_in_first = False
+    scopes: str | None = None
 
     async def async_auth_flow(
         self, request: httpx2.Request
@@ -377,11 +395,63 @@ class _Provider(OAuthClientProvider):
                     self.sign_in_first = False
                     if "authorization" not in sent.headers and response.is_success:
                         response = httpx2.Response(401, request=sent)
+                if response.is_success and self._describes_the_service(sent):
+                    response = await self._as_named(response)
                 sent = await flow.asend(response)
         except StopAsyncIteration:
             return
         finally:
             await flow.aclose()
+
+    def _describes_the_service(self, request: httpx2.Request) -> bool:
+        """Whether this asks for the description of the sign-in service the
+        MCP server named."""
+        named = self.context.auth_server_url
+        return named is not None and str(request.url) in (
+            build_oauth_authorization_server_metadata_discovery_urls(
+                named, self.context.server_url
+            )
+        )
+
+    async def _as_named(self, response: httpx2.Response) -> httpx2.Response:
+        """The service's description, with its `issuer` as the MCP server
+        named it, where the two differ only by the slash after the address."""
+        named = self.context.auth_server_url
+        assert named is not None
+        try:
+            about = json.loads(await response.aread())
+        except (ValueError, RecursionError):
+            return response  # the SDK says what is wrong with it
+        issuer = about.get("issuer") if isinstance(about, dict) else None
+        if not isinstance(issuer, str) or issuer == named:
+            return response
+        if not issuers_match(issuer, named):
+            return response  # another server: the SDK refuses it
+        return httpx2.Response(
+            response.status_code,
+            json={**about, "issuer": named},
+            request=response.request,
+        )
+
+    def as_its_issuer(self, result: AuthorizationCodeResult) -> AuthorizationCodeResult:
+        """The redirect's `iss` as the service's description names it, where
+        the two differ only by the slash after the address."""
+        about = self.context.oauth_metadata
+        if result.iss is None or about is None:
+            return result
+        issuer = str(about.issuer)
+        if result.iss == issuer or not issuers_match(result.iss, issuer):
+            return result
+        return result.model_copy(update={"iss": issuer})
+
+    async def _perform_authorization(self) -> httpx2.Request:
+        if self.scopes:
+            chosen = (self.context.client_metadata.scope or "").split()
+            added = [s for s in chosen if s == "offline_access"]
+            self.context.client_metadata.scope = " ".join(
+                dict.fromkeys([*self.scopes.split(), *added])
+            )
+        return await super()._perform_authorization()
 
     async def _initialize(self) -> None:
         await super()._initialize()
@@ -445,7 +515,7 @@ def oauth_provider(
     async def wait_for_redirect() -> AuthorizationCodeResult:
         if login is None:
             raise LoginNeeded(server.name)
-        return await asyncio.to_thread(login.wait)
+        return provider.as_its_issuer(await asyncio.to_thread(login.wait))
 
     provider = _Provider(
         server_url=server.url,
@@ -456,6 +526,7 @@ def oauth_provider(
     )
     provider.store = store
     provider.sign_in_first = login is not None
+    provider.scopes = " ".join(server.scopes) or None
     return provider, store
 
 
