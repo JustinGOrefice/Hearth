@@ -9,6 +9,8 @@ window's title.
 | `/models` | list downloaded Lemonade models |
 | `/model NAME` | switch model (NPU models end in `-NPU`) |
 | `/mode ask\|auto\|readonly` | change permissions |
+| `/image PATH [question]` | attach an image to your next message, or ask about it now (see [Images](#images)) |
+| `/image clear` | take back the images attached |
 | `/todos` | show the current checklist |
 | `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |
@@ -163,8 +165,9 @@ be up to 50 MB.
   `brew install poppler` on macOS). With neither, `read_file` says what to
   install.
 - **Scanned PDFs** have no text to read: `read_file` says so ("no text
-  found: this PDF may be scanned images"). Hearth does not read text from
-  images.
+  found: this PDF may be scanned images"). `read_file` does not read text
+  from images, but a model that reads images can be shown a picture of the
+  page (see [Images](#images)).
 - **Not searched.** `glob` finds these files by name, but `grep` does not
   look inside them.
 - Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
@@ -249,6 +252,37 @@ asks first in `ask` mode, and so does removing one.
   oldest facts no longer reach the model: Hearth says so when it starts, and
   `/memory` says which facts they are. Remove what is out of date to make
   room.
+
+## Images
+
+A model that reads images can be shown one: a screenshot of an error, a
+photo of a whiteboard, a chart (#169).
+
+- **Attaching.** `/image PATH` attaches an image to your next message, and
+  `/image PATH question` asks about it now. `/image` lists what is
+  attached, and `/image clear` takes it back.
+- **A path in a message** is attached too: a file dragged into the
+  terminal, or a path you type, in quotes if it has spaces. So is one in
+  `hearth -p "what does ~/shot.png say?"`. On WSL, a Windows path such as
+  `C:\Users\me\shot.png` is the file under `/mnt/c`.
+- **Kinds.** PNG, JPEG, GIF, WebP and BMP, up to 20 MB.
+- **Which models.** `/models` shows `vision` beside the models that read
+  images. On Ollama, `bonsai-2:27b`, `ornith-1.5:9b` and
+  `mimo-v2.6:9b-q8_0` say they do, and the first two read the text in a
+  test picture exactly; `gpt-oss:20b` does not. For a model that does not, `/image` says so and
+  names the models that do, and a path in a message stays text. Whether a
+  model on Lemonade's NPU reads images is not checked yet.
+- **What it costs.** On Ollama's Qwen3.5 models, about a token for each 32
+  by 32 pixels: a 1920×1080 screenshot is about 2,000 tokens. Ollama scales
+  a larger image down, so none costs more than about 4,100, and the largest
+  took about 3 s to read on an RTX 4080 SUPER. The images attached to one
+  message can take up to half the [context
+  budget](Configuration): `/image` says when one more would not fit.
+- **How long the model sees it.** For the message it came with and the one
+  after, as with a tool's long output. Then, or sooner where the
+  conversation grows past the budget, the model gets `[image: name]` in
+  its place. A saved conversation keeps the image's path, not the image, so
+  a resumed one has the name.
 
 ## Reminders and timers
 
