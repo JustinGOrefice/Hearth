@@ -4,7 +4,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   file"), or an empty one, gets a nudge to continue, at most twice per request.
   A reply that held nothing but a `<tool_call>` no call could be read from
   looks empty too, since that text is hidden. It is told its call could not
-  be read, not that it was empty (#224).
+  be read, not that it was empty (#224). A reply that ends with a question,
+  or with an offer that waits for the user ("let me know and I'll try
+  that", "tell me which one", "if you'd like"), is an answer and gets no
+  nudge. Nudged after such an offer, `ornith-1.5:9b` wrote that the task was
+  not finished, and after a second nudge turned on the garage light it had
+  only offered to (#240).
 - **Commands written as text.** Told to make the call, the model often writes
   the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
   reply that is only one such command, or some words and then a

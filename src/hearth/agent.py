@@ -383,6 +383,18 @@ _ANNOUNCED_STEP = re.compile(
     r"[^?\n]*$",
     re.IGNORECASE,
 )
+# A last sentence that waits for the user ends a turn, as a question does,
+# even with a step in it: "Or if the heater exists under a different name,
+# let me know and I'll try that." Nudged as a step announced, ornith-1.5:9b
+# wrote that the task was not finished, and after a second nudge turned on
+# the garage light it had offered to (2 of 20 runs of home-no-device, #240).
+# "Tell me" only when said to the user: "the logs tell me nothing, so I'll
+# check the config" is a step.
+_OFFER = re.compile(
+    r"\blet me know\b|(^|[,;:]\s*|\b(please|just|and|or)\s+)tell me\b|"
+    r"\bif you('d| would)? (like|want|prefer)\b",
+    re.IGNORECASE,
+)
 # A whole reply that only reports progress: "Found the port configuration!"
 _PROGRESS_ONLY = re.compile(
     r"^(found|located|got) (it|them|the\b[^.!?\n]{0,60})[.!]*$", re.IGNORECASE
@@ -1690,6 +1702,8 @@ def announces_step(text: str) -> bool:
     if "?" in tail[-200:]:
         return False  # it is asking the user something, which ends a turn
     last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)[-1].strip()
+    if _OFFER.search(last_sentence):
+        return False  # it waits for the user to say
     return bool(
         _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
     )
