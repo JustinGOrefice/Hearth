@@ -17,7 +17,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1186,8 +1186,9 @@ def _solve_mcp_notes(root: Path) -> str:
 
 # The prompt's date for these tasks: a Tuesday, so tomorrow is Wednesday,
 # March 11 and "Friday" is March 13. A model that runs `date` instead of
-# reading the prompt gets the real day, and no events.
-EVERYDAY_NOW = datetime(2026, 3, 10, 9, 0)
+# reading the prompt gets the real day, and no events. Its zone is New York's
+# on that day, so the prompt's time zone is the same on every machine.
+EVERYDAY_NOW = datetime(2026, 3, 10, 9, 0, tzinfo=timezone(timedelta(hours=-4), "EDT"))
 _TOMORROW, _FRIDAY = "2026-03-11", "2026-03-13"
 
 _DAY = {"type": "string", "description": "A day, as YYYY-MM-DD"}
