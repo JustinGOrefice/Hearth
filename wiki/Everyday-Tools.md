@@ -148,8 +148,11 @@ once, in your own Google Cloud project:
   day needs. Add others from [Google's
   list](https://developers.google.com/workspace/guides/mcp-server-tools) as
   you need them.
-- **`scopes`** are the least these tools need (not checked: Google's guide
-  lists more for each server, and the server may want them all).
+- **`scopes`** are what the sign-in asks for. Leave them out and it asks
+  for every scope the server lists: for Gmail that is twenty, full access
+  to your mail, sending and filters among them. These are the least these
+  tools need (not checked: Google's guide lists more for each server, and
+  the server may want them all).
 - Leave `create_filter` out. A mail filter can forward your mail to someone
   else, and the model reads mail that anyone can send you.
 

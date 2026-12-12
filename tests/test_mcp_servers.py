@@ -584,6 +584,27 @@ def test_a_login_signs_in_where_the_server_lists_its_tools_to_anyone(
             assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
 
 
+def test_a_login_to_a_server_laid_out_as_googles(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Google's servers name their sign-in service with a slash after its
+    address, which the service leaves out, and list every scope they have.
+    The SDK refused the sign-in for the slash, and would have asked for every
+    scope in place of the entry's own (#167)."""
+    opened = browser(monkeypatch)
+    with http_server(OAuthServer(open_list=True, google=True)) as url:
+        server = parse_server(
+            "mail", {"url": url, "auth": "oauth", "scopes": ["read"]}, {}
+        )
+        login(server, home)
+        assert len(opened) == 1
+        assert parse_qs(urlsplit(opened[0]).query)["scope"] == ["read"]
+        saved = json.loads((home / "mcp-auth" / "mail.json").read_text("utf-8"))
+        assert saved["tokens"]["tokens"]["scope"] == "read"
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+
+
 def test_a_refused_refresh_asks_for_a_login(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

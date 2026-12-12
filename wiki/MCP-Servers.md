@@ -57,7 +57,8 @@ Hearth's own keys, per server:
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
 | `auth` | `"oauth"` to sign in; see below |
-| `client_id`, `client_secret`, `scopes` | for an OAuth server that does not let clients register themselves |
+| `client_id`, `client_secret` | for an OAuth server that does not let clients register themselves |
+| `scopes` | what a sign-in asks for. Without them, it asks for every scope the server lists |
 
 `tools`, `read_only` and `always_ask` match a server's tool names exactly. A
 name the server does not have does nothing, so Hearth says so when it starts
