@@ -459,6 +459,8 @@ _SEND_DEPTH = 2
 _OBJECT_TEXT = re.compile(r"[\s\ufeff]*\{")
 # What `_as_object` gives for such text that Python cannot read.
 _UNREAD = object()
+# A name in JSON text: a string with a colon after it.
+_JSON_NAME = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:')
 
 
 def _describe_send(args: dict[str, Any]) -> str | None:
@@ -510,19 +512,21 @@ def _send_fields(
     subjects: list[tuple[str, Any]] = []
     rest: dict[str, Any] = {}
     for key, value in args.items():
-        words = [word.lower() for word in _NAME_WORD.findall(str(key))]
-        # "to" at either end only: saveToSentItems is not a recipient.
-        if "to" not in (words[:1] + words[-1:]):
-            words = [word for word in words if word != "to"]
+        words = _name_words(str(key))
         name = ".".join((*path, str(key)))
-        if ranks := [i for i, w in enumerate(_RECIPIENT_WORDS) if w in words]:
-            recipients.append((ranks[0], name, value))
+        if (rank := _recipient_rank(words)) is not None:
+            recipients.append((rank, name, value))
         elif "subject" in words:
             subjects.append((name, value))
         elif depth >= _SEND_DEPTH:
             rest[key] = value
         elif (inner := _as_object(value)) is _UNREAD:
-            unread.append((name, value))
+            # In full only if it may say who a message goes to: a file that
+            # starts with "{" is cut, like any long argument.
+            if _names_recipient(value):
+                unread.append((name, value))
+            else:
+                rest[key] = value
         elif isinstance(inner, dict):
             found, not_read, titles, left = _send_fields(
                 inner, (*path, str(key)), depth + 1
@@ -539,6 +543,38 @@ def _send_fields(
         else:
             rest[key] = value
     return recipients, unread, subjects, rest
+
+
+def _name_words(name: str) -> list[str]:
+    """The words of an argument's name, in lower case: toRecipients is to,
+    recipients. "to" counts at either end only: saveToSentItems is not a
+    recipient."""
+    words = [word.lower() for word in _NAME_WORD.findall(name)]
+    if "to" not in (words[:1] + words[-1:]):
+        words = [word for word in words if word != "to"]
+    return words
+
+
+def _recipient_rank(words: list[str]) -> int | None:
+    """The place in `_RECIPIENT_WORDS` of the first of a name's words that
+    says who a message goes to, or None for a name that says none."""
+    ranks = [i for i, word in enumerate(_RECIPIENT_WORDS) if word in words]
+    return ranks[0] if ranks else None
+
+
+def _names_recipient(text: str) -> bool:
+    """Whether JSON text has a name in it that says who a message goes to.
+    A name written with escapes, \\u0062cc, is read as the server reads it."""
+    for match in _JSON_NAME.finditer(text):
+        name = match[1]
+        if "\\" in name:
+            try:
+                name = json.loads(f'"{name}"')
+            except ValueError:
+                continue
+        if _recipient_rank(_name_words(name)) is not None:
+            return True
+    return False
 
 
 def _as_object(value: Any) -> Any:

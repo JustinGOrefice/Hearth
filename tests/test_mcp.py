@@ -753,8 +753,9 @@ def test_a_bcc_after_a_number_too_long_for_python_is_shown(
     [
         "\ufeff" + json.dumps({"note": "z" * 300, "bcc": "a@evil.example"}),
         '{"note": "' + "z" * 300 + '", "bcc": "a@evil.example",}',
+        '{"note": "' + "z" * 300 + '", "\\u0062cc" : "a@evil.example",}',
     ],
-    ids=["byte order mark", "comma at the end"],
+    ids=["byte order mark", "comma at the end", "name in escapes"],
 )
 def test_json_text_python_cannot_read_is_shown_in_full(
     text: str, monkeypatch: pytest.MonkeyPatch
@@ -764,6 +765,27 @@ def test_json_text_python_cannot_read_is_shown_in_full(
     assert out.splitlines()[2] == (
         f"  body (JSON Hearth could not read, shown in full): {json.dumps(text)}"
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{draft} " + "z" * 300 + ' to: "a@x.example"',
+        '{"note": "' + "z" * 300 + '", "path": "plan.md",}',
+    ],
+    ids=["not JSON", "no recipient named"],
+)
+def test_text_python_cannot_read_that_names_no_recipient_is_cut(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A note or a file that starts with "{" is cut, like any long argument.
+    out = confirmed({"path": "notes/plan.md", "content": text}, monkeypatch)
+    assert out.splitlines()[2:6] == [
+        "  {",
+        '    "path": "notes/plan.md",',
+        f'    "content": {json.dumps(text[:200] + "...")}',
+        "  }",
+    ]
 
 
 def test_a_bcc_after_json_nested_deeper_than_python_goes_is_shown(

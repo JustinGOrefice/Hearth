@@ -166,7 +166,9 @@ Allow mail_send_email (send_email, from the MCP server mail)?
   So is one inside an argument the model sent as JSON text, which a server
   may read as the object it holds.
 - JSON text that Hearth cannot read but a server might, such as text nested
-  very deep or after a byte order mark, is shown in full, and says so.
+  very deep or after a byte order mark, is shown in full, and says so, if a
+  name in it says who a message goes to (`"bcc":`). Without one, it is cut
+  like any long argument: a note that starts with `{` is not shown whole.
 - Characters that are not plain ASCII are written as escapes (`\u0430` for a
   Cyrillic "а"), so an address that only looks like one you know does not
   pass for it.
