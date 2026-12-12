@@ -24,12 +24,13 @@ import os
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import httpx2
 from mcp.client.auth import OAuthClientProvider
 from mcp.shared.auth import (
     AuthorizationCodeResult,
@@ -347,9 +348,40 @@ class _Provider(OAuthClientProvider):
       `/token` on the MCP server's own host. That is right for few services:
       Home Assistant's is `/auth/token`, and Google's is on another host. So
       the service's addresses are saved at sign-in and given back here.
+    - For a login, to sign in even where the server answered without it.
     """
 
     store: TokenStore
+    sign_in_first = False
+
+    async def async_auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        """The SDK's flow, but for a login the server's first answer to a
+        request with no token is taken as a 401 if it was a success.
+
+        The SDK signs in only when a server answers 401. Google's Gmail and
+        Calendar servers list their tools to anyone and refuse only a call,
+        so a login that waited for a 401 signed in nothing and saved no tokens
+        (#167). A server's own 401, and any error, goes to the SDK as it is.
+        After a 401 made here, the SDK finds where to sign in at the server's
+        well-known address. This is above the transport, so the proxies and
+        certificates the client takes from the environment still apply.
+        """
+        flow = super().async_auth_flow(request)
+        try:
+            sent = await flow.__anext__()
+            while True:
+                response = yield sent
+                if self.sign_in_first:
+                    self.sign_in_first = False
+                    if "authorization" not in sent.headers and response.is_success:
+                        response = httpx2.Response(401, request=sent)
+                sent = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
 
     async def _initialize(self) -> None:
         await super()._initialize()
@@ -423,6 +455,7 @@ def oauth_provider(
         callback_handler=wait_for_redirect,
     )
     provider.store = store
+    provider.sign_in_first = login is not None
     return provider, store
 
 

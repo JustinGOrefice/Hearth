@@ -166,9 +166,12 @@ it into a browser on Windows. `--doctor` then lists each server's tools.
 [Signing in with OAuth](MCP-Servers#signing-in-with-oauth) says where the
 tokens are kept.
 
-Google's server answers a list of its tools before you have signed in, so a
-server can look connected when it is not: the first call then fails with 401
-or 403. Run `login` again.
+Google's servers list their tools to anyone, and want a sign-in only for a
+call. So a server can look connected before you have signed in: `--doctor`
+lists its tools, and says `not signed in: run hearth mcp login mail` under
+them. `login` signs in all the same. A `login` from before this was fixed
+said "Signed in" without opening the browser, and saved no tokens: run it
+again.
 
 ### What to ask
 

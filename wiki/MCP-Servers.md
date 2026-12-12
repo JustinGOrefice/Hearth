@@ -253,6 +253,12 @@ refresh them when they run out. They never wait on a browser: when there are no
 tokens, or they cannot be refreshed, the server's notice says which `login`
 command to run.
 
+Some servers, Google's among them, list their tools to anyone and want a
+sign-in only for a call. `login` signs in to them all the same, and says
+"Signed in" only once it has saved tokens. Under such a server with no
+tokens, `--doctor` says `not signed in` and which `login` to run, and a call
+says the same.
+
 **Where tokens are kept.** In the operating system's keyring where there is
 one: Windows Credential Manager, the macOS Keychain, or the Secret Service on a
 Linux desktop, under the service `hearth-mcp`. Otherwise, in

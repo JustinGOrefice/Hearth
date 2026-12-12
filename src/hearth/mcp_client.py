@@ -492,13 +492,17 @@ class McpBridge:
                 # The server died: say so once, and drop its tools.
                 state.status = "failed"
                 state.error = "it stopped"
+                said = f"the MCP server {state.config.name} stopped during the call"
+                if state.tokens is not None and state.tokens.read_tokens() is None:
+                    # A server that lists its tools to anyone, and refuses a
+                    # call: the sign-in the call needed ended the connection.
+                    state.error = str(LoginNeeded(state.config.name))
+                    said = f"the MCP server {state.config.name} {state.error}"
                 if state.stop is not None:
                     state.stop.set()
                 with self._lock:
                     self.version += 1
-                raise ToolError(
-                    f"the MCP server {state.config.name} stopped during the call"
-                ) from None
+                raise ToolError(said) from None
             raise ToolError(str(exc)) from None
         finally:
             state.calls.remove(call)
