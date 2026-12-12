@@ -39,6 +39,7 @@ from hearth.mcp_tools import (
     parse_form,
     prepare_schema,
     result_text,
+    suggest_grouped_tool,
     tool_name,
     unique_names,
 )
@@ -299,6 +300,21 @@ def test_a_bare_name_is_taken_for_the_prefixed_one() -> None:
     other = McpTool(Host(), "office", "HassTurnOn", "", {})
     tools[other.name] = other
     assert bare_match("HassTurnOn", tools) is None  # two servers have it
+
+
+def test_group_suggestions_require_a_unique_action_on_the_named_server() -> None:
+    host = Host()
+    tools = [
+        McpTool(host, "home", "light__Set", "", {}),
+        McpTool(host, "home", "fan__Set", "", {}),
+        McpTool(host, "home_lab", "light__Set", "", {}),
+    ]
+    available: dict[str, Any] = {tool.name: tool for tool in tools}
+    assert suggest_grouped_tool("home_intent__Set", available) is None
+    assert suggest_grouped_tool("office_intent__Set", available) is None
+    assert (
+        suggest_grouped_tool("home_lab_intent__Set", available) == "home_lab_light__Set"
+    )
 
 
 def test_schemas_are_inlined_and_lose_their_titles() -> None:
@@ -1164,6 +1180,25 @@ def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
     result = agent.messages[2]["content"]
     assert result.endswith("The lamp is on.")
     assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("group", ["intent", "ambient"])
+def test_wrong_mcp_group_suggests_the_same_server_action_without_running_it(
+    settings: Settings, tmp_path: Path, group: str
+) -> None:
+    host = Host()
+    bridge = FakeBridge(
+        [
+            McpTool(host, "home", "intent__HassTurnOn", "", {}),
+            McpTool(host, "home", "light__HassLightSet", "", {}),
+            McpTool(host, "office", "light__HassLightSet", "", {}),
+        ]
+    )
+    model = Model(calling(f"home_{group}__HassLightSet", {}), Completion("Retry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("dim the light")
+    assert "Did you mean home_light__HassLightSet?" in agent.messages[2]["content"]
+    assert host.calls == []
 
 
 def test_a_failed_call_is_a_tool_error_the_model_hears(

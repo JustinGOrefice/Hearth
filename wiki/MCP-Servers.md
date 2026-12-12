@@ -74,6 +74,11 @@ Each tool is offered as `<server>_<tool>`, such as `home_intent__HassTurnOn`.
 A model that calls a tool by its bare name (`intent__HassTurnOn`) gets the one
 it meant, if only one server has it. The system prompt names each connected server.
 
+If a model gets the group wrong, for example `home_intent__HassLightSet`
+instead of `home_light__HassLightSet`, Hearth suggests the matching action
+when it is unique on that server. The model must call the suggested tool
+itself.
+
 - Servers start in parallel when Hearth starts, each within 30 seconds, and
   stop when it exits. One that fails to start, or stops later, gets a notice,
   and its tools are taken away; the session goes on.

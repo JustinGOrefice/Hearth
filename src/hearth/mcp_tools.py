@@ -142,6 +142,32 @@ def unique_names(
     return names, notices
 
 
+def suggest_grouped_tool(name: str, tools: dict[str, Tool]) -> str | None:
+    """Suggest a unique action under a different group of the same MCP server."""
+    prefix, sep, action = name.rpartition("__")
+    if not sep or not action:
+        return None
+    candidates = [tool for tool in tools.values() if isinstance(tool, McpTool)]
+    # A server name can itself contain underscores. Prefer the longest matching prefix.
+    server = max(
+        (
+            tool_name(t.server, "")
+            for t in candidates
+            if prefix.startswith(tool_name(t.server, ""))
+        ),
+        key=len,
+        default="",
+    )
+    if not server or prefix == server:
+        return None
+    matches = [
+        t.name
+        for t in candidates
+        if tool_name(t.server, "") == server and t.name.endswith("__" + action)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def bare_match(name: str, tools: dict[str, Tool]) -> Tool | None:
     """The MCP tool a call by its bare name meant: HassTurnOn for
     home_HassTurnOn. None when no server, or more than one, has that tool."""
