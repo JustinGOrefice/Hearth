@@ -509,6 +509,53 @@ def test_the_repl_sends_an_attached_image_with_the_next_message(
     assert "attached" not in agent.messages[-2]
 
 
+def test_a_file_dropped_on_the_prompt_is_a_message_not_a_command(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Terminals drop an absolute path unquoted, so the line begins with /."""
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    asked: list[Any] = []
+    client = LemonadeClient(
+        "http://lemonade.test/v1", transport=fake_lemonade(asked=asked)
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("ask"),
+        cwd=tmp_path,
+        ui=ui,
+    )
+    (tmp_path / "chart.png").write_bytes(png(40, 30))
+    (tmp_path / "my chart.png").write_bytes(png(40, 30))
+    chart = str(tmp_path / "chart.png")
+    spaced = str(tmp_path / "my chart.png").replace(" ", "\\ ")
+    lines = iter([chart, f"{spaced} what is this?", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.repl(agent, client, ui) == 0
+    assert "Unknown command" not in said(ui)
+    first, second = asked
+    assert first[0]["type"] == "image_url" and first[1]["text"].endswith(chart)
+    assert second[0]["type"] == "image_url"
+    assert second[1]["text"].endswith("what is this?")
+
+
+def test_only_a_path_with_a_second_slash_is_taken_for_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "chart.png").write_bytes(png(40, 30))
+    chart, gone = (
+        (tmp_path / "chart.png").as_posix(),
+        (tmp_path / "gone.png").as_posix(),
+    )
+    assert images.starts_with_a_file(f"{chart} and?", tmp_path)
+    assert not images.starts_with_a_file(gone, tmp_path)
+    assert not images.starts_with_a_file("/help", tmp_path)
+    # Even where a file of a command's name sits at the root, as /init on WSL.
+    monkeypatch.setattr(images, "_a_file", lambda word, cwd, wsl: Path(word))
+    assert not images.starts_with_a_file("/init", tmp_path)
+    assert images.starts_with_a_file("/home/me/a.png", tmp_path)
+
+
 def test_main_one_shot_attaches_an_image_named_in_the_prompt(
     settings: Settings,
     tmp_path: Path,

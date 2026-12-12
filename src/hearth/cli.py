@@ -51,6 +51,7 @@ from .images import (
     image_paths,
     read_image,
     split_path,
+    starts_with_a_file,
 )
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
 from .mcp_config import (
@@ -2074,8 +2075,13 @@ def repl(
         if not line:
             continue
         # A command is one line on its own: a block or a paste that begins
-        # with a slash, such as a path, is a message.
-        if as_typed and line.startswith("/"):
+        # with a slash, such as a path, is a message. So is a line that
+        # begins with a file's path, as a file dropped on the prompt does.
+        if (
+            as_typed
+            and line.startswith("/")
+            and not starts_with_a_file(line, agent.ctx.cwd, wsl=is_wsl())
+        ):
             command, _, arg = line[1:].partition(" ")
             if command != "image":
                 if not handle_command(line, agent, client, ui, recorder):

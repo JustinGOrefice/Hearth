@@ -17,6 +17,7 @@ Ollama scales a large one down for the model itself.
 from __future__ import annotations
 
 import base64
+import contextlib
 import math
 import re
 import struct
@@ -165,12 +166,10 @@ def read_image(path: Path) -> dict[str, Any]:
     if kind is None:
         raise ImageError(f"{name} is not an image Hearth can attach ({KINDS}).")
     pixels = dimensions(data, kind)
-    try:
-        # One form for a file however it was named, `../a.png` or through a
-        # link, so it is attached once.
+    # One form for a file however it was named, `../a.png` or through a link,
+    # so it is attached once. A path that will not resolve is kept as named.
+    with contextlib.suppress(OSError, RuntimeError):
         path = path.resolve()
-    except (OSError, RuntimeError):
-        pass
     return {
         "path": str(path),
         "name": name,
@@ -218,6 +217,18 @@ def split_path(text: str) -> tuple[str, str]:
         return "", ""
     word = next(group for group in match.groups() if group is not None)
     return word, text[match.end() :].strip()
+
+
+def starts_with_a_file(text: str, cwd: Path, wsl: bool = False) -> bool:
+    """Whether text begins with a file's path, as a file dropped on the prompt does.
+
+    Terminals drop an absolute path unquoted, so a message can begin with a
+    slash. A command's name has no slash after its first, so `/help` stays a
+    command even where a file of that name sits at the root, as /init does on
+    WSL.
+    """
+    word, _ = split_path(text)
+    return "/" in word[1:] and _a_file(word, cwd, wsl) is not None
 
 
 def as_path(word: str, cwd: Path, wsl: bool = False) -> Path:

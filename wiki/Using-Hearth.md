@@ -262,7 +262,9 @@ photo of a whiteboard, a chart (#169).
   `/image PATH question` asks about it now. `/image` lists what is
   attached, and `/image clear` takes it back.
 - **A path in a message** is attached too: a file dragged into the
-  terminal, or a path you type, in quotes if it has spaces. So is one in
+  terminal, or a path you type, in quotes if it has spaces. A line that
+  begins with a file's path is a message, not a command, so you can drop
+  a file on the prompt and press Enter, or type a question after it. So is one in
   `hearth -p "what does ~/shot.png say?"`. On WSL, a Windows path such as
   `C:\Users\me\shot.png` is the file under `/mnt/c`.
 - **Kinds.** PNG, JPEG, GIF, WebP and BMP, up to 20 MB.
