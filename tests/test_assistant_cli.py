@@ -886,6 +886,39 @@ def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
     assert "✗ Error: nope" in text
 
 
+def test_tool_end_shows_each_fact_taken_out_of_memory(ui: cli.TerminalUI) -> None:
+    # "I also have a cat named Milo" took Luna out of memory, and the user saw
+    # only "Remembered: ... (+1 lines)" (#229).
+    ui.tool_end(
+        "remember",
+        "Remembered: Has a cat named Milo\nForgot: Has a cat named Luna (2026-12-01)",
+        ok=True,
+    )
+    assert output(ui) == (
+        "  ⎿ Remembered: Has a cat named Milo\n    Forgot: Has a cat named Luna (2026-12-01)\n"
+    )
+    # A hint is still behind the count; each copy of a fact forgotten is shown.
+    ui.out = io.StringIO()
+    ui.tool_end("remember", "Remembered: Uses pnpm\nAn older fact is ...", ok=True)
+    ui.tool_end(
+        "forget",
+        "Forgot: Uses npm (2026-12-01)\nForgot: Uses npm (2026-12-05)",
+        ok=True,
+    )
+    assert output(ui) == (
+        "  ⎿ Remembered: Uses pnpm (+1 lines)\n"
+        "  ⎿ Forgot: Uses npm (2026-12-01)\n"
+        "    Forgot: Uses npm (2026-12-05)\n"
+    )
+    # Only for the memory tools, and escaped as the first line is (#158).
+    ui.out = io.StringIO()
+    ui.tool_end("bash", "notes\nForgot: milk", ok=True)
+    ui.tool_end("remember", "Remembered: x\nForgot: \x1b[2Jy", ok=True)
+    assert output(ui) == (
+        "  ⎿ notes (+1 lines)\n  ⎿ Remembered: x\n    Forgot: \\x1b[2Jy\n"
+    )
+
+
 def test_tool_start_shows_control_characters(ui: cli.TerminalUI) -> None:
     ui.tool_start("bash", "rm -rf ~/work #   \rls\x1b[1A")
     text = output(ui)
