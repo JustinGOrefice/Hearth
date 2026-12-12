@@ -1,9 +1,9 @@
 > **Partly a draft.** The Google part was written from Google's own pages for
 > its MCP servers, with no Google account at hand, and has not been followed
 > yet (#167). The Outlook.com part has been followed with a personal account
-> as far as signing in and listing mail. The steps marked "not checked" below
-> are guesses until someone has followed them. Please correct the page when
-> you do.
+> as far as signing in, listing mail and reading the calendar. The steps
+> marked "not checked" below are guesses until someone has followed them.
+> Please correct the page when you do.
 
 Calendar, email and notes are reached through [MCP servers](MCP-Servers), not
 built into Hearth: each service has its own login, and servers for them
@@ -185,8 +185,11 @@ calendar the date was enough: `bonsai-2:27b` and `ornith-1.5:9b` asked for
 the right day for "tomorrow" and "Friday" in every run. On a real
 Outlook.com calendar, before the prompt gave the zone, `bonsai-2:27b` asked
 for tomorrow in UTC, and gave an event at 7 pm on Friday, New York time, as
-Saturday's (#167). With the zone, it asked for New York's days, and turned
-the server's UTC times into New York's, on three questions asked once each.
+Saturday's (#167). With the zone, it asked for New York's days. The server
+still gave times in UTC, and it turned them into New York's, all but one: a
+dinner at 7 pm, which is midnight in UTC, came out as 11 pm. With the server
+set to give New York's times instead (`MS365_MCP_DEFAULT_TIMEZONE`, under
+[Outlook.com](#outlookcom-mail-and-calendar)), it gave 7 pm in both runs.
 
 Check a yes or no about a clash against the events the reply lists. On the
 fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
@@ -244,7 +247,8 @@ Microsoft's pages describe none for personal accounts, so this entry uses
 open-source (MIT) server by Softeria, not by Microsoft. It runs on your
 computer and reaches your mail and calendar through Microsoft Graph. This
 section was written from version 0.204.1 of its package, and followed with a
-personal account as far as signing in and listing mail (#167).
+personal account as far as signing in, listing mail and reading the
+calendar (#167).
 
 It reads the mailbox of the Microsoft account you sign in with. A Microsoft
 account made with another address, such as a Gmail one, has an Outlook.com
@@ -302,7 +306,10 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
         "-y", "@softeria/ms-365-mcp-server@0.204.1", "--enabled-tools",
         "^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event)$"
       ],
-      "env": {"MS365_MCP_TENANT_ID": "consumers"},
+      "env": {
+        "MS365_MCP_TENANT_ID": "consumers",
+        "MS365_MCP_DEFAULT_TIMEZONE": "America/New_York"
+      },
       "tools": [
         "list-mail-messages", "get-mail-message", "create-draft-email",
         "get-calendar-view", "get-calendar-event"
@@ -320,6 +327,12 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
   its own sign-in tools included, and what it signs in for. `tools` is what
   Hearth gives the model. Keep the two the same: `--doctor` names a tool in
   `tools` that the server does not offer.
+- **`MS365_MCP_DEFAULT_TIMEZONE`** is your own time zone, by its IANA name:
+  `America/New_York`, `Europe/London`, `Asia/Kolkata`. On Ubuntu,
+  `cat /etc/timezone` shows it. The server then gives the calendar's times
+  in your zone. Without it they come in UTC, and the model has to turn them
+  into yours: `bonsai-2:27b` gave a dinner at 7 pm, New York time, which is
+  midnight in UTC, as 11 pm (#167).
 - **About 6,700 tokens** of schemas go out with every step, 2,850 of them
   for `create-draft-email`. `hearth --doctor` shows each tool's share.
 - **`get-calendar-view`** lists the events between two times, repeating
@@ -393,12 +406,16 @@ Not yet followed with a real account:
   hand only.
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
-- **Outlook.com, past listing mail.** Checked in December 2026 with a
-  personal account: the sign-in with `consumers`, `--doctor` with all seven
-  tools (the figures above), and one question on `bonsai-2:27b`. Asked for
-  the latest email, it asked for the newest five, and the server gave them
-  newest first. Not checked: which permissions the sign-in screen lists,
-  how long the sign-in lasts, the models' answers about a mailbox with
-  recent mail in it, drafts, the calendar, and sending. `get-calendar-view`
-  needs a start and an end time, and `list-mail-messages` takes Graph's
-  `$filter` and `$search`.
+- **Outlook.com, past listing mail and reading the calendar.** Checked in
+  December 2026 with a personal account, on `bonsai-2:27b`: the sign-in
+  with `consumers`, `--doctor` with all seven tools (the figures above), one
+  question on mail, and four on a test calendar. Asked for the latest email,
+  it asked for the newest five, and the server gave them newest first. On
+  the calendar, with the prompt's time zone, it asked for the right days,
+  and gave the right times once the server gave them in New York's zone
+  (see [What to ask](#what-to-ask)). Not checked: which permissions the
+  sign-in screen lists, how long the sign-in lasts, the models' answers
+  about a mailbox with recent mail in it, drafts, a clash that overlaps,
+  creating and changing events, and sending. `get-calendar-view` needs a
+  start and an end time, and `list-mail-messages` takes Graph's `$filter`
+  and `$search`.
