@@ -243,6 +243,12 @@ computer and reaches your mail and calendar through Microsoft Graph. This
 section was written from version 0.204.1 of its package, and followed with a
 personal account as far as signing in and listing mail (#167).
 
+It reads the mailbox of the Microsoft account you sign in with. A Microsoft
+account made with another address, such as a Gmail one, has an Outlook.com
+mailbox too, but mail to that address goes to Gmail, so the server finds the
+Outlook.com mailbox empty, or nearly. Its calendar is the Outlook.com one. For
+Gmail itself, see [Google](#google-gmail-and-calendar).
+
 It is someone else's code, and it can read your mailbox. The entry pins the
 version, so `npx` runs the one you chose rather than whatever is newest. Read
 what changed before you raise it.
