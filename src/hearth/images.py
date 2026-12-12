@@ -1,0 +1,373 @@
+"""Images attached to a message, for models that read them (#169).
+
+An image goes with the user's message it was attached to, under the key
+"attached": its path, name, type, size in pixels, what it costs in tokens,
+and its bytes as base64 ("data"). The message's text stays a string, as
+everywhere else in Hearth. Only the request turns the images into
+`image_url` parts, which the Ollama client turns into Ollama's own form.
+
+An image is dropped as old tool output is: its data goes, and the model
+sees `[image: name]` in its place. A saved conversation keeps the path and
+not the data, so a resumed one shows the name too.
+
+No library reads the images: their size comes from the file's header, and
+Ollama scales a large one down for the model itself.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import math
+import re
+import struct
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+# A sanity limit, not the model's. Ollama took a 36 MB PNG at 4000 by 3000
+# pixels; a phone's photo is 3 to 12 MB.
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+# What an image costs on Ollama's Qwen3.5 models, measured on bonsai-2:27b
+# and ornith-1.5:9b (#169): one token per 32 by 32 pixels, and 2 more. One
+# of 3840 by 2160 or larger cost about 4,100, as Ollama scales it down; a
+# tiny one cost 11. An image whose size cannot be read counts as the most.
+_PATCH = 32
+MOST_IMAGE_TOKENS = 4100
+_FEWEST_IMAGE_TOKENS = 11
+
+KEY = "attached"
+SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+KINDS = "PNG, JPEG, GIF, WebP or BMP"
+
+# A word of a message that may be a path: quoted, or a run without spaces
+# where a backslash may keep a space in it (`my\ photo.png`, as a terminal
+# writes a dropped file's path).
+_WORD = re.compile(r"'([^']+)'|\"([^\"]+)\"|((?:\\ |\S)+)")
+_WINDOWS_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+class ImageError(ValueError):
+    """An image that cannot be attached; the text says why, to the user."""
+
+
+def image_type(head: bytes) -> str | None:
+    """The image's MIME type, from its first bytes; None if not one of ours."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:2] == b"BM" and len(head) >= 26:
+        return "image/bmp"
+    return None
+
+
+def dimensions(data: bytes, kind: str) -> tuple[int, int] | None:
+    """Width and height from the image's header; None if they cannot be read."""
+    try:
+        if kind == "image/png":
+            width, height = struct.unpack(">II", data[16:24])
+        elif kind == "image/gif":
+            width, height = struct.unpack("<HH", data[6:10])
+        elif kind == "image/bmp":
+            width, height = struct.unpack("<ii", data[18:26])
+            height = abs(height)  # negative: stored top row first
+        elif kind == "image/webp":
+            found = _webp_size(data)
+            if found is None:
+                return None
+            width, height = found
+        elif kind == "image/jpeg":
+            found = _jpeg_size(data)
+            if found is None:
+                return None
+            width, height = found
+        else:
+            return None
+    except (struct.error, ValueError):  # a file cut short
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _webp_size(data: bytes) -> tuple[int, int] | None:
+    chunk = data[12:16]
+    if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+        width, height = struct.unpack("<HH", data[26:30])
+        return width & 0x3FFF, height & 0x3FFF
+    if chunk == b"VP8L" and data[20:21] == b"\x2f" and len(data) >= 25:
+        b0, b1, b2, b3 = data[21:25]
+        return 1 + (((b1 & 0x3F) << 8) | b0), 1 + (
+            ((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6)
+        )
+    if chunk == b"VP8X" and len(data) >= 30:
+        return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(
+            data[27:30], "little"
+        )
+    return None
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """The size in the first start-of-frame segment, found by walking the
+    segments from the start of the file."""
+    at = 2
+    while at + 4 <= len(data):
+        if data[at] != 0xFF:
+            return None
+        marker = data[at + 1]
+        if marker == 0xFF:  # padding before a marker
+            at += 1
+            continue
+        if 0xD0 <= marker <= 0xD9 or marker == 0x01:  # no length follows
+            at += 2
+            continue
+        (length,) = struct.unpack(">H", data[at + 2 : at + 4])
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height, width = struct.unpack(">HH", data[at + 5 : at + 9])
+            return width, height
+        at += 2 + length
+    return None
+
+
+def image_tokens(size: tuple[int, int] | None) -> int:
+    """About what the image costs the model, in tokens."""
+    if size is None:
+        return MOST_IMAGE_TOKENS
+    width, height = size
+    patches = math.ceil(width / _PATCH) * math.ceil(height / _PATCH)
+    return max(_FEWEST_IMAGE_TOKENS, min(patches + 2, MOST_IMAGE_TOKENS))
+
+
+def read_image(path: Path) -> dict[str, Any]:
+    """The image at path, to attach to a message. ImageError says why not."""
+    name = path.name
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise ImageError(f"There is no file at {path}.") from None
+    if not path.is_file():
+        raise ImageError(f"{path} is not a file.")
+    if size > MAX_IMAGE_BYTES:
+        raise ImageError(
+            f"{name} is {size / 1024 / 1024:.1f} MB, and an image can be at most "
+            f"{MAX_IMAGE_BYTES // 1024 // 1024} MB. Make it smaller, or save it "
+            "as a JPEG, and attach it again."
+        )
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ImageError(f"Could not read {name}: {exc.strerror or exc}") from None
+    kind = image_type(data[:32])
+    if kind is None:
+        raise ImageError(f"{name} is not an image Hearth can attach ({KINDS}).")
+    pixels = dimensions(data, kind)
+    # One form for a file however it was named, `../a.png` or through a link,
+    # so it is attached once. A path that will not resolve is kept as named.
+    with contextlib.suppress(OSError, RuntimeError):
+        path = path.resolve()
+    return {
+        "path": str(path),
+        "name": name,
+        "type": kind,
+        "width": pixels[0] if pixels else None,
+        "height": pixels[1] if pixels else None,
+        "tokens": image_tokens(pixels),
+        "data": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def describe(image: dict[str, Any]) -> str:
+    """The image's name, size and cost, for a line to the user."""
+    size = (
+        f"{image['width']}×{image['height']}, "
+        if image.get("width") and image.get("height")
+        else ""
+    )
+    return f"{image['name']} ({size}about {image['tokens']:,} tokens)"
+
+
+def image_paths(text: str, cwd: Path, wsl: bool = False) -> list[Path]:
+    """The image files a message names: dragged into the prompt, or typed.
+
+    A path may be quoted, have its spaces kept by backslashes, be a file://
+    address, start with ~, or be relative to cwd. On WSL, a Windows path
+    such as `C:\\Users\\me\\a.png` is the same file under /mnt/c.
+    """
+    found: list[Path] = []
+    for match in _WORD.finditer(text):
+        word = next(group for group in match.groups() if group is not None)
+        if not word.lower().rstrip(".,;:!?)").endswith(SUFFIXES):
+            continue
+        path = _a_file(word, cwd, wsl) or _a_file(word.rstrip(".,;:!?)"), cwd, wsl)
+        if path is not None and path not in found:
+            found.append(path)
+    return found
+
+
+def split_path(text: str) -> tuple[str, str]:
+    """A path at the start of text, quoted or not, and the rest of the text."""
+    text = text.strip()
+    match = _WORD.match(text)
+    if match is None:
+        return "", ""
+    word = next(group for group in match.groups() if group is not None)
+    return word, text[match.end() :].strip()
+
+
+def starts_with_a_file(text: str, cwd: Path, wsl: bool = False) -> bool:
+    """Whether text begins with a file's path, as a file dropped on the prompt does.
+
+    Terminals drop an absolute path unquoted, so a message can begin with a
+    slash. A command's name has no slash after its first, so `/help` stays a
+    command even where a file of that name sits at the root, as /init does on
+    WSL.
+    """
+    word, _ = split_path(text)
+    return "/" in word[1:] and _a_file(word, cwd, wsl) is not None
+
+
+def as_path(word: str, cwd: Path, wsl: bool = False) -> Path:
+    """The path a word names, as image_paths reads it."""
+    if word.startswith("file://"):
+        # On Windows, file:///C:/a.png is C:\a.png, without the first slash.
+        word = url2pathname(urlsplit(word).path)
+    elif wsl and (windows := _WINDOWS_PATH.match(word)):
+        drive, rest = windows.groups()
+        word = f"/mnt/{drive.lower()}/" + rest.replace("\\", "/")
+    else:
+        word = word.replace("\\ ", " ")
+    path = Path(word).expanduser()
+    return path if path.is_absolute() else cwd / path
+
+
+def _a_file(word: str, cwd: Path, wsl: bool) -> Path | None:
+    try:
+        path = as_path(word, cwd, wsl)
+        return path.resolve() if path.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def name_note(image: dict[str, Any]) -> str:
+    return f"[image: {image.get('name', 'image')}]"
+
+
+def without_data(image: dict[str, Any]) -> dict[str, Any]:
+    """The image as a saved conversation keeps it, or a dropped one: no data."""
+    return {key: value for key, value in image.items() if key != "data"}
+
+
+def drop_images(message: dict[str, Any]) -> bool:
+    """Take the data out of a message's images; True if there was any."""
+    attached = message.get(KEY)
+    if not attached or not any("data" in image for image in attached):
+        return False
+    message[KEY] = [without_data(image) for image in attached]
+    return True
+
+
+def shown_tokens(message: dict[str, Any]) -> int:
+    """The tokens a message's images cost the model, as they would be sent."""
+    return sum(
+        image.get("tokens", MOST_IMAGE_TOKENS)
+        for image in message.get(KEY) or []
+        if "data" in image
+    )
+
+
+def notes_chars(message: dict[str, Any]) -> int:
+    """The characters of the notes that stand for a message's dropped images."""
+    return sum(
+        len(name_note(image)) + 1
+        for image in message.get(KEY) or []
+        if "data" not in image
+    )
+
+
+def with_images(
+    messages: list[dict[str, Any]], reads_images: bool = True
+) -> list[dict[str, Any]]:
+    """The messages as the request carries them: each attached image as an
+    `image_url` part before the text, or as `[image: name]` once dropped or
+    for a model that reads no images. The messages given are not changed."""
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        attached = message.get(KEY)
+        if not attached:
+            out.append(message)
+            continue
+        sent = {key: value for key, value in message.items() if key != KEY}
+        shown = [image for image in attached if "data" in image and reads_images]
+        notes = [name_note(image) for image in attached if image not in shown]
+        seen = [f"[image attached: {image['path']}]" for image in shown]
+        text = "\n".join([*seen, str(message.get("content") or ""), *notes]).strip()
+        if shown:
+            sent["content"] = [
+                *(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{image['type']};base64,{image['data']}"
+                        },
+                    }
+                    for image in shown
+                ),
+                {"type": "text", "text": text},
+            ]
+        else:
+            sent["content"] = text
+        out.append(sent)
+    return out
+
+
+def part_tokens(content: list[Any]) -> tuple[int, int]:
+    """For content given as parts, as `hearth serve` passes through: the
+    characters of its text, and the tokens of its images."""
+    chars = tokens = 0
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            chars += len(str(part.get("text", "")))
+        elif part.get("type") == "image_url":
+            tokens += MOST_IMAGE_TOKENS
+    return chars, tokens
+
+
+def short_data(value: Any) -> Any:
+    """A request body for the debug log, with each image's base64 data cut
+    to its size: Ollama's `images`, and `data:` addresses."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "images" and isinstance(item, list):
+                out[key] = [_short(each) for each in item]
+            else:
+                out[key] = short_data(item)
+        return out
+    if isinstance(value, list):
+        return [short_data(item) for item in value]
+    if isinstance(value, str) and value.startswith("data:") and "base64," in value:
+        head, _, data = value.partition("base64,")
+        return f"{head}base64,<{len(data):,} characters>"
+    return value
+
+
+def _short(item: Any) -> Any:
+    return (
+        f"<image, {len(item):,} characters of base64>"
+        if isinstance(item, str)
+        else item
+    )
+
+
+def as_saved(message: dict[str, Any]) -> dict[str, Any]:
+    """The message as a saved conversation keeps it: its images without data."""
+    if not message.get(KEY):
+        return message
+    return {**message, KEY: [without_data(image) for image in message[KEY]]}

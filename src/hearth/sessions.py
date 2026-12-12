@@ -20,6 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .images import as_saved
+
 # Saved conversations kept; older ones are deleted when a newer one is saved.
 KEEP = 100
 # Characters of the first request that make a conversation's title.
@@ -79,7 +81,7 @@ class Session:
             "model": self.model,
             "backend": self.backend,
             "todos": self.todos,
-            "messages": self.messages,
+            "messages": [as_saved(message) for message in self.messages],
         }
 
 

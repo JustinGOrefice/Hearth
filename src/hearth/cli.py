@@ -44,6 +44,15 @@ from .config import (
     is_wsl,
     normalize_base_url,
 )
+from .images import (
+    ImageError,
+    as_path,
+    describe,
+    image_paths,
+    read_image,
+    split_path,
+    starts_with_a_file,
+)
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
 from .mcp_config import (
     INSTALL_HINT,
@@ -69,6 +78,9 @@ Commands:
   /models          list the models the server has downloaded
   /model NAME      switch model (Lemonade's NPU models end in -NPU)
   /mode MODE       permissions: ask, auto or readonly
+  /image PATH [question]  attach an image to your next message, or ask
+                   about it now (a path dragged into a message is attached too)
+  /image clear     take back the images attached
   /todos           show the current checklist
   /mcp             show the MCP servers and their tools
   /memory          show what the assistant remembers about you
@@ -1381,6 +1393,127 @@ def resume(
     return True
 
 
+def _same_model(listed: Any, model: str) -> bool:
+    return listed in (model, f"{model}:latest") or f"{listed}:latest" == model
+
+
+def _reads(entry: dict[str, Any]) -> bool | None:
+    labels = [str(label).lower() for label in entry.get("labels") or []]
+    return "vision" in labels if labels else None
+
+
+def reads_images(client: ChatClient, model: str) -> bool | None:
+    """Whether the model reads images, as the server's list of models says:
+    Ollama's capabilities, Lemonade's labels. None where it does not say."""
+    try:
+        models = client.list_models()
+    except Exception:  # noqa: BLE001 - any failure just means "unknown"
+        return None
+    entry = next((m for m in models if _same_model(m.get("id"), model)), None)
+    return _reads(entry) if entry else None
+
+
+def image_readers(client: ChatClient) -> list[str]:
+    """The downloaded models that read images."""
+    try:
+        models = client.list_models()
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(m.get("id")) for m in models if _reads(m)]
+
+
+SWITCH = "/model NAME switches."
+
+
+def attach_image(
+    path: Path,
+    agent: Agent,
+    client: ChatClient,
+    pending: list[dict[str, Any]],
+    switch: str = SWITCH,
+) -> str:
+    """Attach the image at path to the next message; the line saying so, or
+    an ImageError saying why not. switch: how to change models, for that."""
+    if not agent.reads_images:
+        readers = image_readers(client)
+        raise ImageError(
+            f"{agent.settings.model} does not read images, so {path.name} was "
+            "not attached. "
+            + (
+                f"Models here that do: {', '.join(readers)}. {switch}"
+                if readers
+                else f"None of the models {client.name} has downloaded do."
+            )
+        )
+    image = read_image(path)
+    total = sum(each["tokens"] for each in pending) + image["tokens"]
+    if total > agent.budget // 2:
+        raise ImageError(
+            f"{describe(image)} was not attached: with the images already "
+            f"attached that is about {total:,} tokens, more than half of the "
+            f"{agent.budget:,} that go to the model. Send those first."
+        )
+    pending.append(image)
+    return f"Attached {describe(image)}."
+
+
+def image_command(
+    arg: str,
+    agent: Agent,
+    client: ChatClient,
+    ui: TerminalUI,
+    pending: list[dict[str, Any]],
+) -> str | None:
+    """/image PATH [question]. Returns the question, to send now with the
+    images attached, or None to wait for the next message."""
+    if arg == "clear":
+        pending.clear()
+        ui.info("No images are attached now.")
+        return None
+    word, question = split_path(arg)
+    if not word:
+        if pending:
+            ui.info(
+                "Attached for your next message: "
+                + ", ".join(describe(image) for image in pending)
+            )
+        else:
+            ui.info("Usage: /image PATH [question]")
+        return None
+    try:
+        path = as_path(word, agent.ctx.cwd, wsl=is_wsl())
+        ui.info(attach_image(path, agent, client, pending))
+    except ImageError as exc:
+        ui.error(str(exc))
+        return None
+    except (OSError, RuntimeError, ValueError) as exc:
+        ui.error(f"Could not attach {word}: {exc}")
+        return None
+    if not question:
+        ui.info("It goes with your next message.")
+    return question or None
+
+
+def attach_named(
+    text: str,
+    agent: Agent,
+    client: ChatClient,
+    ui: TerminalUI,
+    pending: list[dict[str, Any]],
+    switch: str = SWITCH,
+) -> None:
+    """Attach the images a message names, such as a file dragged into the
+    prompt. One that cannot be attached stays a path in the text: the
+    message may be about the file and not its picture, so it is still sent."""
+    for path in image_paths(text, agent.ctx.cwd, wsl=is_wsl()):
+        if any(image["path"] == str(path) for image in pending):
+            continue
+        try:
+            ui.info(attach_image(path, agent, client, pending, switch))
+        except ImageError as exc:
+            ui.warn(f"{exc} The message goes without it.")
+
+
 def handle_command(
     line: str,
     agent: Agent,
@@ -1423,6 +1556,7 @@ def handle_command(
         else:
             agent.settings.model = arg
             agent.context_tokens = load_or_warn(client, agent.settings, ui)
+            agent.reads_images = reads_images(client, arg) is not False
             ui.info(f"Switched to {arg}.")
             if note := small_window_note(agent):
                 ui.info(note)
@@ -1849,11 +1983,16 @@ def with_piped_input(prompt: str, piped: str) -> str:
 
 
 def run_turn(
-    agent: Agent, text: str, ui: TerminalUI, *, goes_on: bool = True
+    agent: Agent,
+    text: str,
+    ui: TerminalUI,
+    *,
+    goes_on: bool = True,
+    images: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """One turn; None when it failed. goes_on: the session continues after it."""
     try:
-        return agent.run(text)
+        return agent.run(text, images) if images else agent.run(text)
     except KeyboardInterrupt:
         ui.end_message()
         ui.info("(stopped)")
@@ -1920,6 +2059,8 @@ def repl(
         ui.info(f"Note: {note} /memory lists them.")
     show_due(agent.settings.reminders_path, ui)
     prompt, more = repl_prompts(ui.style, marks)
+    # Images attached with /image, which go with the next message.
+    pending: list[dict[str, Any]] = []
     while True:
         ui.blank_line()
         try:
@@ -1934,12 +2075,28 @@ def repl(
         if not line:
             continue
         # A command is one line on its own: a block or a paste that begins
-        # with a slash, such as a path, is a message.
-        if as_typed and line.startswith("/"):
-            if not handle_command(line, agent, client, ui, recorder):
-                return 0
-            continue
-        run_turn(agent, line, ui)
+        # with a slash, such as a path, is a message. So is a line that
+        # begins with a file's path, as a file dropped on the prompt does.
+        if (
+            as_typed
+            and line.startswith("/")
+            and not starts_with_a_file(line, agent.ctx.cwd, wsl=is_wsl())
+        ):
+            command, _, arg = line[1:].partition(" ")
+            if command != "image":
+                if not handle_command(line, agent, client, ui, recorder):
+                    return 0
+                if command in {"reset", "resume"}:
+                    pending.clear()
+                continue
+            question = image_command(arg.strip(), agent, client, ui, pending)
+            if question is None:
+                continue
+            line = question
+        else:
+            attach_named(line, agent, client, ui, pending)
+        images, pending = pending, []
+        run_turn(agent, line, ui, images=images)
         show_due(agent.settings.reminders_path, ui)
         if recorder:
             recorder.save()
@@ -2034,6 +2191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ui=ui,
             context_tokens=load_or_warn(client, settings, ui),
             mcp=bridge,
+            reads_images=reads_images(client, settings.model) is not False,
         )
         # A plain -p is not saved: scripts would push real conversations
         # out of the newest 100. With -c it goes on with one, and saves.
@@ -2055,7 +2213,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"gets {limit:,} of them, from its start and its end.)"
                 )
             prompt = with_piped_input(args.prompt, truncate(piped, limit))
-            reply = run_turn(agent, prompt, ui, goes_on=False)
+            images: list[dict[str, Any]] = []
+            attach_named(args.prompt, agent, client, ui, images, "-m NAME runs one.")
+            reply = run_turn(agent, prompt, ui, goes_on=False, images=images)
             if recorder:
                 recorder.save()
             return 0 if reply is not None else 1

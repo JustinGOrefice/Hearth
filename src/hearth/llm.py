@@ -61,6 +61,8 @@ from typing import Any, Self
 
 import httpx
 
+from .images import short_data
+
 TextCallback = Callable[[str], None]
 EventCallback = Callable[[], None]
 
@@ -1348,7 +1350,8 @@ class ChatClient:
         path, body = self._chat_request(
             messages, model, tools, max_tokens, temperature, options
         )
-        self._debug(">>> REQUEST", json.dumps(body, indent=1))
+        if self.debug_log:
+            self._debug(">>> REQUEST", json.dumps(short_data(body), indent=1))
         first_token: list[float] = []
         try:
             start = self.clock()

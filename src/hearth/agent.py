@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
+from .images import KEY as ATTACHED
+from .images import drop_images, notes_chars, part_tokens, shown_tokens, with_images
 from .llm import (
     ATTRIBUTES,
     CUT_OFF,
@@ -572,6 +574,9 @@ class Agent:
     last_stats: TurnStats = field(default_factory=TurnStats)
     # The MCP servers' tools join `tools` at the start of each turn (#159).
     mcp: McpSource | None = None
+    # Whether the model reads images. Where it does not, the images in the
+    # conversation go to it as their names (#169).
+    reads_images: bool = True
     # The day the prompt gives as today's; the clock's when left out. The
     # benchmark sets it for tasks about a calendar, so that "tomorrow" is the
     # same day on every run (#167).
@@ -694,10 +699,16 @@ class Agent:
         self._latest.clear()
         self._sent_note = False
 
-    def run(self, user_text: str) -> str:
-        """Handle one user message; returns the assistant's final reply."""
+    def run(self, user_text: str, images: list[dict[str, Any]] | None = None) -> str:
+        """Handle one user message; returns the assistant's final reply.
+
+        images: what images.read_image gave for each image attached to it.
+        """
         self._compact_old_turns()
-        self.messages.append({"role": "user", "content": user_text})
+        message: dict[str, Any] = {"role": "user", "content": user_text}
+        if images:
+            message[ATTACHED] = list(images)
+        self.messages.append(message)
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
         self._repeats.clear()
@@ -951,7 +962,7 @@ class Agent:
             self.last_stats.trimmed += 1
         try:
             return self.client.chat(
-                messages,
+                with_images(messages, self.reads_images),
                 model=self.settings.model,
                 tools=schemas,
                 max_tokens=max_tokens or self.settings.max_tokens,
@@ -1482,7 +1493,7 @@ class Agent:
                 break
 
     def _compact_old_turns(self) -> None:
-        """Drop long tool results from turns before the previous one.
+        """Drop long tool results, and images, from turns before the previous one.
 
         Called when a new request arrives. The previous turn stays whole, as a
         follow-up usually builds on it.
@@ -1493,14 +1504,15 @@ class Agent:
         for message in self.messages[: starts[-KEEP_WHOLE_TURNS]]:
             if message["role"] == "tool" and len(message["content"]) > COMPACT_OVER:
                 message["content"] = DROPPED_OUTPUT
+            drop_images(message)
 
     def _fit_context(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Trim history to the context budget, and to the model's context window.
 
-        First old tool output is blanked, then the oldest whole turns are dropped.
-        The system prompt and the latest turn are always kept. Of a latest turn
-        that is too big alone, the older tool output goes, and then the long
-        text in the calls that it answered.
+        First old images and tool output are dropped, then the oldest whole
+        turns. The system prompt and the latest turn are always kept. Of a
+        latest turn that is too big alone, the older tool output goes, and then
+        the long text in the calls that it answered.
         """
         budget = self.budget
         if estimate_tokens(messages) <= budget:
@@ -1509,6 +1521,9 @@ class Agent:
         messages = [dict(m) for m in messages]
         turn_starts = [i for i, m in enumerate(messages) if is_turn_start(m)]
         last_turn = turn_starts[-1] if turn_starts else len(messages)
+        for message in messages[1:last_turn]:
+            if drop_images(message) and estimate_tokens(messages) <= budget:
+                return messages
         if self._blank_tool_output(messages, messages[1:last_turn], budget):
             return messages
 
@@ -1805,12 +1820,22 @@ def schema_tokens(tools: Iterable[Tool]) -> int:
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    chars = 0
+    """About how many tokens the messages take: their text, and each image at
+    what it costs the model, not at the length of its base64 (#169)."""
+    chars = images = 0
     for message in messages:
-        chars += len(str(message.get("content") or "")) + 16
+        content = message.get("content")
+        if isinstance(content, list):
+            text, shown = part_tokens(content)
+            chars += text + 16
+            images += shown
+        else:
+            chars += len(str(content or "")) + 16
+        chars += notes_chars(message)
+        images += shown_tokens(message)
         if calls := message.get("tool_calls"):
             chars += len(json.dumps(calls))
-    return int(chars / CHARS_PER_TOKEN)
+    return int(chars / CHARS_PER_TOKEN) + images
 
 
 def context_length(client: ChatClient, model: str, default: int = 32768) -> int:
