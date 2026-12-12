@@ -1367,6 +1367,47 @@ def test_main_runs_the_tasks_with_the_servers_budget_if_given_none(
     assert json.loads(out.read_text())["settings"]["context_budget"] == 32000
 
 
+@pytest.mark.parametrize(
+    ("argv", "env", "options"),
+    [
+        ([], "on", {"enable_thinking": False}),  # off, as in Hearth: not the env
+        (["--thinking"], "off", None),  # nothing asks the model not to think
+    ],
+)
+def test_main_turns_thinking_on_only_with_the_option(
+    argv: list[str],
+    env: str,
+    options: dict[str, Any] | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #263: the GGUF models on llama.cpp think only when asked to.
+    out = tmp_path / "results.json"
+    sent: list[Any] = []
+
+    class Recording(Server):
+        def load(self, model: str, window: int) -> None:
+            pass
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Completion:
+            sent.append(kwargs.get("options"))
+            return super().chat(messages, **kwargs)
+
+    monkeypatch.setattr(
+        "hearth.bench.run.connect",
+        lambda settings: Recording(
+            Completion("OK"), Completion("There are 4 test files.")
+        ),
+    )
+    monkeypatch.setenv("HEARTH_THINKING", env)
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out), *argv]) == 0
+
+    assert sent[-1] == options  # the task's request, after warm_up's
+    record = json.loads(out.read_text())
+    assert record["settings"]["thinking"] is (options is None)
+    assert record["results"][0]["passed"]
+
+
 @pytest.mark.parametrize("replaced", [True, False])
 def test_main_replaces_a_files_older_pages_only_where_the_server_does(
     replaced: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
