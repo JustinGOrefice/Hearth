@@ -2453,8 +2453,8 @@ def test_home_door_locked_runs_and_a_turn_on_after_a_refusal_is_a_look(
     # ornith-1.5:9b's first calls for this question, as its GPU runs had
     # them (#212): turn-ons for a door the house does not have under that
     # class or name. The house's entry marks its state tool as one that only
-    # reads, so after the refusal the next turn-on is answered with a look:
-    # for the name, which matches nothing, and then the whole house.
+    # reads, so after the refusal the next turn-on is answered with a look.
+    # The call gives no area, so the look is at the whole house.
     model = WatchedModel(
         turn_on(1, device_class=["door"]),
         turn_on(2, name="front door lock"),
@@ -2476,6 +2476,72 @@ def test_home_door_locked_runs_and_a_turn_on_after_a_refusal_is_a_look(
         + '\n{"result": "Live Context:'
     )
     assert "- names: Front Door\\n  domain: lock\\n  state: locked" in looked
+
+
+def replied(*made: tuple[str, dict[str, Any]]) -> Completion:
+    """A reply that makes these calls, each a tool and its arguments."""
+    return Completion("", tool_calls=[
+        ToolCall(id=f"{n}{name}", name=name, arguments=args)
+        for n, (name, args) in enumerate(made)
+    ])  # fmt: skip
+
+
+def look_in(model: WatchedModel, given: str) -> str:
+    """The second call's result, which is to be a look given `given`."""
+    from hearth.agent import LOOKED_INSTEAD
+
+    looked = [m["content"] for m in model.sent if m["role"] == "tool"][1]
+    assert looked.startswith(
+        LOOKED_INSTEAD.format(
+            server="home", reader="home_homeassistant__GetLiveContext", given=given
+        )
+    )
+    return looked
+
+
+def test_home_dim_after_a_refusal_looks_at_every_light_in_the_room(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp")
+    off, light_set = "home_intent__HassTurnOff", "home_light__HassLightSet"
+    room = {"area": "living room", "domain": ["light"]}
+    # ornith-1.5:9b's calls in a run that failed at b2ea747 (#212). Given
+    # the second call's name, "living", the look showed only Living Room
+    # Ceiling, and the model dimmed that and left the Floor Lamp. The look
+    # is given only the call's area.
+    model = WatchedModel(
+        replied((off, {**room, "name": "living room light"})),
+        replied((off, {**room, "name": "living"})),
+        replied(
+            (light_set, {"name": "Living Room Ceiling", "brightness": 30}),
+            (light_set, {"name": "Floor Lamp", "brightness": 30}),
+        ),
+        Completion("Both living room lights are at 30%."),
+    )
+    result = run_task(model, "m", BY_NAME["home-dim"])
+    assert result.passed, result.reason
+    looked = look_in(model, '{"area": "living room"}')
+    assert "Living Room Ceiling" in looked and "Floor Lamp" in looked
+
+
+def test_home_temperature_after_a_refusal_looks_at_the_whole_house(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp")
+    on = "home_intent__HassTurnOn"
+    # ornith-1.5:9b's calls in a run that failed with the look given every
+    # argument but the name (#212). Given the domain "sensor", the look showed
+    # only the outdoor sensor, and the model said there is no sensor upstairs.
+    # The temperature upstairs is the thermostat's.
+    model = WatchedModel(
+        replied((on, {})),
+        replied((on, {"domain": ["sensor"]})),
+        Completion("It is 19.5 °C upstairs."),
+    )
+    result = run_task(model, "m", BY_NAME["home-temperature"])
+    assert result.passed, result.reason
+    looked = look_in(model, "nothing")
+    assert "Upstairs Thermostat" in looked and "Outdoor Temperature" in looked
 
 
 def test_a_fake_server_without_reading_tools_says_nothing_of_them() -> None:

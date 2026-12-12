@@ -1286,21 +1286,29 @@ def results(agent: Agent) -> list[str]:
 
 
 class Garage(House):
-    """A house whose look takes a name, and finds no heater."""
+    """A house whose look takes a name and an area, and whose only area is
+    the garage."""
 
     def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
         if tool == "GetLiveContext":
             self.calls.append((server, tool, args))
-            if "heater" in args.get("name", ""):
-                raise ToolError("No exposed entities matched name 'heater'")
+            if args.get("area", "garage") != "garage":
+                raise ToolError(f"Area '{args['area']}' does not exist")
             return f"- names: Garage Door {json.dumps(args)}"
         return super().call_tool(server, tool, args)
 
 
 def garage_tools(host: Host) -> list[McpTool]:
-    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+    takes = {"name": {"type": "string"}, "area": {"type": "string"}}
+    schema = {"type": "object", "properties": takes}
+    turn_on = McpTool(host, "home", "HassTurnOn", "Turn on.", schema)
     look = McpTool(host, "home", "GetLiveContext", "", schema, read_only=True)
-    return [mcp_tool(host), look]
+    return [turn_on, look]
+
+
+def turn_on_in(n: int, name: str, area: str) -> Completion:
+    args = {"name": name, "area": area}
+    return Completion("", tool_calls=[ToolCall(f"c{n}", "home_HassTurnOn", args)])
 
 
 def test_after_a_refused_call_that_acts_the_next_is_answered_with_a_look(
@@ -1312,7 +1320,7 @@ def test_after_a_refused_call_that_acts_the_next_is_answered_with_a_look(
     host = Garage()
     model = Model(
         turn_on(1, "garage heater"),  # refused by the house
-        turn_on(2, "garage"),  # held back, and answered with a look
+        turn_on_in(2, "heater", "garage"),  # held back, and answered with a look
         turn_on(3, "lamp"),  # after a look, calls that act run again
         Completion("There is no garage heater. I turned on the lamp."),
     )
@@ -1321,22 +1329,45 @@ def test_after_a_refused_call_that_acts_the_next_is_answered_with_a_look(
 
     agent.run("Turn on the garage heater.")
 
+    # The look is given the call's area, and not its name, which is a guess
+    # (LOOKED_IN).
     looked = LOOKED_INSTEAD.format(
-        server="home", reader="home_GetLiveContext", given='{"name": "garage"}'
+        server="home", reader="home_GetLiveContext", given='{"area": "garage"}'
     )
     assert looked == (
         "(Not run: home refused a call that changes things, so this one waits "
         "until you have looked. Here is what home_GetLiveContext shows, called "
-        'with {"name": "garage"}. Act on what it shows.)'
+        'with {"area": "garage"}. Act on what it shows.)'
     )
-    assert results(agent)[1] == f'{looked}\n- names: Garage Door {{"name": "garage"}}'
+    assert results(agent)[1] == f'{looked}\n- names: Garage Door {{"area": "garage"}}'
     assert results(agent)[2] == "ok"
     assert host.calls == [
         ("home", "HassTurnOn", {"name": "garage heater"}),
-        ("home", "GetLiveContext", {"name": "garage"}),
+        ("home", "GetLiveContext", {"area": "garage"}),
         ("home", "HassTurnOn", {"name": "lamp"}),
     ]
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (1, 0)
+
+
+def test_a_call_that_gives_only_a_name_is_answered_with_a_look_at_everything(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Given "living", the look showed only Living Room Ceiling, and
+    # ornith-1.5:9b dimmed that and left the Floor Lamp (#212).
+    host = Garage()
+    model = Model(
+        turn_on(1, "living room"),
+        turn_on(2, "living"),
+        Completion("The ceiling light is dimmed."),
+    )
+    bridge = FakeBridge(garage_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Dim the living room lights.")
+    looked = LOOKED_INSTEAD.format(
+        server="home", reader="home_GetLiveContext", given="nothing"
+    )
+    assert results(agent)[1] == f"{looked}\n- names: Garage Door {{}}"
+    assert host.calls[1:] == [("home", "GetLiveContext", {})]
 
 
 def turn_ons(*names: str) -> Completion:
@@ -1413,7 +1444,7 @@ def test_a_look_refused_with_the_calls_arguments_is_made_with_none(
     host = Garage()
     model = Model(
         turn_on(1, "garage heater"),
-        turn_on(2, "heater"),
+        turn_on_in(2, "heater", "upstairs"),
         Completion("There is no heater."),
     )
     bridge = FakeBridge(garage_tools(host))
@@ -1424,7 +1455,7 @@ def test_a_look_refused_with_the_calls_arguments_is_made_with_none(
     )
     assert results(agent)[1] == f"{looked}\n- names: Garage Door {{}}"
     assert host.calls[1:] == [
-        ("home", "GetLiveContext", {"name": "heater"}),
+        ("home", "GetLiveContext", {"area": "upstairs"}),
         ("home", "GetLiveContext", {}),
     ]
 
@@ -1474,7 +1505,7 @@ def test_a_look_that_breaks_does_not_end_the_turn(
     host = Broken()
     model = Model(
         turn_on(1, "garage heater"),
-        turn_on(2, "garage"),
+        turn_on_in(2, "heater", "garage"),
         Completion("The house is not answering."),
     )
     bridge = FakeBridge(garage_tools(host))
@@ -1484,7 +1515,7 @@ def test_a_look_that_breaks_does_not_end_the_turn(
         server="home", readers="home_GetLiveContext"
     )
     assert host.calls[1:] == [
-        ("home", "GetLiveContext", {"name": "garage"}),
+        ("home", "GetLiveContext", {"area": "garage"}),
         ("home", "GetLiveContext", {}),
     ]
 
