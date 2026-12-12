@@ -481,7 +481,6 @@ def _send_fields(
     subjects: list[tuple[str, Any]] = []
     rest: dict[str, Any] = {}
     for key, value in args.items():
-        value = _as_object(value)
         words = [word.lower() for word in _NAME_WORD.findall(str(key))]
         # "to" at either end only: saveToSentItems is not a recipient.
         if "to" not in (words[:1] + words[-1:]):
@@ -491,11 +490,15 @@ def _send_fields(
             recipients.append((ranks[0], name, value))
         elif "subject" in words:
             subjects.append((name, value))
-        elif isinstance(value, dict) and depth < _SEND_DEPTH:
-            found, titles, left = _send_fields(value, (*path, str(key)), depth + 1)
+        elif depth < _SEND_DEPTH and isinstance(inner := _as_object(value), dict):
+            found, titles, left = _send_fields(inner, (*path, str(key)), depth + 1)
             recipients += found
             subjects += titles
-            if left or not value:
+            if inner is not value:
+                # Text is shown as the text the server gets, cut like any
+                # long argument.
+                rest[key] = value
+            elif left or not value:
                 rest[key] = left
         else:
             rest[key] = value
@@ -503,17 +506,18 @@ def _send_fields(
 
 
 def _as_object(value: Any) -> Any:
-    """A JSON object written as text, as that object; anything else as it is.
+    """A JSON object written as text, as that object, to look for recipients
+    in; anything else as it is.
 
     A model can send an argument that takes an object as JSON text instead,
     and the server may read the text as the object. Microsoft's mail servers
     take the message as an object, and a send whose message came as text
     would show its recipients only in the arguments, cut after 200
-    characters (#167)."""
+    characters (#167). Text nested too deeply to read stays text."""
     if isinstance(value, str) and value.lstrip().startswith("{"):
         try:
             parsed = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return value
         if isinstance(parsed, dict):
             return parsed
