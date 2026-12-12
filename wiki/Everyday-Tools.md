@@ -184,7 +184,8 @@ calendar the date was enough: `bonsai-2:27b` and `ornith-1.5:9b` asked for
 the right day for "tomorrow" and "Friday" in every run. On a real
 Outlook.com calendar, before the prompt gave the zone, `bonsai-2:27b` asked
 for tomorrow in UTC, and gave an event at 7 pm on Friday, New York time, as
-Saturday's (#167).
+Saturday's (#167). With the zone, it asked for New York's days, and turned
+the server's UTC times into New York's, on three questions asked once each.
 
 Check a yes or no about a clash against the events the reply lists. On the
 fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
