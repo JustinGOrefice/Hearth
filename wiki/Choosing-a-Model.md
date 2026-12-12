@@ -201,7 +201,13 @@ numbers below were measured then.
 `trimmed` in the summary counts the runs in which the conversation had to be
 cut to fit, and `--context-budget` and `--tool-output-chars` run the tasks
 with other limits than Hearth's (they set `HEARTH_CONTEXT_BUDGET` and
-`HEARTH_TOOL_OUTPUT_CHARS` for the tasks alone).
+`HEARTH_TOOL_OUTPUT_CHARS` for the tasks alone). The tasks run with thinking
+off, as Hearth does, and `--thinking` turns it on for them, as
+[`HEARTH_THINKING`](Configuration) does in Hearth. It matters most on
+llama.cpp: there the GGUF builds of Qwen3.5 think only when asked, while the
+NPU build thinks a little either way (#263). The results file records it under
+`settings`. `--report` merges files by model, task and run, so report runs
+with and without thinking separately.
 
 On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 

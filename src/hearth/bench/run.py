@@ -258,11 +258,13 @@ def task_settings(
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
     replace_older_pages: bool = True,
+    thinking: bool = False,
 ) -> Settings:
     """The settings every task runs with. HEARTH_ variables are not read, so
     that a run does not depend on the shell it was started from; the limits
     on conversation size come from hearth-bench's own options (#137), and
-    whether a file's older pages are replaced from the server found (#203)."""
+    whether a file's older pages are replaced from the server found (#203).
+    Thinking is off, as in Hearth, unless --thinking turns it on (#263)."""
     settings = Settings(
         model=model,
         temperature=0.0,
@@ -270,6 +272,7 @@ def task_settings(
         max_steps=max_steps,
         home=home,  # keeps the user's real memory out of it
         replace_older_pages=replace_older_pages,
+        thinking=thinking,
     )
     if context_budget is not None:
         settings.context_budget = context_budget
@@ -291,6 +294,7 @@ def run_task(
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
     replace_older_pages: bool = True,
+    thinking: bool = False,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
     # In full, as tools give paths: the temporary folder can have a second
@@ -308,6 +312,7 @@ def run_task(
         context_budget=context_budget,
         tool_output_chars=tool_output_chars,
         replace_older_pages=replace_older_pages,
+        thinking=thinking,
     )
     if task.web:
         settings.search_url = SEARCH_URL
@@ -686,6 +691,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         metavar="CHARS",
         help="HEARTH_TOOL_OUTPUT_CHARS for the tasks (default: Hearth's)",
     )
+    parser.add_argument(
+        "--thinking",
+        action="store_true",
+        help="let models that can think before they answer do so, as "
+        "HEARTH_THINKING does (default: off, as in Hearth)",
+    )
     parser.add_argument("--base-url", help="server URL (Lemonade or Ollama)")
     parser.add_argument("--backend", choices=BACKENDS, help="model server")
     parser.add_argument("--out", type=Path, help="results file (JSON)")
@@ -813,6 +824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             context_budget=context_budget,
             tool_output_chars=args.tool_output_chars,
             replace_older_pages=replace_older_pages,
+            thinking=args.thinking,
         )
         record: dict[str, Any] = {
             "date": datetime.now().isoformat(timespec="seconds"),
@@ -884,6 +896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             keep=args.keep, context_budget=context_budget,
                             tool_output_chars=args.tool_output_chars,
                             replace_older_pages=replace_older_pages,
+                            thinking=args.thinking,
                         )  # fmt: skip
                         results.append(result)
                         save()
