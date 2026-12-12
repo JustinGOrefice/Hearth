@@ -204,7 +204,8 @@ asks first in `ask` mode, and so does removing one.
   removed and the model is shown them, to say which it means; when it fits
   none, it is shown the closest.
 - **Seeing what was removed.** Each fact the model removes is shown under the
-  tool's line, as `Forgot: Has a cat named Luna (2026-12-01)`. Small models
+  tool's line, in the terminal and in VS Code's chat, as
+  `Forgot: Has a cat named Luna (2026-12-01)`. Small models
   sometimes remove a fact that is still true, and Hearth keeps no copy, so if
   you see one go that you want kept, tell Hearth to remember it again.
 - **Saying a fact again.** A fact that is already saved is not saved again,

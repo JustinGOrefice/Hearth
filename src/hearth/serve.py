@@ -43,6 +43,7 @@ from .agent import Agent, AgentUI, McpSource
 from .config import Settings
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
+from .tools import shown_lines
 
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 13315
@@ -321,9 +322,13 @@ class Transcript(AgentUI):
 
     def tool_end(self, tool: str, result: str, ok: bool) -> None:
         lines = result.strip().splitlines() or [""]
-        more = f"(+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+        shown = shown_lines(tool, lines)
+        hidden = len(lines) - len(shown)
+        more = f"(+{hidden} lines)" if hidden else ""
         mark = "⎿" if ok else "✗"
-        self._step(" ".join(filter(None, [mark, _code(lines[0], 110), more])))
+        self._step(" ".join(filter(None, [mark, _code(shown[0], 110), more])))
+        for line in shown[1:]:
+            self._step(_code(line, 110))
 
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
         if kind == "denied" and error.startswith("Refused"):

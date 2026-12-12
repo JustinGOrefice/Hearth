@@ -55,13 +55,11 @@ from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
 from .tools import (
-    FORGOT,
-    ForgetTool,
-    RememberTool,
     Tool,
     default_tools,
     format_todos,
     list_reminders,
+    shown_lines,
     truncate,
 )
 
@@ -90,8 +88,6 @@ write the lines between two lines of \"\"\"."""
 BLOCK = '"""'
 # Seconds to wait for more of a paste after one of its lines has arrived.
 PASTE_WAIT = 0.05
-# The tools whose results name each fact they take out of memory.
-_MEMORY_TOOLS = frozenset({RememberTool.name, ForgetTool.name})
 
 WSL_HINT = """\
 If Lemonade runs on Windows: WSL2 cannot reach Windows' localhost by default.
@@ -176,13 +172,7 @@ class TerminalUI(AgentUI):
         # that a \r inside one is shown too. A tab is shown as a terminal
         # shows it; the cut comes first, so a huge line costs nothing.
         lines = result.strip().replace("\r\n", "\n").split("\n")
-        shown = lines[:1]
-        if tool in _MEMORY_TOOLS:
-            # A fact taken out of memory can't be got back, and the model may
-            # take out one that is still true: "I also have a cat named Milo"
-            # took out Luna. Behind "(+1 lines)", only the model's reply
-            # could tell the user (#229).
-            shown += [line for line in lines[1:] if line.startswith(FORGOT)]
+        shown = shown_lines(tool, lines)
         preview = [_visible(line[:110].expandtabs())[:110] for line in shown]
         hidden = len(lines) - len(shown)
         more = f" (+{hidden} lines)" if hidden else ""

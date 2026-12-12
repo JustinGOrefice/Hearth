@@ -1180,6 +1180,32 @@ def test_transcript_keeps_tool_output_from_being_read_as_markdown() -> None:
     assert lines[4] == "> ✗ `Error: there is no tool named 'nope'.`  "
 
 
+def test_transcript_shows_each_fact_taken_out_of_memory() -> None:
+    # The editor's chat runs remember and forget too: a fact taken out that
+    # is still true must not hide behind "(+1 lines)" there either (#229).
+    page, out = transcript()
+    page.tool_end(
+        "remember",
+        "Remembered: Has a cat named Milo\nForgot: Has a cat named `Luna` (2026-12-01)",
+        ok=True,
+    )
+    page.tool_end(
+        "remember",
+        'Remembered: Has a dog\nAn older fact is still saved: "Has a cat"',
+        ok=True,
+    )
+    page.tool_end("forget", "Forgot: Lives in Boston\nForgot: Works at Acme", ok=True)
+    page.tool_end("bash", "one\nForgot: two", ok=True)
+    assert "".join(out).splitlines() == [
+        "> ⎿ `Remembered: Has a cat named Milo`  ",
+        "> `Forgot: Has a cat named 'Luna' (2026-12-01)`  ",
+        "> ⎿ `Remembered: Has a dog` (+1 lines)  ",
+        "> ⎿ `Forgot: Lives in Boston`  ",
+        "> `Forgot: Works at Acme`  ",
+        "> ⎿ `one` (+1 lines)  ",
+    ]
+
+
 def test_transcript_parts_the_messages_of_one_reply() -> None:
     out: list[str] = []
     thought: list[str] = []

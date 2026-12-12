@@ -2599,6 +2599,20 @@ class ForgetTool(Tool):
         return "\n".join(f"{FORGOT}{memory.shown(old)}" for old in gone)
 
 
+def shown_lines(tool: str, lines: list[str]) -> list[str]:
+    """Which lines of a tool's result to show the user when it ends.
+
+    The first line, and for remember and forget each fact taken out. A fact
+    taken out can't be got back, and the model may take out one that is
+    still true: "I also have a cat named Milo" took out Luna. Folded into
+    "(+1 lines)", only the model's reply could tell the user (#229).
+    """
+    shown = lines[:1]
+    if tool in (RememberTool.name, ForgetTool.name):
+        shown += [line for line in lines[1:] if line.startswith(FORGOT)]
+    return shown
+
+
 def _forget(path: Path, numbers: list[int]) -> list[str]:
     try:
         return memory.remove(path, numbers)
