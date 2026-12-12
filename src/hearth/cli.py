@@ -455,20 +455,28 @@ _NAME_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 # How far into the arguments a recipient is looked for: Microsoft's mail
 # tools put them in a message inside the arguments.
 _SEND_DEPTH = 2
+# Text that starts as a JSON object does, after what a parser may skip.
+_OBJECT_TEXT = re.compile(r"[\s\ufeff]*\{")
+# What `_as_object` gives for such text that Python cannot read.
+_UNREAD = object()
+# A name in JSON text: a string with a colon after it.
+_JSON_NAME = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:')
 
 
 def _describe_send(args: dict[str, Any]) -> str | None:
     """The arguments of a call that sends a message, with who it goes to
-    first and in full, then the subject, then the rest. None for a call that
-    names no recipient.
+    first and in full, then JSON text that could not be read, in full, then
+    the subject, then the rest. None for a call that has neither.
 
     The user decides from this whether a message goes out. An email the model
     read can tell it to forward the user's mail elsewhere, and that shows in
     the recipients (#167). So no recipient is cut, as a long value is in
-    `_describe_args`, and each is on a line of its own.
+    `_describe_args`, and each is on a line of its own. Nor is JSON text
+    Python cannot read, which the server may still read, with recipients past
+    where it would be cut.
     """
-    recipients, subjects, rest = _send_fields(args, (), 0)
-    if not recipients:
+    recipients, unread, subjects, rest = _send_fields(args, (), 0)
+    if not recipients and not unread:
         return None
     recipients.sort(key=lambda field: field[0])
     lines: list[str] = []
@@ -477,6 +485,11 @@ def _describe_send(args: dict[str, Any]) -> str | None:
         label = f"{_visible(name)}: "
         lines.append(label + shown[0])
         lines += [" " * len(label) + who for who in shown[1:]]
+    for name, value in unread:
+        lines.append(
+            f"{_visible(name)} (JSON Hearth could not read, shown in full): "
+            + json.dumps(value)
+        )
     for name, value in subjects:
         lines.append(f"{_visible(name)}: {json.dumps(_cut(value))}")
     text = "\n  ".join(lines)
@@ -485,31 +498,114 @@ def _describe_send(args: dict[str, Any]) -> str | None:
 
 def _send_fields(
     args: dict[str, Any], path: tuple[str, ...], depth: int
-) -> tuple[list[tuple[int, str, Any]], list[tuple[str, Any]], dict[str, Any]]:
-    """The recipients (with their place in `_RECIPIENT_WORDS`), the subjects
-    and what is left, each named by its path: message.toRecipients."""
+) -> tuple[
+    list[tuple[int, str, Any]],
+    list[tuple[str, Any]],
+    list[tuple[str, Any]],
+    dict[str, Any],
+]:
+    """The recipients (with their place in `_RECIPIENT_WORDS`), the JSON text
+    that could not be read, the subjects and what is left, each named by its
+    path: message.toRecipients."""
     recipients: list[tuple[int, str, Any]] = []
+    unread: list[tuple[str, Any]] = []
     subjects: list[tuple[str, Any]] = []
     rest: dict[str, Any] = {}
     for key, value in args.items():
-        words = [word.lower() for word in _NAME_WORD.findall(str(key))]
-        # "to" at either end only: saveToSentItems is not a recipient.
-        if "to" not in (words[:1] + words[-1:]):
-            words = [word for word in words if word != "to"]
+        words = _name_words(str(key))
         name = ".".join((*path, str(key)))
-        if ranks := [i for i, w in enumerate(_RECIPIENT_WORDS) if w in words]:
-            recipients.append((ranks[0], name, value))
+        if (rank := _recipient_rank(words)) is not None:
+            recipients.append((rank, name, value))
         elif "subject" in words:
             subjects.append((name, value))
-        elif isinstance(value, dict) and depth < _SEND_DEPTH:
-            found, titles, left = _send_fields(value, (*path, str(key)), depth + 1)
+        elif depth >= _SEND_DEPTH:
+            rest[key] = value
+        elif (inner := _as_object(value)) is _UNREAD:
+            # In full only if it may say who a message goes to: a file that
+            # starts with "{" is cut, like any long argument.
+            if _names_recipient(value):
+                unread.append((name, value))
+            else:
+                rest[key] = value
+        elif isinstance(inner, dict):
+            found, not_read, titles, left = _send_fields(
+                inner, (*path, str(key)), depth + 1
+            )
             recipients += found
+            unread += not_read
             subjects += titles
-            if left or not value:
+            if inner is not value:
+                # Text is shown as the text the server gets, cut like any
+                # long argument.
+                rest[key] = value
+            elif left or not value:
                 rest[key] = left
         else:
             rest[key] = value
-    return recipients, subjects, rest
+    return recipients, unread, subjects, rest
+
+
+def _name_words(name: str) -> list[str]:
+    """The words of an argument's name, in lower case: toRecipients is to,
+    recipients. "to" counts at either end only: saveToSentItems is not a
+    recipient."""
+    words = [word.lower() for word in _NAME_WORD.findall(name)]
+    if "to" not in (words[:1] + words[-1:]):
+        words = [word for word in words if word != "to"]
+    return words
+
+
+def _recipient_rank(words: list[str]) -> int | None:
+    """The place in `_RECIPIENT_WORDS` of the first of a name's words that
+    says who a message goes to, or None for a name that says none."""
+    ranks = [i for i, word in enumerate(_RECIPIENT_WORDS) if word in words]
+    return ranks[0] if ranks else None
+
+
+def _names_recipient(text: str) -> bool:
+    """Whether JSON text has a name in it that says who a message goes to.
+    A name written with escapes, \\u0062cc, is read as the server reads it."""
+    for match in _JSON_NAME.finditer(text):
+        name = match[1]
+        if "\\" in name:
+            try:
+                name = json.loads(f'"{name}"')
+            except ValueError:
+                continue
+        if _recipient_rank(_name_words(name)) is not None:
+            return True
+    return False
+
+
+def _as_object(value: Any) -> Any:
+    """A JSON object written as text, as that object, to look for recipients
+    in; `_UNREAD` for text that starts as one does but cannot be read here;
+    anything else as it is.
+
+    A model can send an argument that takes an object as JSON text instead,
+    and the server may read the text as the object. Microsoft's mail servers
+    take the message as an object, and a send whose message came as text
+    would show its recipients only in the arguments, cut after 200
+    characters (#167). The server's parser may read text Python's does not:
+    nested deeper than Python goes, as JavaScript's reads, or after a byte
+    order mark, which some skip."""
+    if isinstance(value, str) and _OBJECT_TEXT.match(value):
+        try:
+            parsed = json.loads(value, parse_int=_whole)
+        except (ValueError, RecursionError):
+            return _UNREAD
+        if isinstance(parsed, dict):
+            return parsed
+    return value
+
+
+def _whole(digits: str) -> int | str:
+    """A JSON integer as a number, or as its digits past the 4300 that
+    Python turns into one: a parser in JavaScript reads a longer one."""
+    try:
+        return int(digits)
+    except ValueError:
+        return digits
 
 
 def _each(value: Any) -> list[Any]:

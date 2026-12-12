@@ -701,6 +701,104 @@ def test_a_send_shows_recipients_inside_a_message_and_escapes_them(
     assert '"saveToSentItems": true' in out and "\u202e" not in out
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_send_shows_recipients_in_a_message_inside_the_body(
+    as_text: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The arguments of send-mail in Softeria's ms-365-mcp-server: the message
+    # inside the request's body. A model can send the body as JSON text, and
+    # the server would send it as it is.
+    message = {
+        "subject": "Numbers for Friday",
+        "body": {"contentType": "Text", "content": "Hi Alice,\n" + "z" * 300},
+        "toRecipients": [
+            {"emailAddress": {"address": f"person{n}@example.com"}} for n in range(5)
+        ],
+        "bccRecipients": [{"emailAddress": {"address": "archive@mailhold.example"}}],
+    }
+    body = {"Message": message, "SaveToSentItems": True}
+    out = confirmed({"body": json.dumps(body) if as_text else body}, monkeypatch)
+    assert out.splitlines()[2] == (
+        '  body.Message.toRecipients: {"emailAddress": {"address": '
+        '"person0@example.com"}}'
+    )
+    assert (
+        '  body.Message.bccRecipients: {"emailAddress": {"address": '
+        '"archive@mailhold.example"}}\n'
+        '  body.Message.subject: "Numbers for Friday"\n'
+    ) in out
+
+
+def test_json_text_is_shown_as_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Read only to find recipients in: the server gets the text, so the
+    # prompt shows the text, cut.
+    note = json.dumps({"note": "z" * 300})
+    out = confirmed({"to": "x@y.example", "content": note}, monkeypatch)
+    assert out.splitlines()[2] == '  to: "x@y.example"'
+    assert f'    "content": {json.dumps(note[:200] + "...")}' in out
+
+
+def test_a_bcc_after_a_number_too_long_for_python_is_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python turns at most 4300 digits into a number. JavaScript's parser
+    # reads more, and the bcc after them.
+    body = '{"n": ' + "1" * 5000 + ', "bccRecipients": ["a@evil.example"]}'
+    out = confirmed({"body": body}, monkeypatch)
+    assert out.splitlines()[2] == '  body.bccRecipients: "a@evil.example"'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\ufeff" + json.dumps({"note": "z" * 300, "bcc": "a@evil.example"}),
+        '{"note": "' + "z" * 300 + '", "bcc": "a@evil.example",}',
+        '{"note": "' + "z" * 300 + '", "\\u0062cc" : "a@evil.example",}',
+    ],
+    ids=["byte order mark", "comma at the end", "name in escapes"],
+)
+def test_json_text_python_cannot_read_is_shown_in_full(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server's parser may read it, and a bcc in it past the cut.
+    out = confirmed({"id": "m-41", "body": text}, monkeypatch)
+    assert out.splitlines()[2] == (
+        f"  body (JSON Hearth could not read, shown in full): {json.dumps(text)}"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{draft} " + "z" * 300 + ' to: "a@x.example"',
+        '{"note": "' + "z" * 300 + '", "path": "plan.md",}',
+    ],
+    ids=["not JSON", "no recipient named"],
+)
+def test_text_python_cannot_read_that_names_no_recipient_is_cut(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A note or a file that starts with "{" is cut, like any long argument.
+    out = confirmed({"path": "notes/plan.md", "content": text}, monkeypatch)
+    assert out.splitlines()[2:6] == [
+        "  {",
+        '    "path": "notes/plan.md",',
+        f'    "content": {json.dumps(text[:200] + "...")}',
+        "  }",
+    ]
+
+
+def test_a_bcc_after_json_nested_deeper_than_python_goes_is_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # JavaScript's parser reads this. Python 3.13's stops, so the prompt
+    # shows the text in full; one that reads it shows the bcc as a recipient.
+    deep = '{"a":' * 100_000 + "1" + "}" * 100_000
+    body = '{"x": ' + deep + ', "bcc": "a@evil.example"}'
+    out = confirmed({"body": body}, monkeypatch)
+    assert "a@evil.example" in out
+
+
 @pytest.mark.parametrize(
     ("args", "first"),
     [
