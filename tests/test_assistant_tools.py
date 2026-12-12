@@ -2202,6 +2202,15 @@ def old_facts(ctx: ToolContext) -> ToolContext:
     return ctx
 
 
+def test_remember_says_replaces_is_only_for_a_fact_the_new_one_makes_untrue() -> None:
+    # Told only "An old fact that this one corrects", Qwen3.5 took out Luna
+    # for "I also have a cat named Milo" (#229).
+    replaces = RememberTool().parameters["properties"]["replaces"]["description"]
+    assert replaces == (
+        "An old fact that this one makes untrue. Never a fact that is still true."
+    )
+
+
 def test_remember_points_at_an_older_fact_the_new_one_may_correct(
     old_facts: ToolContext,
 ) -> None:
@@ -2212,7 +2221,8 @@ def test_remember_points_at_an_older_fact_the_new_one_may_correct(
         "Remembered: Uses pnpm for JavaScript projects\n"
         'An older fact is still saved and may say otherwise: "Uses npm for '
         'JavaScript projects". Unless it is removed, both stay in your memory. If '
-        "the new one corrects it, call forget with that text."
+        "the new one makes it untrue, call forget with that text. If both are "
+        "true, leave it."
     )
     out = RememberTool().run({"fact": "User works at Globex"}, old_facts)
     assert out.splitlines()[1].startswith(
@@ -2231,8 +2241,8 @@ def test_remember_names_two_older_facts_at_most(old_facts: ToolContext) -> None:
         "Remembered: Prefers tabs in Rust\n"
         'Older facts are still saved and may say otherwise: "Prefers tabs in '
         'Python" and "Prefers tabs in Go". Unless they are removed, all stay in '
-        "your memory. If the new one corrects them, call forget with the text of "
-        "each it corrects."
+        "your memory. If the new one makes any of them untrue, call forget with "
+        "the text of each it makes untrue. Leave those that are still true."
     )
     # Now three are alike, and the first two are named.
     out = RememberTool().run({"fact": "Prefers tabs in C"}, old_facts)
@@ -2331,7 +2341,7 @@ def test_remember_does_not_save_a_fact_again_in_other_words(
         (
             'An older fact is still saved and may say otherwise: "Prefers tabs in '
             'Python". Unless it is removed, both stay in your memory. If the new one '
-            "corrects it, call forget with that text."
+            "makes it untrue, call forget with that text. If both are true, leave it."
         ),
     ]
     out = RememberTool().run({"fact": "User has cats"}, said_facts)

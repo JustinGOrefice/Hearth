@@ -54,7 +54,14 @@ from .mcp_config import (
 from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
-from .tools import Tool, default_tools, format_todos, list_reminders, truncate
+from .tools import (
+    Tool,
+    default_tools,
+    format_todos,
+    list_reminders,
+    shown_lines,
+    truncate,
+)
 
 HELP = """\
 Commands:
@@ -165,10 +172,14 @@ class TerminalUI(AgentUI):
         # that a \r inside one is shown too. A tab is shown as a terminal
         # shows it; the cut comes first, so a huge line costs nothing.
         lines = result.strip().replace("\r\n", "\n").split("\n")
-        preview = _visible(lines[0][:110].expandtabs())[:110]
-        more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+        shown = shown_lines(tool, lines)
+        preview = [_visible(line[:110].expandtabs())[:110] for line in shown]
+        hidden = len(lines) - len(shown)
+        more = f" (+{hidden} lines)" if hidden else ""
         mark = self.style.dim("  ⎿ ") if ok else self.style.red("  ✗ ")
-        self._write(mark + self.style.dim(preview + more) + "\n")
+        self._write(mark + self.style.dim(preview[0] + more) + "\n")
+        for line in preview[1:]:
+            self._write("    " + self.style.dim(line) + "\n")
 
     def confirm(self, tool: Tool, args: dict[str, Any]) -> str | None:
         # The user decides from this text whether the command runs, so it must

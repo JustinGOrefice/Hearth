@@ -196,11 +196,18 @@ asks first in `ask` mode, and so does removing one.
 
 - **Correcting a fact.** Say what has changed ("I've moved from npm to pnpm").
   The model saves the new fact with `remember` and names the old one as the
-  fact it `replaces`, which is removed in the same call. For a fact that is
+  fact it `replaces`, which is removed in the same call. The tool tells it
+  that `replaces` is only for a fact the new one makes untrue, never one that
+  is still true: a second cat goes beside the first. For a fact that is
   simply no longer true, it uses `forget`. Both find the old fact by its text,
   whatever the case and spacing. When the text fits several facts, none is
   removed and the model is shown them, to say which it means; when it fits
   none, it is shown the closest.
+- **Seeing what was removed.** Each fact the model removes is shown under the
+  tool's line, in the terminal and in VS Code's chat, as
+  `Forgot: Has a cat named Luna (2026-12-01)`. Small models
+  sometimes remove a fact that is still true, and Hearth keeps no copy, so if
+  you see one go that you want kept, tell Hearth to remember it again.
 - **Saying a fact again.** A fact that is already saved is not saved again,
   even in other words: in another case, spacing or punctuation, with or
   without "a", "an" or "the", or "User" in front ("User works as a product
@@ -212,8 +219,9 @@ asks first in `ask` mode, and so does removing one.
 - **When the old fact is not named.** Small models sometimes save the new fact
   beside the old one. So when `remember` saves a fact like one already saved,
   without `replaces`, it names the old fact (two at most), says that both
-  stay unless it is removed, and that `forget` removes it if the new one
-  corrects it. Nothing is removed unless the model does it. Two facts are
+  stay unless it is removed, that `forget` removes it if the new one makes
+  it untrue, and to leave it if both are true. Nothing is removed unless the
+  model does it. Two facts are
   alike when they read the same but for a word or two ("Works at Globex" and
   "Works at Acme"), or when the new one names what the old one is about
   ("Left Acme last month" and "Works at Acme"). One word in common is not
