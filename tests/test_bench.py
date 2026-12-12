@@ -443,6 +443,24 @@ def test_project_definition_accepts_other_spellings(reply: str) -> None:
     assert BY_NAME["project-definition"].check(reply, Path()) is None
 
 
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n \t\r\n"])
+def test_project_retries_does_not_count_seconds_in_another_paragraph(
+    separator: str,
+) -> None:
+    reply = (
+        "**Total wait time: 2.0 + 4.0 + 8.0 + 16.0 = 30.0 seconds**"
+        f"{separator}So newsdesk tries **5 times** and waits a total of "
+        "**30 seconds** between the tries."
+    )
+    assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+def test_a_wrapped_wrong_count_still_fails() -> None:
+    # If the count lost its noun, the unrelated 5 would pass the fallback.
+    reply = "It takes 5 files and **7**\ntries, waiting 30 seconds."
+    assert BY_NAME["project-retries"].check(reply, Path()) == "reply gives 7, not 5"
+
+
 def test_project_retries_accepts_the_sum_written_out() -> None:
     reply = "It tries 5 times; the waits are 2, 4, 8 and 16 seconds, 30 in all."
     assert BY_NAME["project-retries"].check(reply, Path()) is None

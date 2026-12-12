@@ -132,7 +132,9 @@ def says_number(expected: float) -> Check:
 _WORD_NUMBER = r"\b(?:" + "|".join(_NUMBER_WORDS) + r")\b"
 # Not a line number: "line 12 calls it", "signup.py:12", "#3", "L12".
 _DIGITS = r"(?<!line )(?<!lines )(?<![\w.,:#])\d+(?:,\d{3})*(?:\.\d+)?"
-_GAP = r"[\s*_`]+"  # spaces, and the markdown around "**9** feeds"
+# Allow Markdown and soft wraps ("**9**\nfeeds"), but don't pair a number
+# at the end of one paragraph with a noun in the next (#262).
+_GAP = r"(?:(?!\n\s*\n)[\s*_`])+"
 # Words that end what a number counts: in "30 seconds between attempts" the 30
 # is seconds, not attempts.
 _LINKS = (
