@@ -115,6 +115,38 @@ def test_not_an_image_or_a_cut_header() -> None:
     assert dimensions(b"\xff\xd8\xff\xe0", "image/jpeg") is None
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        png(40, 30),
+        jpeg(640, 480),
+        gif(40, 30),
+        bmp(40, 30),
+        webp(b"VP8X", 1920, 1080),
+        webp(b"VP8L", 1366, 768),
+        webp(b"VP8 ", 800, 600),
+    ],
+    ids=["png", "jpeg", "gif", "bmp", "webp-vp8x", "webp-vp8l", "webp-vp8"],
+)
+def test_a_file_cut_short_anywhere_has_no_size_rather_than_an_error(
+    data: bytes,
+) -> None:
+    kind = image_type(data[:32])
+    assert kind is not None
+    full = dimensions(data, kind)
+    for end in range(len(data)):
+        assert dimensions(data[:end], kind) in (None, full), end
+
+
+def test_a_webp_that_ends_in_its_lossless_header_is_still_attached(
+    tmp_path: Path,
+) -> None:
+    """At the most it could cost, as a review found it raised instead."""
+    (tmp_path / "cut.webp").write_bytes(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\x01")
+    image = read_image(tmp_path / "cut.webp")
+    assert image["tokens"] == images.MOST_IMAGE_TOKENS
+
+
 def test_the_cost_follows_what_ollama_charged() -> None:
     """Measured on bonsai-2:27b and ornith-1.5:9b (#169)."""
     assert image_tokens((1920, 1080)) == 2042

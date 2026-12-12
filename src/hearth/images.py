@@ -90,7 +90,7 @@ def dimensions(data: bytes, kind: str) -> tuple[int, int] | None:
             width, height = found
         else:
             return None
-    except struct.error:
+    except (struct.error, ValueError):  # a file cut short
         return None
     return (width, height) if width > 0 and height > 0 else None
 
@@ -100,7 +100,7 @@ def _webp_size(data: bytes) -> tuple[int, int] | None:
     if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
         width, height = struct.unpack("<HH", data[26:30])
         return width & 0x3FFF, height & 0x3FFF
-    if chunk == b"VP8L" and data[20:21] == b"\x2f":
+    if chunk == b"VP8L" and data[20:21] == b"\x2f" and len(data) >= 25:
         b0, b1, b2, b3 = data[21:25]
         return 1 + (((b1 & 0x3F) << 8) | b0), 1 + (
             ((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6)
