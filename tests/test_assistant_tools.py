@@ -2178,12 +2178,13 @@ def test_remember_does_not_save_a_fact_twice(facts: ToolContext) -> None:
         "Nothing was replaced: no other remembered fact matches I use npm"
     )
     # Already saved, it still takes the place of the fact it corrects.
-    out = RememberTool().run({"fact": "I use npm", "replaces": "npm scripts"}, facts)
+    with facts.memory_path.open("a", encoding="utf-8") as handle:
+        handle.write("- I use yarn (2026-03-06)\n")
+    out = RememberTool().run({"fact": "I use npm", "replaces": "I use yarn"}, facts)
     assert out == (
-        "Already remembered: I use npm (2026-03-04)\n"
-        "Forgot: Likes npm scripts (2026-03-05)"
+        "Already remembered: I use npm (2026-03-04)\nForgot: I use yarn (2026-03-06)"
     )
-    assert remembered(facts) == FACTS[:2]
+    assert remembered(facts) == FACTS
 
 
 # The facts #186 asked Qwen3.5 to correct.
@@ -2209,6 +2210,85 @@ def test_remember_says_replaces_is_only_for_a_fact_the_new_one_makes_untrue() ->
     assert replaces == (
         "An old fact that this one makes untrue. Never a fact that is still true."
     )
+
+
+# Facts Qwen3.5 took out with replaces while they were still true (#229).
+WORK_FACTS = [
+    "- Works as a backend developer (2026-12-01)",
+    "- Uses Python for data analysis (2026-12-01)",
+    "- Has a cat named Luna (2026-12-01)",
+]
+
+
+@pytest.fixture
+def work_facts(ctx: ToolContext) -> ToolContext:
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_text("".join(f"{fact}\n" for fact in WORK_FACTS), "utf-8")
+    return ctx
+
+
+def kept(text: str) -> str:
+    return (
+        f'Not replaced: "{text}" may be about something else, so it stays in your '
+        "memory beside the new fact. If both can be true, leave it. If the new fact "
+        "makes it untrue, call forget with that text."
+    )
+
+
+def test_remember_keeps_a_fact_replaces_names_about_something_else(
+    work_facts: ToolContext,
+) -> None:
+    # Told that replaces is never for a fact that is still true, Qwen3.5
+    # still named the Python fact in 3 of 10 ways of saying this, and Luna
+    # for "I also have a cat named Milo" (#229).
+    out = RememberTool().run(
+        {
+            "fact": "Backend developer who mostly writes Go",
+            "replaces": "Uses Python for data analysis",
+        },
+        work_facts,
+    )
+    assert out.splitlines() == [
+        "Remembered: Backend developer who mostly writes Go",
+        kept("Uses Python for data analysis"),
+    ]
+    out = RememberTool().run(
+        {"fact": "You have a cat named Milo.", "replaces": "Has a cat named Luna"},
+        work_facts,
+    )
+    assert out.splitlines()[1:] == [kept("Has a cat named Luna")]
+    lines = remembered(work_facts)
+    assert lines[:3] == WORK_FACTS and len(lines) == 5
+
+    # A fact about the same thing still goes.
+    out = RememberTool().run(
+        {
+            "fact": "Works as a backend developer, mostly using Go",
+            "replaces": "Works as a backend developer",
+        },
+        work_facts,
+    )
+    assert out.splitlines()[1] == f"Forgot: {WORK_FACTS[0][2:]}"
+    # A change of job shares no words but "works as", so it costs a forget.
+    out = RememberTool().run(
+        {
+            "fact": "Works as a product manager",
+            "replaces": "Works as a backend developer, mostly using Go",
+        },
+        work_facts,
+    )
+    assert out.splitlines()[1] == kept("Works as a backend developer, mostly using Go")
+    out = ForgetTool().run(
+        {"fact": "Works as a backend developer, mostly using Go"}, work_facts
+    )
+    assert out.startswith("Forgot: Works as a backend developer, mostly using Go (")
+    assert [line.split(" (")[0] for line in remembered(work_facts)] == [
+        "- Uses Python for data analysis",
+        "- Has a cat named Luna",
+        "- Backend developer who mostly writes Go",
+        "- You have a cat named Milo.",
+        "- Works as a product manager",
+    ]
 
 
 def test_remember_points_at_an_older_fact_the_new_one_may_correct(
@@ -2276,6 +2356,12 @@ def test_remember_names_no_older_fact_that_is_taken_out(old_facts: ToolContext) 
     old_facts.reply_calls = [("forget", {"fact": "tabs"}), ("bash", {"fact": "tabs"})]
     out = RememberTool().run({"fact": "Prefers tabs in Rust"}, old_facts)
     assert 'otherwise: "Prefers tabs in Python" and "Prefers tabs in Go"' in out
+    # Nor does a replaces that names a fact about something else: it stays.
+    old_facts.reply_calls = [
+        ("remember", {"fact": "Has a cat named Milo", "replaces": "Uses npm"})
+    ]
+    out = RememberTool().run({"fact": "Uses bun for JavaScript projects"}, old_facts)
+    assert 'may say otherwise: "Uses npm for JavaScript projects"' in out
     old_facts.reply_calls = []
 
     # By replaces: the result says so, or names the closest when it missed.
@@ -2362,15 +2448,27 @@ def test_remember_in_other_words_with_a_forget_or_replaces(
         f"Already remembered: {SAID_FACTS[1][2:]}\n"
         "Nothing was replaced: no other remembered fact matches prefers dark mode"
     )
-    # Another fact given as replaces still goes.
+    # Another fact given as replaces still goes, if it is about the same thing.
     out = RememberTool().run(
         {"fact": "User likes dark mode in VS Code", "replaces": "Has a cat"},
         said_facts,
     )
-    assert out == (
-        f"Already remembered: {SAID_FACTS[1][2:]}\nForgot: {SAID_FACTS[3][2:]}"
+    assert out.splitlines()[:2] == [
+        f"Already remembered: {SAID_FACTS[1][2:]}",
+        (
+            'Not replaced: "Has a cat" may be about something else, so it stays in '
+            "your memory beside the new fact. If both can be true, leave it. If the "
+            "new fact makes it untrue, call forget with that text."
+        ),
+    ]
+    out = RememberTool().run(
+        {"fact": "User likes dark mode in VS Code", "replaces": "Switched from"},
+        said_facts,
     )
-    assert remembered(said_facts) == SAID_FACTS[:3]
+    assert out == (
+        f"Already remembered: {SAID_FACTS[1][2:]}\nForgot: {SAID_FACTS[0][2:]}"
+    )
+    assert remembered(said_facts) == SAID_FACTS[1:]
     # With a forget of the saved wording in the same reply, the new one is
     # saved: refused, the two calls would leave neither.
     said_facts.reply_calls = [
@@ -2383,7 +2481,7 @@ def test_remember_in_other_words_with_a_forget_or_replaces(
     out = ForgetTool().run({"fact": "User prefers dark mode in VS Code"}, said_facts)
     assert out == f"Forgot: {SAID_FACTS[1][2:]}"
     lines = remembered(said_facts)
-    assert lines[:2] == SAID_FACTS[::2]
+    assert lines[:2] == SAID_FACTS[2:]
     assert (
         lines[2].startswith("- User likes dark mode in VS Code (") and len(lines) == 3
     )
