@@ -2491,6 +2491,13 @@ class RememberTool(Tool):
         corrected ("I use npm", then "I use pnpm"), and the model had to guess
         on every step which of the two held (#164). The new fact is saved
         whether or not the old one is found: the result says which.
+
+        The old fact goes only if it is about what the new one is about
+        (_replaceable). Told that replaces is never for a fact that is still
+        true, Qwen3.5 still named "Uses Python for data analysis" in 3 of 10
+        ways of saying "I'm a backend developer who mostly writes Go", and a
+        fact taken out can't be got back. A fact kept that the new one makes
+        untrue costs a forget: the result asks for one (#229).
         """
         fact = " ".join(str(args["fact"]).split())
         if not fact:
@@ -2506,15 +2513,25 @@ class RememberTool(Tool):
         # A fact does not replace itself: saved already, it would be lost.
         found = [i for i in memory.find(facts, replaces) if i not in already]
         gone: list[str] = []
+        kept = ""
         if found and memory.same(facts, found):
-            gone = _forget(ctx.memory_path, found)
+            if _replaceable(facts[found[0]], fact):
+                gone = _forget(ctx.memory_path, found)
+            else:
+                kept = memory.text_of(facts[found[0]])
         if already:
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
             memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
             result = [f"Remembered: {fact}"]
         result += [f"{FORGOT}{memory.shown(old)}" for old in gone]
-        if replaces and not gone:
+        if kept:
+            result.append(
+                f'Not replaced: "{kept}" may be about something else, so it stays '
+                "in your memory beside the new fact. If both can be true, leave it. "
+                "If the new fact makes it untrue, call forget with that text."
+            )
+        elif replaces and not gone:
             which = _which_fact(facts, found, replaces, apart_from=already)
             result.append(f"Nothing was replaced: {which}")
         elif not replaces and not already:
@@ -2567,16 +2584,30 @@ def _taken_out(
     """The facts that a call of the reply being run takes out, or has.
 
     A forget takes out the one fact its text names, and so does a remember's
-    replaces. by: the tools whose calls count.
+    replaces, if that fact is about the remembered one. by: the tools whose
+    calls count.
     """
     going: set[int] = set()
     for name, args in ctx.reply_calls:
         key = {"forget": "fact", "remember": "replaces"}.get(name)
         text = " ".join(str(args.get(key) or "").split()) if name in by and key else ""
         found = memory.find(facts, text)
-        if found and memory.same(facts, found):
+        if not found or not memory.same(facts, found):
+            continue
+        new = " ".join(str(args.get("fact") or "").split())
+        if name == "forget" or _replaceable(facts[found[0]], new):
             going.update(found)
     return going
+
+
+def _replaceable(old: str, fact: str) -> bool:
+    """Whether remember may take out old for fact, named as its replaces.
+
+    Only a fact about what fact is about: memory.alike's, or one that says
+    the same. "Backend developer who mostly writes Go" is about "Works as a
+    backend developer", not "Uses Python for data analysis" (#229).
+    """
+    return bool(memory.known([old], fact) or memory.alike([old], fact))
 
 
 class ForgetTool(Tool):

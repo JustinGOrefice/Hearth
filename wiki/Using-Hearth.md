@@ -205,6 +205,15 @@ asks first in `ask` mode, and so does removing one.
   whatever the case and spacing. When the text fits several facts, none is
   removed and the model is shown them, to say which it means; when it fits
   none, it is shown the closest.
+- **A replaced fact must be about the same thing.** `replaces` removes the old
+  fact only if it is alike the new one, in the sense described under "When
+  the old fact is not named" below. Otherwise the old fact stays, and the
+  model is told to leave it if both can be true and to call `forget` if the
+  new fact makes it untrue. Small models sometimes name a fact that is still
+  true: "I'm a backend developer who mostly writes Go" named "Uses Python for
+  data analysis". A change that shares no words but "works as" ("Works as a
+  product manager" for "Works as a backend developer") is kept the same way,
+  and the old fact goes only when the model calls `forget`.
 - **Seeing what was removed.** Each fact the model removes is shown under the
   tool's line, in the terminal and in VS Code's chat, as
   `Forgot: Has a cat named Luna (2026-12-01)`. Small models
