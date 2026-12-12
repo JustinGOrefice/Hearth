@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -80,7 +80,7 @@ from hearth.llm import (
     _collect_stream,
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
-from hearth.prompt import build_system_prompt, read_limited
+from hearth.prompt import build_system_prompt, read_limited, time_zone
 from hearth.tools import EditFileTool, Tool, ToolContext
 
 
@@ -2158,6 +2158,33 @@ def test_system_prompt_includes_project_and_memory(tmp_path: Path) -> None:
     assert "Model: M-NPU" in prompt
     assert "Project instructions from AGENTS.md:\nAlways use uv." in prompt
     assert "- Name is Sam" in prompt
+
+
+@pytest.mark.parametrize(
+    ("zone", "shown"),
+    [
+        (timezone(timedelta(hours=-5), "EST"), "UTC-05:00 (EST)"),
+        (timezone(timedelta(hours=5, minutes=30), "IST"), "UTC+05:30 (IST)"),
+        (timezone(timedelta(hours=-3, minutes=-30), "NST"), "UTC-03:30 (NST)"),
+        (timezone.utc, "UTC+00:00"),
+        (timezone(timedelta(hours=3), "+03"), "UTC+03:00"),
+    ],
+)
+def test_system_prompt_gives_the_time_zone(
+    zone: timezone, shown: str, tmp_path: Path
+) -> None:
+    # Outlook's calendar server gives times in UTC, and read a day asked for
+    # in UTC: the model needs the user's zone to ask for their day (#167).
+    now = datetime(2026, 12, 11, 22, 44, tzinfo=zone)
+    prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", now)
+    assert f"- Date: Friday, December 11, 2026\n- Time zone: {shown}\n" in prompt
+
+
+def test_a_time_without_a_zone_is_in_the_computers_zone(tmp_path: Path) -> None:
+    now = datetime(2026, 7, 1, 12, 0)
+    prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", now)
+    assert f"- Time zone: {time_zone(now.astimezone())}\n" in prompt
+    assert time_zone(now.astimezone()).startswith("UTC")
 
 
 def test_system_prompt_says_when_to_search_only_with_web_search(

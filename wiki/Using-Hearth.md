@@ -185,7 +185,9 @@ not offered at all, so its description costs no tokens.
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
-the model can run `date` when it needs the time.
+the model can run `date` when it needs the time. It gives the time zone, as
+`- Time zone: UTC-05:00 (EST)`: a calendar server may give times in UTC, and
+the model needs the zone to ask it for the right day.
 It also names the model and the server it runs on, as
 `- Model: bonsai-2:27b on Ollama`, so a model on a GPU is not told it runs on
 the NPU.
