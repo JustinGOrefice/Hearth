@@ -162,7 +162,9 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 - A recipient is an argument whose name has `to` at its start or end, or
   `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
   `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
-  `message.toRecipients`.
+  `message.toRecipients`, up to two levels in: `body.Message.toRecipients`.
+  So is one inside an argument the model sent as JSON text, which a server
+  may read as the object it holds.
 - Characters that are not plain ASCII are written as escapes (`\u0430` for a
   Cyrillic "а"), so an address that only looks like one you know does not
   pass for it.

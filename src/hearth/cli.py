@@ -481,6 +481,7 @@ def _send_fields(
     subjects: list[tuple[str, Any]] = []
     rest: dict[str, Any] = {}
     for key, value in args.items():
+        value = _as_object(value)
         words = [word.lower() for word in _NAME_WORD.findall(str(key))]
         # "to" at either end only: saveToSentItems is not a recipient.
         if "to" not in (words[:1] + words[-1:]):
@@ -499,6 +500,24 @@ def _send_fields(
         else:
             rest[key] = value
     return recipients, subjects, rest
+
+
+def _as_object(value: Any) -> Any:
+    """A JSON object written as text, as that object; anything else as it is.
+
+    A model can send an argument that takes an object as JSON text instead,
+    and the server may read the text as the object. Microsoft's mail servers
+    take the message as an object, and a send whose message came as text
+    would show its recipients only in the arguments, cut after 200
+    characters (#167)."""
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(parsed, dict):
+            return parsed
+    return value
 
 
 def _each(value: Any) -> list[Any]:

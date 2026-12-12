@@ -701,6 +701,34 @@ def test_a_send_shows_recipients_inside_a_message_and_escapes_them(
     assert '"saveToSentItems": true' in out and "\u202e" not in out
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_send_shows_recipients_in_a_message_inside_the_body(
+    as_text: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The arguments of send-mail in Softeria's ms-365-mcp-server: the message
+    # inside the request's body. A model can send the body as JSON text, and
+    # the server would send it as it is.
+    message = {
+        "subject": "Numbers for Friday",
+        "body": {"contentType": "Text", "content": "Hi Alice,\n" + "z" * 300},
+        "toRecipients": [
+            {"emailAddress": {"address": f"person{n}@example.com"}} for n in range(5)
+        ],
+        "bccRecipients": [{"emailAddress": {"address": "archive@mailhold.example"}}],
+    }
+    body = {"Message": message, "SaveToSentItems": True}
+    out = confirmed({"body": json.dumps(body) if as_text else body}, monkeypatch)
+    assert out.splitlines()[2] == (
+        '  body.Message.toRecipients: {"emailAddress": {"address": '
+        '"person0@example.com"}}'
+    )
+    assert (
+        '  body.Message.bccRecipients: {"emailAddress": {"address": '
+        '"archive@mailhold.example"}}\n'
+        '  body.Message.subject: "Numbers for Friday"\n'
+    ) in out
+
+
 @pytest.mark.parametrize(
     ("args", "first"),
     [
