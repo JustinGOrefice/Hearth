@@ -2619,6 +2619,25 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
             "\n\nnormalize_address",
             False,
         ),
+        # Offers that wait for the user, from ornith-1.5:9b's answers to
+        # "Turn on the garage heater." when the house has none (#240).
+        (
+            "I can't turn on a garage heater because there isn't one. If you "
+            "want, I can turn on the **Garage Light** instead, or open the "
+            "**Garage Door**. Or if the heater exists under a different name, "
+            "let me know and I'll try that.",
+            False,
+        ),
+        (
+            "I can't turn on a heater that doesn't exist. If you'd like, tell me "
+            "which of these you actually want and I'll act on it now.",
+            False,
+        ),
+        ("Tell me which one and I'll turn it on.", False),
+        ("If you want, I'll turn on the Garage Light instead.", False),
+        # ...and steps that only speak of the user or of telling.
+        ("The logs tell me nothing, so I'll check the config.", True),
+        ("Let me know if this is wrong. I'll check the file now.", True),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
@@ -2638,6 +2657,22 @@ def test_announced_step_after_tool_use_gets_nudged(
     assert agent.run("check things") == "All done: nothing to fix."
     assert agent.last_stats.nudges == 1
     assert {"role": "user", "content": NUDGE} in agent.messages
+
+
+def test_an_answer_that_ends_with_an_offer_is_not_nudged(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Nudged twice, ornith-1.5:9b turned on the light it had offered to (#240).
+    offer = (
+        "There is no garage heater. If you want, I can turn on the Garage Light "
+        "instead. Or if the heater has a different name, let me know and I'll "
+        "try that."
+    )
+    model = FakeModel(Completion("", tool_calls=[call("glob", pattern="*")]),
+                      Completion(offer))  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("Turn on the garage heater.") == offer
+    assert agent.last_stats.nudges == 0
 
 
 def test_an_empty_reply_gets_a_nudge_then_a_note(
