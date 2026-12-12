@@ -1072,7 +1072,13 @@ def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) ->
             if state.status != "running":
                 ui.error(f"Could not sign in to {server.name}: {state.error}")
                 return 1
-            where = state.tokens.where() if state.tokens else "?"
+            if state.tokens is None or state.tokens.read_tokens() is None:
+                ui.error(
+                    f"Could not sign in to {server.name}: it answered without a "
+                    "sign-in, and no tokens were saved."
+                )
+                return 1
+            where = state.tokens.where()
             ui.info(
                 f"Signed in to {server.name}: {len(state.tools)} tools. "
                 f"Tokens are kept in {where}."
@@ -1129,7 +1135,10 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                 f"MCP server {name}: running, {len(mine)} tools offered, about "
                 f"{schema_tokens(mine) if mine else 0:,} tokens"
             )
-            if state.tokens is not None:
+            if state.tokens is not None and state.tokens.read_tokens() is None:
+                # A server may list its tools to anyone, and refuse a call.
+                ui.warn(f"  not signed in: run `hearth mcp login {name}`")
+            elif state.tokens is not None:
                 ui.info(f"  tokens kept in {state.tokens.where()}")
             for tool in mine:
                 hints = ", ".join(

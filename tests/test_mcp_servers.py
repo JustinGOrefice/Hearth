@@ -20,6 +20,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("keyring")
 
 from keyring.backend import KeyringBackend  # noqa: E402
+from mcp.client.auth import OAuthClientProvider  # noqa: E402
 
 from hearth import cli, mcp_auth, mcp_client  # noqa: E402
 from hearth.agent import Agent  # noqa: E402
@@ -562,6 +563,27 @@ def test_login_then_tokens_are_reused_and_refreshed(
         assert len(opened) == 1
 
 
+def test_a_login_signs_in_where_the_server_lists_its_tools_to_anyone(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Google's Gmail and Calendar servers list their tools without a
+    sign-in, and refuse only a call. A login that waited for a 401 opened no
+    browser and saved no tokens, and every call was refused (#167)."""
+    opened = browser(monkeypatch)
+    with http_server(OAuthServer(open_list=True)) as url:
+        server = oauth_entry(url)
+        with bridge_for(server, home=home) as bridge:
+            assert "mail_echo" in bridge.list_tools()
+            with pytest.raises(ToolError, match="run `hearth mcp login mail`"):
+                bridge.call_tool("mail", "echo", {"text": "hi"})
+        login(server, home)
+        assert len(opened) == 1 and "/authorize?" in opened[0]
+        saved = json.loads((home / "mcp-auth" / "mail.json").read_text("utf-8"))
+        assert saved["tokens"]["tokens"]["access_token"]
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+
+
 def test_a_refused_refresh_asks_for_a_login(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -868,6 +890,31 @@ def test_mcp_login_and_logout_commands(
     assert cli.main(["mcp", "logout", "mail"]) == 0
     assert "Signed out of mail" in out.getvalue()
     assert not (settings.home / "mcp-auth" / "mail.json").exists()
+
+
+def test_login_says_signed_in_only_with_tokens_and_doctor_says_when_not(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The way a login went before #167: a server that answered without a
+    # sign-in was reported signed in, at a token file that did not exist.
+    monkeypatch.setattr(
+        mcp_auth._Provider, "async_auth_flow", OAuthClientProvider.async_auth_flow
+    )
+    browser(monkeypatch)
+    out = terminal(monkeypatch)
+    with http_server(OAuthServer(open_list=True)) as url:
+        write_config(settings.home, {"mail": {"url": url, "auth": "oauth"}})
+        assert cli.main(["mcp", "login", "mail"]) == 1
+        cli.doctor_mcp(settings, cli.TerminalUI())
+    assert "Signed in" not in out.getvalue()
+    text = out.getvalue()
+    assert (
+        "Could not sign in to mail: it answered without a sign-in, and no tokens "
+        "were saved."
+    ) in text
+    assert "MCP server mail: running" in text
+    assert "not signed in: run `hearth mcp login mail`" in text
+    assert "tokens kept in" not in text
 
 
 def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> None:

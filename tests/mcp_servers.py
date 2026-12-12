@@ -245,11 +245,17 @@ class OAuthServer:
     With `house`, it is laid out the way Home Assistant 2026.12 is: clients
     are not registered (see HouseClient), and sign-in and tokens are under
     /auth, which only its own description of itself says.
+
+    With `open_list`, it answers anything but a tool call without a sign-in,
+    as Google's Gmail and Calendar servers do (#167).
     """
 
-    def __init__(self, token_lifetime: int = 3600, house: bool = False) -> None:
+    def __init__(
+        self, token_lifetime: int = 3600, house: bool = False, open_list: bool = False
+    ) -> None:
         self.token_lifetime = token_lifetime
         self.house = house
+        self.open_list = open_list
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.access: dict[str, AccessToken] = {}
@@ -379,6 +385,8 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     app: Any = make_server(auth, base).streamable_http_app()
     if auth is not None and auth.house:
         app = _house_addresses(app, base)
+    if auth is not None and auth.open_list:
+        app = _open_list(app, auth, base)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -393,6 +401,39 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(10)
+
+
+def _open_list(app: Any, auth: OAuthServer, base: str) -> Any:
+    """A request without a token, but for a tool call, let through as if it
+    had one: the server answers it, and refuses only the call."""
+    anyone = auth._issue("anyone", [], f"{base}/mcp").access_token
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        headers = scope.get("headers", [])
+        if scope["type"] != "http" or any(k == b"authorization" for k, _ in headers):
+            await app(scope, receive, send)
+            return
+        received: list[Any] = []
+        body, more = b"", True
+        while more:
+            message = await receive()
+            received.append(message)
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+        try:
+            method = json.loads(body).get("method") if body else None
+        except (ValueError, AttributeError):
+            method = None
+        if method != "tools/call":
+            token = (b"authorization", f"Bearer {anyone}".encode())
+            scope = {**scope, "headers": [*headers, token]}
+
+        async def replay() -> Any:
+            return received.pop(0) if received else await receive()
+
+        await app(scope, replay, send)
+
+    return wrapped
 
 
 def _house_addresses(app: Any, base: str) -> Any:
