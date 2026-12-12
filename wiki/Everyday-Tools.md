@@ -1,8 +1,9 @@
-> **Draft, not yet followed with a real account.** This page was written from
-> Google's own pages for its MCP servers, and from the community Outlook
-> server's own package, with no Google or Microsoft account at hand (#167).
-> The steps marked "not checked" below are guesses until someone has followed
-> them. Please correct the page when you do.
+> **Partly a draft.** The Google part was written from Google's own pages for
+> its MCP servers, with no Google account at hand, and has not been followed
+> yet (#167). The Outlook.com part has been followed with a personal account
+> as far as signing in and listing mail. The steps marked "not checked" below
+> are guesses until someone has followed them. Please correct the page when
+> you do.
 
 Calendar, email and notes are reached through [MCP servers](MCP-Servers), not
 built into Hearth: each service has its own login, and servers for them
@@ -13,7 +14,7 @@ already exist. This page has an `mcp.json` entry for each.
 | Notes | a folder of Markdown files | works today |
 | Email | Google's Gmail MCP server | draft: reads mail and writes drafts. [Sending](#sending) is yours to turn on |
 | Calendar | Google's Calendar MCP server | draft: reads, creates and changes events |
-| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | draft: reads mail and writes drafts, reads and changes events |
+| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | partly checked: reads mail and writes drafts, reads events. [Changing events](#creating-and-changing-events) is yours to turn on |
 | Email and calendar, Microsoft 365 at work | | not covered: see [Outlook.com](#outlookcom-mail-and-calendar) |
 
 ## Notes
@@ -239,8 +240,14 @@ Microsoft's pages describe none for personal accounts, so this entry uses
 [`ms-365-mcp-server`](https://github.com/softeria/ms-365-mcp-server), an
 open-source (MIT) server by Softeria, not by Microsoft. It runs on your
 computer and reaches your mail and calendar through Microsoft Graph. This
-section was written from version 0.204.1 of its package, read but not run
-(#167).
+section was written from version 0.204.1 of its package, and followed with a
+personal account as far as signing in and listing mail (#167).
+
+It reads the mailbox of the Microsoft account you sign in with. A Microsoft
+account made with another address, such as a Gmail one, has an Outlook.com
+mailbox too, but mail to that address goes to Gmail, so the server finds the
+Outlook.com mailbox empty, or nearly. Its calendar is the Outlook.com one. For
+Gmail itself, see [Google](#google-gmail-and-calendar).
 
 It is someone else's code, and it can read your mailbox. The entry pins the
 version, so `npx` runs the one you chose rather than whatever is newest. Read
@@ -253,7 +260,7 @@ nothing to do with it:
 
 ```bash
 MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login \
-  --enabled-tools '^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event|create-calendar-event|update-calendar-event)$'
+  --enabled-tools '^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event)$'
 ```
 
 - **The code.** It prints a code and the address
@@ -261,10 +268,10 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
   Windows' browser works), enter the code and sign in.
 - **`--enabled-tools`** must be the same here as in the entry below. The
   server asks Microsoft for what its tools need, so this way it asks for mail
-  and calendar only (`Mail.ReadWrite` and `Calendars.ReadWrite`, for the
-  drafts and events), not for OneDrive, contacts or the rest of its 300 or so
-  tools. To see the list before you sign in, run the same command with
-  `--list-permissions` in place of `--login`.
+  and calendar only (`Mail.ReadWrite`, for the drafts, and `Calendars.Read`),
+  not for OneDrive, contacts or the rest of its 300 or so tools. To see the
+  list before you sign in, run the same command with `--list-permissions` in
+  place of `--login`.
 - **`MS365_MCP_TENANT_ID=consumers`** is for personal accounts. The
   server's README says that without it, a sign-in stops working about an
   hour later.
@@ -274,8 +281,12 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
   system keyring where there is one, and otherwise to a file beside it. To
   use an app registration of your own instead, set `MS365_MCP_CLIENT_ID` (see
   the server's README).
-- **`--verify-login`**, in place of `--login`, checks the sign-in without
-  starting the server.
+- **`Graph API access failed: 403`**, at the end of `--login` or from
+  `--verify-login` (in its place), does not mean the sign-in failed. The
+  check reads your profile, which needs `User.Read`, and none of these tools
+  asks for that. To check the sign-in, ask Hearth for your latest email. To
+  make the check pass, add `--extra-scopes User.Read` to both commands, and
+  sign in again.
 
 ### 2. Add the server to `mcp.json`
 
@@ -286,19 +297,17 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
       "command": "npx",
       "args": [
         "-y", "@softeria/ms-365-mcp-server@0.204.1", "--enabled-tools",
-        "^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event|create-calendar-event|update-calendar-event)$"
+        "^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event)$"
       ],
       "env": {"MS365_MCP_TENANT_ID": "consumers"},
       "tools": [
         "list-mail-messages", "get-mail-message", "create-draft-email",
-        "get-calendar-view", "get-calendar-event",
-        "create-calendar-event", "update-calendar-event"
+        "get-calendar-view", "get-calendar-event"
       ],
       "read_only": [
         "list-mail-messages", "get-mail-message",
         "get-calendar-view", "get-calendar-event"
-      ],
-      "always_ask": ["create-calendar-event", "update-calendar-event"]
+      ]
     }
   }
 }
@@ -308,6 +317,8 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
   its own sign-in tools included, and what it signs in for. `tools` is what
   Hearth gives the model. Keep the two the same: `--doctor` names a tool in
   `tools` that the server does not offer.
+- **About 6,700 tokens** of schemas go out with every step, 2,850 of them
+  for `create-draft-email`. `hearth --doctor` shows each tool's share.
 - **`get-calendar-view`** lists the events between two times, repeating
   events included, which is what "what's on tomorrow?" needs.
 - **Drafts, not sends.** As with Gmail, the model writes a draft, and you
@@ -318,6 +329,19 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
 
 Then run `uv run hearth --doctor`. It lists the tools the server offers. Ask
 the same kind of questions as under [What to ask](#what-to-ask).
+
+### Creating and changing events
+
+To let the model add and move events, add `create-calendar-event` and
+`update-calendar-event` to `--enabled-tools` and `tools`, put both in
+`always_ask`, and sign in again: they need `Calendars.ReadWrite`. An event
+with guests sends them an invitation.
+
+They are the server's largest tools, about 4,340 tokens of schema each, so
+the entry's schemas grow from about 6,700 tokens to 15,400. On the NPU every
+1,000 tokens adds about 2.5 seconds to every step (see [What each step
+costs](MCP-Servers#what-each-step-costs)): about 38 seconds a step instead of
+17.
 
 ### Sending from Outlook.com
 
@@ -338,7 +362,7 @@ message](MCP-Servers#sending-a-message).
 
 ## Not checked
 
-None of this page has been followed with a real account. In particular:
+Not yet followed with a real account:
 
 - **The sign-in.** Whether a Desktop client can have "Use this client for an
   AI-powered agent", and whether Google sends the browser back to Hearth's
@@ -366,9 +390,12 @@ None of this page has been followed with a real account. In particular:
   hand only.
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
-- **Outlook.com, all of it.** The section was written from the server's
-  package, which was read but not run. Not checked: the sign-in, how long it
-  lasts with `consumers`, which permissions it asks for, what `--doctor`
-  lists and how many tokens the schemas take, and whether the models use the
-  tools right. `get-calendar-view` needs a start and an end time, and
-  `list-mail-messages` takes Graph's `$filter` and `$search`.
+- **Outlook.com, past listing mail.** Checked in December 2026 with a
+  personal account: the sign-in with `consumers`, `--doctor` with all seven
+  tools (the figures above), and one question on `bonsai-2:27b`. Asked for
+  the latest email, it asked for the newest five, and the server gave them
+  newest first. Not checked: which permissions the sign-in screen lists,
+  how long the sign-in lasts, the models' answers about a mailbox with
+  recent mail in it, drafts, the calendar, and sending. `get-calendar-view`
+  needs a start and an end time, and `list-mail-messages` takes Graph's
+  `$filter` and `$search`.
