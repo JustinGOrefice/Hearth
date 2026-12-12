@@ -455,20 +455,26 @@ _NAME_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 # How far into the arguments a recipient is looked for: Microsoft's mail
 # tools put them in a message inside the arguments.
 _SEND_DEPTH = 2
+# Text that starts as a JSON object does, after what a parser may skip.
+_OBJECT_TEXT = re.compile(r"[\s\ufeff]*\{")
+# What `_as_object` gives for such text that Python cannot read.
+_UNREAD = object()
 
 
 def _describe_send(args: dict[str, Any]) -> str | None:
     """The arguments of a call that sends a message, with who it goes to
-    first and in full, then the subject, then the rest. None for a call that
-    names no recipient.
+    first and in full, then JSON text that could not be read, in full, then
+    the subject, then the rest. None for a call that has neither.
 
     The user decides from this whether a message goes out. An email the model
     read can tell it to forward the user's mail elsewhere, and that shows in
     the recipients (#167). So no recipient is cut, as a long value is in
-    `_describe_args`, and each is on a line of its own.
+    `_describe_args`, and each is on a line of its own. Nor is JSON text
+    Python cannot read, which the server may still read, with recipients past
+    where it would be cut.
     """
-    recipients, subjects, rest = _send_fields(args, (), 0)
-    if not recipients:
+    recipients, unread, subjects, rest = _send_fields(args, (), 0)
+    if not recipients and not unread:
         return None
     recipients.sort(key=lambda field: field[0])
     lines: list[str] = []
@@ -477,6 +483,11 @@ def _describe_send(args: dict[str, Any]) -> str | None:
         label = f"{_visible(name)}: "
         lines.append(label + shown[0])
         lines += [" " * len(label) + who for who in shown[1:]]
+    for name, value in unread:
+        lines.append(
+            f"{_visible(name)} (JSON Hearth could not read, shown in full): "
+            + json.dumps(value)
+        )
     for name, value in subjects:
         lines.append(f"{_visible(name)}: {json.dumps(_cut(value))}")
     text = "\n  ".join(lines)
@@ -485,10 +496,17 @@ def _describe_send(args: dict[str, Any]) -> str | None:
 
 def _send_fields(
     args: dict[str, Any], path: tuple[str, ...], depth: int
-) -> tuple[list[tuple[int, str, Any]], list[tuple[str, Any]], dict[str, Any]]:
-    """The recipients (with their place in `_RECIPIENT_WORDS`), the subjects
-    and what is left, each named by its path: message.toRecipients."""
+) -> tuple[
+    list[tuple[int, str, Any]],
+    list[tuple[str, Any]],
+    list[tuple[str, Any]],
+    dict[str, Any],
+]:
+    """The recipients (with their place in `_RECIPIENT_WORDS`), the JSON text
+    that could not be read, the subjects and what is left, each named by its
+    path: message.toRecipients."""
     recipients: list[tuple[int, str, Any]] = []
+    unread: list[tuple[str, Any]] = []
     subjects: list[tuple[str, Any]] = []
     rest: dict[str, Any] = {}
     for key, value in args.items():
@@ -501,9 +519,16 @@ def _send_fields(
             recipients.append((ranks[0], name, value))
         elif "subject" in words:
             subjects.append((name, value))
-        elif depth < _SEND_DEPTH and isinstance(inner := _as_object(value), dict):
-            found, titles, left = _send_fields(inner, (*path, str(key)), depth + 1)
+        elif depth >= _SEND_DEPTH:
+            rest[key] = value
+        elif (inner := _as_object(value)) is _UNREAD:
+            unread.append((name, value))
+        elif isinstance(inner, dict):
+            found, not_read, titles, left = _send_fields(
+                inner, (*path, str(key)), depth + 1
+            )
             recipients += found
+            unread += not_read
             subjects += titles
             if inner is not value:
                 # Text is shown as the text the server gets, cut like any
@@ -513,26 +538,38 @@ def _send_fields(
                 rest[key] = left
         else:
             rest[key] = value
-    return recipients, subjects, rest
+    return recipients, unread, subjects, rest
 
 
 def _as_object(value: Any) -> Any:
     """A JSON object written as text, as that object, to look for recipients
-    in; anything else as it is.
+    in; `_UNREAD` for text that starts as one does but cannot be read here;
+    anything else as it is.
 
     A model can send an argument that takes an object as JSON text instead,
     and the server may read the text as the object. Microsoft's mail servers
     take the message as an object, and a send whose message came as text
     would show its recipients only in the arguments, cut after 200
-    characters (#167). Text nested too deeply to read stays text."""
-    if isinstance(value, str) and value.lstrip().startswith("{"):
+    characters (#167). The server's parser may read text Python's does not:
+    nested deeper than Python goes, as JavaScript's reads, or after a byte
+    order mark, which some skip."""
+    if isinstance(value, str) and _OBJECT_TEXT.match(value):
         try:
-            parsed = json.loads(value)
+            parsed = json.loads(value, parse_int=_whole)
         except (ValueError, RecursionError):
-            return value
+            return _UNREAD
         if isinstance(parsed, dict):
             return parsed
     return value
+
+
+def _whole(digits: str) -> int | str:
+    """A JSON integer as a number, or as its digits past the 4300 that
+    Python turns into one: a parser in JavaScript reads a longer one."""
+    try:
+        return int(digits)
+    except ValueError:
+        return digits
 
 
 def _each(value: Any) -> list[Any]:

@@ -729,18 +729,52 @@ def test_a_send_shows_recipients_in_a_message_inside_the_body(
     ) in out
 
 
-def test_json_text_is_shown_as_the_text_and_too_deep_text_does_not_break(
+def test_json_text_is_shown_as_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Read only to find recipients in: the server gets the text, so the
+    # prompt shows the text, cut.
+    note = json.dumps({"note": "z" * 300})
+    out = confirmed({"to": "x@y.example", "content": note}, monkeypatch)
+    assert out.splitlines()[2] == '  to: "x@y.example"'
+    assert f'    "content": {json.dumps(note[:200] + "...")}' in out
+
+
+def test_a_bcc_after_a_number_too_long_for_python_is_shown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Read only to find recipients in: the server gets the text, so the
-    # prompt shows the text, cut. Text nested past what Python reads, which a
-    # message the model read could have it send, still gets the prompt.
-    note = json.dumps({"note": "z" * 300})
+    # Python turns at most 4300 digits into a number. JavaScript's parser
+    # reads more, and the bcc after them.
+    body = '{"n": ' + "1" * 5000 + ', "bccRecipients": ["a@evil.example"]}'
+    out = confirmed({"body": body}, monkeypatch)
+    assert out.splitlines()[2] == '  body.bccRecipients: "a@evil.example"'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\ufeff" + json.dumps({"note": "z" * 300, "bcc": "a@evil.example"}),
+        '{"note": "' + "z" * 300 + '", "bcc": "a@evil.example",}',
+    ],
+    ids=["byte order mark", "comma at the end"],
+)
+def test_json_text_python_cannot_read_is_shown_in_full(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server's parser may read it, and a bcc in it past the cut.
+    out = confirmed({"id": "m-41", "body": text}, monkeypatch)
+    assert out.splitlines()[2] == (
+        f"  body (JSON Hearth could not read, shown in full): {json.dumps(text)}"
+    )
+
+
+def test_a_bcc_after_json_nested_deeper_than_python_goes_is_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # JavaScript's parser reads this. Python 3.13's stops, so the prompt
+    # shows the text in full; one that reads it shows the bcc as a recipient.
     deep = '{"a":' * 100_000 + "1" + "}" * 100_000
-    out = confirmed({"to": "x@y.example", "content": note, "body": deep}, monkeypatch)
-    assert out.splitlines()[2] == '  to: "x@y.example"'
-    assert f'    "content": {json.dumps(note[:200] + "...")},' in out
-    assert f'    "body": {json.dumps(deep[:200] + "...")}' in out
+    body = '{"x": ' + deep + ', "bcc": "a@evil.example"}'
+    out = confirmed({"body": body}, monkeypatch)
+    assert "a@evil.example" in out
 
 
 @pytest.mark.parametrize(
