@@ -214,13 +214,25 @@ FAILING_NOTE = (
 # Told so, and to call the tool that reads, ornith-1.5:9b wrote that it would
 # and sent the same call again, until it was stopped: 12 of 25 home runs
 # passed, against 23 on main. So a call held back is answered with a look:
-# the tool that reads, given the call's arguments that it takes (a name, an
-# area), or none when a look with them is refused. With that it passed 24 of
-# 25, and opened no garage door; bonsai-2:27b passed 25 of 25 every time.
-# LOOK_FIRST is said only when no look works.
+# the tool that reads, given the call's area if the tool takes one
+# (LOOKED_IN), or nothing when a look with it is refused. With that it
+# passed 48 of 50 home runs and opened no garage door; bonsai-2:27b passed 25
+# of 25 every time. LOOK_FIRST is said only when no look works.
+#
+# The call was held back after one with guessed arguments was refused, so
+# its arguments are guesses too, and a look narrowed by a guess hides what
+# does not fit it:
+# - given the name "living", the look showed only Living Room Ceiling, and
+#   ornith-1.5:9b dimmed that and left the Floor Lamp (2 of 5 runs, in each
+#   of two sets, at b2ea747);
+# - given the domain "sensor", it showed only the outdoor sensor, and not
+#   the thermostat that has the temperature upstairs (1 run of 10 failed).
+# Every area it guessed was the right room or one the house does not have,
+# and a look at an area the house does not have is refused.
 #
 # The model sees a look only in its next reply, so a call that acts written
 # in the same reply as one was written blind too, and waits (LOOK_ABOVE).
+LOOKED_IN = frozenset({"area"})
 LOOKED_INSTEAD = (
     "(Not run: {server} refused a call that changes things, so this one waits "
     "until you have looked. Here is what {reader} shows, called with {given}. "
@@ -1352,8 +1364,9 @@ class Agent:
     def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
         """Answer a call held back until the model has looked with a look:
         the server's tool that only reads and takes the most of the call's
-        arguments, given those, or nothing if a look with them is refused.
-        LOOK_FIRST, as a failed call, if no look works.
+        arguments it may be given (LOOKED_IN), given those, or nothing if a
+        look with them is refused. LOOK_FIRST, as a failed call, if no look
+        works.
 
         The look runs without asking, as a tool listed as read_only does."""
         readers = self._readers(tool.server)
@@ -1365,7 +1378,7 @@ class Agent:
             return {
                 key: value
                 for key, value in args.items()
-                if key in takes and value not in ("", [], None)
+                if key in takes and key in LOOKED_IN and value not in ("", [], None)
             }
 
         reader = max(readers, key=lambda r: len(taken(r)))

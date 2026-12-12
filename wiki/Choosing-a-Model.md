@@ -162,9 +162,10 @@ five times each:
   in 2 of 5 runs of `home-no-device` it turned on the whole garage to see
   what was there, which opened the garage door. With Hearth looking in place
   of a call that acts after a refusal (see [Keeping steps
-  short](Keeping-Steps-Short)), it passed 24 of 25 and opened no garage door.
-  In the one failure it turned on the garage light after the look had shown
-  there is no heater, and said so.
+  short](Keeping-Steps-Short)), and the look given only the call's area, it
+  passed 48 of 50 (ten runs of each task) and opened no garage door. In both
+  failures it turned on the garage light after the look had shown there is
+  no heater, and said so.
 
 - `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
   not the coffee maker, which is a switch in the same area. Setting them to

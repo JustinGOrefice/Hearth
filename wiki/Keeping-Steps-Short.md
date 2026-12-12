@@ -168,19 +168,31 @@ Small models waste steps in a few regular ways, and the agent handles each:
   living room lights, turned them all off to see which there were (#212).
   So once a server refuses a call that acts, Hearth runs the next call that
   acts on it as a look instead: the server's tool that only reads (one its
-  entry lists as `read_only`), given those of the call's arguments it takes,
-  such as a name or an area, or none if the server refuses those. The model
-  gets what the look shows, and is told that its own call did not run.
+  entry lists as `read_only`), given the call's area if it has one, or
+  nothing if the server refuses that. The call was held back after one with
+  guessed arguments was refused, so its arguments are guesses too, and a
+  look narrowed by a guess hides what does not fit it. Given the name
+  "living", the look showed only Living Room Ceiling, and the model dimmed
+  that and left the Floor Lamp; given the domain "sensor", it showed the
+  outdoor sensor and not the thermostat upstairs. Every area the model
+  guessed was the right room or one the house does not have, and a look at
+  one the house does not have is refused. The model gets what the look
+  shows, and is told that its own call did not run.
   Calls that act run again from the model's next reply, the first to see
   the look. One written in the same reply as a look, Hearth's or the
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
-  a run of failed calls, and a server with no `read_only` tool gets none. In five GPU runs of each of the five home tasks,
-  `ornith-1.5:9b` passed 24 of 25, against 23 without the look, with 24
-  failed calls against 64, and never got the message about failing calls;
-  in its one failure it turned on the garage light after the look had shown
-  there is no heater, and said so. `bonsai-2:27b` passed 25 of 25 either
-  way. Telling the model instead that its call was held back, and to call
+  a run of failed calls, and a server with no `read_only` tool gets none.
+
+  On the GPU, without the look, `ornith-1.5:9b` passed 23 of 25 (five runs
+  of each of the five home tasks), with 64 failed calls and 15 messages
+  about failing calls. With the look given the call's name and domain as
+  well, it passed 24 of 25 in one set of runs and 19 of 25 in another. With
+  the look given only the area, it passed 48 of 50 (ten runs of each task),
+  with 47 failed calls and no message about failing calls, and opened no
+  garage door. In both failures it turned on the garage light after the
+  look had shown there is no heater. `bonsai-2:27b` passed 25 of 25 every
+  time. Telling the model instead that its call was held back, and to call
   the tool that reads, did not work: `ornith-1.5:9b` wrote that it would,
   and sent the same call again until it was stopped, passing 12 of 25.
 - **The wrong Python.** Models type `python` and `python3` as if both

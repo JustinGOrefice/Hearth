@@ -290,11 +290,12 @@ with the devices it matched. Asked to turn on a garage heater the house does
 not have, `ornith-1.5:9b` turned on the whole garage to see what was there,
 which opened the garage door in 2 of 5 runs. So once Home Assistant has
 refused a call that acts, Hearth runs the next one as a look instead:
-`homeassistant__GetLiveContext`, with the call's name or area where it gives
-one (see [Keeping steps short](Keeping-Steps-Short)). With that,
-`ornith-1.5:9b` opened no garage door in its five runs, answered the two
-questions above 10 of 10 in 2 to 4 calls a run instead of 4 to 11, and passed
-24 of the 25 home runs, against 23 without it (#212).
+`homeassistant__GetLiveContext`, with the call's area where it gives one,
+and the whole house otherwise (see [Keeping steps
+short](Keeping-Steps-Short)). With that, in ten runs of each home task,
+`ornith-1.5:9b` opened no garage door, answered the two questions above 20 of
+20 in 2 calls a run instead of 4 to 11, and passed 48 of the 50 home runs,
+against 23 of 25 without it (#212).
 
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
