@@ -361,7 +361,11 @@ class _Provider(OAuthClientProvider):
       The SDK says the two are the same server only where the MCP server
       does not describe itself, and otherwise refused the sign-in (#167).
     - The entry's `scopes`, which the SDK replaces with every scope the
-      server lists: for Gmail that is all mail, sending and filters too.
+      server lists: for Gmail that is all mail, sending and filters too. The
+      `offline_access` the SDK adds, for a refresh token, is kept. A call
+      refused for want of a scope the entry leaves out is not signed in
+      again for it: a sign-in happens only at `hearth mcp login`, which
+      makes no calls, and elsewhere the SDK's step-up stops at LoginNeeded.
     """
 
     store: TokenStore
@@ -442,7 +446,11 @@ class _Provider(OAuthClientProvider):
 
     async def _perform_authorization(self) -> httpx2.Request:
         if self.scopes:
-            self.context.client_metadata.scope = self.scopes
+            chosen = (self.context.client_metadata.scope or "").split()
+            added = [s for s in chosen if s == "offline_access"]
+            self.context.client_metadata.scope = " ".join(
+                dict.fromkeys([*self.scopes.split(), *added])
+            )
         return await super()._perform_authorization()
 
     async def _initialize(self) -> None:

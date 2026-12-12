@@ -253,6 +253,9 @@ class OAuthServer:
     server lists every scope it has (GOOGLE_SCOPES), and names the sign-in
     service with a slash after its address, which the service's own
     description, and the `iss` its redirect carries, leave out.
+
+    With `offline`, the sign-in service lists `offline_access`, as services
+    built on OpenID Connect do.
     """
 
     def __init__(
@@ -261,11 +264,13 @@ class OAuthServer:
         house: bool = False,
         open_list: bool = False,
         google: bool = False,
+        offline: bool = False,
     ) -> None:
         self.token_lifetime = token_lifetime
         self.house = house
         self.open_list = open_list
         self.google = google
+        self.offline = offline
         self.issuer = ""
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.codes: dict[str, AuthorizationCode] = {}
@@ -399,9 +404,9 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
         app = _house_addresses(app, base)
     if auth is not None and auth.open_list:
         app = _open_list(app, auth, base)
-    if auth is not None and auth.google:
+    if auth is not None and (auth.google or auth.offline):
         auth.issuer = base
-        app = _google_descriptions(app, base)
+        app = _descriptions(app, auth, base)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -454,11 +459,13 @@ def _open_list(app: Any, auth: OAuthServer, base: str) -> Any:
 GOOGLE_SCOPES = ["read", "write", "everything"]
 
 
-def _google_descriptions(app: Any, base: str) -> Any:
+def _descriptions(app: Any, auth: OAuthServer, base: str) -> Any:
     """The SDK's descriptions of the server and its sign-in, changed to be
-    laid out as Google's are."""
+    laid out as Google's are, or to list `offline_access`."""
 
     def resource(about: dict[str, Any]) -> dict[str, Any]:
+        if not auth.google:
+            return about
         return {
             **about,
             "authorization_servers": [f"{base}/"],
@@ -467,6 +474,10 @@ def _google_descriptions(app: Any, base: str) -> Any:
 
     def service(about: dict[str, Any]) -> dict[str, Any]:
         assert about["issuer"] == base
+        if auth.offline:
+            about = {**about, "scopes_supported": ["offline_access"]}
+        if not auth.google:
+            return about
         return {**about, "authorization_response_iss_parameter_supported": True}
 
     changes = {

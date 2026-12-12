@@ -605,6 +605,20 @@ def test_a_login_to_a_server_laid_out_as_googles(
             assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
 
 
+def test_the_entrys_scopes_keep_the_offline_access_the_sdk_adds(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The entry's scopes stand in for the server's list, not for the
+    `offline_access` the SDK adds to it for a refresh token."""
+    opened = browser(monkeypatch)
+    with http_server(OAuthServer(google=True, offline=True)) as url:
+        server = parse_server(
+            "mail", {"url": url, "auth": "oauth", "scopes": ["read"]}, {}
+        )
+        login(server, home)
+    assert parse_qs(urlsplit(opened[0]).query)["scope"] == ["read offline_access"]
+
+
 def test_a_refused_refresh_asks_for_a_login(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
