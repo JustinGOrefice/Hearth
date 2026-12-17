@@ -23,7 +23,7 @@ from keyring.backend import KeyringBackend  # noqa: E402
 from mcp.client.auth import OAuthClientProvider  # noqa: E402
 
 from hearth import cli, mcp_auth, mcp_client  # noqa: E402
-from hearth.agent import Agent  # noqa: E402
+from hearth.agent import Agent, context_window, tool_tokens  # noqa: E402
 from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
@@ -1041,14 +1041,14 @@ def test_a_timeout_inside_the_call_is_its_own_error_at_once(home: Path) -> None:
 def test_doctor_checks_the_window_a_run_with_the_servers_asks_for(
     settings: Settings,
 ) -> None:
-    own = settings.tool_tokens
+    own = tool_tokens(settings)
     write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     cli.doctor_mcp(settings, ui)
     assert settings.schema_tokens is not None and settings.schema_tokens > own
     from hearth.config import CONTEXT_MARGIN
 
-    assert settings.context_window == (
+    assert context_window(settings) == (
         settings.context_budget + settings.max_tokens + settings.schema_tokens
         + CONTEXT_MARGIN
     )  # fmt: skip

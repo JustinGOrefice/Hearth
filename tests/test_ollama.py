@@ -19,6 +19,7 @@ from hearth.agent import (
     REPEATED_FAILURE,
     Agent,
     AgentUI,
+    context_window,
 )
 from hearth.bench.run import pick_models, warm_up
 from hearth.config import Settings, parse_keep_alive
@@ -459,7 +460,7 @@ def test_connect_finds_ollama_when_lemonade_is_not_running(
     # The NPU defaults mean nothing to Ollama, so its own are used (#111).
     assert (settings.backend, settings.model) == ("ollama", "bonsai-2:27b")
     assert settings.context_budget == 32000
-    assert client.num_ctx == settings.context_window == 32000 + 2048 + 2048
+    assert client.num_ctx == context_window(settings) == 32000 + 2048 + 2048
     # A long file stays in view whole: its older pages are not replaced (#203).
     assert not settings.replace_older_pages
 
@@ -543,9 +544,9 @@ def test_doctor_with_ollama(
     out = ui.out.getvalue()  # type: ignore[attr-defined]
     assert "Ollama 0.40.19 at http://localhost:11434" in out
     assert "Downloaded models: 3\n" in out
-    assert f"Context window: {settings.context_window:,} tokens" in out
+    assert f"Context window: {context_window(settings):,} tokens" in out
     assert sent(requests, "/api/generate")["options"] == {
-        "num_ctx": settings.context_window
+        "num_ctx": context_window(settings)
     }
 
 

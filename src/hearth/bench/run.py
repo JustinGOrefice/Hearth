@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
-from ..agent import Agent, AgentUI, ChatModel, context_length
+from ..agent import Agent, AgentUI, ChatModel, context_length, context_window
 from ..cli import connect, write_utf8
 from ..config import (
     BACKENDS,
@@ -834,7 +834,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "base_url": client.base_url,
             "server_version": server_version(client),
             "settings": {
-                "context_window": used.context_window,
+                "context_window": context_window(used),
                 "temperature": used.temperature,
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
@@ -867,7 +867,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 about: dict[str, Any] = {}
                 record["models"][model] = about
                 try:
-                    about["load_seconds"] = warm_up(client, model, used.context_window)
+                    about["load_seconds"] = warm_up(client, model, context_window(used))
                 except ServerError as exc:
                     about["load_seconds"] = f"failed: {exc}"
                     print(f"  could not load: {exc}")
@@ -881,9 +881,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  loaded in {about['load_seconds']}s"
                     + (f" with a window of {window:,} tokens" if window else "")
                 )
-                if window and window < used.context_window:
+                if window and window < context_window(used):
                     print(
-                        f"  note: Hearth works to {used.context_window:,} tokens, "
+                        f"  note: Hearth works to {context_window(used):,} tokens, "
                         "so earlier tool results will be dropped sooner"
                     )
                 context = context_length(client, model)
