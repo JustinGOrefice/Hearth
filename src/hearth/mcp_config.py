@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -299,39 +299,3 @@ def extra_installed() -> bool:
     import importlib.util
 
     return all(importlib.util.find_spec(name) for name in ("mcp", "keyring"))
-
-
-def start_servers(
-    config: McpConfig,
-    home: Path,
-    *,
-    debug_log: Path | None = None,
-    output_limit: int = 6000,
-    say: Callable[[str], None] = print,
-    ask: Callable[[Any], Any] | None = None,
-) -> tuple[Any | None, list[str]]:
-    """Start the servers in the file: the bridge, or None, and notices.
-
-    A bad entry, or a missing extra, is a notice and Hearth starts without
-    those servers. ask: puts a question a server has in the middle of a call
-    to the user (a `mcp_tools.Form`; the answers by field, or None for no).
-    """
-    notices = list(config.errors)
-    if not config.enabled:
-        return None, notices
-    if not extra_installed():
-        names = ", ".join(s.name for s in config.enabled)
-        notices.append(f"{INSTALL_HINT}. Started without {names}.")
-        return None, notices
-    from .mcp_client import McpBridge
-
-    bridge = McpBridge(
-        config,
-        home,
-        debug_log=debug_log,
-        output_limit=output_limit,
-        say=say,
-        ask=ask,
-    )
-    bridge.start()
-    return bridge, notices

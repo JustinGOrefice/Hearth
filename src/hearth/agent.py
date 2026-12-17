@@ -1858,6 +1858,25 @@ def schema_tokens(tools: Iterable[Tool]) -> int:
     return int(len(json.dumps([t.schema() for t in tools])) / CHARS_PER_TOKEN)
 
 
+def tool_tokens(settings: Settings) -> int:
+    """About how many tokens the schemas of the tools in use take: Hearth's
+    own, and the MCP servers' once they are counted."""
+    if settings.schema_tokens is not None:
+        return settings.schema_tokens
+    return schema_tokens(default_tools(settings.search_url).values())
+
+
+def context_window(settings: Settings) -> int:
+    """The window Hearth asks the server for: the budget, a reply, the tool
+    schemas and the margin."""
+    return (
+        settings.context_budget
+        + settings.max_tokens
+        + tool_tokens(settings)
+        + CONTEXT_MARGIN
+    )
+
+
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     """About how many tokens the messages take: their text, and each image at
     what it costs the model, not at the length of its base64 (#169)."""

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from hearth import cli, mcp_config
+from hearth import cli
 from hearth.agent import (
     FAILING_NOTE,
     FAILING_NUDGE_END,
@@ -18,9 +18,11 @@ from hearth.agent import (
     LOOKED_INSTEAD,
     Agent,
     AgentUI,
+    context_window,
     failing_nudge,
     is_turn_start,
     schema_tokens,
+    tool_tokens,
 )
 from hearth.config import CONTEXT_MARGIN, Settings
 from hearth.llm import Completion, ToolCall
@@ -29,7 +31,6 @@ from hearth.mcp_config import (
     ConfigError,
     load_config,
     parse_server,
-    start_servers,
 )
 from hearth.mcp_tools import (
     Form,
@@ -243,9 +244,9 @@ def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) 
 def test_without_the_extra_hearth_starts_and_names_the_install_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mcp_config, "extra_installed", lambda: False)
+    monkeypatch.setattr(cli, "extra_installed", lambda: False)
     config = load_config(write_config(tmp_path, {"notes": {"command": "x"}}))
-    bridge, notices = start_servers(config, tmp_path)
+    bridge, notices = cli.start_servers(config, tmp_path)
     assert bridge is None
     assert notices == [f"{INSTALL_HINT}. Started without notes."]
     assert "uv sync --extra mcp" in INSTALL_HINT
@@ -1764,11 +1765,11 @@ def test_the_budget_falls_by_the_schemas_size(
 @pytest.mark.real_schema_tokens
 def test_the_window_asked_for_counts_every_schema(settings: Settings) -> None:
     own = schema_tokens(default_tools().values())
-    assert settings.tool_tokens == own > 1000
+    assert tool_tokens(settings) == own > 1000
     base = settings.context_budget + settings.max_tokens + CONTEXT_MARGIN
-    assert settings.context_window == base + own
+    assert context_window(settings) == base + own
     settings.schema_tokens = own + 3000
-    assert settings.context_window == base + own + 3000
+    assert context_window(settings) == base + own + 3000
 
 
 def test_the_prompt_names_each_server(tmp_path: Path) -> None:

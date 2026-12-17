@@ -29,8 +29,10 @@ from .agent import (
     AgentUI,
     McpSource,
     context_length,
+    context_window,
     is_turn_start,
     schema_tokens,
+    tool_tokens,
 )
 from .config import (
     BACKENDS,
@@ -54,12 +56,7 @@ from .images import (
     starts_with_a_file,
 )
 from .llm import ChatClient, LemonadeClient, OllamaClient, ServerError
-from .mcp_config import (
-    INSTALL_HINT,
-    extra_installed,
-    load_config,
-    start_servers,
-)
+from .mcp_config import INSTALL_HINT, McpConfig, extra_installed, load_config
 from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
@@ -760,7 +757,7 @@ def make_client(
             timeout=settings.request_timeout,
             transport=transport,
             debug_log=settings.debug_log,
-            num_ctx=settings.context_window,
+            num_ctx=context_window(settings),
             keep_alive=settings.keep_alive,
         )
     return LemonadeClient(
@@ -799,7 +796,7 @@ def connect(
         if not settings.context_budget_set and client.default_context_budget:
             settings.context_budget = client.default_context_budget
             if isinstance(client, OllamaClient):  # made with the old window
-                client.num_ctx = settings.context_window
+                client.num_ctx = context_window(settings)
         return client
     names = " or ".join(dict.fromkeys(tried))
     message = f"Could not reach {names}.\n  " + "\n  ".join(errors)
@@ -848,7 +845,7 @@ def check_server(
 
 def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     """Load the model as Hearth does and fail if its window is too small."""
-    needed = settings.context_window
+    needed = context_window(settings)
     try:
         load_model(client, settings, ui)
     except ServerError as exc:
@@ -875,10 +872,10 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
         f"{client.name} loaded {settings.model} with a context window of {window:,} "
         f"tokens, but Hearth needs {needed:,}: HEARTH_CONTEXT_BUDGET "
         f"({settings.context_budget:,}) + HEARTH_MAX_TOKENS "
-        f"({settings.max_tokens:,}) + {settings.tool_tokens + CONTEXT_MARGIN:,} "
+        f"({settings.max_tokens:,}) + {tool_tokens(settings) + CONTEXT_MARGIN:,} "
         "for the tool schemas and a margin.\n"
     )
-    fits = window - settings.max_tokens - settings.tool_tokens - CONTEXT_MARGIN
+    fits = window - settings.max_tokens - tool_tokens(settings) - CONTEXT_MARGIN
     if isinstance(client, LemonadeClient):
         fix += (
             f"Run `lemonade config set ctx_size={needed}` and `lemonade unload`, "
@@ -905,7 +902,7 @@ def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
     already loaded with enough room is left alone, as loading it again takes a
     while.
     """
-    needed = settings.context_window
+    needed = context_window(settings)
     if client.loaded_window(settings.model) < needed:
         ui.info(f"Loading {settings.model} with a context window of {needed:,} tokens…")
         client.load(settings.model, needed)
@@ -947,7 +944,7 @@ def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     except ServerError as exc:
         ui.error(
             f"Could not load {settings.model} with a context window of "
-            f"{settings.context_window:,} tokens: {exc}\n{client.name} will choose the "
+            f"{context_window(settings):,} tokens: {exc}\n{client.name} will choose the "
             "window when the model loads. `hearth --doctor` checks it."
         )
     else:
@@ -959,6 +956,42 @@ def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
 # MCP schemas past this many tokens get a warning at startup: on the NPU,
 # every 1,000 tokens of schemas add about 2.5 s to every step.
 SCHEMA_WARNING = 2000
+
+
+def start_servers(
+    config: McpConfig,
+    home: Path,
+    *,
+    debug_log: Path | None = None,
+    output_limit: int = 6000,
+    say: Callable[[str], None] = print,
+    ask: Callable[[Any], Any] | None = None,
+) -> tuple[Any | None, list[str]]:
+    """Start the servers in the file: the bridge, or None, and notices.
+
+    A bad entry, or a missing extra, is a notice and Hearth starts without
+    those servers. ask: puts a question a server has in the middle of a call
+    to the user (a `Form`; the answers by field, or None for no).
+    """
+    notices = list(config.errors)
+    if not config.enabled:
+        return None, notices
+    if not extra_installed():
+        names = ", ".join(s.name for s in config.enabled)
+        notices.append(f"{INSTALL_HINT}. Started without {names}.")
+        return None, notices
+    from .mcp_client import McpBridge
+
+    bridge = McpBridge(
+        config,
+        home,
+        debug_log=debug_log,
+        output_limit=output_limit,
+        say=say,
+        ask=ask,
+    )
+    bridge.start()
+    return bridge, notices
 
 
 def open_mcp(

@@ -76,23 +76,9 @@ class Settings:
     search_url: str | None = None
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
     # Estimated tokens of every tool schema sent with each request: None for
-    # Hearth's own tools only. Set when MCP servers add theirs.
+    # Hearth's own tools only. Set when MCP servers add theirs. See
+    # agent.tool_tokens and agent.context_window.
     schema_tokens: int | None = None
-
-    @property
-    def tool_tokens(self) -> int:
-        if self.schema_tokens is not None:
-            return self.schema_tokens
-        from .agent import schema_tokens
-        from .tools import default_tools
-
-        return schema_tokens(default_tools(self.search_url).values())
-
-    @property
-    def context_window(self) -> int:
-        """The window Hearth asks the server for: the budget, a reply, the tool
-        schemas and the margin."""
-        return self.context_budget + self.max_tokens + self.tool_tokens + CONTEXT_MARGIN
 
     @property
     def mcp_config_path(self) -> Path:

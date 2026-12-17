@@ -50,6 +50,7 @@ from hearth.agent import (
     StepTiming,
     announces_step,
     context_length,
+    context_window,
     estimate_tokens,
     holds_edit,
     is_turn_start,
@@ -547,7 +548,7 @@ def test_on_ollama_two_long_files_read_through_are_both_still_in_view(
     settings.replace_older_pages = OllamaClient.replaces_older_pages
     model = ReadsThrough(ATOM_PY, LEGACY_ATOM_PY)
     agent = make_agent(model, settings, tmp_path)
-    agent.context_tokens = settings.context_window
+    agent.context_tokens = context_window(settings)
 
     assert agent.run("Which fields does the old importer keep?") == "Done."
     assert agent.last_stats.trimmed == 0
@@ -1911,7 +1912,7 @@ def test_trimming_shortens_the_calls_of_one_long_turn(
     agent = make_agent(FakeModel(), settings, tmp_path)
     text = "x = 1\n" * 980  # 5,880 characters
     messages = writes(12, text)
-    assert estimate_tokens(messages) > settings.context_window
+    assert estimate_tokens(messages) > context_window(settings)
 
     trimmed = agent._fit_context(messages)
 

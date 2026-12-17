@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
-from hearth.agent import CHARS_PER_TOKEN
+from hearth.agent import CHARS_PER_TOKEN, context_window
 from hearth.bench.longer import (
     ATOM_PY,
     LEGACY_ATOM_PY,
@@ -1329,7 +1329,7 @@ def test_main_runs_the_tasks_with_the_limits_it_is_given(
     assert main(argv) == 0
 
     [settings] = connected
-    assert settings.context_window == 32000 + 2048 + 2048  # Ollama's window follows
+    assert context_window(settings) == 32000 + 2048 + 2048  # Ollama's window follows
     [used] = seen
     assert (used.context_budget, used.tool_output_chars) == (32000, 3000)
     record = json.loads(out.read_text())["settings"]
