@@ -230,6 +230,36 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(home: Path) -
             bridge.call_tool("t", "add", {"a": 1, "b": 1})
 
 
+def test_a_wrong_name_of_a_stopped_servers_tool_runs_nothing(
+    home: Path, tmp_path: Path
+) -> None:
+    class Model:
+        replies = [
+            Completion("", tool_calls=[ToolCall("c1", "google_die", {})]),
+            Completion("It stopped."),
+            Completion(
+                "", tool_calls=[ToolCall("c2", "google_mail", {"query": "boss"})]
+            ),
+            Completion("Sorry."),
+        ]
+
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return self.replies.pop(0)
+
+    # Its tools are gone by the second message: still not a web search.
+    settings = Settings(home=home, search_url="localhost:1")
+    with bridge_for(stdio("google"), home=home) as bridge:
+        agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+        agent.run("find the mail from my boss")
+        agent.run("try again")
+        assert agent.mcp_servers == []
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert "stopped during the call" in results[0]
+    assert results[1].startswith(
+        "Error: there is no tool named 'google_mail'. Available: "
+    )
+
+
 def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(
     home: Path,
 ) -> None:
