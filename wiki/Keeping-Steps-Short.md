@@ -119,6 +119,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   different place, and one that came in Ollama's error has no text to
   compare (#211). A call that is not cut off starts the count again. A
   longer reply that is cut off too counts once.
+- **Answers left in the thinking.** With `HEARTH_THINKING` on, the GGUF
+  builds of Qwen3.5 sometimes write a whole reply as thinking: 22 of 591
+  replies from the 4B and 49 of 533 from the 9B (#263). Hearth does not take
+  it for the answer straight away. In 7 of the runs that passed, it was a plan
+  or an answer given too early, such as a summary of one of two emails. The
+  model is told that its reply was all thinking and asked to go on, at most
+  twice per request. If that does not help, or no step is left to ask in, the
+  thinking is shown as the answer, with a note that says so. It used to be
+  thrown away, and the request ended with "The model gave an empty reply" (#269).
 - **Replies stuck in a loop.** A small model sometimes writes one piece
   over and over ("user\n\nuser\n\n...") until the token limit. When a
   streamed reply ends in a piece repeated across 600 characters, it is cut

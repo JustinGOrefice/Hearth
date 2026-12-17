@@ -38,6 +38,8 @@ from hearth.agent import (
     SUPERSEDED,
     TEST_EDIT_REFUSED,
     TEST_NUDGE_START,
+    THINKING_NOTE,
+    THINKING_NUDGE,
     UNFOUND_NOTE,
     UNREAD_CALL_NOTE,
     UNREAD_CALL_NUDGE,
@@ -2724,6 +2726,74 @@ def test_an_empty_reply_gets_a_nudge_then_a_note(
     assert agent.run("hello") == EMPTY_NOTE
     assert agent.ui.events[-1] == ("notice", EMPTY_NOTE)
     assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_a_reply_left_in_the_thinking_is_told_so(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Qwen3.5-9B-GGUF on llama.cpp wrote its answer without closing its
+    # thinking, after reading one of two emails. Told, it read the other (#269).
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion("", reasoning="Alice moved the review to Monday."),
+        Completion("", tool_calls=[call("glob", "c2", pattern="*.txt")]),
+        Completion("Alice wrote twice."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("What did Alice write?") == "Alice wrote twice."
+    assert model.requests[2][-1] == {"role": "user", "content": THINKING_NUDGE}
+    assert {"role": "user", "content": EMPTY_NUDGE} not in agent.messages
+    assert agent.last_stats.nudges == 1
+    assert not is_turn_start({"role": "user", "content": THINKING_NUDGE})
+
+
+def test_a_command_written_after_the_thinking_nudge_is_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    model = FakeModel(
+        Completion("", reasoning="I need to look at a.txt."),
+        Completion("cat a.txt"),
+        Completion("It says one."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("What does a.txt say?") == "It says one."
+    assert agent.last_stats.tool_calls == 1
+
+
+@pytest.mark.parametrize("last_step", [False, True])
+def test_an_answer_left_in_the_thinking_is_not_thrown_away(
+    last_step: bool, settings: Settings, tmp_path: Path
+) -> None:
+    # The user was told "The model gave an empty reply", or only that Hearth had
+    # stopped after 25 steps, with the answer in the thinking (#269).
+    thought = Completion("", reasoning="\nThe front door is locked.\n")
+    nudges = 0 if last_step else MAX_NUDGES
+    if last_step:
+        settings.max_steps = 2
+        before = [Completion("", tool_calls=[call("glob", pattern="*")])]
+    else:
+        before = [thought] * nudges
+    agent = make_agent(FakeModel(*before, thought), settings, tmp_path)
+    reply = f"The front door is locked.\n\n{THINKING_NOTE}"
+    assert agent.run("Is the front door locked?") == reply
+    assert agent.last_stats.nudges == nudges
+    # The user sees it as an answer, and the model has it for the next request.
+    assert agent.ui.events[-2:] == [
+        ("text", "The front door is locked."),
+        ("notice", THINKING_NOTE),
+    ]
+    assert agent.messages[-1] == {"role": "assistant", "content": reply}
+
+
+def test_thinking_cut_off_at_the_length_limit_is_no_answer(
+    settings: Settings, tmp_path: Path
+) -> None:
+    cut = Completion("", reasoning="First, let me", finish_reason="length")
+    model = FakeModel(*[cut] * (MAX_NUDGES + 1))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("Is the front door locked?") == CUT_OFF_NOTE
+    assert model.requests[1][-1] == {"role": "user", "content": CUT_OFF_NUDGE}
 
 
 def test_an_empty_reply_at_the_length_limit_is_told_it_was_cut_off(
