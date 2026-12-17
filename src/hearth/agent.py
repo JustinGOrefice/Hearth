@@ -97,6 +97,21 @@ EMPTY_NUDGE = (
     "finished, give the final answer."
 )
 EMPTY_NOTE = "(The model gave an empty reply. Try asking again in other words.)"
+# A reply that is all thinking. Qwen3.5's GGUF builds on llama.cpp sometimes write
+# their answer without closing the thinking first, and the server then sends
+# all of it as reasoning_content: 71 of 1,124 replies with thinking on (#263).
+# It is not simply taken as the answer: in 7 runs that passed it was a plan, or
+# an answer given too early, and the nudge made the model go on. Saying what
+# happened, and not that the reply was empty, changed none of that when the
+# 70 requests that followed such a reply were sent again (#269).
+THINKING_NUDGE = (
+    "Your reply was all thinking, so none of it reached the user. Make the "
+    "next tool call, or, if the task is finished, give the final answer."
+)
+THINKING_NOTE = (
+    "(The model left this in its thinking and gave no other answer. If the task "
+    "is not finished, say 'continue'.)"
+)
 # A reply of only a <tool_call> that no call could be read from. The text is
 # taken out of the reply, so it looked empty, and Qwen3.5, told that it was,
 # went on to write its edit as JSON in the reply (#224).
@@ -353,7 +368,7 @@ _MENTIONS_JSON = re.compile(
 )
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
-    UNREAD_CALL_NUDGE,
+    UNREAD_CALL_NUDGE, THINKING_NUDGE,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -361,7 +376,9 @@ NUDGES = (
 # after one of these nudges is run as the bash call it stands for. So is the
 # next one, straight after the result: when its command failed, the model
 # wrote the corrected command as text again.
-ASKED_FOR_A_CALL = (NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE, UNREAD_CALL_NUDGE)
+ASKED_FOR_A_CALL = (
+    NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE, UNREAD_CALL_NUDGE, THINKING_NUDGE,
+)  # fmt: skip
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
@@ -789,10 +806,19 @@ class Agent:
                     cut_off = empty and completion.finish_reason == "length"
                     # Empty but for a tool call that could not be read.
                     unread = empty and not cut_off and bool(completion.unread_call)
+                    # Empty but for thinking, which may hold the answer.
+                    thought = (
+                        completion.reasoning.strip()
+                        if empty and not (cut_off or unread)
+                        else ""
+                    )
+                    # On the last step there is none left for what a nudge
+                    # asks for, and asking would throw the answer away.
+                    last = step == self.settings.max_steps - 1
                     stalled = empty or (
                         stats.tool_calls > 0 and announces_step(completion.content)
                     )
-                    if stalled and nudges < MAX_NUDGES:
+                    if stalled and nudges < MAX_NUDGES and not (last and thought):
                         nudges += 1
                         stats.nudges += 1
                         stats.unread_call_nudges += unread
@@ -801,12 +827,22 @@ class Agent:
                             if cut_off
                             else UNREAD_CALL_NUDGE
                             if unread
+                            else THINKING_NUDGE
+                            if thought
                             else EMPTY_NUDGE
                             if empty
                             else NUDGE
                         )
                         self.messages.append({"role": "user", "content": nudge})
                         continue
+                    if thought:
+                        # Shown again, as an answer: it streamed as thinking.
+                        self.ui.text(thought)
+                        self.ui.end_message()
+                        self.ui.notice(THINKING_NOTE)
+                        reply = f"{thought}\n\n{THINKING_NOTE}"
+                        self.messages[-1]["content"] = reply
+                        return reply
                     if empty:
                         note = (
                             CUT_OFF_NOTE
@@ -817,9 +853,6 @@ class Agent:
                         )
                         self.ui.notice(note)
                         return note
-                    # On the last step there is none left for what a nudge
-                    # asks for, and asking would throw the answer away.
-                    last = step == self.settings.max_steps - 1
                     # An edit written as JSON that is not a call (#218).
                     if (
                         not (last or self._edit_nudged)
