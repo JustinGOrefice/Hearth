@@ -489,8 +489,12 @@ def _locked(path: Path) -> Iterator[None]:
                 ) from None
         time.sleep(0.02)
     try:
-        os.write(handle, str(os.getpid()).encode())
-        os.close(handle)
+        try:
+            os.write(handle, str(os.getpid()).encode())
+        finally:
+            # Also after a failed write, as on a full disk: Windows does not
+            # delete a file that is open, so the lock would stay.
+            os.close(handle)
         yield
     finally:
         lock.unlink(missing_ok=True)

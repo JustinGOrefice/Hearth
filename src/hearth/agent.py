@@ -203,7 +203,9 @@ UNFOUND_NOTE = (
 # it took ornith-1.5:9b from 1 pass in 10 runs of the two questions to 7: in
 # each of the 7, the call after the message read the house.
 FAILURES_BEFORE_NUDGE = 3
-_FAILING_NUDGE = re.compile(r"Your last \d+ calls to .+ tools failed:\n")
+# With ^, though it is only used with match: without it, CodeQL takes it for a
+# search that is slow on a long message (#271).
+_FAILING_NUDGE = re.compile(r"^Your last \d+ calls to .+ tools failed:\n")
 FAILING_NUDGE_GUESS = "Guessing the arguments again will not work. "
 FAILING_NUDGE_END = (
     "Read what the answers say is wrong: if they show how to do what was "
@@ -442,7 +444,9 @@ class ChatModel(Protocol):
         on_reasoning: Any = ...,
         repair_final_chunk: bool = ...,
         options: dict[str, Any] | None = ...,
-    ) -> Completion: ...
+    ) -> Completion:
+        """The model's reply to the messages, also given to on_text and
+        on_reasoning as it streams."""
 
 
 class McpSource(Protocol):
@@ -454,9 +458,11 @@ class McpSource(Protocol):
     def servers(self) -> Iterable[str]:
         """The names of the servers set up, running or not."""
 
-    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]: ...
+    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
+        """The running servers' tools by name, without the names in `taken`."""
 
-    def take_notices(self) -> list[str]: ...
+    def take_notices(self) -> list[str]:
+        """What there is to tell the user since the last call."""
 
 
 class AgentUI:

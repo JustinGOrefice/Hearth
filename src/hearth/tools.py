@@ -383,7 +383,8 @@ class Tool(ABC):
         return {**args, "path": relative}, note
 
     @abstractmethod
-    def run(self, args: dict[str, Any], ctx: ToolContext) -> str: ...
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        """Do it, and return the text the model gets."""
 
 
 # The tool a made-up name most likely meant, by its first word: Qwen3.5 asks
@@ -940,7 +941,7 @@ class _Drain:
                     if self.keep:
                         self.chunks.append(chunk)
         except (OSError, ValueError):
-            pass
+            pass  # the pipe broke or was closed: what was read is kept
         finally:
             self.pipe.close()
             self.done.set()
@@ -1051,7 +1052,7 @@ def _signal(pids: Iterable[int], signum: int) -> None:
         try:
             os.kill(pid, signum)
         except (ProcessLookupError, PermissionError):
-            pass
+            pass  # it has ended, or its number is another user's by now
 
 
 def is_read_only_command(command: str) -> bool:

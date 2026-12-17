@@ -466,7 +466,7 @@ def cpu_name() -> str:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as cpu:
                 return str(winreg.QueryValueEx(cpu, "ProcessorNameString")[0]).strip()
         except OSError:
-            pass
+            pass  # platform.processor() below
     elif sys.platform == "darwin":
         if name := _output("sysctl", "-n", "machdep.cpu.brand_string"):
             return name
@@ -476,7 +476,7 @@ def cpu_name() -> str:
                 if line.startswith("model name"):
                     return line.split(":", 1)[1].strip()
         except OSError:
-            pass
+            pass  # platform.processor() below
     return platform.processor()
 
 
