@@ -213,15 +213,13 @@ def normalize_search_url(url: str) -> str:
 def parse_search_url(value: str) -> str:
     """HEARTH_SEARCH_URL, refused at start-up when it cannot be a URL, so a
     typo is not first seen as every web_search failing."""
-    url = normalize_search_url(value)
+    reason = "it needs an http or https URL with a host"
     try:
-        parsed = httpx.URL(url)
+        url = httpx.URL(normalize_search_url(value))
+        if url.scheme in ("http", "https") and url.host:
+            return value.strip()
     except httpx.InvalidURL as exc:
-        parsed, reason = None, str(exc)
-    if parsed is not None and parsed.scheme in ("http", "https") and parsed.host:
-        return value.strip()
-    if parsed is not None:
-        reason = "it needs an http or https URL with a host"
+        reason = str(exc)
     raise ValueError(
         f"HEARTH_SEARCH_URL={value!r}: {reason}. Give your SearXNG's address, "
         "such as localhost:8888"

@@ -396,7 +396,7 @@ class McpBridge:
 
         async def follow() -> None:
             with contextlib.suppress(Exception):
-                async for _event in subscription:
+                async for _ in subscription:
                     await self._refresh(state)
 
         return asyncio.create_task(follow())

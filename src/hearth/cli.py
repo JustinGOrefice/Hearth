@@ -1871,7 +1871,7 @@ def _setup_readline(history: Path) -> bool:
     try:
         readline.read_history_file(history)
     except OSError:
-        pass
+        pass  # no history yet
     readline.set_history_length(1000)
     import atexit
 
@@ -1976,7 +1976,7 @@ def read_message(
             else:
                 break
     except EOFError:
-        pass
+        pass  # the input ended: the message is what there is of it
     return "\n".join(lines), len(lines) == 1 and not block
 
 

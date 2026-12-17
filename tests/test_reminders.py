@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
@@ -256,17 +257,38 @@ def test_a_file_that_is_not_json_is_left_alone(tmp_path: Path) -> None:
     assert path.read_text(encoding="utf-8") == "{ not json"
 
 
+def test_a_lock_that_cannot_be_written_is_closed_and_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On Windows a full disk left the lock there, still open: the error said
+    # another process had the file, and the next reminder waited for the lock.
+    handles: list[int] = []
+
+    def full(handle: int, data: bytes) -> int:
+        handles.append(handle)
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    path = tmp_path / "reminders.json"
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "write", full)
+        with pytest.raises(reminders.ReminderFileError, match="No space left"):
+            reminders.add(path, "x", AT + timedelta(hours=1), "", AT)
+    with pytest.raises(OSError):  # closed
+        os.fstat(handles[0])
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_writers_at_once_lose_nothing(tmp_path: Path) -> None:
     """A session adding reminders while the watcher takes the due ones."""
     path = tmp_path / "reminders.json"
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     def session(start: int) -> None:
         try:
             for i in range(15):
                 due = AT + timedelta(minutes=start + i) if i % 2 else AT
                 reminders.add(path, f"r{start + i}", due, "", AT)
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     taken: list[reminders.Reminder] = []
@@ -275,7 +297,7 @@ def test_writers_at_once_lose_nothing(tmp_path: Path) -> None:
         try:
             for _ in range(30):
                 taken.extend(reminders.take_due(path, AT))
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     threads = [threading.Thread(target=session, args=(n * 100,)) for n in range(3)]
