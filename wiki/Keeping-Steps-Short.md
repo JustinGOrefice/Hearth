@@ -47,7 +47,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions
   are checked on the command inside. Its `repo_browser.search` runs `grep`,
   which leaves out `max_results`. A name that starts with `file` has its verb
-  second: `file_write` runs `write_file`.
+  second: `file_write` runs `write_file`. A name that starts like an
+  [MCP server](MCP-Servers#using-them)'s runs none of Hearth's own tools.
 - **Other names for parameters.** Every tool reads a model's usual names for
   its parameters as its own: `file_path` as `path`, `old_content` or
   `old_string` as `old_text`, `new_content` or `new_string` as `new_text`,

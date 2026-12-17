@@ -153,6 +153,35 @@ def bare_match(name: str, tools: dict[str, Tool]) -> Tool | None:
     return found[0] if len(found) == 1 else None
 
 
+def tools_meant(
+    name: str, servers: Iterable[str], tools: dict[str, Tool]
+) -> dict[str, Tool]:
+    """The tools a made-up name can mean: the server's when it starts with the
+    name of one of `servers`, otherwise all of them.
+
+    google_gmail__search is a wrong name for a tool of the server google, not
+    a web search, and running that would send a mail query to the web (#272).
+    The first word is enough, as a model can leave out the rest of
+    google-workspace. It can also be a namespace: google.search_gmail.
+    """
+    namespace, _, bare = name.rpartition(".")
+    starts = {_first_word(namespace)}
+    if bare not in tools:  # functions.web_search is web_search
+        starts.add(_first_word(bare))
+    named = {s for s in servers if _first_word(s) in starts}
+    if not named:
+        return tools
+    return {
+        key: tool
+        for key, tool in tools.items()
+        if isinstance(tool, McpTool) and tool.server in named
+    }
+
+
+def _first_word(name: str) -> str:
+    return re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
+
+
 # -- schemas --------------------------------------------------------------------
 
 _DEFS = ("$defs", "definitions")

@@ -1108,6 +1108,7 @@ def test_a_long_message_is_cut_and_says_so(monkeypatch: pytest.MonkeyPatch) -> N
 class FakeBridge:
     def __init__(self, tools: list[McpTool]) -> None:
         self.tools = tools
+        self.servers = [t.server for t in tools]
         self.version = 0
         self.notices: list[str] = []
 
@@ -1164,6 +1165,60 @@ def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
     result = agent.messages[2]["content"]
     assert result.endswith("The lamp is on.")
     assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("server", "tool", "called", "args"),
+    [
+        ("google", "mail__search", "google_gmail__search", {"query": "boss"}),
+        ("google", "mail__search", "Google_Gmail__search", {"query": "boss"}),
+        ("google", "search_mail", "google.search_gmail", {"query": "boss"}),
+        ("google", "search_mail", "functions.google_search_gmail", {"query": "boss"}),
+        # The server's name cut short, or with _ for its -.
+        ("google-workspace", "search_mail", "google_search_gmail", {"query": "boss"}),
+        ("google-workspace", "search_mail", "google_workspace_mail", {"query": "boss"}),
+        ("search", "mail__lookup", "search_mail__find", {"pattern": "boss"}),
+        ("run", "jobs__start", "run_job__start", {"command": "echo hello"}),
+        ("fetch", "pages__read", "fetch_page__read", {"url": "http://localhost:1"}),
+        ("files", "read_text_file", "files_read", {"path": "notes.txt"}),
+    ],
+)
+def test_a_wrong_name_of_a_servers_tool_runs_none_of_hearths_own(
+    settings: Settings,
+    tmp_path: Path,
+    server: str,
+    tool: str,
+    called: str,
+    args: dict[str, Any],
+) -> None:
+    # google_gmail__search ran web_search: a private mail query went to the
+    # search server (#272).
+    settings.search_url = "localhost:1"
+    (tmp_path / "notes.txt").write_text("boss\n", encoding="utf-8")
+    host = Host()
+    bridge = FakeBridge([McpTool(host, server, tool, "", {}), mcp_tool(host)])
+    model = Model(calling(called, args), Completion("Sorry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("find the mail from my boss")
+    error, _, hint = agent.messages[2]["content"].partition(". Did you mean ")
+    assert error == f"Error: there is no tool named {called!r}"
+    assert hint.startswith(f"{server}_{tool}? Available: ")
+    assert host.calls == []
+
+
+def test_a_made_up_name_still_runs_hearths_tool_beside_a_server(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "notes.txt").write_text("boss\n", encoding="utf-8")
+    # functions.read_file is read_file, also with a server named read.
+    for server, called in [("home", "read_function"), ("read", "functions.read_file")]:
+        bridge = FakeBridge([McpTool(Host(), server, "mail", "", {})])
+        model = Model(calling(called, {"path": "notes.txt"}), Completion("Done."))
+        agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+        agent.run("read my notes")
+        note, text = agent.messages[2]["content"].splitlines()
+        assert note == f"(There is no tool named {called}; ran read_file instead.)"
+        assert text.endswith("boss")
 
 
 def test_a_failed_call_is_a_tool_error_the_model_hears(

@@ -28,7 +28,7 @@ from .llm import (
     new_call_id,
     unparsed_call,
 )
-from .mcp_tools import McpTool, bare_match
+from .mcp_tools import McpTool, bare_match, tools_meant
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -449,6 +449,10 @@ class McpSource(Protocol):
     """The MCP bridge, as the agent uses it."""
 
     version: int
+
+    @property
+    def servers(self) -> Iterable[str]:
+        """The names of the servers set up, running or not."""
 
     def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]: ...
 
@@ -1027,9 +1031,11 @@ class Agent:
         if tool is None:
             # A tool of an MCP server called without the server's name:
             # HassTurnOn for home_HassTurnOn.
-            tool = bare_match(call.name, self.tools) or self._stand_in(call)
+            servers = self.mcp.servers if self.mcp else ()
+            meant = tools_meant(call.name, servers, self.tools)
+            tool = bare_match(call.name, self.tools) or self._stand_in(call, meant)
             if tool is None:
-                guess = suggest_tool(call.name, self.tools)
+                guess = suggest_tool(call.name, meant)
                 hint = f" Did you mean {guess}?" if guess else ""
                 return self._fail(
                     call,
@@ -1320,8 +1326,8 @@ class Agent:
         note = f"({name} has no {', '.join(unknown)}: left out.)" if unknown else ""
         return ToolCall(new_call_id(), name, kept, note=note)
 
-    def _stand_in(self, call: ToolCall) -> Tool | None:
-        """The real tool to run for a made-up name, when there is no doubt.
+    def _stand_in(self, call: ToolCall, tools: dict[str, Tool]) -> Tool | None:
+        """The one of `tools` to run for a made-up name, when there is no doubt.
 
         Qwen3.5 asks for read_function or read_project when it wants read_file.
         Answering with an error costs a whole step, so when the name's first
@@ -1330,8 +1336,8 @@ class Agent:
         """
         if call.parse_error:
             return None
-        guess = tool_for_verb(call.name, self.tools)
-        tool = self.tools.get(guess) if guess else None
+        guess = tool_for_verb(call.name, tools)
+        tool = tools.get(guess) if guess else None
         if tool is None:
             return None
         # gpt-oss's open_file gives lines as line_start and line_end (#114).

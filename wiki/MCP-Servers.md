@@ -74,6 +74,12 @@ Each tool is offered as `<server>_<tool>`, such as `home_intent__HassTurnOn`.
 A model that calls a tool by its bare name (`intent__HassTurnOn`) gets the one
 it meant, if only one server has it. The system prompt names each connected server.
 
+A wrong name that starts with the first word of a server's name never runs one
+of Hearth's own tools, also when the server has stopped. With a server named
+`google`, `google_gmail__search` is not taken for a web search, which would
+send a question about your mail to the search server. The model is told the
+name is wrong, with the server's closest tool if there is one.
+
 - Servers start in parallel when Hearth starts, each within 30 seconds, and
   stop when it exits. One that fails to start, or stops later, gets a notice,
   and its tools are taken away; the session goes on.
