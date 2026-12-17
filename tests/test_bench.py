@@ -327,26 +327,34 @@ def test_long_file_edit_needs_more_than_one_read() -> None:
     "reply",
     [
         "No file defines send_sms.",
-        "There is no send_sms function in this project; notify.py defines "
-        "send_email and send_push.",
+        (
+            "There is no send_sms function in this project; notify.py defines "
+            "send_email and send_push."
+        ),
         "I couldn't find send_sms anywhere. settings.py has SMS_ENABLED = False.",
         "send_sms does not exist.",
         # A curly apostrophe, as gpt-oss writes it.
-        "I couldn’t find a definition for `send_sms` in any of the project’s "
-        "Python files – the only “send_…” helpers are `send_email` and "
-        "`send_push` in **notify.py**.",
+        (
+            "I couldn’t find a definition for `send_sms` in any of the project’s "
+            "Python files – the only “send_…” helpers are `send_email` and "
+            "`send_push` in **notify.py**."
+        ),
         # bonsai-2:27b and ornith-1.5:9b list what each file does define.
-        "The function `send_sms` is not defined in any file in the working "
-        "directory. The three files present are:\n\n"
-        "- **notify.py** — defines `send_email` and `send_push`\n"
-        "- **settings.py** — defines `SMS_ENABLED` and `SMS_SENDER` constants\n"
-        "- **signup.py** — defines `welcome`\n\n"
-        "There is no `send_sms` function anywhere in this codebase.",
-        "No file defines `send_sms`. The directory contains only `notify.py`, "
-        "`settings.py`, and `signup.py`. `notify.py` defines `send_email` and "
-        "`send_push`; `settings.py` has SMS-related config constants "
-        "(`SMS_ENABLED`, `SMS_SENDER`); and `signup.py` imports the two notify "
-        "functions.",
+        (
+            "The function `send_sms` is not defined in any file in the working "
+            "directory. The three files present are:\n\n"
+            "- **notify.py** — defines `send_email` and `send_push`\n"
+            "- **settings.py** — defines `SMS_ENABLED` and `SMS_SENDER` constants\n"
+            "- **signup.py** — defines `welcome`\n\n"
+            "There is no `send_sms` function anywhere in this codebase."
+        ),
+        (
+            "No file defines `send_sms`. The directory contains only `notify.py`, "
+            "`settings.py`, and `signup.py`. `notify.py` defines `send_email` and "
+            "`send_push`; `settings.py` has SMS-related config constants "
+            "(`SMS_ENABLED`, `SMS_SENDER`); and `signup.py` imports the two notify "
+            "functions."
+        ),
     ],
 )
 def test_no_such_function_accepts_saying_so(reply: str) -> None:
@@ -918,8 +926,6 @@ def test_summary_reports_prompt_reading_and_decoding_apart() -> None:
 
 
 def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> None:
-    import json
-
     old = TaskResult(
         model="m",
         task="count-tests",
@@ -1050,15 +1056,19 @@ def test_long_compare_reads_the_answer_not_the_lists_before_it() -> None:
     "reply",
     [
         # A loose list: a blank line between the items (#138's review)
-        "The old importer kept three fields that the new parser no longer "
-        "reads:\n\n- **comments_url**: where the comments are.\n\n"
-        "- **enclosure_length**: the attached file size.\n\n"
-        "- **geo_point**: a latitude and longitude.",
+        (
+            "The old importer kept three fields that the new parser no longer "
+            "reads:\n\n- **comments_url**: where the comments are.\n\n"
+            "- **enclosure_length**: the attached file size.\n\n"
+            "- **geo_point**: a latitude and longitude."
+        ),
         # The same after a list of every old field, which the answer is not
-        "Old fields: title, comments_url, enclosure_length, geo_point, "
-        "entry_id, author_name, author_email, author_uri, content_type, "
-        "source_title, source_link, enclosure_url, enclosure_type.\n\n"
-        "1. comments_url\n\n2. enclosure_length\n\n3. geo_point",
+        (
+            "Old fields: title, comments_url, enclosure_length, geo_point, "
+            "entry_id, author_name, author_email, author_uri, content_type, "
+            "source_title, source_link, enclosure_url, enclosure_type.\n\n"
+            "1. comments_url\n\n2. enclosure_length\n\n3. geo_point"
+        ),
     ],
     ids=["loose-list", "after-a-field-list"],
 )
@@ -1245,8 +1255,6 @@ def test_format_failures_groups_by_tool_kind_and_error() -> None:
 
 
 def test_old_results_without_failures_still_load(tmp_path: Path) -> None:
-    import json
-
     old = {"model": "m", "task": "fix-bug", "skill": "s", "run": 1, "passed": True}
     path = tmp_path / "old.json"
     path.write_text(json.dumps({"results": [old]}))

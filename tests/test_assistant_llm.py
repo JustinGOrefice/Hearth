@@ -750,8 +750,10 @@ def test_xml_text_parameters_stay_as_written(content: str) -> None:
     "content",
     [
         # The issue's example: Qwen3.5 does not escape the tags in a value.
-        "Qwen3.5 ends a value with </parameter> and a call with </function>.\n"
-        "Second line.",
+        (
+            "Qwen3.5 ends a value with </parameter> and a call with </function>.\n"
+            "Second line."
+        ),
         # Each closing tag on a line of its own, then more of the file.
         "a\n</parameter>\n</function>\nb",
         # Hearth's own source, with a call's text in it.

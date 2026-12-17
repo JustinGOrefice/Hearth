@@ -23,7 +23,8 @@ _NOT_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
 class McpHost(Protocol):
     """What runs a call: the bridge, or a stand-in in the tests."""
 
-    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str: ...
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        """Run one of a server's tools, and return its result as text."""
 
 
 class McpTool(Tool):

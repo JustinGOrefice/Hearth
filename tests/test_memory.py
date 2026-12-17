@@ -263,7 +263,8 @@ def test_add_and_remove_leave_the_other_lines_as_they_are(path: Path) -> None:
     assert path.read_bytes() == by_hand + b"\n- Uses WSL (2026-12-09)\n"
 
     # Facts are numbered without the blank lines, from 0.
-    assert memory.remove(path, [2, 0]) == ["About me", "- I use npm"]
+    removed = memory.remove(path, [2, 0])
+    assert removed == ["About me", "- I use npm"]
     assert path.read_bytes() == (
         b"\r\n- Name is Sam\r\nlast line\n- Uses WSL (2026-12-09)\n"
     )
@@ -283,7 +284,8 @@ def test_the_file_is_utf8_whatever_the_system_reads_by_default(path: Path) -> No
     # On Windows a file opened without an encoding is cp1252 (#91).
     memory.add(path, "Name is Álvaro, from Köln", "2026-12-09")
     assert memory.read_facts(path)[-1] == "- Name is Álvaro, from Köln (2026-12-09)"
-    assert memory.remove(path, [0, 1, 2]) == FACTS
+    removed = memory.remove(path, [0, 1, 2])
+    assert removed == FACTS
     assert path.read_bytes() == ("- Name is Álvaro, from Köln (2026-12-09)\n".encode())
 
 
