@@ -24,7 +24,8 @@ model again with Ollama's default of 4,096 tokens, whatever window it had been
 loaded with, and a prompt longer than that was cut without a word. `/api/chat`
 takes the window with every request, so Hearth sends
 `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + the tools' schemas + a margin
-of 768 each time (36,416 at the defaults), the model is loaded once, and `hearth --doctor` reports it. On
+of 768 each time (36,416 at the defaults), the model is loaded once, and
+`hearth --doctor` reports it. On
 Ollama the budget is 32,000 unless `HEARTH_CONTEXT_BUDGET` is set, not the
 NPU's 16,000; [How much conversation to send](#how-much-conversation-to-send)
 below says why. A model
@@ -127,8 +128,8 @@ fix of #132 (a count a reply cites from a document is not its answer).
 | `gpt-oss:20b` | 11.9 GiB | 30, 30, 29 | 13, 14, 12 | 10, 11, 12 | 53, 55, 53 | 1.8, 1.8, 2.0 | 24, 16, 19 |
 
 Video memory is with the 20,096-token window of the 16,000 budget these runs
-used, all of it on the GPU. At Ollama's 36,096-token window it is 9.5, 6.4,
-9.4 and 11.9 GiB, still all on the GPU. Passed is out of 66.
+used, all of it on the GPU. At the 36,096-token window Ollama had then, it was
+9.5, 6.4, 9.4 and 11.9 GiB, still all on the GPU. Passed is out of 66.
 
 All four nearly always pass the first ten. The other twelve tasks are where
 they differ, and there `bonsai-2:27b` passed the most in every run (35, 36, 35

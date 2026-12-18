@@ -1,8 +1,9 @@
 On Lemonade the default model is `Qwen3.5-4B-NPU`. On a Ryzen AI laptop with
 32 GB of RAM, `Qwen3.5-9B-GGUF` on the graphics chip, with
 `HEARTH_THINKING=on`, passed the most of the benchmark's tasks, and
-`Qwen3.5-4B-GGUF` was the fastest and used the least battery a task: see [GGUF models on the graphics
-chip](#gguf-models-on-the-graphics-chip). On Ollama the default is
+`Qwen3.5-4B-GGUF` was the fastest and used the least battery a task: see
+[GGUF models on the graphics chip](#gguf-models-on-the-graphics-chip). On
+Ollama the default is
 `bonsai-2:27b` (see [Running on a GPU](Running-on-a-GPU#comparing-models)).
 
 `hearth-bench` runs the assistant on thirty-seven tasks, each in a scratch folder.
