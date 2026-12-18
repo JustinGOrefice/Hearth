@@ -23,8 +23,8 @@ endpoint. `/v1` cannot set the context window: each request there loaded the
 model again with Ollama's default of 4,096 tokens, whatever window it had been
 loaded with, and a prompt longer than that was cut without a word. `/api/chat`
 takes the window with every request, so Hearth sends
-`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + 2,048 each time (36,096 at the
-defaults), the model is loaded once, and `hearth --doctor` reports it. On
+`HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + the tools' schemas + a margin
+of 768 each time (36,416 at the defaults), the model is loaded once, and `hearth --doctor` reports it. On
 Ollama the budget is 32,000 unless `HEARTH_CONTEXT_BUDGET` is set, not the
 NPU's 16,000; [How much conversation to send](#how-much-conversation-to-send)
 below says why. A model
