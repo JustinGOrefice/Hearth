@@ -6,6 +6,9 @@ instead, see [On a GPU with Ollama](Running-on-a-GPU).
     ```powershell
     lemonade pull Qwen3.5-4B-NPU
     ```
+   With 32 GB of RAM, `Qwen3.5-9B-GGUF` on the laptop's graphics chip passes
+   more of the benchmark's tasks: see [GGUF models on the graphics
+   chip](Choosing-a-Model#gguf-models-on-the-graphics-chip).
 
 2. From WSL, let Linux reach Lemonade on Windows' `localhost`. Add this to
    `C:\Users\<you>\.wslconfig`, then run `wsl --shutdown` in PowerShell and
