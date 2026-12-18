@@ -287,7 +287,7 @@ server may work where `web_fetch` fails.
 
 Every tool's schema goes out with every request, and on the NPU every 1,000
 tokens of schemas add about 2.5 seconds to every step. Hearth counts every
-schema, its own (about 1,300 tokens) and the servers', against the
+schema, its own (about 1,600 tokens) and the servers', against the
 conversation's budget, and asks the model server for a window that fits them.
 When the servers' schemas pass about 2,000 tokens, Hearth says so at startup:
 a server's `tools` key offers only the tools you name. Many tools also make a

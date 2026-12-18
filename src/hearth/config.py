@@ -23,7 +23,7 @@ BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
 # Tokens of the window kept back for estimation error. The tool schemas are
 # measured and kept back on their own (Settings.schema_tokens, #159): Hearth's
-# own take about 1,300, and each MCP server adds its tools'.
+# own take about 1,600, and each MCP server adds its tools'.
 CONTEXT_MARGIN = 768
 OFF = ("off", "0", "false", "no")
 
