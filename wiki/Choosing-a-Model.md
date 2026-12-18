@@ -1,7 +1,7 @@
 On Lemonade the default model is `Qwen3.5-4B-NPU`. On a Ryzen AI laptop with
 32 GB of RAM, `Qwen3.5-9B-GGUF` on the graphics chip, with
 `HEARTH_THINKING=on`, passed the most of the benchmark's tasks, and
-`Qwen3.5-4B-GGUF` was the fastest: see [GGUF models on the graphics
+`Qwen3.5-4B-GGUF` was the fastest and used the least battery a task: see [GGUF models on the graphics
 chip](#gguf-models-on-the-graphics-chip). On Ollama the default is
 `bonsai-2:27b` (see [Running on a GPU](Running-on-a-GPU#comparing-models)).
 
@@ -245,7 +245,8 @@ The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
 (`-dirty` when files differ from it), the server and its version, each model's
 window as loaded, and the settings the tasks ran with, which are Hearth's
 defaults for the server whatever `HEARTH_` variables are set. Each model is
-loaded with Hearth's window (20,096 tokens on Lemonade, 36,096 on Ollama), as
+loaded with Hearth's window (at the defaults, 20,416 tokens on Lemonade and
+36,416 on Ollama), as
 `hearth` does: left to choose, Lemonade
 fits the window to the memory free at the time, once 4,501 tokens, and the
 tasks then fail for want of room. If the server keeps a smaller window, the
@@ -310,9 +311,9 @@ Vulkan, Hearth's window, 2026-12-12). Memory was measured with main at
   passed more than the NPU model in a third of the time per task. With
   thinking on it passed no more and took longer.
 - **With less memory, use `Qwen3.5-4B-NPU`.** It stays the default: it takes
-  the least memory while working and leaves the graphics chip free. Whether
-  it also draws less power is not measured yet (#264). Thinking made no
-  difference to it.
+  the least memory while working and leaves the graphics chip free. It draws
+  the least power, but it is slower, so a task takes no less of the battery
+  (see **Battery** below). Thinking made no difference to it.
 
 To set one up, install Lemonade's llama.cpp backend and pull the model, in
 PowerShell:
@@ -354,6 +355,17 @@ the 9B left 2.5 GB free at the lowest, and the tasks took no longer than
 in the earlier runs. Both GGUF models took more than 12 GB at their peak, so with 16 GB
 of RAM the NPU model is the one likely to fit.
 
+**Battery.** Unplugged, while working, the laptop drew 17 W from its battery
+with the NPU model and about 41 W with either GGUF model. The GGUF models
+finish sooner, so a task took less of the battery on the 4B GGUF than on the
+NPU model: 0.37 Wh against 0.51, or 19 tasks for each 10% of the battery
+against 14. The 9B with thinking on took 0.92 Wh a task, 8 for each 10%.
+Working without a break, a full charge (69.9 Wh) would last about 4 hours on
+the NPU model and 1.7 on either GGUF model. A model that is loaded but not
+working drew no power that could be measured, on either backend. This was 8
+of the tasks, twice for each model, on Windows' Balanced plan at brightness
+69, with main at 81f6556 (#264).
+
 Two things work differently on llama.cpp:
 
 - Hearth gets no token counts from it through Lemonade, so a tool call cut
@@ -363,4 +375,4 @@ Two things work differently on llama.cpp:
   [Keeping steps few and short](Keeping-Steps-Short)).
 
 All of this is from one laptop (Ryzen AI 9 365, Radeon 880M, 32 GB of RAM),
-plugged in.
+plugged in except for the battery figures.
