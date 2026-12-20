@@ -560,7 +560,6 @@ def _parse_xml_calls(
             pairs, renamed = rename_aliases(pairs, declared)
             readable = declared | line_range_names(declared)
             unknown = [key for key, _ in pairs if key not in readable]
-            stray = stray or bool(unknown)
         # Run to the end of the block with a </function> in it: either a value
         # holds one and the call's own is missing, or text follows the call
         # in a reply that left out </tool_call>. Which is not known.
@@ -568,6 +567,19 @@ def _parse_xml_calls(
             "</function>" in function.group(2)
         ):
             stray = True
+        # The name can be a tag in a value only if a value comes before it:
+        # in this call, or the last of the call before. As the first
+        # parameter of a block's first call, it is only a name the tool
+        # lacks, and the error says only that (#257). Unless it is attribute
+        # text that could not be read (path="a.py"), which is what went wrong.
+        only_names = (
+            bool(unknown)
+            and not stray
+            and not unread
+            and not calls
+            and not any(key in unknown for key, _ in pairs[1:])
+        )
+        stray = stray or bool(unknown)
         bare = None
         # Not in attribute text that could not be read: a value of it may
         # hold <path>x</path>, and the call would be read from that.
@@ -609,7 +621,7 @@ def _parse_xml_calls(
         if unknown and call.parse_error == UNCLEAR_XML and declared is not None:
             call.parse_error = (
                 unknown_names(name, unknown, declared)
-                if attributes is not None
+                if attributes is not None or only_names
                 else unknown_parameters(name, unknown, declared)
             )
         # Written as attributes but not readable so: that is what went
@@ -655,9 +667,13 @@ def unknown_parameters(tool: str, unknown: Sequence[str], declared: set[str]) ->
 def unknown_names(tool: str, unknown: Sequence[str], declared: set[str]) -> str:
     """The parse_error of a call whose only fault is names its tool lacks."""
     return (
-        f"a parameter has a name {tool} does not have ({', '.join(unknown)}): "
+        f"{UNKNOWN_NAME} {tool} does not have ({', '.join(unknown)}): "
         f"its parameters are {', '.join(sorted(declared))}"
     )
+
+
+# How unknown_names starts: the agent tells the model to use those names.
+UNKNOWN_NAME = "a parameter has a name"
 
 
 # The parse_error of a call whose parameters were written as attributes
