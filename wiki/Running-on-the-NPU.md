@@ -22,7 +22,9 @@ handles:
   (#88). An XML-style value has no quotes to tell text from a number, so it
   is read as the type the tool declares: `20` for a line number is a number,
   and the content of a file stays text even when it is JSON (it used to be
-  written as Python's `{'debug': True}`).
+  written as Python's `{'debug': True}`). Where a tool takes text or a list,
+  as Home Assistant's `domain` does, a value written as a JSON list is a list,
+  and the same goes for an object (#256).
 - Qwen3.5 does not escape `</parameter>` or `</function>` inside a value, and
   a file holding either was written cut short while the tool reported
   success. A `</parameter>` now closes a value only before the next

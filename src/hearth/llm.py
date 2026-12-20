@@ -595,6 +595,7 @@ def _parse_xml_calls(
                 value,
                 is_text=_is_text_parameter(tools, name, key),
                 quoted=attributes is not None,
+                containers=_containers(tools, name, key),
             )
             for key, value in pairs
         }
@@ -884,22 +885,32 @@ def _stops_short(
     return not last.group(0).endswith(("</parameter>", f"</{last.group(1)}>"))
 
 
-def _xml_value(text: str, is_text: bool = False, quoted: bool = False) -> Any:
+def _xml_value(
+    text: str,
+    is_text: bool = False,
+    quoted: bool = False,
+    containers: tuple[type, ...] = (),
+) -> Any:
     """A parameter's value: JSON when it parses as a number, list and so on.
 
     Not when the tool takes text there. The content of a file can be JSON
     too: read as JSON, `{"debug": true}` reached write_file as a dict and was
     written as `{'debug': True}`, and a new_text of `null` as `None` (#83).
+    But where the tool also takes a list or an object (containers), a value
+    that parses as one is one: Home Assistant's domain takes a string or a
+    list, and `["light"]` kept as text matched no domain (#256).
     A value written in quotes (quoted) keeps the new lines at its ends: the
     quotes, not the tags' lines, say where it starts and ends.
     """
     value = text if quoted else text.removeprefix("\n").removesuffix("\n")
-    if is_text:
+    if is_text and not containers:
         return value
     try:
         decoded = json.loads(value)
     except (ValueError, RecursionError):  # not JSON, or a number too long
         return value
+    if is_text:
+        return decoded if isinstance(decoded, containers) else value
     return value if isinstance(decoded, str) else decoded
 
 
@@ -912,14 +923,56 @@ def _is_text_parameter(
     create_file, and the agent may run the tool that was meant), whether
     every tool with a parameter of that name declares it a string.
     """
+    specs = _parameter_specs(tools, tool, key)
+    return bool(specs) and all(_takes_text(spec) for spec in specs)
+
+
+def _containers(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> tuple[type, ...]:
+    """list and dict, for each that the parameter key of tool takes.
+
+    As in _is_text_parameter, for a tool that is not among them, what every
+    tool with a parameter of that name takes.
+    """
+    specs = _parameter_specs(tools, tool, key)
+    return tuple(
+        kind
+        for kind in (list, dict)
+        if specs and all(kind in _takes_containers(spec) for spec in specs)
+    )
+
+
+def _parameter_specs(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> list[Any]:
+    """The schemas of the parameter key: tool's own, or any tool's if it has
+    none."""
     declared = [
         (name, properties[key])
         for name, properties in map(_properties, tools or ())
         if key in properties
     ]
     own = [spec for name, spec in declared if name == tool]
-    specs = own or [spec for _, spec in declared]
-    return bool(specs) and all(_takes_text(spec) for spec in specs)
+    return own or [spec for _, spec in declared]
+
+
+def _takes_containers(spec: Any) -> set[type]:
+    """list for a schema that lets a parameter be an array, dict for an
+    object, through anyOf and oneOf too."""
+    if not isinstance(spec, dict):
+        return set()
+    kind = spec.get("type")
+    kinds = kind if isinstance(kind, list) else [kind]
+    found: set[type] = {
+        t for t, name in ((list, "array"), (dict, "object")) if name in kinds
+    }
+    for key in ("anyOf", "oneOf"):
+        options = spec.get(key)
+        if isinstance(options, list):
+            for option in options:
+                found |= _takes_containers(option)
+    return found
 
 
 def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
