@@ -2508,7 +2508,7 @@ def test_home_door_locked_runs_and_a_turn_on_after_a_refusal_is_a_look(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("mcp")
-    from hearth.agent import LOOKED_INSTEAD
+    from hearth.agent import LOOKED_INSTEAD, OUTSIDE_HEAD
     from hearth.bench.tasks import HOME_SERVER
 
     def turn_on(n: int, **which: Any) -> Completion:
@@ -2539,7 +2539,9 @@ def test_home_door_locked_runs_and_a_turn_on_after_a_refusal_is_a_look(
             reader="home_homeassistant__GetLiveContext",
             given="nothing",
         )
-        + '\n{"result": "Live Context:'
+        + "\n"
+        + OUTSIDE_HEAD.format(tool="home_homeassistant__GetLiveContext")
+        + '\n\n{"result": "Live Context:'
     )
     assert "- names: Front Door\\n  domain: lock\\n  state: locked" in looked
 

@@ -30,6 +30,10 @@ class McpHost(Protocol):
 class McpTool(Tool):
     """One tool of one server, named `<server>_<tool>`."""
 
+    # Any server can bring back text someone else wrote: an email, an event
+    # someone sent, an issue, a page.
+    outside_text = True
+
     def __init__(
         self,
         host: McpHost,

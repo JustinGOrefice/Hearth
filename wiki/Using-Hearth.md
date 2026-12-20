@@ -184,6 +184,17 @@ files. The query leaves the machine, so in `ask` mode it is asked about like
 and `search_files` still run `grep`. Without `HEARTH_SEARCH_URL` the tool is
 not offered at all, so its description costs no tokens.
 
+**Text from outside.** A web page, a search result or an MCP server's result
+(an email, an event someone sent you) can hold text anyone wrote, including
+instructions to "the AI assistant reading this". Hearth puts each such result
+between two short notes before the model reads it. They say that the text
+comes from that tool, not from you, and that if it asks for something you did
+not ask for, the model should not do it and should tell you what it asked.
+The terminal and VS Code show the result without the notes. They cost about
+60 tokens a result. What `read_file` reads gets none: a file in your project
+is yours, and "do what TODO.md says" asks for what it says. See
+[Trust](MCP-Servers#trust) for how much they stop.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the

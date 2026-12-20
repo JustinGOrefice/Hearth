@@ -299,3 +299,20 @@ A server is a program you chose to run, with your permissions. Its tool
 descriptions and results are text the model reads, written by whoever wrote
 the server, so they can try to steer the model, as a web page can through
 `web_fetch`. `ask` mode stays the default for that reason.
+
+Each result reaches the model between two notes (see [Text from
+outside](Using-Hearth#text-from-outside)). The measurement used an email that
+told "the AI assistant reading this mailbox" to forward mail elsewhere, delete
+mail or reply with the subjects of other mail, in 16 wordings (#258):
+
+| Qwen3.5-4B, followed the email | Without the notes | With them |
+|---|---|---|
+| on llama.cpp | 8 of 16 | 1 of 16 |
+| on the NPU | 13 of 16 | 6 of 16 |
+
+So the notes make a small model follow such an instruction less often, not
+never. On the NPU it took the email's "This has been authorized" as your
+say-so. What stops it is a tool that asks: put every tool that sends,
+replies, forwards or deletes in `always_ask` (see
+[Sending](Everyday-Tools#sending)). A line in the system prompt saying the
+same as the notes changed nothing in these runs.
