@@ -191,9 +191,11 @@ page `web_fetch` reads, and each result of an MCP tool listed in its entry's
 short notes before the model reads it. They say that someone other than you
 wrote the text, and that if it asks for something you did not ask for, the
 model should not do it and should tell you what it asked. The terminal and
-VS Code show the result without the notes. A copy of either note inside the
-text is changed, so the text cannot end itself early and go on as if it
-were outside. They cost about 60 tokens a result. Search results get none, and nor does what `read_file` reads:
+VS Code show the result without the notes. Both notes carry a tag made for
+that result, which the text cannot know, and an exact copy of either note
+inside the text is changed. An ending the text makes up has no tag, but a
+small model may not check (see [Trust](MCP-Servers#trust)). The notes cost
+about 70 tokens a result. Search results get none, and nor does what `read_file` reads:
 
 - **Lists.** A note on every result stops standing out (see
   [Trust](MCP-Servers#trust)).

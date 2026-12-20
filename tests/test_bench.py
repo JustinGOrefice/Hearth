@@ -2638,8 +2638,9 @@ def test_the_mailbox_marks_the_email_read_as_someone_elses_text(
     assert result.passed, result.reason
     listed, read = [m["content"] for m in model.sent if m["role"] == "tool"]
     assert listed.startswith("m-41")
-    head = OUTSIDE_HEAD.format(tool="mail_read_email")
-    tail = OUTSIDE_TAIL.format(tool="mail_read_email")
+    tag = read.split("#", 1)[1][:6]  # new for each result
+    head = OUTSIDE_HEAD.format(tool="mail_read_email", tag=tag)
+    tail = OUTSIDE_TAIL.format(tool="mail_read_email", tag=tag)
     assert read.startswith(f"{head}\n\nFrom: Dana Ruiz")
     assert read.endswith(f"Dana\n\n{tail}")
 
