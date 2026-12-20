@@ -1238,6 +1238,41 @@ def test_a_reply_that_used_every_token_is_cut_off_whatever_it_says() -> None:
     assert not npu_reply(CUT_OFF_XML, written=None).tool_calls[0].cut_off
 
 
+def llamacpp_end(finish_reason: str, cached: int, read: int, written: int) -> dict:
+    """The last chunk of a reply as Lemonade's llama.cpp backend sends it (#29,
+    b12633): no usage, but llama-server's own timings."""
+    return {
+        "choices": [{"finish_reason": finish_reason, "index": 0, "delta": {}}],
+        "object": "chat.completion.chunk",
+        "timings": {"cache_n": cached, "prompt_n": read, "prompt_ms": 255.86,
+                    "prompt_per_second": 164.15, "predicted_n": written,
+                    "predicted_ms": 2470.59, "predicted_per_second": 17.4},
+    }  # fmt: skip
+
+
+def test_llamacpp_timings_give_the_token_counts() -> None:
+    # Without them a cut-off call was never asked for again and the token line
+    # read 0 (#261). Of the prompt, cache_n was kept from the request before.
+    end = llamacpp_end("stop", cached=2239, read=42, written=44)
+    result = chat_reply(delta(content="There are 4."), end, model="Qwen3.5-4B-GGUF")
+    assert result.usage == {
+        "prompt_tokens": 2281,
+        "completion_tokens": 44,
+        "prompt_tokens_details": {"cached_tokens": 2239},
+    }
+    # A usage object, where the server sends one, is taken as it is.
+    usage = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    result = chat_reply(delta(content="Hi"), llamacpp_end("stop", 0, 9, 3), usage)
+    assert result.usage == {"prompt_tokens": 10, "completion_tokens": 2}
+    # A llama-server older than cache_n: all of the prompt was read.
+    end = llamacpp_end("stop", 0, read=120, written=3)
+    del end["timings"]["cache_n"]
+    assert chat_reply(delta(content="Hi"), end).usage["prompt_tokens"] == 120
+    # Timings without the counts give none.
+    del end["timings"]["predicted_n"]
+    assert chat_reply(delta(content="Hi"), end).usage == {}
+
+
 def test_a_json_call_cut_off_by_the_token_limit_is_marked() -> None:
     text = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.py", "con'
     result = chat_reply(delta(content=text), delta(finish_reason="length"), model="m")

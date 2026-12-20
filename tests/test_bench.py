@@ -823,6 +823,17 @@ def test_run_task_records_each_steps_timing() -> None:
     ]
 
 
+def test_run_task_records_the_prompt_tokens_not_read_again() -> None:
+    # llama.cpp keeps the start of the prompt from the step before (#261).
+    usage = {"prompt_tokens": 1800, "completion_tokens": 8,
+             "prompt_tokens_details": {"cached_tokens": 1700}}  # fmt: skip
+    model = ScriptedModel(
+        Completion("There are 4 test files.", usage=usage, timing=Timing(0.5, 0.7))
+    )
+    result = run_task(model, "m", BY_NAME["count-tests"])
+    assert result.step_timings == [{**step(1800, 8, 0.5, 0.7), "cached_tokens": 1700}]
+
+
 def test_run_task_records_a_crash_and_removes_its_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -923,6 +934,10 @@ def test_summary_reports_prompt_reading_and_decoding_apart() -> None:
     assert "prompt tok/s" in table and "decode tok/s" in table
     assert "gen tok/s" not in table  # 152 tokens over 110 s would say 1.4
     assert table.splitlines()[2].split()[-2:] == ["500.0", "10.0"]
+    # Tokens llama.cpp kept from the step before were not read again (#261).
+    timed.step_timings[1]["cached_tokens"] = 2000
+    [row] = summarize([timed, cut])
+    assert row["prompt_tokens_per_second"] == 250.0  # 2,000 tokens in 8 s
 
 
 def test_report_merges_files_and_rechecks_reply_only_tasks(tmp_path: Path) -> None:

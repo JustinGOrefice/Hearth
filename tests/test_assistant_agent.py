@@ -297,6 +297,90 @@ def test_a_cut_off_call_is_asked_for_again_with_a_bigger_limit(
     ) in agent.ui.events
 
 
+def test_a_call_cut_off_on_llamacpp_is_asked_for_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Lemonade's llama.cpp backend sends no usage, only llama-server's timings
+    # (#261). Without the prompt's count the room left was not known, so a
+    # call the limit cut off was refused and not asked for again.
+    settings.model = "Qwen3.5-4B-GGUF"
+    settings.max_tokens = 600
+    content = "def f():\n    pass\n" * 60
+    arguments = json.dumps({"path": "long.py", "content": content})
+
+    def reply(delta: dict[str, Any], finish: str, timings: dict[str, int]) -> bytes:
+        chunks = [
+            {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+             "timings": timings},
+        ]  # fmt: skip
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks).encode()
+
+    def write(arguments: str) -> dict[str, Any]:
+        function = {"name": "write_file", "arguments": arguments}
+        return {"tool_calls": [{"index": 0, "id": "c1", "function": function}]}
+
+    replies = [
+        reply(write(arguments[:300]), "length",
+              {"cache_n": 2800, "prompt_n": 200, "predicted_n": 600}),
+        reply(write(arguments), "tool_calls",
+              {"cache_n": 2800, "prompt_n": 200, "predicted_n": 1500}),
+        reply({"content": "Done."}, "stop",
+              {"cache_n": 3000, "prompt_n": 90, "predicted_n": 3}),
+    ]  # fmt: skip
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        body = replies[len(sent) - 1]
+        return httpx.Response(
+            200, content=body, headers={"content-type": "text/event-stream"}
+        )
+
+    client = LemonadeClient(
+        "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=RecordingUI(),
+    )
+    agent.context_tokens = 20416
+
+    assert agent.run("write long.py with sixty small functions") == "Done."
+
+    # All the window has room for: 20,416 - 3,000 - 256.
+    assert [body["max_tokens"] for body in sent] == [600, 17160, 600]
+    assert (tmp_path / "long.py").read_text() == content
+    assert agent.last_stats.longer_replies == 1
+    # The cut-off reply's prompt counts too: it was read.
+    assert agent.last_stats.prompt_tokens == 3000 + 3000 + 3090
+
+
+def test_each_step_keeps_how_much_of_its_prompt_was_not_read_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # llama.cpp keeps the start of the prompt from the step before (#261).
+    model = FakeModel(
+        Completion(
+            "Hi.",
+            usage={
+                "prompt_tokens": 4000,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 3900},
+            },
+            timing=Timing(first_token=0.5, decoding=0.2),
+        )
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("hello")
+
+    assert agent.last_stats.timings == [StepTiming(4000, 3, 0.5, 0.2, 3900)]
+
+
 @pytest.mark.parametrize(
     ("prompt", "asked"),
     [
