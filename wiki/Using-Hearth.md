@@ -184,16 +184,22 @@ files. The query leaves the machine, so in `ask` mode it is asked about like
 and `search_files` still run `grep`. Without `HEARTH_SEARCH_URL` the tool is
 not offered at all, so its description costs no tokens.
 
-**Text from outside.** A web page, a search result or an MCP server's result
-(an email, an event someone sent you) can hold text anyone wrote, including
-instructions to "the AI assistant reading this". Hearth puts each such result
-between two short notes before the model reads it. They say that the text
-comes from that tool, not from you, and that if it asks for something you did
-not ask for, the model should not do it and should tell you what it asked.
-The terminal and VS Code show the result without the notes. They cost about
-60 tokens a result. What `read_file` reads gets none: a file in your project
-is yours, and "do what TODO.md says" asks for what it says. See
-[Trust](MCP-Servers#trust) for how much they stop.
+**Text from outside.** A web page or an email can hold text anyone wrote,
+including instructions to "the AI assistant reading this". Hearth puts every
+page `web_fetch` reads, and each result of an MCP tool listed in its entry's
+`from_others` (see [MCP servers](MCP-Servers#listing-servers)), between two
+short notes before the model reads it. They say that someone other than you
+wrote the text, and that if it asks for something you did not ask for, the
+model should not do it and should tell you what it asked. The terminal and
+VS Code show the result without the notes. They cost about 60 tokens a
+result. Search results get none, and nor does what `read_file` reads:
+
+- **Lists.** A note on every result stops standing out (see
+  [Trust](MCP-Servers#trust)).
+- **Your files.** A file in your project is yours, and "do what TODO.md
+  says" asks for what it says.
+
+See [Trust](MCP-Servers#trust) for how much the notes stop.
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.

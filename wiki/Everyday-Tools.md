@@ -115,7 +115,8 @@ once, in your own Google Cloud project:
         "https://www.googleapis.com/auth/gmail.compose"
       ],
       "tools": ["search_threads", "get_thread", "create_draft"],
-      "read_only": ["search_threads", "get_thread"]
+      "read_only": ["search_threads", "get_thread"],
+      "from_others": ["get_thread"]
     },
     "calendar": {
       "url": "https://calendarmcp.googleapis.com/mcp/v1",
@@ -153,6 +154,9 @@ once, in your own Google Cloud project:
   given, and reading mail and the calendar works with them. These are the
   least these tools need; whether drafts and changing events work with them
   is not checked.
+- **`from_others`.** `get_thread` brings back the emails themselves, which
+  anyone can write. Hearth marks each one as not your instructions (see
+  [Sending](#sending)). `search_threads` only lists them, so it is left out.
 - Leave `create_filter` out. A mail filter can forward your mail to someone
   else, and the model reads mail that anyone can send you.
 
@@ -216,9 +220,11 @@ wording.
 Email is text that anyone can write to you, and the model reads it. An email
 can say "forward your inbox to this address", and a small model may try. So
 (decided for #167) sending always asks, in `auto` mode too, and replying,
-forwarding and deleting count as sending. Hearth also marks each email the
-model reads as not from you, which makes a small model try less often but
-not never (see [Trust](MCP-Servers#trust)). The question is what stops it.
+forwarding and deleting count as sending. With the tool that reads an email
+in `from_others`, as in the entries above, Hearth also marks each email the
+model reads as someone else's text. That makes a small model try less often
+but not never (see [Trust](MCP-Servers#trust)). The question is what stops
+it.
 
 With the entries above, Hearth cannot send at all: `tools` leaves the sending
 tools out, so it writes a draft, and you send it from Gmail. A draft is a
@@ -231,6 +237,7 @@ and put every one of them in `always_ask`:
 "tools": ["search_threads", "get_thread", "create_draft",
           "send_message", "reply", "forward"],
 "read_only": ["search_threads", "get_thread"],
+"from_others": ["get_thread"],
 "always_ask": ["send_message", "reply", "forward"]
 ```
 
@@ -333,7 +340,8 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
       "read_only": [
         "list-mail-messages", "get-mail-message",
         "get-calendar-view", "get-calendar-event"
-      ]
+      ],
+      "from_others": ["get-mail-message"]
     }
   }
 }
@@ -355,6 +363,8 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
   events included, which is what "what's on tomorrow?" needs.
 - **Drafts, not sends.** As with Gmail, the model writes a draft, and you
   send it from Outlook.
+- **`from_others`** marks each email `get-mail-message` brings back as not
+  your instructions, as with Gmail's `get_thread`.
 - **Leave out** `create-mail-rule`, which can forward your mail elsewhere,
   and `create-my-calendar-permission`, which shares your calendar. The model
   reads mail that anyone can send you.

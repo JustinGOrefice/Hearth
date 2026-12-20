@@ -30,10 +30,6 @@ class McpHost(Protocol):
 class McpTool(Tool):
     """One tool of one server, named `<server>_<tool>`."""
 
-    # Any server can bring back text someone else wrote: an email, an event
-    # someone sent, an issue, a page.
-    outside_text = True
-
     def __init__(
         self,
         host: McpHost,
@@ -46,6 +42,7 @@ class McpTool(Tool):
         read_only: bool = False,
         always_ask: bool = False,
         unless: Mapping[str, frozenset[str]] | None = None,
+        from_others: bool = False,
         annotations: dict[str, Any] | None = None,
     ) -> None:
         self.host = host
@@ -59,6 +56,9 @@ class McpTool(Tool):
         # For a tool in always_ask: the calls that need not ask every time,
         # as {argument: the values it may have} from the entry's `unless`.
         self.unless = dict(unless or {})
+        # Listed in the entry's from_others: its results hold text someone
+        # else wrote, such as an email (#258).
+        self.outside_text = from_others
         # The server's own hints (readOnlyHint, destructiveHint): shown by
         # --doctor to help fill in read_only, but never trusted on their own.
         self.annotations = annotations or {}

@@ -274,9 +274,10 @@ class Tool(ABC):
     # True when the output shows how things are now (a file's contents, a
     # search), so an older result of the same call is out of date.
     shows_state: ClassVar[bool] = False
-    # True when a result can hold text that anyone may have written, such as
-    # an email or a web page: the agent marks it as not from the user (#258).
-    outside_text: ClassVar[bool] = False
+    # True when a result holds text someone else wrote, such as a web page or
+    # an email: the agent marks it as not the user's instructions (#258).
+    # An MCP tool sets it per instance, from its entry's from_others.
+    outside_text: bool = False
     # True for a tool that asks before every call, in auto mode too, and that
     # an "always" answer does not cover (MCP's always_ask).
     always_ask: bool = False
@@ -2370,7 +2371,6 @@ class WebSearchTool(Tool):
     )
     parameters = _obj(["query"], query=_str("what to search for"))
     default_kind = "network"
-    outside_text = True
 
     def __init__(self, backend: SearchBackend) -> None:
         self.backend = backend
