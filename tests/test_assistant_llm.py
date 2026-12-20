@@ -843,6 +843,42 @@ def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
     )
 
 
+LIVE_CONTEXT_NAMES = {
+    "function": {
+        "name": "home_homeassistant__GetLiveContext",
+        "parameters": {"properties": {"area": {}, "domain": {}, "name": {}}},
+    }
+}
+
+
+def test_a_name_no_value_comes_before_is_only_a_name_the_tool_lacks() -> None:
+    # Qwen3.5-4B-NPU asking Home Assistant about a floor (#257): told that a
+    # value may hold </parameter>, it sent the same call again.
+    tool = "home_homeassistant__GetLiveContext"
+    names_only = (
+        f"a parameter has a name {tool} does not have (floor): "
+        "its parameters are area, domain, name"
+    )
+    (call,) = parse_text_tool_calls(
+        xml_call(tool, floor="upstairs"), [LIVE_CONTEXT_NAMES]
+    )
+    assert call.arguments == {} and call.parse_error == names_only
+    # First, with a parameter the tool has after it: still only the name.
+    text = xml_call(tool, floor="upstairs", domain="sensor")
+    (call,) = parse_text_tool_calls(text, [LIVE_CONTEXT_NAMES])
+    assert call.arguments == {} and call.parse_error == names_only
+    # After another parameter, it may be text in that one's value.
+    text = xml_call(tool, domain="sensor", floor="upstairs")
+    (call,) = parse_text_tool_calls(text, [LIVE_CONTEXT_NAMES])
+    assert call.parse_error == f"{UNCLEAR_XML}, or {names_only}"
+    # Opening the block's second call, it may be text in the first's last value.
+    first = xml_call(tool, area="Kitchen").removesuffix("</tool_call>")
+    second = xml_call(tool, floor="upstairs").removeprefix("<tool_call>")
+    calls = parse_text_tool_calls(first + second, [LIVE_CONTEXT_NAMES])
+    assert calls[0].parse_error == UNCLEAR_XML
+    assert calls[1].parse_error == f"{UNCLEAR_XML}, or {names_only}"
+
+
 def test_a_models_usual_parameter_names_are_read_as_hearths() -> None:
     # Qwen3.5 on the NPU, as streamed: taken for a value that held a closing
     # tag, its edit was refused, and it sent the same call five times (#58).

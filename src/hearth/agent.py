@@ -21,6 +21,7 @@ from .llm import (
     PARAMETER_ALIASES,
     PYTHON,
     REPETITION,
+    UNKNOWN_NAME,
     ChatClient,
     Completion,
     ServerError,
@@ -545,6 +546,9 @@ CALL_AGAIN = {
     ),
     PYTHON: "Call {name} again in the tool call format you were given.",
 }
+# Said instead of CALL_AGAIN[""] after an error that is only about names the
+# tool lacks (llm.UNKNOWN_NAME): valid JSON was not what it lacked (#257).
+CALL_AGAIN_WITH_ITS_NAMES = "Call {name} again with only the parameters it has."
 
 
 @dataclass
@@ -1088,7 +1092,11 @@ class Agent:
                 ),
             )
         if call.parse_error:
-            again = CALL_AGAIN.get(call.form, CALL_AGAIN[""]).format(name=call.name)
+            again = (
+                CALL_AGAIN_WITH_ITS_NAMES
+                if not call.form and call.parse_error.startswith(UNKNOWN_NAME)
+                else CALL_AGAIN.get(call.form, CALL_AGAIN[""])
+            ).format(name=call.name)
             return self._fail(call, "bad-json", f"Error: {call.parse_error}. {again}")
         try:
             tool.check_args(args)

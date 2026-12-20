@@ -33,7 +33,10 @@ handles:
   cannot be split into parameters, or that gives a parameter twice or one its
   tool does not have, is sent back as unreadable, with every other call in its block, instead of being
   run with part of a value (#103). The error names the parameter the tool
-  does not have and lists the ones it does. A model's usual name for a
+  does not have and lists the ones it does. When no value comes before that
+  parameter, as when it is the first of the block's first call, it cannot be
+  part of a value, so the error says only that, and asks for the call again
+  with the tool's own names (#257). A model's usual name for a
   parameter is not unknown: Qwen3.5 writes `file_path`, `old_content` and
   `new_content`, and `length` for `limit`, and these (with `old_string` and
   `new_string`) are read as Hearth's names, with a note for the model. Taken

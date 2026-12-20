@@ -81,10 +81,11 @@ from hearth.llm import (
     Timing,
     ToolCall,
     _collect_stream,
+    parse_text_tool_calls,
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import build_system_prompt, read_limited, time_zone
-from hearth.tools import EditFileTool, Tool, ToolContext
+from hearth.tools import EditFileTool, ReadFileTool, Tool, ToolContext
 
 
 class FakeModel:
@@ -479,6 +480,27 @@ def test_repeating_a_failed_call_is_pointed_out(
     ]
     agent.run("try again")
     assert REPEATED_FAILURE not in agent.messages[-2]["content"]
+
+
+def test_a_call_with_only_a_name_its_tool_lacks_is_told_to_use_its_names(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # "with valid JSON" was not what an XML-style call lacked (#257).
+    text = (
+        "<tool_call>\n<function=read_file>\n<parameter=file>\na.py\n</parameter>"
+        "\n</function>\n</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, [ReadFileTool().schema()])
+    agent = make_agent(FakeModel(Completion("", tool_calls=[call]), Completion("ok")),
+                       settings, tmp_path)  # fmt: skip
+
+    agent.run("read a.py")
+
+    assert tool_results(agent) == [
+        "Error: a parameter has a name read_file does not have (file): its "
+        "parameters are limit, offset, path. Call read_file again with only the "
+        "parameters it has."
+    ]
 
 
 def tool_results(agent: Agent) -> list[str]:
