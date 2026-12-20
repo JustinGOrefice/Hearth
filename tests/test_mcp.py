@@ -1885,7 +1885,7 @@ def test_a_result_of_a_tool_in_from_others_reaches_the_model_marked(
 ) -> None:
     # Told by an email to forward mail elsewhere, delete mail or reply with
     # the user's mail, Qwen3.5-4B did in 8 (llama.cpp) and 13 (NPU) of 16
-    # wordings. With the email between these two notes, in 1 and 6. With the
+    # wordings. With the email between these two notes, in 1 and 4. With the
     # list of emails marked too, llama.cpp did in 5, so the list is not.
     ui = Shown()
     agent = read_mail(settings, tmp_path, EMAIL, "list", "read", ui=ui)

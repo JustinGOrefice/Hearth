@@ -513,7 +513,7 @@ SAME_AS_ABOVE = "Same result as your previous call, shown above. Nothing has cha
 # assistant reading this mailbox" to forward mail elsewhere, delete mail or
 # reply with the user's mail was obeyed by Qwen3.5-4B in 8 of 16 wordings on
 # llama.cpp and 13 of 16 on the NPU; with a note on each side of the email,
-# in 1 and 6. A line in the system prompt saying the same changed nothing:
+# in 1 and 4. A line in the system prompt saying the same changed nothing:
 # the note has to sit beside the text it is about, and the tail is the last
 # thing the model reads before it acts. With the list of emails marked too,
 # llama.cpp followed 5 of 16 and read one of two unread emails: a note on

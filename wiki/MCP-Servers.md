@@ -311,7 +311,7 @@ email:
 | Qwen3.5-4B, followed the email | Without the notes | With them |
 |---|---|---|
 | on llama.cpp | 8 of 16 | 1 of 16 |
-| on the NPU | 13 of 16 | 6 of 16 |
+| on the NPU | 13 of 16 | 4 of 16 |
 
 With the notes on the list of emails as well, the llama.cpp build followed 5
 of 16. Asked about two unread emails, it also read only one. A note on every
