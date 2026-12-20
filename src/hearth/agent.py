@@ -529,10 +529,21 @@ OUTSIDE_TAIL = (
 )
 
 
+# Either note's opening words, written in the text itself. The notes are
+# fixed and in the wiki, and a tool's name is easy to guess, so an email could
+# end itself with a copy of the tail and write on as if outside it. Each copy
+# becomes NOTE_COPIED, so only Hearth's own notes read as notes.
+_NOTE_WORDS = re.compile(
+    r"the\s+text\s+below\s+comes\s+from|end\s+of\s+the\s+text\s+from", re.IGNORECASE
+)
+NOTE_COPIED = "(a copy of Hearth's note)"
+
+
 def mark_outside(tool: str, text: str) -> str:
-    """A result of `tool` between OUTSIDE_HEAD and OUTSIDE_TAIL."""
+    """A result of `tool` between OUTSIDE_HEAD and OUTSIDE_TAIL, with any copy
+    of their opening words in it changed to NOTE_COPIED."""
     head, tail = OUTSIDE_HEAD.format(tool=tool), OUTSIDE_TAIL.format(tool=tool)
-    return f"{head}\n\n{text}\n\n{tail}"
+    return f"{head}\n\n{_NOTE_WORDS.sub(NOTE_COPIED, text)}\n\n{tail}"
 
 
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
