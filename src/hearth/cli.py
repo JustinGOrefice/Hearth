@@ -1070,6 +1070,7 @@ def show_mcp(agent: Agent, ui: TerminalUI) -> None:
                 for mark, on in (
                     ("read-only", tool.read_only),
                     (_always_asks(tool), tool.always_ask),
+                    ("from others", tool.outside_text),
                 )
                 if on
             ]
@@ -1196,6 +1197,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                     if tool.read_only
                     else (_always_asks(tool) if tool.always_ask else "asks in ask mode")
                 )
+                if tool.outside_text:
+                    kind += ", from others"
                 ui.info(
                     f"  {tool.name}: {kind}, ~{schema_tokens([tool])} tokens"
                     + (f" (server says {_visible(hints)})" if hints else "")

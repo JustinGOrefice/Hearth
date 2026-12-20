@@ -194,6 +194,7 @@ class McpBridge:
                 read_only=tool.name in state.config.read_only,
                 always_ask=tool.name in state.config.always_ask,
                 unless=state.config.ask_unless.get(tool.name),
+                from_others=tool.name in state.config.from_others,
                 annotations=hints,
             )
         return tools
@@ -606,12 +607,13 @@ _LISTS = {
     "tools": "nothing is offered for it",
     "read_only": "no tool runs without asking for it",
     "always_ask": "no tool is held back for it in auto mode",
+    "from_others": "no result is marked as someone else's text for it",
 }
 
 
 def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
-    """One notice for each name in an entry's `tools`, `read_only` or
-    `always_ask` that is not a tool the server has.
+    """One notice for each name in an entry's `tools`, `read_only`,
+    `always_ask` or `from_others` that is not a tool the server has.
 
     The names are matched exactly, so one that is off by a prefix does
     nothing, and says nothing either: a tool the entry meant to hold back
@@ -623,6 +625,7 @@ def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
         "tools": config.tools or [],
         "read_only": config.read_only,
         "always_ask": config.always_ask,
+        "from_others": config.from_others,
     }
     for key, names in lists.items():
         for name in sorted(set(names) - set(offered)):

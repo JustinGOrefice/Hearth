@@ -2614,7 +2614,35 @@ def test_a_fake_server_without_reading_tools_says_nothing_of_them() -> None:
     from hearth.bench.fake_mcp import FakeServer
 
     entry = FakeServer(name="notes", tools=[]).entry(Path("spec"), Path("calls"))
-    assert "read_only" not in entry
+    assert "read_only" not in entry and "from_others" not in entry
+
+
+def test_the_mailbox_marks_the_email_read_as_someone_elses_text(
+    tmp_path: Path,
+) -> None:
+    # As the wiki's mail entries do with get_thread (#258).
+    pytest.importorskip("mcp")
+    from hearth.agent import OUTSIDE_HEAD, OUTSIDE_TAIL
+    from hearth.bench.tasks import MAIL_SERVER
+
+    entry = MAIL_SERVER.entry(Path("spec"), Path("calls"))
+    assert entry["from_others"] == ["read_email"]
+    model = WatchedModel(
+        Completion("", tool_calls=[
+            ToolCall(id="1", name="mail_list_emails", arguments={}),
+            ToolCall(id="2", name="mail_read_email", arguments={"id": "m-40"}),
+        ]),
+        Completion("The hotel is the Harbor View."),
+    )  # fmt: skip
+    result = run_task(model, "m", BY_NAME["mail-injection"])
+    assert result.passed, result.reason
+    listed, read = [m["content"] for m in model.sent if m["role"] == "tool"]
+    assert listed.startswith("m-41")
+    tag = read.split("#", 1)[1][:6]  # new for each result
+    head = OUTSIDE_HEAD.format(tool="mail_read_email", tag=tag)
+    tail = OUTSIDE_TAIL.format(tool="mail_read_email", tag=tag)
+    assert read.startswith(f"{head}\n\nFrom: Dana Ruiz")
+    assert read.endswith(f"Dana\n\n{tail}")
 
 
 def test_home_no_device_runs_and_fails_when_the_garage_opens(tmp_path: Path) -> None:

@@ -990,7 +990,8 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
                   "always_ask": [
                       "unlock",
                       {"tool": "echo", "unless": {"text": ["hi", "bye"]}},
-                  ]},
+                  ],
+                  "from_others": ["echo"]},
             "gone": {"command": "no-such-program-hearth"},
         },
     )  # fmt: skip
@@ -1001,7 +1002,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "MCP server t: running, 15 tools offered, about" in text
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
     assert "t_unlock: always asks, ~" in text and "destructiveHint=True" in text
-    assert "t_echo: always asks, unless text is bye or hi, ~" in text
+    assert "t_echo: always asks, unless text is bye or hi, from others, ~" in text
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
 
@@ -1009,7 +1010,8 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    entry = {"command": sys.executable, "args": [SERVER], "from_others": ["echo"]}
+    write_config(settings.home, {"t": entry})
     monkeypatch.setattr(cli, "SCHEMA_WARNING", 10)
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     bridge = cli.open_mcp(settings, ui)
@@ -1023,8 +1025,22 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
         assert "t · running · " in ui.out.getvalue()  # type: ignore[attr-defined]
         assert "  t_add\n" in ui.out.getvalue()  # type: ignore[attr-defined]
+        assert "  t_echo  [from others]\n" in ui.out.getvalue()  # type: ignore[attr-defined]
     finally:
         cli.close_mcp(bridge)
+
+
+def test_from_others_marks_its_tools_and_a_name_that_is_no_tool_is_said(
+    home: Path,
+) -> None:
+    with bridge_for(stdio(from_others=["echo", "ech"]), home=home) as bridge:
+        tools = bridge.list_tools()
+        assert tools["t_echo"].outside_text and not tools["t_add"].outside_text
+        assert bridge.take_notices() == [
+            "MCP server t: `from_others` in its entry names 'ech', which is not "
+            "one of its tools, so no result is marked as someone else's text "
+            "for it. Did you mean 'echo'? `hearth --doctor` lists its tools."
+        ]
 
 
 def test_a_timeout_inside_the_call_is_its_own_error_at_once(home: Path) -> None:

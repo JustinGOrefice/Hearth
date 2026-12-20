@@ -19,8 +19,8 @@ from typing import Any
 _STDIO_KEYS = {"command", "args", "env", "cwd"}
 _HTTP_KEYS = {"url", "headers"}
 _HEARTH_KEYS = {
-    "type", "tools", "read_only", "always_ask", "enabled", "auth", "client_id",
-    "client_secret", "scopes", "timeout",
+    "type", "tools", "read_only", "always_ask", "from_others", "enabled", "auth",
+    "client_id", "client_secret", "scopes", "timeout",
 }  # fmt: skip
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
@@ -57,6 +57,9 @@ class ServerConfig:
     # For some of those, the calls that need not: by tool, the values an
     # argument may have, as {tool: {argument: values}}. See `McpTool.spared`.
     ask_unless: dict[str, dict[str, frozenset[str]]] = field(default_factory=dict)
+    # Tools whose results hold text someone else wrote, such as an email:
+    # the agent marks each as not the user's instructions (#258).
+    from_others: frozenset[str] = frozenset()
     enabled: bool = True
     # "oauth" to sign in with `hearth mcp login NAME`.
     auth: str | None = None
@@ -171,6 +174,7 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         server.tools = _strings(entry, "tools")
     server.read_only = frozenset(_strings(entry, "read_only"))
     server.always_ask, server.ask_unless = _always_ask(entry)
+    server.from_others = frozenset(_strings(entry, "from_others"))
     if both := server.read_only & server.always_ask:
         raise ConfigError(f"{sorted(both)[0]!r} is in both read_only and always_ask")
     auth = entry.get("auth")
