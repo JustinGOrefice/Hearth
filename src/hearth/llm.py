@@ -27,6 +27,11 @@ smooths over:
   ``"length"``, and sends no structured call after the cut-off text; a
   ``usage.completion_tokens`` equal to ``max_tokens`` is what shows the cut,
   and the reply's ``finish_reason`` is then made ``"length"``.
+* Lemonade's llama.cpp backend (GGUF models) sends no ``usage`` in a stream
+  unless asked. Its last chunk has llama-server's own ``timings`` instead, and
+  the counts are taken from those (#261): ``cache_n`` + ``prompt_n`` prompt
+  tokens, of which ``cache_n`` were kept from the request before, and
+  ``predicted_n`` written.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -2003,6 +2008,7 @@ def _collect_stream(
     partial_calls: dict[int, dict[str, str]] = {}
     finish_reason: str | None = None
     usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     text_filter: ToolCallTextFilter | HarmonyTextFilter | None = None
     thinking_filter: ThinkingFilter | None = None
     checked = {"content": 0, "reasoning": 0}
@@ -2038,6 +2044,8 @@ def _collect_stream(
             raise ServerError(f"{server} error: {message}")
         if isinstance(event.get("usage"), dict):
             usage = event["usage"]
+        if isinstance(event.get("timings"), dict):
+            timings = event["timings"]
         for choice in event.get("choices") or []:
             delta = choice.get("delta") or {}
             if choice.get("finish_reason"):
@@ -2099,6 +2107,7 @@ def _collect_stream(
     if thinking:
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
+    usage = usage or _timings_usage(timings)
     if finish_reason in (None, "stop") and _used_up(usage, max_tokens):
         finish_reason = "length"
     # Cut as a loop, a reply is cut short as at the token limit: a call it
@@ -2139,6 +2148,27 @@ def _unread_call(text: str) -> str:
     """The text of the first ``<tool_call>`` block in text that is not empty."""
     blocks = (block.strip() for block in _TOOL_CALL_BLOCK.findall(text))
     return next((block for block in blocks if block), "")
+
+
+def _timings_usage(timings: dict[str, Any]) -> dict[str, Any]:
+    """Token counts in usage's form, from llama-server's timings (#261).
+
+    Without them a cut-off call is not asked for again, the token line reads 0
+    and the benchmark has no speeds. cache_n, the start of the prompt kept
+    from the request before, is in the prompt's count, and is also given as
+    OpenAI's cached_tokens, since it was not read again.
+    """
+    # llama-server builds before cache_n do not say what they reused.
+    cached = timings.get("cache_n", 0)
+    read = timings.get("prompt_n")
+    written = timings.get("predicted_n")
+    if not (type(cached) is type(read) is type(written) is int):
+        return {}
+    return {
+        "prompt_tokens": cached + read,
+        "completion_tokens": written,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    }
 
 
 def _used_up(usage: dict[str, Any], max_tokens: int | None) -> bool:

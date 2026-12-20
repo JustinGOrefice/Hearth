@@ -237,7 +237,10 @@ picks models, `--report` compares saved runs), and switch models with
 `/model`. The results file lists, for each run, the tool calls that failed
 and the edits `edit_file` made only by ignoring blank lines or indentation,
 and for each step its prompt and reply tokens, the seconds to the first token
-(reading the prompt) and the seconds after it (decoding). The summary shows
+(reading the prompt) and the seconds after it (decoding). llama.cpp keeps the
+start of the prompt from the step before and reads only the rest; the file
+gives the part it kept as `cached_tokens`, and the reading speed leaves it out
+(#261). The summary shows
 the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
 column, generated tokens over all the task's seconds, mixed them up with the
 time tools took, and showed 6.5 when decoding ran at about 10.
@@ -367,13 +370,12 @@ working drew no power that could be measured, on either backend. This was 8
 of the tasks, twice for each model, on Windows' Balanced plan at brightness
 69, with main at 81f6556 (#264).
 
-Two things work differently on llama.cpp:
-
-- Hearth gets no token counts from it through Lemonade, so a tool call cut
-  off at `HEARTH_MAX_TOKENS` is not asked for again (#261).
-- With thinking on, these builds sometimes write a whole reply as thinking,
-  and Hearth asks them to go on (see "Answers left in the thinking" in
-  [Keeping steps few and short](Keeping-Steps-Short)).
+With thinking on, these builds sometimes write a whole reply as thinking,
+and Hearth asks them to go on (see "Answers left in the thinking" in
+[Keeping steps few and short](Keeping-Steps-Short)). Lemonade passes on no
+token counts from llama.cpp, so Hearth reads them from llama-server's own
+timings at the end of each reply (#261). Before that, a tool call cut off at
+`HEARTH_MAX_TOKENS` was not asked for again, and the token counts read 0.
 
 All of this is from one laptop (Ryzen AI 9 365, Radeon 880M, 32 GB of RAM),
 plugged in except for the battery figures.

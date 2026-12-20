@@ -86,7 +86,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   whose token count reaches the limit counts as cut off whatever it ends
   with (#107). Hearth then asks for that reply once more, with a limit of
   all the room left in the model's window after the prompt, less 256 tokens,
-  and shows a note that it did (#125). Telling the model to send less does
+  and shows a note that it did (#125). The prompt's size is the server's
+  count; on Lemonade's llama.cpp backend that comes from llama-server's
+  timings (#261). Telling the model to send less does
   not help on its own: it writes the whole file again each time. Asked for a
   file of thirty functions with a limit of 600 tokens, Hearth without the
   second ask was cut off 11 to 25 times and wrote no file in 5 runs of 5.
