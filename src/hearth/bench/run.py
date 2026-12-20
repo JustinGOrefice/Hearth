@@ -106,7 +106,9 @@ class TaskResult:
     # One entry per step: prompt_tokens, completion_tokens, first_token_seconds
     # (reading the prompt) and decode_seconds (writing the reply), so the time
     # a step spent waiting on the model can be told from the time its tools
-    # took. Empty in results saved before steps were timed.
+    # took, and cached_tokens when the server kept part of the prompt from the
+    # step before and did not read it again (llama.cpp, #261). Empty in
+    # results saved before steps were timed.
     step_timings: list[dict[str, float]] = field(default_factory=list)
     # False in results saved before #98, whose replies were cut to REPLY_KEEP.
     reply_whole: bool = False
@@ -395,6 +397,7 @@ def _run_and_check(
             "completion_tokens": t.completion_tokens,
             "first_token_seconds": round(t.first_token_seconds, 2),
             "decode_seconds": round(t.decode_seconds, 2),
+            **({"cached_tokens": t.cached_tokens} if t.cached_tokens else {}),
         }
         for t in stats.timings
     ]
@@ -517,8 +520,10 @@ def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
 
     Generated tokens over a task's seconds would mix the two, and count the
     time tools took too: that showed 6.5 tokens/s where decoding ran at about
-    10. Reading is prompt tokens over the wait for the first token; decoding
-    is the tokens after the first over the seconds after it. A step whose
+    10. Reading is prompt tokens over the wait for the first token, leaving
+    out the tokens the server kept from the step before, since it did not
+    read those again (llama.cpp, #261); decoding is the tokens after the
+    first over the seconds after it. A step whose
     reply came without token counts (one cut off as a loop, say) is left out
     of the rates, which are None for results saved before steps were timed.
     """
@@ -527,7 +532,7 @@ def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
     wrote = [t for t in steps if t["completion_tokens"]]
     reading = sum(t["first_token_seconds"] for t in read)
     decoding = sum(t["decode_seconds"] for t in wrote)
-    prompt_tokens = sum(t["prompt_tokens"] for t in read)
+    prompt_tokens = sum(t["prompt_tokens"] - t.get("cached_tokens", 0) for t in read)
     decoded = sum(t["completion_tokens"] - 1 for t in wrote)
     prompt_rate = round(prompt_tokens / reading, 1) if reading else None
     decode_rate = round(decoded / decoding, 1) if decoding else None
