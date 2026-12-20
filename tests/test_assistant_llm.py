@@ -1079,6 +1079,70 @@ def test_what_is_not_declared_a_string_is_read_as_json(spec: dict) -> None:
     assert call.arguments == {"n": 1}
 
 
+# Home Assistant's, as its MCP server sends it (#160).
+LIVE_CONTEXT = {
+    "type": "function",
+    "function": {
+        "name": "home_homeassistant__GetLiveContext",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                "area": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ('["light"]', ["light"]),
+        ('["light", "sensor"]', ["light", "sensor"]),
+        ("light", "light"),
+        ('"light"', '"light"'),
+        ("[light", "[light"),
+        ("12", "12"),  # a number where the tool takes no number is text
+        ('{"a": 1}', '{"a": 1}'),  # and so is an object where it takes none
+    ],
+)
+def test_a_list_for_a_parameter_that_takes_text_or_a_list_is_a_list(
+    written: str, read: Any
+) -> None:
+    # Kept as text, ["light"] matched no domain of the house (#256).
+    tool = "home_homeassistant__GetLiveContext"
+    (call,) = parse_text_tool_calls(xml_call(tool, domain=written), [LIVE_CONTEXT])
+    assert call.arguments == {"domain": read}
+    assert json.loads(call.raw_arguments) == call.arguments
+    # Where the tool takes only text, the value stays as written (#83).
+    (call,) = parse_text_tool_calls(xml_call(tool, area=written), [LIVE_CONTEXT])
+    assert call.arguments == {"area": written}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"type": ["string", "object"]},
+        {"oneOf": [{"type": "object"}, {"type": "string"}]},
+        {"anyOf": [{"type": "null"}, {"anyOf": [{"type": "string"}, {"type": "object"}]}]},
+    ],
+)  # fmt: skip
+def test_an_object_for_a_parameter_that_takes_text_or_an_object_is_one(
+    spec: dict,
+) -> None:
+    save = {"function": {"name": "save", "parameters": {"properties": {"v": spec}}}}
+    (call,) = parse_text_tool_calls(xml_call("save", v='{"a": [1]}'), [save])
+    assert call.arguments == {"v": {"a": [1]}}
+    (call,) = parse_text_tool_calls(xml_call("save", v='["a"]'), [save])
+    assert call.arguments == {"v": '["a"]'}  # it takes no list
+
+
 def test_a_streamed_xml_call_is_read_with_the_tools_of_the_request() -> None:
     body = sse(
         delta(content="Write the config.\n</think>\n\n"),
