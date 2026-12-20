@@ -51,6 +51,22 @@ reading local files. A search query leaves the machine, so keep private \
 details out of it."""
 
 
+NEXT_DAYS = 7
+
+
+def next_days(now: datetime) -> str:
+    """The seven days after `now`'s, each by name and date, as tools take one:
+    Wednesday 2026-03-11, Thursday 2026-03-12, ...
+
+    A small model works out "Friday" from today's date in its head, and gets
+    it wrong: Qwen3.5-4B-NPU asked a calendar for Saturday in 3 of 5 runs
+    (#259). With the days listed it copies one instead. Seven, so that each
+    weekday is there once, today's own as next week's.
+    """
+    days = (now.date() + timedelta(days=n) for n in range(1, NEXT_DAYS + 1))
+    return ", ".join(f"{day:%A} {day.isoformat()}" for day in days)
+
+
 def time_zone(now: datetime) -> str:
     """The zone `now` is in, as its offset from UTC and its name where it has
     one: UTC-05:00 (EST). A time without a zone is the computer's own."""
@@ -97,6 +113,8 @@ def build_system_prompt(
         # prompt prefix from reusing anything after it (#29). The model can
         # run date when it needs the time.
         f"- Date: {now:%A, %B %d, %Y}\n"
+        # Like the date, the same all day.
+        f"- Next days: {next_days(now)}\n"
         # A calendar server may give times in UTC and read them so, and the
         # model then needs the zone to ask for the user's day (#167). It
         # changes twice a year at most, so the prompt stays the same.
