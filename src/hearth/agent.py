@@ -555,6 +555,9 @@ class StepTiming:
     completion_tokens: int
     first_token_seconds: float  # reading the prompt
     decode_seconds: float  # writing the rest of the reply
+    # Of prompt_tokens, those the server kept from the request before and did
+    # not read again (llama.cpp, #261).
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -1671,9 +1674,15 @@ def _count(completion: Completion, stats: TurnStats) -> None:
     stats.prompt_tokens += prompt_tokens
     stats.completion_tokens += completion_tokens
     if timing := completion.timing:
+        details = completion.usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
         stats.timings.append(
             StepTiming(
-                prompt_tokens, completion_tokens, timing.first_token, timing.decoding
+                prompt_tokens,
+                completion_tokens,
+                timing.first_token,
+                timing.decoding,
+                cached if isinstance(cached, int) else 0,
             )
         )
 
