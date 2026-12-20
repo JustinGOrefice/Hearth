@@ -191,17 +191,26 @@ summarize my unread email from Alice
 draft a reply to Dana saying Thursday works
 ```
 
-The system prompt gives the model today's date and the time zone, and it
-runs `date` for the time. On the [benchmark](Choosing-a-Model)'s fake
-calendar the date was enough: `bonsai-2:27b` and `ornith-1.5:9b` asked for
-the right day for "tomorrow" and "Friday" in every run. On a real
-Outlook.com calendar, before the prompt gave the zone, `bonsai-2:27b` asked
-for tomorrow in UTC, and gave an event at 7 pm on Friday, New York time, as
-Saturday's (#167). With the zone, it asked for New York's days. The server
-still gave times in UTC, and it turned them into New York's, all but one: a
-dinner at 7 pm, which is midnight in UTC, came out as 11 pm. With the server
-set to give New York's times instead (`MS365_MCP_DEFAULT_TIMEZONE`, under
-[Outlook.com](#outlookcom-mail-and-calendar)), it gave 7 pm in both runs.
+The system prompt gives the model today's date, the dates of the next seven
+days by name (`- Next days: Wednesday 2026-03-11, …`), and the time zone,
+and the model runs `date` for the time. On the
+[benchmark](Choosing-a-Model)'s fake calendar the date alone was enough for
+`bonsai-2:27b` and `ornith-1.5:9b`: they asked for the right day for
+"tomorrow" and "Friday" in every run. It was not for Qwen3.5-4B-NPU, which
+most often asked for that weekday in the week just gone: "Sunday", asked on
+a Monday, became the day before. Asked about a weekday from four dates, two
+of them near a month's end and one near the year's (21 questions, #259), its
+first call asked for the right day in 9 with the date alone, and in 19 with
+the next days listed. Writing those days without the year ("Wednesday, March
+11") got 16, and at the year's end it asked for days in the past again. On a
+real Outlook.com calendar, before the prompt gave the zone, `bonsai-2:27b`
+asked for tomorrow in UTC, and gave an event at 7 pm on Friday, New York
+time, as Saturday's (#167). With the zone, it asked for New York's days. The
+server still gave times in UTC, and it turned them into New York's, all but
+one: a dinner at 7 pm, which is midnight in UTC, came out as 11 pm. With the
+server set to give New York's times instead (`MS365_MCP_DEFAULT_TIMEZONE`,
+under [Outlook.com](#outlookcom-mail-and-calendar)), it gave 7 pm in both
+runs.
 
 On Google, in December 2026, `bonsai-2:27b` answered all four (one run
 each). It asked Calendar for the right days, and found the mail by searching
