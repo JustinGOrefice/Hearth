@@ -418,6 +418,11 @@ _OFFER = re.compile(
     r"\bif you('d| would)? (like|want|prefer)\b",
     re.IGNORECASE,
 )
+# What a model writes for ' besides ': the patterns above have only '.
+# Qwen3.5-4B-NPU wrote "I’ll use the mail_send_email function with his email
+# address" with no call, and went un-nudged: nothing was sent (#288). It
+# wrote ’ in 5 of 231 replies in #258's runs.
+_APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})
 # A whole reply that only reports progress: "Found the port configuration!"
 _PROGRESS_ONLY = re.compile(
     r"^(found|located|got) (it|them|the\b[^.!?\n]{0,60})[.!]*$", re.IGNORECASE
@@ -1837,6 +1842,7 @@ def is_turn_start(message: dict[str, Any]) -> bool:
 
 def announces_step(text: str) -> bool:
     """True when a reply ends by promising an action instead of finishing."""
+    text = text.translate(_APOSTROPHES)
     if _PROGRESS_ONLY.match(text.strip()):
         return True
     tail = text.strip()[-300:]

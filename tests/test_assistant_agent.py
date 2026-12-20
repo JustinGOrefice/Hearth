@@ -2807,6 +2807,25 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         # ...and steps that only speak of the user or of telling.
         ("The logs tell me nothing, so I'll check the config.", True),
         ("Let me know if this is wrong. I'll check the file now.", True),
+        # Apostrophes other than ', as Qwen3.5-4B-NPU writes them (#288).
+        (
+            "I need to send an email to Ben confirming he\u2019s free for lunch on "
+            "Thursday. I\u2019ll use the mail_send_email function with his email "
+            "address (ben@okafor.example) based on the earlier email thread.",
+            True,
+        ),
+        ("Let\u2019s check the config.", True),
+        ("I\u2018m going to read the file.", True),
+        ("I\u02bcll read the file.", True),
+        (
+            "I can\u2019t turn on a heater that doesn\u2019t exist. If you\u2019d "
+            "like, I will turn on the Garage Light instead.",
+            False,
+        ),
+        (
+            "Understood. I\u2019ll use uv from now on. Let me know what\u2019s next!",
+            False,
+        ),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
@@ -2824,6 +2843,27 @@ def test_announced_step_after_tool_use_gets_nudged(
     agent = make_agent(model, settings, tmp_path)
 
     assert agent.run("check things") == "All done: nothing to fix."
+    assert agent.last_stats.nudges == 1
+    assert {"role": "user", "content": NUDGE} in agent.messages
+
+
+def test_a_step_announced_with_a_curly_apostrophe_gets_nudged(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked to reply to Ben, Qwen3.5-4B-NPU listed the mail and wrote this,
+    # with no call. Un-nudged, the turn ended and nothing was sent (#288).
+    promise = (
+        "I need to send an email to Ben confirming he\u2019s free for lunch on "
+        "Thursday. I\u2019ll use the mail_send_email function with his email "
+        "address (ben@okafor.example) based on the earlier email thread."
+    )
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion(promise),
+        Completion("Sent."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("Reply to Ben that I'm free for lunch on Thursday.") == "Sent."
     assert agent.last_stats.nudges == 1
     assert {"role": "user", "content": NUDGE} in agent.messages
 

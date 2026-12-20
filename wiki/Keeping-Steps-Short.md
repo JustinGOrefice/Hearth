@@ -9,7 +9,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   that", "tell me which one", "if you'd like"), is an answer and gets no
   nudge. Nudged after such an offer, `ornith-1.5:9b` wrote that the task was
   not finished, and after a second nudge turned on the garage light it had
-  only offered to (#240).
+  only offered to (#240). A curly apostrophe counts as a straight one:
+  `Qwen3.5-4B-NPU` sometimes writes "I’ll", and one such reply, "I’ll use
+  the mail_send_email function…", ended its turn with nothing sent (#288).
 - **Commands written as text.** Told to make the call, the model often writes
   the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
   reply that is only one such command, or some words and then a
