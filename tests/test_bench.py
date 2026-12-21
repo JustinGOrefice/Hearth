@@ -42,7 +42,7 @@ from hearth.bench.run import (
     summarize,
     task_settings,
 )
-from hearth.bench.tasks import TASKS, Task, numbers_in
+from hearth.bench.tasks import TASKS, Task, counted, numbers_in
 from hearth.bench.web import SEARCH_URL
 from hearth.config import Settings
 from hearth.llm import (
@@ -449,6 +449,58 @@ def test_many_files_accepts_the_module_form(tmp_path: Path) -> None:
 )
 def test_project_definition_accepts_other_spellings(reply: str) -> None:
     assert BY_NAME["project-definition"].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n \t\r\n", "\n", " "])
+def test_project_retries_does_not_count_seconds_as_tries(separator: str) -> None:
+    # "30.0 seconds" counts seconds, whatever comes after it (#262).
+    reply = (
+        "**Total wait time: 2.0 + 4.0 + 8.0 + 16.0 = 30.0 seconds**"
+        f"{separator}So newsdesk tries **5 times** and waits a total of "
+        "**30 seconds** between the tries."
+    )
+    assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    "wait",
+    ["30 seconds", "30000 milliseconds", "30000 msecs", "30000ms", "0.5 minutes",
+     "0.5 mins", "0.0083 hours", "0.0083 hrs"],
+)  # fmt: skip
+def test_a_wait_is_no_count_of_the_tries_on_the_next_line(wait: str) -> None:
+    assert counted(f"Total wait: {wait}\nTries: 5", "times|tries|attempts") == []
+
+
+def test_project_retries_passes_a_count_with_its_noun_before_it() -> None:
+    # Neither wait is paired with "Tries" on the next line, so the 5 is
+    # checked as a number.
+    reply = "Total wait: 30 seconds = 30000 milliseconds\nTries: 5"
+    assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+def test_a_count_of_days_is_still_a_count() -> None:
+    # Days are left out of the units of time: pdf-page-two counts them.
+    assert counted("give 30 days notice", "days?") == [30.0]
+
+
+def test_a_total_given_as_a_headline_before_its_parts_passes() -> None:
+    reply = "**Total: 3**\n\nCalls:\n- signup.py: 2 calls\n- billing.py: 1 call"
+    assert BY_NAME["count-calls"].check(reply, Path()) is None
+
+
+def test_a_wrong_headline_fails_beside_a_numbered_list() -> None:
+    # The list marker "4." is no count of test files.
+    reply = (
+        "**Answer: 5**\n\nTest files found:\n1. test_api.py\n2. test_models.py\n"
+        "3. test_utils.py\n4. test_views.py\n5. conftest.py"
+    )
+    assert BY_NAME["count-tests"].check(reply, Path()) == "reply gives 5, not 4"
+
+
+def test_a_wrapped_wrong_count_still_fails() -> None:
+    # If the count lost its noun, the unrelated 5 would pass the fallback.
+    reply = "It takes 5 files and **7**\ntries, waiting 30 seconds."
+    assert BY_NAME["project-retries"].check(reply, Path()) == "reply gives 7, not 5"
 
 
 def test_project_retries_accepts_the_sum_written_out() -> None:

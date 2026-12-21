@@ -133,6 +133,10 @@ _WORD_NUMBER = r"\b(?:" + "|".join(_NUMBER_WORDS) + r")\b"
 # Not a line number: "line 12 calls it", "signup.py:12", "#3", "L12".
 _DIGITS = r"(?<!line )(?<!lines )(?<![\w.,:#])\d+(?:,\d{3})*(?:\.\d+)?"
 _GAP = r"[\s*_`]+"  # spaces, and the markdown around "**9** feeds"
+# A number this follows counts time, whatever comes after it: "30.0 seconds"
+# at the end of a paragraph is no count of the tries in the next (#262).
+# Not days: pdf-page-two counts days.
+_UNIT = r"(?:milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|hours?|hrs?)\b"
 # Words that end what a number counts: in "30 seconds between attempts" the 30
 # is seconds, not attempts.
 _LINKS = (
@@ -163,8 +167,9 @@ _CITED = re.compile(
 def counted(text: str, noun: str) -> list[float]:
     """The numbers text gives as a count of noun: those the noun follows, with at
     most three words between that do not link to something else ("**9** RSS
-    feeds", "5 times", "30 s", "30s"). A count cited as someone else's is left
-    out: in "9 feeds; the README claims 12 feeds" the answer is 9."""
+    feeds", "5 times"). A number a unit of time up to hours follows ("30
+    seconds", "30s", "2 hrs") is no count, whatever comes after it. A count cited as someone else's is
+    left out: in "9 feeds; the README claims 12 feeds" the answer is 9."""
     return _counts(text, noun)[0]
 
 
@@ -172,7 +177,7 @@ def _counts(text: str, noun: str) -> tuple[list[float], list[float]]:
     """counted(), and the counts it left out as cited."""
     word = rf"(?!{_LINKS})[a-z][\w'-]*"
     pattern = re.compile(
-        rf"({_DIGITS}|{_WORD_NUMBER})"
+        rf"({_DIGITS}|{_WORD_NUMBER})(?![\d.,]*[\s*_`]*{_UNIT})"
         rf"(?:{_GAP}(?:{word}{_GAP}){{0,3}}?)?(?:{noun})\b",
         re.IGNORECASE,
     )
