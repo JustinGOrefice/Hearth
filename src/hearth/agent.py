@@ -427,12 +427,17 @@ _OFFER = re.compile(
     # up tomorrow's schedule." Nudged, it probed the server with calls that
     # could not help, then gave the same advice again. An imperative to the
     # user, or "you need to", that starts the sentence...
-    r"^((please|just|first),? )*(you('ll| will)? (need|have) to|run|sign( back)? in|"
-    r"log( back)? in|reconnect|restart|install|enable|start|open|set|add|send|"
-    r"share|paste|provide|confirm|approve|grant|connect|authori[sz]e|type|enter|"
-    r"choose|pick|select|upload|attach|turn on|reply|"
-    # "Give me a moment, I'll check" is a step.
-    r"give(?! me a (moment|sec\w*|minute)\b))\b|"
+    r"^((please|just|first),? )*(you('ll| will)? (need|have) to\b|"
+    # "Sign in again with ...", not "Sign in failed, so I'll retry".
+    r"(sign|log)( back)? in(\s*[,.]|\s+(again|with|to|first|now|using|and)\b)|"
+    r"re-?authenticate\b|authori[sz]e\b|approve\b|"
+    # ...where a verb that is also a noun ("Type errors remain, so I'll fix
+    # them", "Install failed, so I'll retry") or a plan of its own ("First,
+    # open api.py, then I'll edit it") says it is the user's: a command, or
+    # your or me. "Give me a moment, I'll check" is a step.
+    r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
+    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|give|"
+    r"confirm)\s+(`|your\b|me\b(?! a (moment|sec\w*|minute)\b)))|"
     # ...or what it waits on: "Once you've signed in, I'll ...", "I'll check
     # again as soon as you have". Not "when you" after the step, which can be
     # the past: "I'll read the file you named when you asked".

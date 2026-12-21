@@ -2874,18 +2874,22 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         # ...and the other ways of saying it.
         ("Once you've signed in, I'll pull up tomorrow's schedule.", False),
         ("Once you have signed in, I'll check again.", False),
+        ("Log back in, and I'll check your mail.", False),
+        ("Sign in with `hearth mcp login mail` and I'll read it.", False),
+        ("Approve the permission prompt, and I'll send it.", False),
         ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
         ("When you have reconnected, I'll read your mail.", False),
         ("I'll pull up your schedule as soon as you've signed in.", False),
         ("I'll wait until you have signed in.", False),
         ("Please sign in again with `hearth mcp login mail`, and I'll check.", False),
-        ("First, restart Lemonade Server, then I'll try again.", False),
+        ("First, restart your server, then I'll try again.", False),
+        ("Send me the address, and I'll email her.", False),
         (
             "You'll need to run `hearth mcp login calendar` first, and then I'll "
             "read it.",
             False,
         ),
-        ("Set HEARTH_SEARCH_URL and I will search for it.", False),
+        ("Set `HEARTH_SEARCH_URL` and I will search for it.", False),
         # Steps of its own, which must still be nudged.
         ("Let me check the file, and I'll fix it.", True),
         ("Give me a moment, I'll check the file.", True),
@@ -2894,6 +2898,15 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Reading the file you named when you asked.", True),
         ("I'll read the file you named when you asked.", True),
         ("Opening the calendar, then I'll list the events.", True),
+        # A verb that is also a noun, or a plan of its own (#298's review).
+        ("Type errors remain in cli.py, so I'll fix them next.", True),
+        ("Install failed with a timeout, so I'll retry with uv.", True),
+        ("Run 2 failed on the same test, so I'll check the logs.", True),
+        ("Start time is still wrong in the config; I'll fix it now.", True),
+        ("Set-up is done, and I'll run the tests now.", True),
+        ("First, open api.py, then I'll edit the function.", True),
+        ("Sign-in failed, so I'll retry it.", True),
+        ("Sign in failed for the calendar, so I'll try again.", True),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
