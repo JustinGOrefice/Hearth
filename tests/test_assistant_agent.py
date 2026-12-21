@@ -2891,7 +2891,9 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
             "read it.",
             False,
         ),
-        ("Set `HEARTH_SEARCH_URL` and I will search for it.", False),
+        ("Please set `HEARTH_SEARCH_URL`, and I will search for it.", False),
+        ("Please open `api.py`, and I'll fix the import.", False),
+        ("Run hearth --doctor, and I'll read what it says.", False),
         # Steps of its own, which must still be nudged.
         ("Let me check the file, and I'll fix it.", True),
         ("Give me a moment, I'll check the file.", True),
@@ -2913,6 +2915,13 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Start time is still wrong in the config; I'll fix it now.", True),
         ("Set-up is done, and I'll run the tests now.", True),
         ("First, open api.py, then I'll edit the function.", True),
+        # ...also with the model's own file or command in backticks.
+        ("First, open `api.py`, then I'll edit the function.", True),
+        ("Open `api.py` next, and I'll fix the import.", True),
+        ("First, run `uv sync`, then I'll rerun the tests.", True),
+        ("Add `import os` at the top, then I'll run the tests.", True),
+        ("Set `HEARTH_SEARCH_URL` and I will search for it.", True),
+        ("Please give me a moment, I'll check.", True),
         ("Sign-in failed, so I'll retry it.", True),
         ("Sign in failed for the calendar, so I'll try again.", True),
         # "You" in what happens or happened, with a step of its own after it.

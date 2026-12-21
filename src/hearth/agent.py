@@ -412,6 +412,11 @@ _ANNOUNCED_STEP = re.compile(
     r"[^?\n]*$",
     re.IGNORECASE,
 )
+# What the user is asked to do in a last sentence that waits on them (#295).
+_ASKED_OF_USER = (
+    r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
+    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|confirm)"
+)
 # A last sentence that waits for the user ends a turn, as a question does,
 # even with a step in it: "Or if the heater exists under a different name,
 # let me know and I'll try that." Nudged as a step announced, ornith-1.5:9b
@@ -433,14 +438,17 @@ _OFFER = re.compile(
     r"re-?authenticate\b|authori[sz]e\b|approve\b|"
     # ...where a verb that is also a noun ("Type errors remain, so I'll fix
     # them", "Install failed, so I'll retry") or a plan of its own ("First,
-    # open api.py, then I'll edit it") says it is the user's: a command, or
-    # your or me...
-    r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
-    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|"
-    r"confirm)\s+(`|your\b|me\b)|"
+    # open `api.py`, then I'll edit it", "Run `uv sync`, then I'll rerun the
+    # tests") says it is the user's: your, me, or a hearth command, which
+    # only the user runs. A backtick alone doesn't: the model's own file
+    # names and commands have them too (#298's review)...
+    rf"{_ASKED_OF_USER}\s+(your\b|me\b|`?hearth\b)|"
     # ...but not give me: "Give me a moment, I'll check", "Give me a bit, I'll
-    # look" ask for time, and are steps (#298's review).
-    r"give\s+(`|your\b))|"
+    # look" ask for time, and are steps.
+    r"give\s+your\b)|"
+    # A model doesn't say please to itself: "Please open `api.py`, and I'll
+    # fix the import."
+    rf"^please,? ((just|first),? )*{_ASKED_OF_USER}\b|"
     # ...or a clause that waits on the user, straight before the promise:
     # "Once you've signed in, I'll ...". Not where the clause says what
     # happens, or happened: "When you call add() with strings, it joins them,
