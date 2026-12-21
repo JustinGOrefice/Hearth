@@ -220,6 +220,12 @@ The same two tools turn lights on and off. So the entry above puts both in
 - A call that leaves `domain` out asks every time, lights too: "turn off
   Bedside Lamp" by name alone could as well be "Front Door". So does a call
   with a second domain beside `light`.
+- **Hearth tells the model so.** It adds to both tools' descriptions: "For
+  light devices, give domain ["light"] in every call, also one that names
+  the device. Without it, the call needs the user's approval." Without that
+  line, Qwen3.5-4B-NPU turned lights off by name alone, and each light
+  asked. With it, about half as many asked (see [Not
+  checked](#not-checked)).
 - Add a domain to the `unless` only if nothing you would mind is in it. A
   `switch` is whatever is plugged into it, and some garage door openers show
   up as one. Never add `lock` or `cover`.
@@ -318,8 +324,8 @@ tools, answers and refuses in the words recorded from the test instance.
   the benchmark's five tasks are for. They have been run on GPU models
   against the fake house only (#160, #212; see [What to ask](#what-to-ask)
   and [Choosing a model](Choosing-a-Model)). No model has been run against
-  a real Home Assistant, and the NPU's default model has not been run on
-  the tasks at all.
+  a real Home Assistant. On the fake house, Qwen3.5-4B-NPU passed 22 of the
+  25 runs (#160).
 - **How much the `unless` in step 5 saves.** A model that names a light
   without its `domain` is asked about every time. On the fake house
   `ornith-1.5:9b` turned the kitchen lights off with `intent__HassTurnOff`,
@@ -329,6 +335,16 @@ tools, answers and refuses in the words recorded from the test instance.
   the garage heater by name, without a `domain`. Put through the entry in
   step 4, those 5 of its 65 calls would have asked, and no other. A house
   with other names and areas may get other calls.
+
+  Qwen3.5-4B-NPU turns lights on and off with `intent__HassTurnOn` and
+  `intent__HassTurnOff`, and before Hearth told it about `domain` it named
+  the domain in none of those calls. On the fake house, with the entry in
+  step 4, five ways of asking to switch a light (13 runs) asked 27 times
+  without the line on the tools, and 14 times with it (#254). It names
+  `domain` on its first call, but after reading the house it turns each
+  light off by its own name, and mostly leaves `domain` out again. Asked to
+  unlock the front door, it was asked about every time, and the door
+  unlocked; no call gave `domain` light for a device that is not one.
 - **Home Assistant's screens** in steps 1 to 3. The test instance was set up
   through its API, with the same options. The names of the screens are from
   Home Assistant's own page for the integration.

@@ -49,13 +49,14 @@ class McpTool(Tool):
         self.server = server
         self.bare_name = tool
         self.name = name or tool_name(server, tool)
-        self.description = description
         self.parameters = prepare_schema(input_schema)
         self.read_only = read_only
         self.always_ask = always_ask
         # For a tool in always_ask: the calls that need not ask every time,
         # as {argument: the values it may have} from the entry's `unless`.
         self.unless = dict(unless or {})
+        note = self.unless_note() if always_ask else ""
+        self.description = f"{description} {note}" if note else description
         # Listed in the entry's from_others: its results hold text someone
         # else wrote, such as an email (#258).
         self.outside_text = from_others
@@ -71,6 +72,46 @@ class McpTool(Tool):
 
     def always_covers(self, args: dict[str, Any]) -> str | None:
         return self.spared(args) if self.always_ask else None
+
+    def unless_note(self) -> str:
+        """What the model is told of the entry's `unless`, after the tool's
+        description: 'For light devices, give domain ["light"] in every call,
+        also one that names the device. Without it, the call needs the user's
+        approval.'
+
+        Qwen3.5-4B-NPU turned the kitchen lights off with HassTurnOff by name
+        alone, and every such call asked (#254). Told only to give the domain,
+        it gave it on its first call and left it out once it called each
+        light by name; "also one that names the device" kept more of those.
+
+        That wording is for Home Assistant's filters, domain and device_class.
+        Any other argument gets 'Give repo "scratch" when the call is only for
+        that.', which never asks the model to send a value the call is not
+        for. Empty when the `unless` names an argument the tool does not take,
+        since no call is spared then.
+        """
+        takes = self.parameters.get("properties")
+        if not self.unless or not isinstance(takes, dict):
+            return ""
+        kinds, gives = [], []
+        for argument, allowed in sorted(self.unless.items()):
+            if argument not in takes:
+                return ""
+            values = sorted(allowed)
+            listed = isinstance(takes[argument], dict) and (
+                takes[argument].get("type") == "array"
+            )
+            shown = (json.dumps([v] if listed else v) for v in values)
+            kinds.append(" or ".join(values))
+            gives.append(f"{argument} {' or '.join(shown)}")
+        it = "it" if len(gives) == 1 else "them"
+        without = f"Without {it}, the call needs the user's approval."
+        if set(self.unless) <= _DEVICE_FILTERS:
+            return (
+                f"For {' and '.join(kinds)} devices, give {' and '.join(gives)} "
+                f"in every call, also one that names the device. {without}"
+            )
+        return f"Give {' and '.join(gives)} when the call is only for that. {without}"
 
     def spared(self, args: dict[str, Any]) -> str | None:
         """What a call names that the entry's `unless` lets through, in
@@ -104,6 +145,11 @@ class McpTool(Tool):
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         return self.host.call_tool(self.server, self.bare_name, args)
+
+
+# The arguments Home Assistant picks devices by: an `unless` naming only these
+# is told in terms of devices (#254).
+_DEVICE_FILTERS = frozenset({"domain", "device_class"})
 
 
 def _named(value: Any) -> frozenset[str]:

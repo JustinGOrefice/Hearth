@@ -519,6 +519,7 @@ HASS_SCHEMA = {
 }
 
 
+REPO_SCHEMA = {"type": "object", "properties": {"repo": {"type": "string"}}}
 LIGHTS = {"area": "Kitchen", "domain": ["light"]}
 NAME = "home_intent__HassTurnOff"
 
@@ -655,6 +656,70 @@ def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
     assert policy.check(tool, {"name": "x"}).allowed
     assert policy.check(tool, {"name": "y"}).allowed  # the whole tool, as before
     assert asked == ["home_HassTurnOn"]
+
+
+@pytest.mark.parametrize(
+    ("unless", "schema", "note"),
+    [
+        ({"domain": frozenset({"light"})}, HASS_SCHEMA,
+         'For light devices, give domain ["light"] in every call, also one that '
+         "names the device. Without it, the call needs the user's approval."),
+        ({"domain": frozenset({"switch", "light"})}, HASS_SCHEMA,
+         'For light or switch devices, give domain ["light"] or ["switch"] in '
+         "every call, also one that names the device. Without it, the call "
+         "needs the user's approval."),
+        # A server whose domain is one string.
+        ({"domain": frozenset({"light"})},
+         {"type": "object", "properties": {"domain": {"type": "string"}}},
+         'For light devices, give domain "light" in every call, also one that '
+         "names the device. Without it, the call needs the user's approval."),
+        ({"domain": frozenset({"cover"}), "device_class": frozenset({"blind"})},
+         HASS_SCHEMA,
+         'For blind and cover devices, give device_class ["blind"] and domain '
+         '["cover"] in every call, also one that names the device. Without '
+         "them, the call needs the user's approval."),
+        # Any other argument: no devices, and nothing that asks the model to
+        # send a value the call isn't for.
+        ({"repo": frozenset({"scratch"})}, REPO_SCHEMA,
+         'Give repo "scratch" when the call is only for that. Without it, the '
+         "call needs the user's approval."),
+        ({"repo": frozenset({"scratch", "sandbox"})}, REPO_SCHEMA,
+         'Give repo "sandbox" or "scratch" when the call is only for that. '
+         "Without it, the call needs the user's approval."),
+        ({"domain": frozenset({"light"}), "repo": frozenset({"scratch"})},
+         {"type": "object", "properties": {**HASS_SCHEMA["properties"],
+                                           **REPO_SCHEMA["properties"]}},
+         'Give domain ["light"] and repo "scratch" when the call is only for '
+         "that. Without them, the call needs the user's approval."),
+    ],
+)  # fmt: skip
+def test_the_model_is_told_what_the_unless_lets_through(
+    unless: dict[str, frozenset[str]], schema: dict[str, Any], note: str
+) -> None:
+    # Qwen3.5-4B-NPU left domain out, and every light it turned off asked (#254).
+    tool = McpTool(
+        Host(), "home", "intent__HassTurnOff", "Turn off.", schema,
+        always_ask=True, unless=unless,
+    )  # fmt: skip
+    assert tool.unless_note() == note
+    assert tool.schema()["function"]["description"] == f"Turn off. {note}"
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        mcp_tool(unless={"name": frozenset({"x"})}),  # not in always_ask
+        turn_off(unless=None),  # always asks, with no unless
+        # An argument the tool doesn't take: no call is let through.
+        McpTool(Host(), "home", "intent__HassTurnOff", "Turn off.",
+                {"type": "object", "properties": {"name": {"type": "string"}}},
+                always_ask=True, unless={"domain": frozenset({"light"})}),
+        McpTool(Host(), "home", "intent__HassTurnOff", "Turn off.", {},
+                always_ask=True, unless={"domain": frozenset({"light"})}),
+    ],
+)  # fmt: skip
+def test_no_note_when_no_call_is_let_through(tool: McpTool) -> None:
+    assert tool.description in ("Turn on.", "Turn off.")
 
 
 def test_always_covers_an_external_tool_for_the_session() -> None:
