@@ -421,7 +421,22 @@ _ANNOUNCED_STEP = re.compile(
 # check the config" is a step.
 _OFFER = re.compile(
     r"\blet me know\b|(^|[,;:]\s*|\b(please|just|and|or)\s+)tell me\b|"
-    r"\bif you('d| would)? (like|want|prefer)\b",
+    r"\bif you('d| would)? (like|want|prefer)\b|"
+    # The user acts first (#295): with the calendar signed out, bonsai-2:27b
+    # answered "Run `hearth mcp login calendar` to reconnect, and I'll pull
+    # up tomorrow's schedule." Nudged, it probed the server with calls that
+    # could not help, then gave the same advice again. An imperative to the
+    # user, or "you need to", that starts the sentence...
+    r"^((please|just|first),? )*(you('ll| will)? (need|have) to|run|sign( back)? in|"
+    r"log( back)? in|reconnect|restart|install|enable|start|open|set|add|send|"
+    r"share|paste|provide|confirm|approve|grant|connect|authori[sz]e|type|enter|"
+    r"choose|pick|select|upload|attach|turn on|reply|"
+    # "Give me a moment, I'll check" is a step.
+    r"give(?! me a (moment|sec\w*|minute)\b))\b|"
+    # ...or what it waits on: "Once you've signed in, I'll ...", "I'll check
+    # again as soon as you have". Not "when you" after the step, which can be
+    # the past: "I'll read the file you named when you asked".
+    r"^when you\b|\b(once|after|as soon as|until) you\b",
     re.IGNORECASE,
 )
 # What a model writes for ' besides ': the patterns above have only '.

@@ -2858,6 +2858,42 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
             "Understood. I\u2019ll use uv from now on. Let me know what\u2019s next!",
             False,
         ),
+        # Steps that wait on the user doing something first (#295):
+        # bonsai-2:27b's answer with the calendar signed out...
+        (
+            "The calendar connection isn't signed in, so I can't see your "
+            "events. Run `hearth mcp login calendar` to reconnect, and I'll "
+            "pull up tomorrow's schedule.",
+            False,
+        ),
+        (
+            "Run `hearth mcp login calendar` to reconnect, and I\u2019ll pull up "
+            "tomorrow\u2019s schedule.",
+            False,
+        ),
+        # ...and the other ways of saying it.
+        ("Once you've signed in, I'll pull up tomorrow's schedule.", False),
+        ("Once you have signed in, I'll check again.", False),
+        ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
+        ("When you have reconnected, I'll read your mail.", False),
+        ("I'll pull up your schedule as soon as you've signed in.", False),
+        ("I'll wait until you have signed in.", False),
+        ("Please sign in again with `hearth mcp login mail`, and I'll check.", False),
+        ("First, restart Lemonade Server, then I'll try again.", False),
+        (
+            "You'll need to run `hearth mcp login calendar` first, and then I'll "
+            "read it.",
+            False,
+        ),
+        ("Set HEARTH_SEARCH_URL and I will search for it.", False),
+        # Steps of its own, which must still be nudged.
+        ("Let me check the file, and I'll fix it.", True),
+        ("Give me a moment, I'll check the file.", True),
+        ("Found it, and I'll fix it now.", True),
+        ("Running the login check now, and I'll report back.", True),
+        ("Reading the file you named when you asked.", True),
+        ("I'll read the file you named when you asked.", True),
+        ("Opening the calendar, then I'll list the events.", True),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
@@ -2913,6 +2949,24 @@ def test_an_answer_that_ends_with_an_offer_is_not_nudged(
                       Completion(offer))  # fmt: skip
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("Turn on the garage heater.") == offer
+    assert agent.last_stats.nudges == 0
+
+
+def test_an_answer_that_waits_on_the_user_signing_in_is_not_nudged(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Nudged, bonsai-2:27b listed the events again and called
+    # calendar_get_event with "test" to probe the server, then gave the same
+    # advice (#295).
+    advice = (
+        "The calendar connection isn't signed in, so I can't see your events. "
+        "Run `hearth mcp login calendar` to reconnect, and I'll pull up "
+        "tomorrow's schedule."
+    )
+    model = FakeModel(Completion("", tool_calls=[call("glob", pattern="*")]),
+                      Completion(advice))  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("what's on my calendar tomorrow?") == advice
     assert agent.last_stats.nudges == 0
 
 

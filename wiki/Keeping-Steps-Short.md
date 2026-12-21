@@ -9,7 +9,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   that", "tell me which one", "if you'd like"), is an answer and gets no
   nudge. Nudged after such an offer, `ornith-1.5:9b` wrote that the task was
   not finished, and after a second nudge turned on the garage light it had
-  only offered to (#240). A curly apostrophe counts as a straight one:
+  only offered to (#240). So is one whose step waits on the user acting
+  first: "Run `hearth mcp login calendar` to reconnect, and I'll pull up
+  tomorrow's schedule", "once you've signed in, I'll …". Nudged after that
+  one, `bonsai-2:27b` made calls that could not help, then gave the same
+  advice again (#295). "Let me check the file, and I'll fix it" is still
+  nudged. A curly apostrophe counts as a straight one:
   `Qwen3.5-4B-NPU` sometimes writes "I’ll", and one such reply, "I’ll use
   the mail_send_email function…", ended its turn with nothing sent (#288).
 - **Commands written as text.** Told to make the call, the model often writes
