@@ -42,7 +42,7 @@ from hearth.bench.run import (
     summarize,
     task_settings,
 )
-from hearth.bench.tasks import TASKS, Task, numbers_in
+from hearth.bench.tasks import TASKS, Task, counted, numbers_in
 from hearth.bench.web import SEARCH_URL
 from hearth.config import Settings
 from hearth.llm import (
@@ -462,11 +462,25 @@ def test_project_retries_does_not_count_seconds_as_tries(separator: str) -> None
     assert BY_NAME["project-retries"].check(reply, Path()) is None
 
 
+@pytest.mark.parametrize(
+    "wait",
+    ["30 seconds", "30000 milliseconds", "30000 msecs", "30000ms", "0.5 minutes",
+     "0.5 mins", "0.0083 hours", "0.0083 hrs"],
+)  # fmt: skip
+def test_a_wait_is_no_count_of_the_tries_on_the_next_line(wait: str) -> None:
+    assert counted(f"Total wait: {wait}\nTries: 5", "times|tries|attempts") == []
+
+
 def test_project_retries_passes_a_count_with_its_noun_before_it() -> None:
-    # The 30 isn't paired with "Tries" on the next line, so the 5 is checked
-    # as a number.
-    reply = "Total wait: 30 seconds\nTries: 5"
+    # Neither wait is paired with "Tries" on the next line, so the 5 is
+    # checked as a number.
+    reply = "Total wait: 30 seconds = 30000 milliseconds\nTries: 5"
     assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+def test_a_count_of_days_is_still_a_count() -> None:
+    # Days are left out of the units of time: pdf-page-two counts them.
+    assert counted("give 30 days notice", "days?") == [30.0]
 
 
 def test_a_total_given_as_a_headline_before_its_parts_passes() -> None:
