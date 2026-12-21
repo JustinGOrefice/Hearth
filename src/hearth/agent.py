@@ -421,18 +421,26 @@ _ASKED_OF_USER = (
 # signed out, bonsai-2:27b answered "Run `hearth mcp login calendar` to
 # reconnect, and I'll pull up tomorrow's schedule." Nudged, it probed the
 # server with calls that could not help, then gave the same advice again.
-# An imperative to the user, or "you need to", that starts the sentence...
+# An imperative to the user that starts the sentence. Each form needs a
+# sign that the user acts, not words that rule out the model acting, which
+# never run out ("Sign in to Google is broken", "hit a 401") (#298's
+# review)...
+_ONLY_THE_USER = (
+    # "Sign in again with ...", "Log back in, and I'll ...". Before to, with or
+    # using, only for your or a hearth command: "Sign in to the calendar
+    # failed, so I'll try again" is a step.
+    r"((sign|log)( back)? in(\s*[,.]|\s+(again|first|and)\b|"
+    r"\s+(to|with|using)\s+(your\b|`?hearth\b))|"
+    r"re-?authenticate\b|authori[sz]e\b|approve\b)"
+)
 _USER_FIRST = (
-    r"^((please|just|first),? )*(you('ll| will)? (need|have) to\b|"
-    # "Sign in again with ...", not "Sign in failed, so I'll retry", nor with
-    # a failure later in its clause: "Sign in to the calendar failed, so I'll
-    # try again" (#298's review). The clause ends at a comma, or at and, so,
-    # then or but: "Sign in again and I'll check why it failed" is the user's.
-    r"(sign|log)( back)? in(?!((?!\b(and|so|then|but)\b)[^,.;])*\b(failed|fails|"
-    r"failing|timed out|times out|errored|errors|didn't|did not|doesn't|does not|"
-    r"isn't|wasn't|won't|worked|works|succeeded|returned|broke)\b)"
-    r"(\s*[,.]|\s+(again|with|to|first|now|using|and)\b)|"
-    r"re-?authenticate\b|authori[sz]e\b|approve\b|"
+    r"^((please|just|first),? )*("
+    + _ONLY_THE_USER
+    # "You need to" with what only the user does: "You'll need to run `hearth
+    # mcp login calendar` first", "You need to sign in to the calendar", not
+    # "You need to reinstall the package, so I'll do that now".
+    + r"|you('ll| will)? (need|have) to ((sign|log)( back)? in\b|"
+    r"re-?authenticate\b|authori[sz]e\b|approve\b|[^,.;]*`?hearth\b)|"
     # ...where a verb that is also a noun ("Type errors remain, so I'll fix
     # them", "Install failed, so I'll retry") or a plan of its own ("First,
     # open `api.py`, then I'll edit it", "Run `uv sync`, then I'll rerun the

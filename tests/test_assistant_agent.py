@@ -2877,7 +2877,9 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Log back in, and I'll check your mail.", False),
         ("Sign in with `hearth mcp login mail` and I'll read it.", False),
         ("Sign in again and I'll check why it failed.", False),
-        ("Sign in to Google, and I'll read your mail.", False),
+        ("Sign in to your Google account, and I'll read your mail.", False),
+        ("You need to log back in, and then I'll check your mail.", False),
+        ("You need to sign in to the calendar, and I'll read it.", False),
         ("Approve the permission prompt, and I'll send it.", False),
         ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
         ("When you have reconnected, I'll read your mail.", False),
@@ -2948,6 +2950,16 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Sign in to the calendar failed, so I'll try again.", True),
         ("Log in with the saved token failed, so I'll retry.", True),
         ("Sign in now fails on the calendar, so I'll retry.", True),
+        # Failures in words of their own, and steps after "you need to"
+        # (#298's review).
+        ("Sign in to Google is broken, so I'll retry with a new token.", True),
+        ("Sign in to the calendar hit a 401, so I'll retry.", True),
+        ("You need to reinstall the package, so I'll do that now.", True),
+        (
+            "You have to restart the server for that to apply, so I'll restart it now.",
+            True,
+        ),
+        ("You need to restart the server first, so I'll restart it now.", True),
         # "You" in what happens or happened, with a step of its own after it.
         (
             "Found the test that broke after you renamed the function, so I'll "
