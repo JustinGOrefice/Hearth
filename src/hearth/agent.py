@@ -417,6 +417,10 @@ _ASKED_OF_USER = (
     r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
     r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|confirm)"
 )
+# The one command only the user can run: it signs in through a browser or a
+# device code. Not hearth/agent.py, hearth's tests, "reinstall hearth", or
+# hearth --doctor, which the model can run itself (#298's review).
+_LOGIN_COMMAND = r"`?hearth mcp login\b"
 # A sentence that tells the user to act first (#295): with the calendar
 # signed out, bonsai-2:27b answered "Run `hearth mcp login calendar` to
 # reconnect, and I'll pull up tomorrow's schedule." Nudged, it probed the
@@ -427,12 +431,14 @@ _ASKED_OF_USER = (
 # review)...
 _ONLY_THE_USER = (
     # "Sign in again with ...", "Log back in, and I'll ...". Before to, with or
-    # using, only for your or a hearth command: "Sign in to the calendar
+    # using, only for your or `hearth mcp login`: "Sign in to the calendar
     # failed, so I'll try again" is a step. Authorize, approve and
     # re-authenticate the same, or before an object: "Approve the prompt",
     # not "Authorize step returned 403, so I'll retry" (#298's review).
     r"(((sign|log)( back)? in|re-?authenticate|authori[sz]e|approve)"
-    r"(\s*[,.]|\s+(again|first|and)\b|\s+(to|with|using)\s+(your\s|`?hearth\b))|"
+    r"(\s*[,.]|\s+(again|first|and)\b|\s+(to|with|using)\s+(your\s|"
+    + _LOGIN_COMMAND
+    + r"))|"
     r"(re-?authenticate|authori[sz]e|approve)\s+(the|your|it|this|access)\b)"
 )
 _USER_FIRST = (
@@ -442,14 +448,14 @@ _USER_FIRST = (
     # mcp login calendar` first", "You need to sign in to the calendar", not
     # "You need to reinstall the package, so I'll do that now".
     + r"|you('ll| will)? (need|have) to ((sign|log)( back)? in\b|"
-    r"re-?authenticate\b|authori[sz]e\b|approve\b|[^,.;]*`?hearth\b)|"
+    r"re-?authenticate\b|authori[sz]e\b|approve\b|[^,.;]*" + _LOGIN_COMMAND + r")|"
     # ...where a verb that is also a noun ("Type errors remain, so I'll fix
     # them", "Install failed, so I'll retry") or a plan of its own ("First,
     # open `api.py`, then I'll edit it", "Run `uv sync`, then I'll rerun the
-    # tests") says it is the user's: your, me, or a hearth command, which
-    # only the user runs. A backtick alone doesn't: the model's own file
+    # tests") says it is the user's: your, me, or `hearth mcp login`, which
+    # only the user can run. A backtick alone doesn't: the model's own file
     # names and commands have them too (#298's review). Nor does me.py...
-    rf"{_ASKED_OF_USER}\s+((your|me)\s|`?hearth\b)|"
+    rf"{_ASKED_OF_USER}\s+((your|me)\s|{_LOGIN_COMMAND})|"
     # ...but not give me: "Give me a moment, I'll check", "Give me a bit, I'll
     # look" ask for time, and are steps.
     r"give\s+your\s)|"

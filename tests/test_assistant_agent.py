@@ -2901,7 +2901,7 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ),
         ("Please set `HEARTH_SEARCH_URL`, and I will search for it.", False),
         ("Please open `api.py`, and I'll fix the import.", False),
-        ("Run hearth --doctor, and I'll read what it says.", False),
+        ("Run hearth mcp login calendar, and I'll read what it says.", False),
         # ...also when the promise is a sentence of its own (#298's review).
         (
             "Run `hearth mcp login calendar` to reconnect. Once that's done, "
@@ -2972,6 +2972,15 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Approve flow broke on the server, so I'll check the logs.", True),
         ("Open me.py, then I'll edit it.", True),
         ("Open your.py, then I'll edit it.", True),
+        # Hearth in a path, or a hearth command the model can run itself: only
+        # `hearth mcp login` is the user's (#298's review).
+        ("Open `hearth/agent.py`, then I'll fix the import.", True),
+        ("First, open hearth.py, then I'll edit it.", True),
+        ("Run `hearth.py` again, then I'll check the output.", True),
+        ("Run hearth's test suite and then I'll fix it.", True),
+        ("You need to reinstall hearth, so I'll do that now.", True),
+        ("You need to restart the hearth server first, so I'll restart it now.", True),
+        ("Run hearth --doctor, and I'll read what it says.", True),
         # "You" in what happens or happened, with a step of its own after it.
         (
             "Found the test that broke after you renamed the function, so I'll "
