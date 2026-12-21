@@ -255,9 +255,33 @@ def test_a_wrong_name_of_a_stopped_servers_tool_runs_nothing(
         assert agent.mcp_servers == []
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert "stopped during the call" in results[0]
-    assert results[1].startswith(
-        "Error: there is no tool named 'google_mail'. Available: "
+    assert results[1] == (
+        "Error: there is no tool named 'google_mail' now. The MCP server google "
+        "is not running: it stopped. Tell the user so, rather than use another "
+        "server's tool."
     )
+
+
+def test_a_running_server_whose_tools_are_all_left_out_is_not_said_to_stop(
+    home: Path, tmp_path: Path
+) -> None:
+    class Model:
+        replies = [
+            Completion("", tool_calls=[ToolCall("c1", "google_mail", {})]),
+            Completion("Sorry."),
+        ]
+
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return self.replies.pop(0)
+
+    # Its allowlist names no tool it has: it runs, with none offered (#293).
+    with bridge_for(stdio("google", tools=["nothing"]), home=home) as bridge:
+        assert bridge.not_running("google") is None
+        settings = Settings(home=home)
+        agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+        agent.run("find the mail from my boss")
+    result = agent.messages[2]["content"]
+    assert result.startswith("Error: there is no tool named 'google_mail'. Available: ")
 
 
 def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(

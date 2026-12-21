@@ -477,6 +477,9 @@ class McpSource(Protocol):
     def take_notices(self) -> list[str]:
         """What there is to tell the user since the last call."""
 
+    def not_running(self, server: str) -> str | None:
+        """Why the server is not running ("" if not known), or None if it is."""
+
 
 class AgentUI:
     """Hooks for showing progress. The default shows nothing."""
@@ -1112,22 +1115,25 @@ class Agent:
             servers = list(self.mcp.servers) if self.mcp else []
             meant = tools_meant(call.name, servers, self.tools)
             tool = bare_match(call.name, self.tools) or self._stand_in(call, meant)
-            named = sorted(servers_meant(call.name, servers, self.tools))
-            if tool is None and named and not meant:
+            if tool is None and not meant and self.mcp is not None:
                 # The servers it names have stopped: their tools are gone, and
-                # another server's would act on what the call never meant (#293).
-                which = (
-                    f"MCP server {named[0]} is"
-                    if len(named) == 1
-                    else f"MCP servers {', '.join(named[:-1])} and {named[-1]} are"
-                )
-                return self._fail(
-                    call,
-                    "unknown-tool",
-                    f"Error: there is no tool named {call.name!r} now, as the "
-                    f"{which} not running. Tell the user so, rather than use "
-                    "another server's tool.",
-                )
+                # another server's would act on what the call never meant
+                # (#293). A running server with none of its tools offered gets
+                # the error below, with no suggestion.
+                named = sorted(servers_meant(call.name, servers, self.tools))
+                why = [(s, self.mcp.not_running(s)) for s in named]
+                if why and all(reason is not None for _, reason in why):
+                    return self._fail(
+                        call,
+                        "unknown-tool",
+                        f"Error: there is no tool named {call.name!r} now. "
+                        + "".join(
+                            f"The MCP server {s} is not running"
+                            + (f": {reason}. " if reason else ". ")
+                            for s, reason in why
+                        )
+                        + "Tell the user so, rather than use another server's tool.",
+                    )
             if tool is None:
                 guess = suggest_grouped_tool(call.name, meant, servers) or suggest_tool(
                     call.name, meant
