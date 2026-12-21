@@ -85,7 +85,7 @@ from hearth.llm import (
     parse_text_tool_calls,
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
-from hearth.prompt import build_system_prompt, read_limited, time_zone
+from hearth.prompt import build_system_prompt, next_days, read_limited, time_zone
 from hearth.tools import (
     EditFileTool,
     ReadFileTool,
@@ -2293,7 +2293,39 @@ def test_system_prompt_gives_the_time_zone(
     # in UTC: the model needs the user's zone to ask for their day (#167).
     now = datetime(2026, 12, 11, 22, 44, tzinfo=zone)
     prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", now)
-    assert f"- Date: Friday, December 11, 2026\n- Time zone: {shown}\n" in prompt
+    assert "- Date: Friday, December 11, 2026\n" in prompt
+    assert f"- Time zone: {shown}\n" in prompt
+
+
+def test_system_prompt_lists_the_next_seven_days(tmp_path: Path) -> None:
+    # A small model worked out "Friday" from Tuesday's date as Saturday (#259).
+    now = datetime(2026, 3, 10, 9, 0)
+    prompt = build_system_prompt(tmp_path, tmp_path / "none", "m", now)
+    assert (
+        "- Date: Tuesday, March 10, 2026\n"
+        "- Next days: Wednesday 2026-03-11, Thursday 2026-03-12, "
+        "Friday 2026-03-13, Saturday 2026-03-14, Sunday 2026-03-15, "
+        "Monday 2026-03-16, Tuesday 2026-03-17\n"
+    ) in prompt
+
+
+def test_the_next_days_run_into_the_next_month_and_year() -> None:
+    assert next_days(datetime(2026, 12, 28, 12, 0)) == (
+        "Tuesday 2026-12-29, Wednesday 2026-12-30, Thursday 2026-12-31, "
+        "Friday 2027-01-01, Saturday 2027-01-02, Sunday 2027-01-03, "
+        "Monday 2027-01-04"
+    )
+    # 2028 is a leap year.
+    assert next_days(datetime(2028, 2, 27)).startswith(
+        "Monday 2028-02-28, Tuesday 2028-02-29, Wednesday 2028-03-01, "
+    )
+
+
+def test_the_next_days_follow_the_day_in_the_users_zone() -> None:
+    # 10:44 pm on Friday in New York is already Saturday in UTC: tomorrow is
+    # still Saturday.
+    now = datetime(2026, 12, 11, 22, 44, tzinfo=timezone(timedelta(hours=-5)))
+    assert next_days(now).startswith("Saturday 2026-12-12, Sunday 2026-12-13, ")
 
 
 def test_a_time_without_a_zone_is_in_the_computers_zone(tmp_path: Path) -> None:
