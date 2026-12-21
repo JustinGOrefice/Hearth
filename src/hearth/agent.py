@@ -30,7 +30,13 @@ from .llm import (
     new_call_id,
     unparsed_call,
 )
-from .mcp_tools import McpTool, bare_match, suggest_grouped_tool, tools_meant
+from .mcp_tools import (
+    McpTool,
+    bare_match,
+    servers_meant,
+    suggest_grouped_tool,
+    tools_meant,
+)
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -1103,9 +1109,25 @@ class Agent:
         if tool is None:
             # A tool of an MCP server called without the server's name:
             # HassTurnOn for home_HassTurnOn.
-            servers = self.mcp.servers if self.mcp else ()
+            servers = list(self.mcp.servers) if self.mcp else []
             meant = tools_meant(call.name, servers, self.tools)
             tool = bare_match(call.name, self.tools) or self._stand_in(call, meant)
+            named = sorted(servers_meant(call.name, servers, self.tools))
+            if tool is None and named and not meant:
+                # The servers it names have stopped: their tools are gone, and
+                # another server's would act on what the call never meant (#293).
+                which = (
+                    f"MCP server {named[0]} is"
+                    if len(named) == 1
+                    else f"MCP servers {', '.join(named[:-1])} and {named[-1]} are"
+                )
+                return self._fail(
+                    call,
+                    "unknown-tool",
+                    f"Error: there is no tool named {call.name!r} now, as the "
+                    f"{which} not running. Tell the user so, rather than use "
+                    "another server's tool.",
+                )
             if tool is None:
                 guess = suggest_grouped_tool(call.name, meant, servers) or suggest_tool(
                     call.name, meant

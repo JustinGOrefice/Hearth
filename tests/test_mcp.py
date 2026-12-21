@@ -49,8 +49,10 @@ from hearth.mcp_tools import (
     parse_form,
     prepare_schema,
     result_text,
+    servers_meant,
     suggest_grouped_tool,
     tool_name,
+    tools_meant,
     unique_names,
 )
 from hearth.permissions import PermissionPolicy
@@ -338,6 +340,46 @@ def test_a_stopped_servers_call_is_not_pointed_at_another_servers_tool() -> None
     assert suggest_grouped_tool(called, available, ["home", "home_lab"]) is None
     # Without home_lab among the servers it would be home's.
     assert suggest_grouped_tool(called, available, ["home"]) == "home_light__SetLevel"
+
+
+@pytest.mark.parametrize(
+    ("called", "servers", "meant"),
+    [
+        # The server with the longest whole name the call starts with (#293).
+        ("home_lab_lock__SetLevel", ["home", "home_lab"], {"home_lab"}),
+        ("Home_Lab_lock__SetLevel", ["home", "home_lab"], {"home_lab"}),
+        ("home_lab.lock__SetLevel", ["home", "home_lab"], {"home_lab"}),
+        ("functions.home_lab_lock__Open", ["home", "home_lab"], {"home_lab"}),
+        ("home_lab", ["home", "home_lab"], {"home_lab"}),
+        ("home_lock__Open", ["home", "home_lab"], {"home"}),
+        ("google_workspace_mail", ["google", "google-workspace"], {"google-workspace"}),
+        # Otherwise by the first word, as before (#272).
+        ("google_gmail__search", ["google-workspace"], {"google-workspace"}),
+        ("google.search_gmail", ["google-workspace"], {"google-workspace"}),
+        ("google_search", ["google-mail", "google-calendar"],
+         {"google-mail", "google-calendar"}),
+        ("functions.read_file", ["read"], set()),
+        ("read_function", ["home"], set()),
+    ],
+)  # fmt: skip
+def test_the_servers_a_made_up_name_is_meant_for(
+    called: str, servers: list[str], meant: set[str]
+) -> None:
+    tools: dict[str, Any] = {**default_tools()}
+    assert servers_meant(called, servers, tools) == meant
+
+
+def test_a_stopped_servers_name_means_none_of_the_running_tools() -> None:
+    # home_lab has stopped: home's tools are left, and none are meant (#293).
+    tools: dict[str, Any] = {**default_tools()}
+    for bare in ["light__SetLevel", "lock__Status"]:
+        tool = McpTool(Host(), "home", bare, "", {})
+        tools[tool.name] = tool
+    assert tools_meant("home_lab_lock__SetLevel", ["home", "home_lab"], tools) == {}
+    assert set(tools_meant("home_lock__Open", ["home", "home_lab"], tools)) == {
+        "home_light__SetLevel",
+        "home_lock__Status",
+    }
 
 
 @pytest.mark.parametrize(
@@ -1321,8 +1363,6 @@ def test_wrong_mcp_group_suggests_the_same_server_action_without_running_it(
         ("hub_github__issues__create", "hub", ["github__issues__open",
                                                "jira__boards__create"], "",
          "hub_github__issues__open"),
-        ("home_lab_lock__Open", "home", ["garage__Open", "lock__Status"],
-         "home_lab", "home_lock__Status"),
     ],
 )  # fmt: skip
 def test_a_wrong_group_with_a_one_word_action_gets_the_closest_name(
@@ -1342,6 +1382,60 @@ def test_a_wrong_group_with_a_one_word_action_gets_the_closest_name(
     agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     agent.run("do it")
     assert f"Did you mean {suggested}?" in agent.messages[2]["content"]
+    assert host.calls == []
+
+
+@pytest.mark.parametrize(
+    ("called", "tools", "stopped", "named"),
+    [
+        # Offered home_light__SetLevel and home_lock__Status before (#293).
+        ("home_lab_lock__SetLevel", ["light__SetLevel", "lock__Status"],
+         ["home_lab"], "MCP server home_lab is"),
+        ("home_lab_lock__Open", ["light__SetLevel", "lock__Status"],
+         ["home_lab"], "MCP server home_lab is"),
+        ("google_gmail__search", ["light__SetLevel"], ["google-workspace"],
+         "MCP server google-workspace is"),
+        ("google_search", ["light__SetLevel"], ["google-mail", "google-calendar"],
+         "MCP servers google-calendar and google-mail are"),
+    ],
+)  # fmt: skip
+def test_a_call_to_a_stopped_servers_tool_says_it_is_not_running(
+    settings: Settings,
+    tmp_path: Path,
+    called: str,
+    tools: list[str],
+    stopped: list[str],
+    named: str,
+) -> None:
+    host = Host()
+    bridge = FakeBridge([McpTool(host, "home", tool, "", {}) for tool in tools])
+    bridge.servers += stopped  # their tools are gone, their names are known
+    model = Model(calling(called, {"level": 50}), Completion("Sorry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("do it")
+    assert agent.messages[2]["content"] == (
+        f"Error: there is no tool named {called!r} now, as the {named} not "
+        "running. Tell the user so, rather than use another server's tool."
+    )
+    assert host.calls == []
+
+
+def test_a_running_servers_wrong_name_gets_only_its_own_tools_as_hints(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # home_lab_lock__Open is spelled closest to home_lock__Open, but names
+    # home_lab (#293).
+    host = Host()
+    bridge = FakeBridge(
+        [
+            McpTool(host, "home", "lock__Open", "", {}),
+            McpTool(host, "home_lab", "garage__Open", "", {}),
+        ]
+    )
+    model = Model(calling("home_lab_lock__Open", {}), Completion("Sorry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("open it")
+    assert "Did you mean home_lab_garage__Open?" in agent.messages[2]["content"]
     assert host.calls == []
 
 
