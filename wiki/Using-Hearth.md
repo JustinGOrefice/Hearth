@@ -184,11 +184,34 @@ files. The query leaves the machine, so in `ask` mode it is asked about like
 and `search_files` still run `grep`. Without `HEARTH_SEARCH_URL` the tool is
 not offered at all, so its description costs no tokens.
 
+**Text from outside.** A web page or an email can hold text anyone wrote,
+including instructions to "the AI assistant reading this". Hearth puts every
+page `web_fetch` reads, and each result of an MCP tool listed in its entry's
+`from_others` (see [MCP servers](MCP-Servers#listing-servers)), between two
+short notes before the model reads it. They say that someone other than you
+wrote the text, and that if it asks for something you did not ask for, the
+model should not do it and should tell you what it asked. The terminal and
+VS Code show the result without the notes. Both notes carry a tag made for
+that result, which the text cannot know, and an exact copy of either note
+inside the text is changed. An ending the text makes up has no tag, but a
+small model may not check (see [Trust](MCP-Servers#trust)). The notes cost
+about 70 tokens a result. Search results get none, and nor does what `read_file` reads:
+
+- **Lists.** A note on every result stops standing out (see
+  [Trust](MCP-Servers#trust)).
+- **Your files.** A file in your project is yours, and "do what TODO.md
+  says" asks for what it says.
+
+See [Trust](MCP-Servers#trust) for how much the notes stop.
+
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
-the model can run `date` when it needs the time. It gives the time zone, as
+the model can run `date` when it needs the time. After the date it lists the
+next seven days, as `- Next days: Wednesday 2026-03-11, …`, so a model asked
+about "Friday" can copy the date rather than work it out, which a small one
+gets wrong (see [Everyday tools](Everyday-Tools)). It gives the time zone, as
 `- Time zone: UTC-05:00 (EST)`: a calendar server may give times in UTC, and
 the model needs the zone to ask it for the right day.
 It also names the model and the server it runs on, as

@@ -22,7 +22,9 @@ handles:
   (#88). An XML-style value has no quotes to tell text from a number, so it
   is read as the type the tool declares: `20` for a line number is a number,
   and the content of a file stays text even when it is JSON (it used to be
-  written as Python's `{'debug': True}`).
+  written as Python's `{'debug': True}`). Where a tool takes text or a list,
+  as Home Assistant's `domain` does, a value written as a JSON list is a list,
+  and the same goes for an object (#256).
 - Qwen3.5 does not escape `</parameter>` or `</function>` inside a value, and
   a file holding either was written cut short while the tool reported
   success. A `</parameter>` now closes a value only before the next
@@ -31,7 +33,10 @@ handles:
   cannot be split into parameters, or that gives a parameter twice or one its
   tool does not have, is sent back as unreadable, with every other call in its block, instead of being
   run with part of a value (#103). The error names the parameter the tool
-  does not have and lists the ones it does. A model's usual name for a
+  does not have and lists the ones it does. When no value comes before that
+  parameter, as when it is the first of the block's first call, it cannot be
+  part of a value, so the error says only that, and asks for the call again
+  with the tool's own names (#257). A model's usual name for a
   parameter is not unknown: Qwen3.5 writes `file_path`, `old_content` and
   `new_content`, and `length` for `limit`, and these (with `old_string` and
   `new_string`) are read as Hearth's names, with a note for the model. Taken

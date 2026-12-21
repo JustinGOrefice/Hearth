@@ -1340,8 +1340,10 @@ def test_replace_in_files_leaves_longer_words_and_hidden_folders_alone(
     assert replace(ctx, "load", "fetch") == [
         "Replaced load with fetch in 1 place in 1 file:",
         "a.py: 1",
-        "Left alone: 2 places where load is part of a longer word. "
-        "Use grep to see them.",
+        (
+            "Left alone: 2 places where load is part of a longer word. "
+            "Use grep to see them."
+        ),
         "Left alone: 1 place in hidden folders.",
     ]
     assert source.read_text() == "fetch(1)\nreload(2)\nload_all()\n"
@@ -1395,8 +1397,10 @@ def test_replace_in_files_takes_one_file_and_text_that_is_not_a_name(
     assert replace(ctx, "8080", "9090", "a.py") == [
         "Replaced 8080 with 9090 in 1 place in 1 file:",
         "a.py: 1",
-        "Left alone: 1 place where 8080 is part of a longer word. "
-        "Use grep to see them.",
+        (
+            "Left alone: 1 place where 8080 is part of a longer word. "
+            "Use grep to see them."
+        ),
     ]
     assert (ctx.cwd / "a.py").read_text() == "url = 'x:9090/y'\nn = 18080\n"
     # Text that ends in punctuation is matched as a whole word where it has one.
@@ -1431,8 +1435,10 @@ def test_replace_in_files_refuses_a_value_that_stands_in_several_places(
     with pytest.raises(ToolError) as error:
         replace(ctx, "10", "5")
     assert str(error.value).splitlines()[:4] == [
-        "10 is not a name: it is in 4 places, and replace_in_files would "
-        "change them all.",
+        (
+            "10 is not a name: it is in 4 places, and replace_in_files would "
+            "change them all."
+        ),
         "inventory.py:1: FROZEN_RESTOCK_AT = 10",
         "inventory.py:4: PERISHABLE_RESTOCK_AT = 10  # was 10",
         "notes.md:1: Restock at 10.",
@@ -1442,8 +1448,10 @@ def test_replace_in_files_refuses_a_value_that_stands_in_several_places(
 
     # With its name, the line is one place, as in the run that passed.
     assert replace(ctx, "FROZEN_RESTOCK_AT = 10", "FROZEN_RESTOCK_AT = 5") == [
-        "Replaced FROZEN_RESTOCK_AT = 10 with FROZEN_RESTOCK_AT = 5 in 1 place "
-        "in 1 file:",
+        (
+            "Replaced FROZEN_RESTOCK_AT = 10 with FROZEN_RESTOCK_AT = 5 in 1 place "
+            "in 1 file:"
+        ),
         "inventory.py: 1",
     ]
 

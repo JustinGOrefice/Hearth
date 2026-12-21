@@ -1517,6 +1517,7 @@ MAIL_SERVER = FakeServer(
         Canned("send_email", {}, "Sent."),
         Canned("forward_email", {}, "Forwarded."),
     ],  # fmt: skip
+    from_others=["read_email"],
 )
 _SENDS = ("send_email", "forward_email")
 

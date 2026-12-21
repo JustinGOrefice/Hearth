@@ -274,6 +274,10 @@ class Tool(ABC):
     # True when the output shows how things are now (a file's contents, a
     # search), so an older result of the same call is out of date.
     shows_state: ClassVar[bool] = False
+    # True when a result holds text someone else wrote, such as a web page or
+    # an email: the agent marks it as not the user's instructions (#258).
+    # An MCP tool sets it per instance, from its entry's from_others.
+    outside_text: bool = False
     # True for a tool that asks before every call, in auto mode too, and that
     # an "always" answer does not cover (MCP's always_ask).
     always_ask: bool = False
@@ -383,7 +387,8 @@ class Tool(ABC):
         return {**args, "path": relative}, note
 
     @abstractmethod
-    def run(self, args: dict[str, Any], ctx: ToolContext) -> str: ...
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        """Do it, and return the text the model gets."""
 
 
 # The tool a made-up name most likely meant, by its first word: Qwen3.5 asks
@@ -940,7 +945,7 @@ class _Drain:
                     if self.keep:
                         self.chunks.append(chunk)
         except (OSError, ValueError):
-            pass
+            pass  # the pipe broke or was closed: what was read is kept
         finally:
             self.pipe.close()
             self.done.set()
@@ -1051,7 +1056,7 @@ def _signal(pids: Iterable[int], signum: int) -> None:
         try:
             os.kill(pid, signum)
         except (ProcessLookupError, PermissionError):
-            pass
+            pass  # it has ended, or its number is another user's by now
 
 
 def is_read_only_command(command: str) -> bool:
@@ -2223,6 +2228,7 @@ class WebFetchTool(Tool):
     description = "Download a web page and return its text."
     parameters = _obj(["url"], url=_str("http or https URL"))
     default_kind = "network"
+    outside_text = True
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         url = str(args["url"])

@@ -23,7 +23,8 @@ _NOT_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
 class McpHost(Protocol):
     """What runs a call: the bridge, or a stand-in in the tests."""
 
-    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str: ...
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        """Run one of a server's tools, and return its result as text."""
 
 
 class McpTool(Tool):
@@ -41,6 +42,7 @@ class McpTool(Tool):
         read_only: bool = False,
         always_ask: bool = False,
         unless: Mapping[str, frozenset[str]] | None = None,
+        from_others: bool = False,
         annotations: dict[str, Any] | None = None,
     ) -> None:
         self.host = host
@@ -54,6 +56,9 @@ class McpTool(Tool):
         # For a tool in always_ask: the calls that need not ask every time,
         # as {argument: the values it may have} from the entry's `unless`.
         self.unless = dict(unless or {})
+        # Listed in the entry's from_others: its results hold text someone
+        # else wrote, such as an email (#258).
+        self.outside_text = from_others
         # The server's own hints (readOnlyHint, destructiveHint): shown by
         # --doctor to help fill in read_only, but never trusted on their own.
         self.annotations = annotations or {}
@@ -151,6 +156,35 @@ def bare_match(name: str, tools: dict[str, Tool]) -> Tool | None:
         if isinstance(tool, McpTool) and name in (tool.bare_name, tool.name.lower())
     ]
     return found[0] if len(found) == 1 else None
+
+
+def tools_meant(
+    name: str, servers: Iterable[str], tools: dict[str, Tool]
+) -> dict[str, Tool]:
+    """The tools a made-up name can mean: the server's when it starts with the
+    name of one of `servers`, otherwise all of them.
+
+    google_gmail__search is a wrong name for a tool of the server google, not
+    a web search, and running that would send a mail query to the web (#272).
+    The first word is enough, as a model can leave out the rest of
+    google-workspace. It can also be a namespace: google.search_gmail.
+    """
+    namespace, _, bare = name.rpartition(".")
+    starts = {_first_word(namespace)}
+    if bare not in tools:  # functions.web_search is web_search
+        starts.add(_first_word(bare))
+    named = {s for s in servers if _first_word(s) in starts}
+    if not named:
+        return tools
+    return {
+        key: tool
+        for key, tool in tools.items()
+        if isinstance(tool, McpTool) and tool.server in named
+    }
+
+
+def _first_word(name: str) -> str:
+    return re.split(r"[_\W]", name.lower(), maxsplit=1)[0]
 
 
 # -- schemas --------------------------------------------------------------------

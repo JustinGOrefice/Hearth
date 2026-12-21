@@ -27,6 +27,11 @@ smooths over:
   ``"length"``, and sends no structured call after the cut-off text; a
   ``usage.completion_tokens`` equal to ``max_tokens`` is what shows the cut,
   and the reply's ``finish_reason`` is then made ``"length"``.
+* Lemonade's llama.cpp backend (GGUF models) sends no ``usage`` in a stream
+  unless asked. Its last chunk has llama-server's own ``timings`` instead, and
+  the counts are taken from those (#261): ``cache_n`` + ``prompt_n`` prompt
+  tokens, of which ``cache_n`` were kept from the request before, and
+  ``predicted_n`` written.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -555,7 +560,6 @@ def _parse_xml_calls(
             pairs, renamed = rename_aliases(pairs, declared)
             readable = declared | line_range_names(declared)
             unknown = [key for key, _ in pairs if key not in readable]
-            stray = stray or bool(unknown)
         # Run to the end of the block with a </function> in it: either a value
         # holds one and the call's own is missing, or text follows the call
         # in a reply that left out </tool_call>. Which is not known.
@@ -563,6 +567,19 @@ def _parse_xml_calls(
             "</function>" in function.group(2)
         ):
             stray = True
+        # The name can be a tag in a value only if a value comes before it:
+        # in this call, or the last of the call before. As the first
+        # parameter of a block's first call, it is only a name the tool
+        # lacks, and the error says only that (#257). Unless it is attribute
+        # text that could not be read (path="a.py"), which is what went wrong.
+        only_names = (
+            bool(unknown)
+            and not stray
+            and not unread
+            and not calls
+            and not any(key in unknown for key, _ in pairs[1:])
+        )
+        stray = stray or bool(unknown)
         bare = None
         # Not in attribute text that could not be read: a value of it may
         # hold <path>x</path>, and the call would be read from that.
@@ -578,6 +595,7 @@ def _parse_xml_calls(
                 value,
                 is_text=_is_text_parameter(tools, name, key),
                 quoted=attributes is not None,
+                containers=_containers(tools, name, key),
             )
             for key, value in pairs
         }
@@ -604,7 +622,7 @@ def _parse_xml_calls(
         if unknown and call.parse_error == UNCLEAR_XML and declared is not None:
             call.parse_error = (
                 unknown_names(name, unknown, declared)
-                if attributes is not None
+                if attributes is not None or only_names
                 else unknown_parameters(name, unknown, declared)
             )
         # Written as attributes but not readable so: that is what went
@@ -650,9 +668,13 @@ def unknown_parameters(tool: str, unknown: Sequence[str], declared: set[str]) ->
 def unknown_names(tool: str, unknown: Sequence[str], declared: set[str]) -> str:
     """The parse_error of a call whose only fault is names its tool lacks."""
     return (
-        f"a parameter has a name {tool} does not have ({', '.join(unknown)}): "
+        f"{UNKNOWN_NAME} {tool} does not have ({', '.join(unknown)}): "
         f"its parameters are {', '.join(sorted(declared))}"
     )
+
+
+# How unknown_names starts: the agent tells the model to use those names.
+UNKNOWN_NAME = "a parameter has a name"
 
 
 # The parse_error of a call whose parameters were written as attributes
@@ -863,22 +885,32 @@ def _stops_short(
     return not last.group(0).endswith(("</parameter>", f"</{last.group(1)}>"))
 
 
-def _xml_value(text: str, is_text: bool = False, quoted: bool = False) -> Any:
+def _xml_value(
+    text: str,
+    is_text: bool = False,
+    quoted: bool = False,
+    containers: tuple[type, ...] = (),
+) -> Any:
     """A parameter's value: JSON when it parses as a number, list and so on.
 
     Not when the tool takes text there. The content of a file can be JSON
     too: read as JSON, `{"debug": true}` reached write_file as a dict and was
     written as `{'debug': True}`, and a new_text of `null` as `None` (#83).
+    But where the tool also takes a list or an object (containers), a value
+    that parses as one is one: Home Assistant's domain takes a string or a
+    list, and `["light"]` kept as text matched no domain (#256).
     A value written in quotes (quoted) keeps the new lines at its ends: the
     quotes, not the tags' lines, say where it starts and ends.
     """
     value = text if quoted else text.removeprefix("\n").removesuffix("\n")
-    if is_text:
+    if is_text and not containers:
         return value
     try:
         decoded = json.loads(value)
     except (ValueError, RecursionError):  # not JSON, or a number too long
         return value
+    if is_text:
+        return decoded if isinstance(decoded, containers) else value
     return value if isinstance(decoded, str) else decoded
 
 
@@ -891,14 +923,56 @@ def _is_text_parameter(
     create_file, and the agent may run the tool that was meant), whether
     every tool with a parameter of that name declares it a string.
     """
+    specs = _parameter_specs(tools, tool, key)
+    return bool(specs) and all(_takes_text(spec) for spec in specs)
+
+
+def _containers(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> tuple[type, ...]:
+    """list and dict, for each that the parameter key of tool takes.
+
+    As in _is_text_parameter, for a tool that is not among them, what every
+    tool with a parameter of that name takes.
+    """
+    specs = _parameter_specs(tools, tool, key)
+    return tuple(
+        kind
+        for kind in (list, dict)
+        if specs and all(kind in _takes_containers(spec) for spec in specs)
+    )
+
+
+def _parameter_specs(
+    tools: Sequence[dict[str, Any]] | None, tool: str, key: str
+) -> list[Any]:
+    """The schemas of the parameter key: tool's own, or any tool's if it has
+    none."""
     declared = [
         (name, properties[key])
         for name, properties in map(_properties, tools or ())
         if key in properties
     ]
     own = [spec for name, spec in declared if name == tool]
-    specs = own or [spec for _, spec in declared]
-    return bool(specs) and all(_takes_text(spec) for spec in specs)
+    return own or [spec for _, spec in declared]
+
+
+def _takes_containers(spec: Any) -> set[type]:
+    """list for a schema that lets a parameter be an array, dict for an
+    object, through anyOf and oneOf too."""
+    if not isinstance(spec, dict):
+        return set()
+    kind = spec.get("type")
+    kinds = kind if isinstance(kind, list) else [kind]
+    found: set[type] = {
+        t for t, name in ((list, "array"), (dict, "object")) if name in kinds
+    }
+    for key in ("anyOf", "oneOf"):
+        options = spec.get(key)
+        if isinstance(options, list):
+            for option in options:
+                found |= _takes_containers(option)
+    return found
 
 
 def _properties(tool: Any) -> tuple[str, dict[str, Any]]:
@@ -2003,6 +2077,7 @@ def _collect_stream(
     partial_calls: dict[int, dict[str, str]] = {}
     finish_reason: str | None = None
     usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     text_filter: ToolCallTextFilter | HarmonyTextFilter | None = None
     thinking_filter: ThinkingFilter | None = None
     checked = {"content": 0, "reasoning": 0}
@@ -2038,6 +2113,8 @@ def _collect_stream(
             raise ServerError(f"{server} error: {message}")
         if isinstance(event.get("usage"), dict):
             usage = event["usage"]
+        if isinstance(event.get("timings"), dict):
+            timings = event["timings"]
         for choice in event.get("choices") or []:
             delta = choice.get("delta") or {}
             if choice.get("finish_reason"):
@@ -2099,6 +2176,7 @@ def _collect_stream(
     if thinking:
         reasoning.insert(0, thinking)
     calls = _finish_calls(partial_calls) or harmony_calls
+    usage = usage or _timings_usage(timings)
     if finish_reason in (None, "stop") and _used_up(usage, max_tokens):
         finish_reason = "length"
     # Cut as a loop, a reply is cut short as at the token limit: a call it
@@ -2139,6 +2217,27 @@ def _unread_call(text: str) -> str:
     """The text of the first ``<tool_call>`` block in text that is not empty."""
     blocks = (block.strip() for block in _TOOL_CALL_BLOCK.findall(text))
     return next((block for block in blocks if block), "")
+
+
+def _timings_usage(timings: dict[str, Any]) -> dict[str, Any]:
+    """Token counts in usage's form, from llama-server's timings (#261).
+
+    Without them a cut-off call is not asked for again, the token line reads 0
+    and the benchmark has no speeds. cache_n, the start of the prompt kept
+    from the request before, is in the prompt's count, and is also given as
+    OpenAI's cached_tokens, since it was not read again.
+    """
+    # llama-server builds before cache_n do not say what they reused.
+    cached = timings.get("cache_n", 0)
+    read = timings.get("prompt_n")
+    written = timings.get("predicted_n")
+    if not (type(cached) is type(read) is type(written) is int):
+        return {}
+    return {
+        "prompt_tokens": cached + read,
+        "completion_tokens": written,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    }
 
 
 def _used_up(usage: dict[str, Any], max_tokens: int | None) -> bool:
