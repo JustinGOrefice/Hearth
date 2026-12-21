@@ -75,12 +75,16 @@ class McpTool(Tool):
 
     def unless_note(self) -> str:
         """What the model is told of the entry's `unless`, after the tool's
-        description: 'For light devices, give domain ["light"]. Without it,
-        the call needs the user's approval.'
+        description: 'For light devices, give domain ["light"] in every call,
+        also one that names the device. Without it, the call needs the user's
+        approval.'
 
         Qwen3.5-4B-NPU turned the kitchen lights off with HassTurnOff by name
-        alone, and every such call asked (#254). Empty when the `unless` names
-        an argument the tool does not take, since no call is spared then.
+        alone, and every such call asked (#254). Told only to give the domain,
+        it gave it on its first call and left it out once it called each
+        light by name; "also one that names the device" kept more of those.
+        Empty when the `unless` names an argument the tool does not take,
+        since no call is spared then.
         """
         takes = self.parameters.get("properties")
         if not self.unless or not isinstance(takes, dict):
@@ -98,8 +102,9 @@ class McpTool(Tool):
             gives.append(f"{argument} {' or '.join(shown)}")
         it = "it" if len(gives) == 1 else "them"
         return (
-            f"For {' and '.join(kinds)} devices, give {' and '.join(gives)}. "
-            f"Without {it}, the call needs the user's approval."
+            f"For {' and '.join(kinds)} devices, give {' and '.join(gives)} in "
+            f"every call, also one that names the device. Without {it}, the "
+            f"call needs the user's approval."
         )
 
     def spared(self, args: dict[str, Any]) -> str | None:

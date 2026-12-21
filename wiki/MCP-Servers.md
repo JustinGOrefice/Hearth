@@ -145,10 +145,10 @@ more. Every other call of the tool asks every time, one that leaves the
 argument out among them.
 
 Hearth tells the model which calls those are, after the tool's own
-description: "For fan or light devices, give domain ["fan"] or ["light"].
-Without it, the call needs the user's approval." A small model otherwise
-tends to name the device and leave the argument out, and then every call
-asks (#254). Nothing is said when the `unless` names an argument the tool
+description: "For fan or light devices, give domain ["fan"] or ["light"] in
+every call, also one that names the device. Without it, the call needs the
+user's approval." A small model otherwise tends to name the device and leave
+the argument out, and then every call asks (#254). Nothing is said when the `unless` names an argument the tool
 does not take.
 
 This is only as good as the server: it holds if the server never acts

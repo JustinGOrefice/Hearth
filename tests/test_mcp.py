@@ -661,20 +661,22 @@ def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
     ("unless", "schema", "note"),
     [
         ({"domain": frozenset({"light"})}, HASS_SCHEMA,
-         'For light devices, give domain ["light"]. Without it, the call needs '
-         "the user's approval."),
+         'For light devices, give domain ["light"] in every call, also one that '
+         "names the device. Without it, the call needs the user's approval."),
         ({"domain": frozenset({"switch", "light"})}, HASS_SCHEMA,
-         'For light or switch devices, give domain ["light"] or ["switch"]. '
-         "Without it, the call needs the user's approval."),
+         'For light or switch devices, give domain ["light"] or ["switch"] in '
+         "every call, also one that names the device. Without it, the call "
+         "needs the user's approval."),
         # A server whose domain is one string.
         ({"domain": frozenset({"light"})},
          {"type": "object", "properties": {"domain": {"type": "string"}}},
-         'For light devices, give domain "light". Without it, the call needs '
-         "the user's approval."),
+         'For light devices, give domain "light" in every call, also one that '
+         "names the device. Without it, the call needs the user's approval."),
         ({"domain": frozenset({"cover"}), "device_class": frozenset({"blind"})},
          HASS_SCHEMA,
          'For blind and cover devices, give device_class ["blind"] and domain '
-         "[\"cover\"]. Without them, the call needs the user's approval."),
+         '["cover"] in every call, also one that names the device. Without '
+         "them, the call needs the user's approval."),
     ],
 )  # fmt: skip
 def test_the_model_is_told_what_the_unless_lets_through(
