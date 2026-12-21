@@ -2894,6 +2894,19 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Please set `HEARTH_SEARCH_URL`, and I will search for it.", False),
         ("Please open `api.py`, and I'll fix the import.", False),
         ("Run hearth --doctor, and I'll read what it says.", False),
+        # ...also when the promise is a sentence of its own (#298's review).
+        (
+            "Run `hearth mcp login calendar` to reconnect. Once that's done, "
+            "I'll pull up your schedule.",
+            False,
+        ),
+        ("You need to sign in first. I'll wait.", False),
+        ("Please sign in with `hearth mcp login mail`. Then I'll read it.", False),
+        (
+            "Sign in again with `hearth mcp login calendar`. After that, I'll "
+            "check tomorrow.",
+            False,
+        ),
         # Steps of its own, which must still be nudged.
         ("Let me check the file, and I'll fix it.", True),
         ("Give me a moment, I'll check the file.", True),
@@ -2922,6 +2935,12 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Add `import os` at the top, then I'll run the tests.", True),
         ("Set `HEARTH_SEARCH_URL` and I will search for it.", True),
         ("Please give me a moment, I'll check.", True),
+        # A sentence that hands back to the model after one of its own steps.
+        ("Running the tests. Once that's done, I'll fix it.", True),
+        ("Let me check the file. Then I'll fix it.", True),
+        ("Run `uv sync`. Once that's done, I'll rerun the tests.", True),
+        ("Type errors remain. Then I'll fix them.", True),
+        ("The build is running. I'll wait.", True),
         ("Sign-in failed, so I'll retry it.", True),
         ("Sign in failed for the calendar, so I'll try again.", True),
         # "You" in what happens or happened, with a step of its own after it.

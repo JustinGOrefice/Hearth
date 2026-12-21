@@ -417,21 +417,12 @@ _ASKED_OF_USER = (
     r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
     r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|confirm)"
 )
-# A last sentence that waits for the user ends a turn, as a question does,
-# even with a step in it: "Or if the heater exists under a different name,
-# let me know and I'll try that." Nudged as a step announced, ornith-1.5:9b
-# wrote that the task was not finished, and after a second nudge turned on
-# the garage light it had offered to (2 of 20 runs of home-no-device, #240).
-# "Tell me" only when said to the user: "the logs tell me nothing, so I'll
-# check the config" is a step.
-_OFFER = re.compile(
-    r"\blet me know\b|(^|[,;:]\s*|\b(please|just|and|or)\s+)tell me\b|"
-    r"\bif you('d| would)? (like|want|prefer)\b|"
-    # The user acts first (#295): with the calendar signed out, bonsai-2:27b
-    # answered "Run `hearth mcp login calendar` to reconnect, and I'll pull
-    # up tomorrow's schedule." Nudged, it probed the server with calls that
-    # could not help, then gave the same advice again. An imperative to the
-    # user, or "you need to", that starts the sentence...
+# A sentence that tells the user to act first (#295): with the calendar
+# signed out, bonsai-2:27b answered "Run `hearth mcp login calendar` to
+# reconnect, and I'll pull up tomorrow's schedule." Nudged, it probed the
+# server with calls that could not help, then gave the same advice again.
+# An imperative to the user, or "you need to", that starts the sentence...
+_USER_FIRST = (
     r"^((please|just|first),? )*(you('ll| will)? (need|have) to\b|"
     # "Sign in again with ...", not "Sign in failed, so I'll retry".
     r"(sign|log)( back)? in(\s*[,.]|\s+(again|with|to|first|now|using|and)\b)|"
@@ -448,7 +439,29 @@ _OFFER = re.compile(
     r"give\s+your\b)|"
     # A model doesn't say please to itself: "Please open `api.py`, and I'll
     # fix the import."
-    rf"^please,? ((just|first),? )*{_ASKED_OF_USER}\b|"
+    rf"^please,? ((just|first),? )*{_ASKED_OF_USER}\b"
+)
+_TELLS_USER_FIRST = re.compile(_USER_FIRST, re.IGNORECASE)
+# A last sentence that only hands back to the model, after a sentence that
+# tells the user to act: "Run `hearth mcp login calendar` to reconnect. Once
+# that's done, I'll pull up your schedule." "You need to sign in first. I'll
+# wait." (#298's review)
+_HAND_BACK = re.compile(
+    r"^(once|when|after) (that|this|it)('s| is| has been)? (done|finished|"
+    r"complete|set up|working)\b|^(after that|then)\b|"
+    r"^i('ll| will) wait( for you)?[.!]*$",
+    re.IGNORECASE,
+)
+# A last sentence that waits for the user ends a turn, as a question does,
+# even with a step in it: "Or if the heater exists under a different name,
+# let me know and I'll try that." Nudged as a step announced, ornith-1.5:9b
+# wrote that the task was not finished, and after a second nudge turned on
+# the garage light it had offered to (2 of 20 runs of home-no-device, #240).
+# "Tell me" only when said to the user: "the logs tell me nothing, so I'll
+# check the config" is a step.
+_OFFER = re.compile(
+    r"\blet me know\b|(^|[,;:]\s*|\b(please|just|and|or)\s+)tell me\b|"
+    r"\bif you('d| would)? (like|want|prefer)\b|" + _USER_FIRST + r"|"
     # ...or a clause that waits on the user, straight before the promise:
     # "Once you've signed in, I'll ...". Not where the clause says what
     # happens, or happened: "When you call add() with strings, it joins them,
@@ -1916,9 +1929,16 @@ def announces_step(text: str) -> bool:
     tail = text.strip()[-300:]
     if "?" in tail[-200:]:
         return False  # it is asking the user something, which ends a turn
-    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)[-1].strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)]
+    last_sentence = sentences[-1]
     if _OFFER.search(last_sentence):
         return False  # it waits for the user to say
+    if (
+        len(sentences) > 1
+        and _HAND_BACK.search(last_sentence)
+        and _TELLS_USER_FIRST.search(sentences[-2])
+    ):
+        return False  # it waits for the user to act
     return bool(
         _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
     )
