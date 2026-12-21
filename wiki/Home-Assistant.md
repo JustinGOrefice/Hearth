@@ -220,6 +220,10 @@ The same two tools turn lights on and off. So the entry above puts both in
 - A call that leaves `domain` out asks every time, lights too: "turn off
   Bedside Lamp" by name alone could as well be "Front Door". So does a call
   with a second domain beside `light`.
+- **Hearth tells the model so.** It adds to both tools' descriptions: "For
+  light devices, give domain ["light"]. Without it, the call needs the
+  user's approval." Without that line, Qwen3.5-4B-NPU turned lights off by
+  name alone, and each light asked (#254).
 - Add a domain to the `unless` only if nothing you would mind is in it. A
   `switch` is whatever is plugged into it, and some garage door openers show
   up as one. Never add `lock` or `cover`.

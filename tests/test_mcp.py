@@ -657,6 +657,55 @@ def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
     assert asked == ["home_HassTurnOn"]
 
 
+@pytest.mark.parametrize(
+    ("unless", "schema", "note"),
+    [
+        ({"domain": frozenset({"light"})}, HASS_SCHEMA,
+         'For light devices, give domain ["light"]. Without it, the call needs '
+         "the user's approval."),
+        ({"domain": frozenset({"switch", "light"})}, HASS_SCHEMA,
+         'For light or switch devices, give domain ["light"] or ["switch"]. '
+         "Without it, the call needs the user's approval."),
+        # A server whose domain is one string.
+        ({"domain": frozenset({"light"})},
+         {"type": "object", "properties": {"domain": {"type": "string"}}},
+         'For light devices, give domain "light". Without it, the call needs '
+         "the user's approval."),
+        ({"domain": frozenset({"cover"}), "device_class": frozenset({"blind"})},
+         HASS_SCHEMA,
+         'For blind and cover devices, give device_class ["blind"] and domain '
+         "[\"cover\"]. Without them, the call needs the user's approval."),
+    ],
+)  # fmt: skip
+def test_the_model_is_told_what_the_unless_lets_through(
+    unless: dict[str, frozenset[str]], schema: dict[str, Any], note: str
+) -> None:
+    # Qwen3.5-4B-NPU left domain out, and every light it turned off asked (#254).
+    tool = McpTool(
+        Host(), "home", "intent__HassTurnOff", "Turn off.", schema,
+        always_ask=True, unless=unless,
+    )  # fmt: skip
+    assert tool.unless_note() == note
+    assert tool.schema()["function"]["description"] == f"Turn off. {note}"
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        mcp_tool(unless={"name": frozenset({"x"})}),  # not in always_ask
+        turn_off(unless=None),  # always asks, with no unless
+        # An argument the tool doesn't take: no call is let through.
+        McpTool(Host(), "home", "intent__HassTurnOff", "Turn off.",
+                {"type": "object", "properties": {"name": {"type": "string"}}},
+                always_ask=True, unless={"domain": frozenset({"light"})}),
+        McpTool(Host(), "home", "intent__HassTurnOff", "Turn off.", {},
+                always_ask=True, unless={"domain": frozenset({"light"})}),
+    ],
+)  # fmt: skip
+def test_no_note_when_no_call_is_let_through(tool: McpTool) -> None:
+    assert tool.description in ("Turn on.", "Turn off.")
+
+
 def test_always_covers_an_external_tool_for_the_session() -> None:
     asked: list[str] = []
     policy = PermissionPolicy("ask", confirm=answering("a", asked))

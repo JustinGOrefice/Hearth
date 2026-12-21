@@ -144,6 +144,13 @@ values only: after "always" for `domain light`, a call for `fan` asks once
 more. Every other call of the tool asks every time, one that leaves the
 argument out among them.
 
+Hearth tells the model which calls those are, after the tool's own
+description: "For fan or light devices, give domain ["fan"] or ["light"].
+Without it, the call needs the user's approval." A small model otherwise
+tends to name the device and leave the argument out, and then every call
+asks (#254). Nothing is said when the `unless` names an argument the tool
+does not take.
+
 This is only as good as the server: it holds if the server never acts
 outside what the argument says. Home Assistant looks at `domain` first,
 which was checked on a test instance. For another server, try it before
