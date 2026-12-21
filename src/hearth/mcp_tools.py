@@ -147,6 +147,40 @@ def unique_names(
     return names, notices
 
 
+def suggest_grouped_tool(
+    name: str, tools: dict[str, Tool], servers: Iterable[str]
+) -> str | None:
+    """Suggest a unique action under a different group of the same MCP server.
+
+    Only for an action of two words or more: HassLightSet says which tool was
+    meant, but delete, list or Open doesn't, and gh_issues__delete must not be
+    pointed at gh_repo__delete.
+
+    `servers` are all the servers Hearth knows, stopped ones too, which have
+    no tools left in `tools`: home_lab_lock__SetLevel is home_lab's, and must
+    not be pointed at home's light__SetLevel once home_lab has stopped.
+    """
+    prefix, sep, action = name.rpartition("__")
+    if not sep or len(re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+", action)) < 2:
+        return None  # "delete" alone says too little
+    candidates = [tool for tool in tools.values() if isinstance(tool, McpTool)]
+    known = {*servers, *(t.server for t in candidates)}
+    # A server name can itself contain underscores. Prefer the longest matching prefix.
+    server = max(
+        (tool_name(s, "") for s in known if prefix.startswith(tool_name(s, ""))),
+        key=len,
+        default="",
+    )
+    if not server or prefix == server:
+        return None
+    matches = [
+        t.name
+        for t in candidates
+        if tool_name(t.server, "") == server and t.name.endswith("__" + action)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def bare_match(name: str, tools: dict[str, Tool]) -> Tool | None:
     """The MCP tool a call by its bare name meant: HassTurnOn for
     home_HassTurnOn. None when no server, or more than one, has that tool."""

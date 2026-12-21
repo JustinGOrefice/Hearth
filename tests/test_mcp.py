@@ -49,6 +49,7 @@ from hearth.mcp_tools import (
     parse_form,
     prepare_schema,
     result_text,
+    suggest_grouped_tool,
     tool_name,
     unique_names,
 )
@@ -310,6 +311,53 @@ def test_a_bare_name_is_taken_for_the_prefixed_one() -> None:
     other = McpTool(Host(), "office", "HassTurnOn", "", {})
     tools[other.name] = other
     assert bare_match("HassTurnOn", tools) is None  # two servers have it
+
+
+def test_group_suggestions_require_a_unique_action_on_the_named_server() -> None:
+    host = Host()
+    tools = [
+        McpTool(host, "home", "light__SetLevel", "", {}),
+        McpTool(host, "home", "fan__SetLevel", "", {}),
+        McpTool(host, "home_lab", "light__SetLevel", "", {}),
+    ]
+    available: dict[str, Any] = {tool.name: tool for tool in tools}
+    servers = ["home", "home_lab"]
+    assert suggest_grouped_tool("home_intent__SetLevel", available, servers) is None
+    assert suggest_grouped_tool("office_intent__SetLevel", available, servers) is None
+    assert (
+        suggest_grouped_tool("home_lab_intent__SetLevel", available, servers)
+        == "home_lab_light__SetLevel"
+    )
+
+
+def test_a_stopped_servers_call_is_not_pointed_at_another_servers_tool() -> None:
+    # home_lab has stopped: only home's tools are left, and its name is known.
+    tool = McpTool(Host(), "home", "light__SetLevel", "", {})
+    available: dict[str, Any] = {tool.name: tool}
+    called = "home_lab_lock__SetLevel"
+    assert suggest_grouped_tool(called, available, ["home", "home_lab"]) is None
+    # Without home_lab among the servers it would be home's.
+    assert suggest_grouped_tool(called, available, ["home"]) == "home_light__SetLevel"
+
+
+@pytest.mark.parametrize(
+    ("action", "suggested"),
+    [
+        ("HassLightSet", True),
+        ("GetLiveContext", True),
+        ("list_all", True),
+        # One word says too little to point the model at another group.
+        ("delete", False),
+        ("list", False),
+        ("Open", False),
+    ],
+)
+def test_group_suggestions_need_an_action_of_two_words(
+    action: str, suggested: bool
+) -> None:
+    tool = McpTool(Host(), "home", f"light__{action}", "", {})
+    found = suggest_grouped_tool(f"home_intent__{action}", {tool.name: tool}, ["home"])
+    assert found == (tool.name if suggested else None)
 
 
 def test_schemas_are_inlined_and_lose_their_titles() -> None:
@@ -1176,6 +1224,60 @@ def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
     result = agent.messages[2]["content"]
     assert result.endswith("The lamp is on.")
     assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("group", ["intent", "ambient"])
+def test_wrong_mcp_group_suggests_the_same_server_action_without_running_it(
+    settings: Settings, tmp_path: Path, group: str
+) -> None:
+    host = Host()
+    bridge = FakeBridge(
+        [
+            McpTool(host, "home", "intent__HassTurnOn", "", {}),
+            McpTool(host, "home", "light__HassLightSet", "", {}),
+            McpTool(host, "office", "light__HassLightSet", "", {}),
+        ]
+    )
+    model = Model(calling(f"home_{group}__HassLightSet", {}), Completion("Retry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("dim the light")
+    assert "Did you mean home_light__HassLightSet?" in agent.messages[2]["content"]
+    assert host.calls == []
+
+
+@pytest.mark.parametrize(
+    ("called", "server", "tools", "stopped", "suggested"),
+    [
+        # Not gh_repo__delete: in auto mode the model could delete a repository.
+        ("gh_issues__delete", "gh", ["repo__delete", "issues__close",
+                                     "issues__create"], "", "gh_issues__create"),
+        ("db_table__list", "db", ["users__list", "tables__list_all"], "",
+         "db_tables__list_all"),
+        ("hub_github__issues__create", "hub", ["github__issues__open",
+                                               "jira__boards__create"], "",
+         "hub_github__issues__open"),
+        ("home_lab_lock__Open", "home", ["garage__Open", "lock__Status"],
+         "home_lab", "home_lock__Status"),
+    ],
+)  # fmt: skip
+def test_a_wrong_group_with_a_one_word_action_gets_the_closest_name(
+    settings: Settings,
+    tmp_path: Path,
+    called: str,
+    server: str,
+    tools: list[str],
+    stopped: str,
+    suggested: str,
+) -> None:
+    host = Host()
+    bridge = FakeBridge([McpTool(host, server, tool, "", {}) for tool in tools])
+    if stopped:  # its tools are gone, its name is still known
+        bridge.servers.append(stopped)
+    model = Model(calling(called, {}), Completion("Sorry."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("do it")
+    assert f"Did you mean {suggested}?" in agent.messages[2]["content"]
+    assert host.calls == []
 
 
 @pytest.mark.parametrize(
