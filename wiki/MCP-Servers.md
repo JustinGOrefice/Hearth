@@ -148,8 +148,11 @@ Hearth tells the model which calls those are, after the tool's own
 description: "For fan or light devices, give domain ["fan"] or ["light"] in
 every call, also one that names the device. Without it, the call needs the
 user's approval." A small model otherwise tends to name the device and leave
-the argument out, and then every call asks (#254). Nothing is said when the `unless` names an argument the tool
-does not take.
+the argument out, and then every call asks (#254). That wording is for Home
+Assistant's `domain` and `device_class`. For any other argument it reads
+"Give repo "scratch" when the call is only for that. Without it, the call
+needs the user's approval." Nothing is said when the `unless` names an
+argument the tool does not take.
 
 This is only as good as the server: it holds if the server never acts
 outside what the argument says. Home Assistant looks at `domain` first,

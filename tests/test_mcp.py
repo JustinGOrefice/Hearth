@@ -519,6 +519,7 @@ HASS_SCHEMA = {
 }
 
 
+REPO_SCHEMA = {"type": "object", "properties": {"repo": {"type": "string"}}}
 LIGHTS = {"area": "Kitchen", "domain": ["light"]}
 NAME = "home_intent__HassTurnOff"
 
@@ -677,6 +678,19 @@ def test_an_unless_changes_nothing_for_a_tool_outside_always_ask() -> None:
          'For blind and cover devices, give device_class ["blind"] and domain '
          '["cover"] in every call, also one that names the device. Without '
          "them, the call needs the user's approval."),
+        # Any other argument: no devices, and nothing that asks the model to
+        # send a value the call isn't for.
+        ({"repo": frozenset({"scratch"})}, REPO_SCHEMA,
+         'Give repo "scratch" when the call is only for that. Without it, the '
+         "call needs the user's approval."),
+        ({"repo": frozenset({"scratch", "sandbox"})}, REPO_SCHEMA,
+         'Give repo "sandbox" or "scratch" when the call is only for that. '
+         "Without it, the call needs the user's approval."),
+        ({"domain": frozenset({"light"}), "repo": frozenset({"scratch"})},
+         {"type": "object", "properties": {**HASS_SCHEMA["properties"],
+                                           **REPO_SCHEMA["properties"]}},
+         'Give domain ["light"] and repo "scratch" when the call is only for '
+         "that. Without them, the call needs the user's approval."),
     ],
 )  # fmt: skip
 def test_the_model_is_told_what_the_unless_lets_through(

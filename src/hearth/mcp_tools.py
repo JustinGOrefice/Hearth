@@ -83,7 +83,11 @@ class McpTool(Tool):
         alone, and every such call asked (#254). Told only to give the domain,
         it gave it on its first call and left it out once it called each
         light by name; "also one that names the device" kept more of those.
-        Empty when the `unless` names an argument the tool does not take,
+
+        That wording is for Home Assistant's filters, domain and device_class.
+        Any other argument gets 'Give repo "scratch" when the call is only for
+        that.', which never asks the model to send a value the call is not
+        for. Empty when the `unless` names an argument the tool does not take,
         since no call is spared then.
         """
         takes = self.parameters.get("properties")
@@ -101,11 +105,13 @@ class McpTool(Tool):
             kinds.append(" or ".join(values))
             gives.append(f"{argument} {' or '.join(shown)}")
         it = "it" if len(gives) == 1 else "them"
-        return (
-            f"For {' and '.join(kinds)} devices, give {' and '.join(gives)} in "
-            f"every call, also one that names the device. Without {it}, the "
-            f"call needs the user's approval."
-        )
+        without = f"Without {it}, the call needs the user's approval."
+        if set(self.unless) <= _DEVICE_FILTERS:
+            return (
+                f"For {' and '.join(kinds)} devices, give {' and '.join(gives)} "
+                f"in every call, also one that names the device. {without}"
+            )
+        return f"Give {' and '.join(gives)} when the call is only for that. {without}"
 
     def spared(self, args: dict[str, Any]) -> str | None:
         """What a call names that the entry's `unless` lets through, in
@@ -139,6 +145,11 @@ class McpTool(Tool):
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         return self.host.call_tool(self.server, self.bare_name, args)
+
+
+# The arguments Home Assistant picks devices by: an `unless` naming only these
+# is told in terms of devices (#254).
+_DEVICE_FILTERS = frozenset({"domain", "device_class"})
 
 
 def _named(value: Any) -> frozenset[str]:
