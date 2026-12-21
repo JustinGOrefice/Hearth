@@ -2885,6 +2885,7 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Please sign in again with `hearth mcp login mail`, and I'll check.", False),
         ("First, restart your server, then I'll try again.", False),
         ("Send me the address, and I'll email her.", False),
+        ("Give your consent in the prompt, and I'll send it.", False),
         (
             "You'll need to run `hearth mcp login calendar` first, and then I'll "
             "read it.",
@@ -2894,6 +2895,12 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         # Steps of its own, which must still be nudged.
         ("Let me check the file, and I'll fix it.", True),
         ("Give me a moment, I'll check the file.", True),
+        # ...also in other words (#298's review).
+        ("Give me one moment, I'll check the file.", True),
+        ("Give me a few seconds and I'll check.", True),
+        ("Give me two minutes, I'll run the tests.", True),
+        ("Give me a bit, I'll look.", True),
+        ("Give me just a moment, I'll check.", True),
         ("Found it, and I'll fix it now.", True),
         ("Running the login check now, and I'll report back.", True),
         ("Reading the file you named when you asked.", True),

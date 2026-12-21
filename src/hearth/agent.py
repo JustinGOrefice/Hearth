@@ -434,10 +434,13 @@ _OFFER = re.compile(
     # ...where a verb that is also a noun ("Type errors remain, so I'll fix
     # them", "Install failed, so I'll retry") or a plan of its own ("First,
     # open api.py, then I'll edit it") says it is the user's: a command, or
-    # your or me. "Give me a moment, I'll check" is a step.
+    # your or me...
     r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
-    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|give|"
-    r"confirm)\s+(`|your\b|me\b(?! a (moment|sec\w*|minute)\b)))|"
+    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|"
+    r"confirm)\s+(`|your\b|me\b)|"
+    # ...but not give me: "Give me a moment, I'll check", "Give me a bit, I'll
+    # look" ask for time, and are steps (#298's review).
+    r"give\s+(`|your\b))|"
     # ...or a clause that waits on the user, straight before the promise:
     # "Once you've signed in, I'll ...". Not where the clause says what
     # happens, or happened: "When you call add() with strings, it joins them,
