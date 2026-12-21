@@ -2880,6 +2880,10 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Sign in to your Google account, and I'll read your mail.", False),
         ("You need to log back in, and then I'll check your mail.", False),
         ("You need to sign in to the calendar, and I'll read it.", False),
+        ("Once you sign in, I'll read your mail.", False),
+        ("When you're ready, I'll carry on.", False),
+        ("Authorize access, and I'll read your mail.", False),
+        ("Re-authenticate with `hearth mcp login calendar`, and I'll check.", False),
         ("Approve the permission prompt, and I'll send it.", False),
         ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
         ("When you have reconnected, I'll read your mail.", False),
@@ -2960,6 +2964,14 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
             True,
         ),
         ("You need to restart the server first, so I'll restart it now.", True),
+        # A clause in the past before the promise, authorize and approve as
+        # nouns, and file names (#298's review).
+        ("After you deleted the file, I'll restore it.", True),
+        ("When you ran it, I'll check why it failed.", True),
+        ("Authorize step returned 403, so I'll retry with a new token.", True),
+        ("Approve flow broke on the server, so I'll check the logs.", True),
+        ("Open me.py, then I'll edit it.", True),
+        ("Open your.py, then I'll edit it.", True),
         # "You" in what happens or happened, with a step of its own after it.
         (
             "Found the test that broke after you renamed the function, so I'll "

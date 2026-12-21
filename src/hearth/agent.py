@@ -428,10 +428,12 @@ _ASKED_OF_USER = (
 _ONLY_THE_USER = (
     # "Sign in again with ...", "Log back in, and I'll ...". Before to, with or
     # using, only for your or a hearth command: "Sign in to the calendar
-    # failed, so I'll try again" is a step.
-    r"((sign|log)( back)? in(\s*[,.]|\s+(again|first|and)\b|"
-    r"\s+(to|with|using)\s+(your\b|`?hearth\b))|"
-    r"re-?authenticate\b|authori[sz]e\b|approve\b)"
+    # failed, so I'll try again" is a step. Authorize, approve and
+    # re-authenticate the same, or before an object: "Approve the prompt",
+    # not "Authorize step returned 403, so I'll retry" (#298's review).
+    r"(((sign|log)( back)? in|re-?authenticate|authori[sz]e|approve)"
+    r"(\s*[,.]|\s+(again|first|and)\b|\s+(to|with|using)\s+(your\s|`?hearth\b))|"
+    r"(re-?authenticate|authori[sz]e|approve)\s+(the|your|it|this|access)\b)"
 )
 _USER_FIRST = (
     r"^((please|just|first),? )*("
@@ -446,11 +448,11 @@ _USER_FIRST = (
     # open `api.py`, then I'll edit it", "Run `uv sync`, then I'll rerun the
     # tests") says it is the user's: your, me, or a hearth command, which
     # only the user runs. A backtick alone doesn't: the model's own file
-    # names and commands have them too (#298's review)...
-    rf"{_ASKED_OF_USER}\s+(your\b|me\b|`?hearth\b)|"
+    # names and commands have them too (#298's review). Nor does me.py...
+    rf"{_ASKED_OF_USER}\s+((your|me)\s|`?hearth\b)|"
     # ...but not give me: "Give me a moment, I'll check", "Give me a bit, I'll
     # look" ask for time, and are steps.
-    r"give\s+your\b)|"
+    r"give\s+your\s)|"
     # A model doesn't say please to itself: "Please open `api.py`, and I'll
     # fix the import."
     rf"^please,? ((just|first),? )*{_ASKED_OF_USER}\b"
@@ -480,8 +482,12 @@ _OFFER = re.compile(
     # "Once you've signed in, I'll ...". Not where the clause says what
     # happens, or happened: "When you call add() with strings, it joins them,
     # so I'll add a check", "After you renamed it, the tests broke, so I'll
-    # fix them"...
-    r"^(once|after|when|as soon as) you\b[^,]*,\s*(then\s+)?i('ll| will| can)\b|"
+    # fix them". "you" goes on with what the user will have done or will do,
+    # so not "After you deleted the file, I'll restore it" (#298's review).
+    r"^(once|after|when|as soon as) you('ve|'re|\s+(have|are|reconnect|finish|get)\b|"
+    r"\s+((sign|log)( back)? in|re-?authenticate|authori[sz]e|approve)\b|"
+    rf"\s+{_ASKED_OF_USER}\b)"
+    r"[^,]*,\s*(then\s+)?i('ll| will| can)\b|"
     # ...or after it, said of what the user will have done: "I'll check again
     # as soon as you've signed in", "once you're ready". Not "The build failed
     # after you updated uv, so I'll check the lockfile" (#298's review).
