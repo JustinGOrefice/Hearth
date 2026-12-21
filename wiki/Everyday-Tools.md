@@ -182,6 +182,18 @@ them. `login` signs in all the same. A `login` from before this was fixed
 said "Signed in" without opening the browser, and saved no tokens: run it
 again.
 
+Google's access token lasts an hour. After that, Hearth gets a new one
+itself, with the refresh token from the sign-in and without the browser. A
+sign-in made in personal mode on December 12, 2026 was still renewed on
+December 21. So the 7-day limit Google sets for apps whose status is
+"Testing" does not apply to it (#250).
+
+If the client secret changes, because it was rotated in the console, every
+renewal fails, and Hearth says the server is not signed in. A new `login`
+won't help, as it sends the same secret. Put the new secret in
+`GOOGLE_CLIENT_SECRET` instead: the saved sign-in then works again, with no
+new `login`.
+
 ### What to ask
 
 ```text
@@ -418,12 +430,9 @@ Not yet followed with a real account:
 - **"Use this client for an AI-powered agent".** A Desktop client made in
   personal mode signed in, and its calls worked. Whether that setting was
   needed for it is not checked.
-- **How long a sign-in lasts.** Google gives Hearth a refresh token. Whether
-  Hearth uses it, after the hour an access token lasts, is not checked yet.
-  Google says a refresh token for an app whose audience
-  is External and whose status is "Testing" expires after 7 days. Whether
-  personal mode counts as that is not known: if it does, `login` has to be
-  run again every week.
+- **How long a Google sign-in lasts past nine days.** It renews itself, and
+  outlasted the 7-day limit for "Testing" apps (see [Sign in](#3-sign-in)).
+  Whether it ends at some later point is not known.
 - **The scopes** that drafts and changing events need: reading works with
   those in the entries.
 - **Google's form.** Hearth's side is tested against a server of the tests'
