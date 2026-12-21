@@ -1107,7 +1107,7 @@ class Agent:
             meant = tools_meant(call.name, servers, self.tools)
             tool = bare_match(call.name, self.tools) or self._stand_in(call, meant)
             if tool is None:
-                guess = suggest_grouped_tool(call.name, meant) or suggest_tool(
+                guess = suggest_grouped_tool(call.name, meant, servers) or suggest_tool(
                     call.name, meant
                 )
                 hint = f" Did you mean {guess}?" if guess else ""

@@ -321,12 +321,23 @@ def test_group_suggestions_require_a_unique_action_on_the_named_server() -> None
         McpTool(host, "home_lab", "light__SetLevel", "", {}),
     ]
     available: dict[str, Any] = {tool.name: tool for tool in tools}
-    assert suggest_grouped_tool("home_intent__SetLevel", available) is None
-    assert suggest_grouped_tool("office_intent__SetLevel", available) is None
+    servers = ["home", "home_lab"]
+    assert suggest_grouped_tool("home_intent__SetLevel", available, servers) is None
+    assert suggest_grouped_tool("office_intent__SetLevel", available, servers) is None
     assert (
-        suggest_grouped_tool("home_lab_intent__SetLevel", available)
+        suggest_grouped_tool("home_lab_intent__SetLevel", available, servers)
         == "home_lab_light__SetLevel"
     )
+
+
+def test_a_stopped_servers_call_is_not_pointed_at_another_servers_tool() -> None:
+    # home_lab has stopped: only home's tools are left, and its name is known.
+    tool = McpTool(Host(), "home", "light__SetLevel", "", {})
+    available: dict[str, Any] = {tool.name: tool}
+    called = "home_lab_lock__SetLevel"
+    assert suggest_grouped_tool(called, available, ["home", "home_lab"]) is None
+    # Without home_lab among the servers it would be home's.
+    assert suggest_grouped_tool(called, available, ["home"]) == "home_light__SetLevel"
 
 
 @pytest.mark.parametrize(
@@ -345,7 +356,7 @@ def test_group_suggestions_need_an_action_of_two_words(
     action: str, suggested: bool
 ) -> None:
     tool = McpTool(Host(), "home", f"light__{action}", "", {})
-    found = suggest_grouped_tool(f"home_intent__{action}", {tool.name: tool})
+    found = suggest_grouped_tool(f"home_intent__{action}", {tool.name: tool}, ["home"])
     assert found == (tool.name if suggested else None)
 
 
