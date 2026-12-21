@@ -148,10 +148,15 @@ def unique_names(
 
 
 def suggest_grouped_tool(name: str, tools: dict[str, Tool]) -> str | None:
-    """Suggest a unique action under a different group of the same MCP server."""
+    """Suggest a unique action under a different group of the same MCP server.
+
+    Only for an action of two words or more: HassLightSet says which tool was
+    meant, but delete, list or Open doesn't, and gh_issues__delete must not be
+    pointed at gh_repo__delete.
+    """
     prefix, sep, action = name.rpartition("__")
-    if not sep or not action:
-        return None
+    if not sep or len(re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+", action)) < 2:
+        return None  # "delete" alone says too little
     candidates = [tool for tool in tools.values() if isinstance(tool, McpTool)]
     # A server name can itself contain underscores. Prefer the longest matching prefix.
     server = max(

@@ -77,8 +77,10 @@ it meant, if only one server has it. The system prompt names each connected serv
 
 If a model gets the group wrong, for example `home_intent__HassLightSet`
 instead of `home_light__HassLightSet`, Hearth suggests the matching action
-when it is unique on that server. The model must call the suggested tool
-itself.
+when it is unique on that server and its name has two words or more. An
+action named only `delete` or `Open` says too little: `gh_issues__delete`
+is never pointed at `gh_repo__delete`. The model must call the suggested
+tool itself.
 
 A wrong name that starts with the first word of a server's name never runs one
 of Hearth's own tools, also when the server has stopped. With a server named
