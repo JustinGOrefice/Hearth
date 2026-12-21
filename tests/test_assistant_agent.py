@@ -2858,6 +2858,145 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
             "Understood. I\u2019ll use uv from now on. Let me know what\u2019s next!",
             False,
         ),
+        # Steps that wait on the user doing something first (#295):
+        # bonsai-2:27b's answer with the calendar signed out...
+        (
+            "The calendar connection isn't signed in, so I can't see your "
+            "events. Run `hearth mcp login calendar` to reconnect, and I'll "
+            "pull up tomorrow's schedule.",
+            False,
+        ),
+        (
+            "Run `hearth mcp login calendar` to reconnect, and I\u2019ll pull up "
+            "tomorrow\u2019s schedule.",
+            False,
+        ),
+        # ...and the other ways of saying it.
+        ("Once you've signed in, I'll pull up tomorrow's schedule.", False),
+        ("Once you have signed in, I'll check again.", False),
+        ("Log back in, and I'll check your mail.", False),
+        ("Sign in with `hearth mcp login mail` and I'll read it.", False),
+        ("Sign in again and I'll check why it failed.", False),
+        ("Sign in to your Google account, and I'll read your mail.", False),
+        ("You need to log back in, and then I'll check your mail.", False),
+        ("You need to sign in to the calendar, and I'll read it.", False),
+        ("Once you sign in, I'll read your mail.", False),
+        ("When you're ready, I'll carry on.", False),
+        ("Authorize access, and I'll read your mail.", False),
+        ("Re-authenticate with `hearth mcp login calendar`, and I'll check.", False),
+        ("Approve the permission prompt, and I'll send it.", False),
+        ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
+        ("When you have reconnected, I'll read your mail.", False),
+        ("I'll pull up your schedule as soon as you've signed in.", False),
+        ("I'll wait until you've signed in.", False),
+        ("I'll carry on once you're ready.", False),
+        ("Please sign in again with `hearth mcp login mail`, and I'll check.", False),
+        ("First, restart your server, then I'll try again.", False),
+        ("Send me the address, and I'll email her.", False),
+        ("Give your consent in the prompt, and I'll send it.", False),
+        (
+            "You'll need to run `hearth mcp login calendar` first, and then I'll "
+            "read it.",
+            False,
+        ),
+        ("Please set `HEARTH_SEARCH_URL`, and I will search for it.", False),
+        ("Please open `api.py`, and I'll fix the import.", False),
+        ("Run hearth mcp login calendar, and I'll read what it says.", False),
+        # ...also when the promise is a sentence of its own (#298's review).
+        (
+            "Run `hearth mcp login calendar` to reconnect. Once that's done, "
+            "I'll pull up your schedule.",
+            False,
+        ),
+        ("You need to sign in first. I'll wait.", False),
+        ("Please sign in with `hearth mcp login mail`. Then I'll read it.", False),
+        (
+            "Sign in again with `hearth mcp login calendar`. After that, I'll "
+            "check tomorrow.",
+            False,
+        ),
+        # Steps of its own, which must still be nudged.
+        ("Let me check the file, and I'll fix it.", True),
+        ("Give me a moment, I'll check the file.", True),
+        # ...also in other words (#298's review).
+        ("Give me one moment, I'll check the file.", True),
+        ("Give me a few seconds and I'll check.", True),
+        ("Give me two minutes, I'll run the tests.", True),
+        ("Give me a bit, I'll look.", True),
+        ("Give me just a moment, I'll check.", True),
+        ("Found it, and I'll fix it now.", True),
+        ("Running the login check now, and I'll report back.", True),
+        ("Reading the file you named when you asked.", True),
+        ("I'll read the file you named when you asked.", True),
+        ("Opening the calendar, then I'll list the events.", True),
+        # A verb that is also a noun, or a plan of its own (#298's review).
+        ("Type errors remain in cli.py, so I'll fix them next.", True),
+        ("Install failed with a timeout, so I'll retry with uv.", True),
+        ("Run 2 failed on the same test, so I'll check the logs.", True),
+        ("Start time is still wrong in the config; I'll fix it now.", True),
+        ("Set-up is done, and I'll run the tests now.", True),
+        ("First, open api.py, then I'll edit the function.", True),
+        # ...also with the model's own file or command in backticks.
+        ("First, open `api.py`, then I'll edit the function.", True),
+        ("Open `api.py` next, and I'll fix the import.", True),
+        ("First, run `uv sync`, then I'll rerun the tests.", True),
+        ("Add `import os` at the top, then I'll run the tests.", True),
+        ("Set `HEARTH_SEARCH_URL` and I will search for it.", True),
+        ("Please give me a moment, I'll check.", True),
+        # A sentence that hands back to the model after one of its own steps.
+        ("Running the tests. Once that's done, I'll fix it.", True),
+        ("Let me check the file. Then I'll fix it.", True),
+        ("Run `uv sync`. Once that's done, I'll rerun the tests.", True),
+        ("Type errors remain. Then I'll fix them.", True),
+        ("The build is running. I'll wait.", True),
+        ("Sign-in failed, so I'll retry it.", True),
+        ("Sign in failed for the calendar, so I'll try again.", True),
+        ("Sign in to the calendar failed, so I'll try again.", True),
+        ("Log in with the saved token failed, so I'll retry.", True),
+        ("Sign in now fails on the calendar, so I'll retry.", True),
+        # Failures in words of their own, and steps after "you need to"
+        # (#298's review).
+        ("Sign in to Google is broken, so I'll retry with a new token.", True),
+        ("Sign in to the calendar hit a 401, so I'll retry.", True),
+        ("You need to reinstall the package, so I'll do that now.", True),
+        (
+            "You have to restart the server for that to apply, so I'll restart it now.",
+            True,
+        ),
+        ("You need to restart the server first, so I'll restart it now.", True),
+        # A clause in the past before the promise, authorize and approve as
+        # nouns, and file names (#298's review).
+        ("After you deleted the file, I'll restore it.", True),
+        ("When you ran it, I'll check why it failed.", True),
+        ("Authorize step returned 403, so I'll retry with a new token.", True),
+        ("Approve flow broke on the server, so I'll check the logs.", True),
+        ("Open me.py, then I'll edit it.", True),
+        ("Open your.py, then I'll edit it.", True),
+        # Hearth in a path, or a hearth command the model can run itself: only
+        # `hearth mcp login` is the user's (#298's review).
+        ("Open `hearth/agent.py`, then I'll fix the import.", True),
+        ("First, open hearth.py, then I'll edit it.", True),
+        ("Run `hearth.py` again, then I'll check the output.", True),
+        ("Run hearth's test suite and then I'll fix it.", True),
+        ("You need to reinstall hearth, so I'll do that now.", True),
+        ("You need to restart the hearth server first, so I'll restart it now.", True),
+        ("Run hearth --doctor, and I'll read what it says.", True),
+        # "You" in what happens or happened, with a step of its own after it.
+        (
+            "Found the test that broke after you renamed the function, so I'll "
+            "fix it now.",
+            True,
+        ),
+        ("The build failed after you updated uv, so I'll check the lockfile.", True),
+        ("I'll restore the line I deleted after you asked.", True),
+        ("The tests passed until you changed the config, so I'll revert it.", True),
+        ("After you renamed the function, the tests broke, so I'll fix them.", True),
+        (
+            "When you call add() with strings, it joins them, so I'll add a "
+            "type check.",
+            True,
+        ),
+        ("I'll check what happens when you run it with no arguments.", True),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
@@ -2913,6 +3052,24 @@ def test_an_answer_that_ends_with_an_offer_is_not_nudged(
                       Completion(offer))  # fmt: skip
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("Turn on the garage heater.") == offer
+    assert agent.last_stats.nudges == 0
+
+
+def test_an_answer_that_waits_on_the_user_signing_in_is_not_nudged(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Nudged, bonsai-2:27b listed the events again and called
+    # calendar_get_event with "test" to probe the server, then gave the same
+    # advice (#295).
+    advice = (
+        "The calendar connection isn't signed in, so I can't see your events. "
+        "Run `hearth mcp login calendar` to reconnect, and I'll pull up "
+        "tomorrow's schedule."
+    )
+    model = FakeModel(Completion("", tool_calls=[call("glob", pattern="*")]),
+                      Completion(advice))  # fmt: skip
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("what's on my calendar tomorrow?") == advice
     assert agent.last_stats.nudges == 0
 
 

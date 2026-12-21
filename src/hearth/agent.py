@@ -412,6 +412,68 @@ _ANNOUNCED_STEP = re.compile(
     r"[^?\n]*$",
     re.IGNORECASE,
 )
+# What the user is asked to do in a last sentence that waits on them (#295).
+_ASKED_OF_USER = (
+    r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
+    r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|confirm)"
+)
+# The one command only the user can run: it signs in through a browser or a
+# device code. Not hearth/agent.py, hearth's tests, "reinstall hearth", or
+# hearth --doctor, which the model can run itself (#298's review).
+_LOGIN_COMMAND = r"`?hearth mcp login\b"
+# A sentence that tells the user to act first (#295): with the calendar
+# signed out, bonsai-2:27b answered "Run `hearth mcp login calendar` to
+# reconnect, and I'll pull up tomorrow's schedule." Nudged, it probed the
+# server with calls that could not help, then gave the same advice again.
+# An imperative to the user that starts the sentence. Each form needs a
+# sign that the user acts, not words that rule out the model acting, which
+# never run out ("Sign in to Google is broken", "hit a 401") (#298's
+# review)...
+_ONLY_THE_USER = (
+    # "Sign in again with ...", "Log back in, and I'll ...". Before to, with or
+    # using, only for your or `hearth mcp login`: "Sign in to the calendar
+    # failed, so I'll try again" is a step. Authorize, approve and
+    # re-authenticate the same, or before an object: "Approve the prompt",
+    # not "Authorize step returned 403, so I'll retry" (#298's review).
+    r"(((sign|log)( back)? in|re-?authenticate|authori[sz]e|approve)"
+    r"(\s*[,.]|\s+(again|first|and)\b|\s+(to|with|using)\s+(your\s|"
+    + _LOGIN_COMMAND
+    + r"))|"
+    r"(re-?authenticate|authori[sz]e|approve)\s+(the|your|it|this|access)\b)"
+)
+_USER_FIRST = (
+    r"^((please|just|first),? )*("
+    + _ONLY_THE_USER
+    # "You need to" with what only the user does: "You'll need to run `hearth
+    # mcp login calendar` first", "You need to sign in to the calendar", not
+    # "You need to reinstall the package, so I'll do that now".
+    + r"|you('ll| will)? (need|have) to ((sign|log)( back)? in\b|"
+    r"re-?authenticate\b|authori[sz]e\b|approve\b|[^,.;]*" + _LOGIN_COMMAND + r")|"
+    # ...where a verb that is also a noun ("Type errors remain, so I'll fix
+    # them", "Install failed, so I'll retry") or a plan of its own ("First,
+    # open `api.py`, then I'll edit it", "Run `uv sync`, then I'll rerun the
+    # tests") says it is the user's: your, me, or `hearth mcp login`, which
+    # only the user can run. A backtick alone doesn't: the model's own file
+    # names and commands have them too (#298's review). Nor does me.py...
+    rf"{_ASKED_OF_USER}\s+((your|me)\s|{_LOGIN_COMMAND})|"
+    # ...but not give me: "Give me a moment, I'll check", "Give me a bit, I'll
+    # look" ask for time, and are steps.
+    r"give\s+your\s)|"
+    # A model doesn't say please to itself: "Please open `api.py`, and I'll
+    # fix the import."
+    rf"^please,? ((just|first),? )*{_ASKED_OF_USER}\b"
+)
+_TELLS_USER_FIRST = re.compile(_USER_FIRST, re.IGNORECASE)
+# A last sentence that only hands back to the model, after a sentence that
+# tells the user to act: "Run `hearth mcp login calendar` to reconnect. Once
+# that's done, I'll pull up your schedule." "You need to sign in first. I'll
+# wait." (#298's review)
+_HAND_BACK = re.compile(
+    r"^(once|when|after) (that|this|it)('s| is| has been)? (done|finished|"
+    r"complete|set up|working)\b|^(after that|then)\b|"
+    r"^i('ll| will) wait( for you)?[.!]*$",
+    re.IGNORECASE,
+)
 # A last sentence that waits for the user ends a turn, as a question does,
 # even with a step in it: "Or if the heater exists under a different name,
 # let me know and I'll try that." Nudged as a step announced, ornith-1.5:9b
@@ -421,7 +483,22 @@ _ANNOUNCED_STEP = re.compile(
 # check the config" is a step.
 _OFFER = re.compile(
     r"\blet me know\b|(^|[,;:]\s*|\b(please|just|and|or)\s+)tell me\b|"
-    r"\bif you('d| would)? (like|want|prefer)\b",
+    r"\bif you('d| would)? (like|want|prefer)\b|" + _USER_FIRST + r"|"
+    # ...or a clause that waits on the user, straight before the promise:
+    # "Once you've signed in, I'll ...". Not where the clause says what
+    # happens, or happened: "When you call add() with strings, it joins them,
+    # so I'll add a check", "After you renamed it, the tests broke, so I'll
+    # fix them". "you" goes on with what the user will have done or will do,
+    # so not "After you deleted the file, I'll restore it" (#298's review).
+    r"^(once|after|when|as soon as) you('ve|'re|\s+(have|are|reconnect|finish|get)\b|"
+    r"\s+((sign|log)( back)? in|re-?authenticate|authori[sz]e|approve)\b|"
+    rf"\s+{_ASKED_OF_USER}\b)"
+    r"[^,]*,\s*(then\s+)?i('ll| will| can)\b|"
+    # ...or after it, said of what the user will have done: "I'll check again
+    # as soon as you've signed in", "once you're ready". Not "The build failed
+    # after you updated uv, so I'll check the lockfile" (#298's review).
+    r"\b(once|after|when|as soon as|until) you've\b|"
+    r"\b(once|as soon as|when(ever)?|until) you('re| are) ready\b",
     re.IGNORECASE,
 )
 # What a model writes for ' besides ': the patterns above have only '.
@@ -1878,9 +1955,16 @@ def announces_step(text: str) -> bool:
     tail = text.strip()[-300:]
     if "?" in tail[-200:]:
         return False  # it is asking the user something, which ends a turn
-    last_sentence = re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)[-1].strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!])\s+(?=[A-Z])|\n\s*\n", tail)]
+    last_sentence = sentences[-1]
     if _OFFER.search(last_sentence):
         return False  # it waits for the user to say
+    if (
+        len(sentences) > 1
+        and _HAND_BACK.search(last_sentence)
+        and _TELLS_USER_FIRST.search(sentences[-2])
+    ):
+        return False  # it waits for the user to act
     return bool(
         _ANNOUNCED_STEP.search(last_sentence) or _CONTINUATION.search(last_sentence)
     )
