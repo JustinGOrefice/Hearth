@@ -30,7 +30,13 @@ from .llm import (
     new_call_id,
     unparsed_call,
 )
-from .mcp_tools import McpTool, bare_match, suggest_grouped_tool, tools_meant
+from .mcp_tools import (
+    McpTool,
+    bare_match,
+    servers_meant,
+    suggest_grouped_tool,
+    tools_meant,
+)
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tools import (
@@ -470,6 +476,9 @@ class McpSource(Protocol):
 
     def take_notices(self) -> list[str]:
         """What there is to tell the user since the last call."""
+
+    def not_running(self, server: str) -> str | None:
+        """Why the server is not running ("" if not known), or None if it is."""
 
 
 class AgentUI:
@@ -1103,9 +1112,28 @@ class Agent:
         if tool is None:
             # A tool of an MCP server called without the server's name:
             # HassTurnOn for home_HassTurnOn.
-            servers = self.mcp.servers if self.mcp else ()
+            servers = list(self.mcp.servers) if self.mcp else []
             meant = tools_meant(call.name, servers, self.tools)
             tool = bare_match(call.name, self.tools) or self._stand_in(call, meant)
+            if tool is None and not meant and self.mcp is not None:
+                # The servers it names have stopped: their tools are gone, and
+                # another server's would act on what the call never meant
+                # (#293). A running server with none of its tools offered gets
+                # the error below, with no suggestion.
+                named = sorted(servers_meant(call.name, servers, self.tools))
+                why = [(s, self.mcp.not_running(s)) for s in named]
+                if why and all(reason is not None for _, reason in why):
+                    return self._fail(
+                        call,
+                        "unknown-tool",
+                        f"Error: there is no tool named {call.name!r} now. "
+                        + "".join(
+                            f"The MCP server {s} is not running"
+                            + (f": {reason}. " if reason else ". ")
+                            for s, reason in why
+                        )
+                        + "Tell the user so, rather than use another server's tool.",
+                    )
             if tool is None:
                 guess = suggest_grouped_tool(call.name, meant, servers) or suggest_tool(
                     call.name, meant

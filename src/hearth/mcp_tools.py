@@ -238,22 +238,52 @@ def bare_match(name: str, tools: dict[str, Tool]) -> Tool | None:
     return found[0] if len(found) == 1 else None
 
 
+def servers_meant(
+    name: str, servers: Iterable[str], tools: dict[str, Tool]
+) -> set[str]:
+    """The servers of `servers`, running or not, whose tool a made-up name is
+    for. Empty when it names none.
+
+    A name that starts with a server's whole name is that server's, the one
+    with the longest name: home_lab_lock__SetLevel is home_lab's, not home's.
+    Once home_lab had stopped, only home's tools were left to suggest, and
+    home_light__SetLevel was offered for it (#293).
+
+    Otherwise the first word is enough, as a model can leave out the rest of
+    google-workspace: google_gmail__search is a wrong name for one of its
+    tools, not a web search (#272). It can also be a namespace:
+    google.search_gmail, or home_lab.lock__SetLevel.
+    """
+    servers = list(servers)
+    namespace, _, bare = name.lower().replace("-", "_").rpartition(".")
+    spelled = [f"{namespace}_{bare}" if namespace else bare]
+    own = name.rpartition(".")[2] in tools  # functions.web_search is web_search
+    if namespace and not own:
+        spelled.append(bare)
+    # A model writes google_workspace for google-workspace.
+    prefixes = {s: tool_name(s, "").lower().replace("-", "_") for s in servers}
+    whole = [
+        s for s in servers if any(f"{n}_".startswith(prefixes[s]) for n in spelled)
+    ]
+    if whole:
+        longest = max(len(prefixes[s]) for s in whole)
+        return {s for s in whole if len(prefixes[s]) == longest}
+    starts = {_first_word(namespace)}
+    if not own:
+        starts.add(_first_word(bare))
+    return {s for s in servers if _first_word(s) in starts}
+
+
 def tools_meant(
     name: str, servers: Iterable[str], tools: dict[str, Tool]
 ) -> dict[str, Tool]:
-    """The tools a made-up name can mean: the server's when it starts with the
-    name of one of `servers`, otherwise all of them.
+    """The tools a made-up name can mean: those of the servers it names
+    (servers_meant), otherwise all of them. None when those have stopped.
 
-    google_gmail__search is a wrong name for a tool of the server google, not
-    a web search, and running that would send a mail query to the web (#272).
-    The first word is enough, as a model can leave out the rest of
-    google-workspace. It can also be a namespace: google.search_gmail.
+    Running a tool of Hearth's own for google_gmail__search would send a mail
+    query to the web (#272).
     """
-    namespace, _, bare = name.rpartition(".")
-    starts = {_first_word(namespace)}
-    if bare not in tools:  # functions.web_search is web_search
-        starts.add(_first_word(bare))
-    named = {s for s in servers if _first_word(s) in starts}
+    named = servers_meant(name, servers, tools)
     if not named:
         return tools
     return {

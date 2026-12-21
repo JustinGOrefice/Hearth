@@ -213,6 +213,14 @@ class McpBridge:
                 f"{server} did not answer within {timeout:g} seconds"
             ) from None
 
+    def not_running(self, server: str) -> str | None:
+        """Why the server is not running ("" if not known), or None if it is:
+        "is not signed in: run `hearth mcp login calendar`"."""
+        state = self.servers.get(server)
+        if state is not None and state.status == "running":
+            return None
+        return state.error if state is not None else ""
+
     def take_notices(self) -> list[str]:
         """What happened to servers since the last call: one line each."""
         with self._lock:

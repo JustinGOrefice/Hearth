@@ -88,6 +88,14 @@ of Hearth's own tools, also when the server has stopped. With a server named
 send a question about your mail to the search server. The model is told the
 name is wrong, with the server's closest tool if there is one.
 
+Nor is it pointed at another server's tool. A name that starts with a server's
+whole name belongs to that server, the one with the longest name:
+with servers `home` and `home_lab`, `home_lab_lock__SetLevel` gets only
+`home_lab`'s tools as suggestions. If the server it names has stopped, the
+model is told that server is not running and why, such as a sign-in to renew,
+with no suggestion, so a model working in `auto` mode doesn't change a device
+on the other server instead.
+
 - Servers start in parallel when Hearth starts, each within 30 seconds, and
   stop when it exits. One that fails to start, or stops later, gets a notice,
   and its tools are taken away; the session goes on.
