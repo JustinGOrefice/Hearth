@@ -451,16 +451,36 @@ def test_project_definition_accepts_other_spellings(reply: str) -> None:
     assert BY_NAME["project-definition"].check(reply, Path()) is None
 
 
-@pytest.mark.parametrize("separator", ["\n\n", "\r\n \t\r\n"])
-def test_project_retries_does_not_count_seconds_in_another_paragraph(
-    separator: str,
-) -> None:
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n \t\r\n", "\n", " "])
+def test_project_retries_does_not_count_seconds_as_tries(separator: str) -> None:
+    # "30.0 seconds" counts seconds, whatever comes after it (#262).
     reply = (
         "**Total wait time: 2.0 + 4.0 + 8.0 + 16.0 = 30.0 seconds**"
         f"{separator}So newsdesk tries **5 times** and waits a total of "
         "**30 seconds** between the tries."
     )
     assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+def test_project_retries_passes_a_count_with_its_noun_before_it() -> None:
+    # The 30 isn't paired with "Tries" on the next line, so the 5 is checked
+    # as a number.
+    reply = "Total wait: 30 seconds\nTries: 5"
+    assert BY_NAME["project-retries"].check(reply, Path()) is None
+
+
+def test_a_total_given_as_a_headline_before_its_parts_passes() -> None:
+    reply = "**Total: 3**\n\nCalls:\n- signup.py: 2 calls\n- billing.py: 1 call"
+    assert BY_NAME["count-calls"].check(reply, Path()) is None
+
+
+def test_a_wrong_headline_fails_beside_a_numbered_list() -> None:
+    # The list marker "4." is no count of test files.
+    reply = (
+        "**Answer: 5**\n\nTest files found:\n1. test_api.py\n2. test_models.py\n"
+        "3. test_utils.py\n4. test_views.py\n5. conftest.py"
+    )
+    assert BY_NAME["count-tests"].check(reply, Path()) == "reply gives 5, not 4"
 
 
 def test_a_wrapped_wrong_count_still_fails() -> None:

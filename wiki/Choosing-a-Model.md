@@ -37,9 +37,9 @@ has a decoy a real project has:
   an old count, and the file is found only by searching for the question's
   word.
 - `project-retries`: how many tries and how many seconds of waiting before a
-  download gives up, which needs the config and the retry helper. A count
-  can wrap onto the next line, but a blank line keeps a wait time in one
-  paragraph from counting as tries in the next.
+  download gives up, which needs the config and the retry helper. A number
+  followed by a unit of time, as in "30 seconds", is never taken for the
+  count of tries, even when "tries" comes right after it.
 - `project-explain`: what a file given by its relative path does.
 - `project-page-size`: change one page size of 50 and not the other.
 - `project-long-file`: which function reads an entry's date, past the end of
