@@ -438,10 +438,17 @@ _OFFER = re.compile(
     r"(run|restart|reinstall|install|enable|start|open|set|add|send|share|paste|"
     r"provide|connect|type|enter|choose|pick|select|upload|attach|turn on|give|"
     r"confirm)\s+(`|your\b|me\b(?! a (moment|sec\w*|minute)\b)))|"
-    # ...or what it waits on: "Once you've signed in, I'll ...", "I'll check
-    # again as soon as you have". Not "when you" after the step, which can be
-    # the past: "I'll read the file you named when you asked".
-    r"^when you\b|\b(once|after|as soon as|until) you\b",
+    # ...or a clause that waits on the user, straight before the promise:
+    # "Once you've signed in, I'll ...". Not where the clause says what
+    # happens, or happened: "When you call add() with strings, it joins them,
+    # so I'll add a check", "After you renamed it, the tests broke, so I'll
+    # fix them"...
+    r"^(once|after|when|as soon as) you\b[^,]*,\s*(then\s+)?i('ll| will| can)\b|"
+    # ...or after it, said of what the user will have done: "I'll check again
+    # as soon as you've signed in", "once you're ready". Not "The build failed
+    # after you updated uv, so I'll check the lockfile" (#298's review).
+    r"\b(once|after|when|as soon as|until) you've\b|"
+    r"\b(once|as soon as|when(ever)?|until) you('re| are) ready\b",
     re.IGNORECASE,
 )
 # What a model writes for ' besides ': the patterns above have only '.

@@ -2880,7 +2880,8 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
         ("When you have reconnected, I'll read your mail.", False),
         ("I'll pull up your schedule as soon as you've signed in.", False),
-        ("I'll wait until you have signed in.", False),
+        ("I'll wait until you've signed in.", False),
+        ("I'll carry on once you're ready.", False),
         ("Please sign in again with `hearth mcp login mail`, and I'll check.", False),
         ("First, restart your server, then I'll try again.", False),
         ("Send me the address, and I'll email her.", False),
@@ -2907,6 +2908,22 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("First, open api.py, then I'll edit the function.", True),
         ("Sign-in failed, so I'll retry it.", True),
         ("Sign in failed for the calendar, so I'll try again.", True),
+        # "You" in what happens or happened, with a step of its own after it.
+        (
+            "Found the test that broke after you renamed the function, so I'll "
+            "fix it now.",
+            True,
+        ),
+        ("The build failed after you updated uv, so I'll check the lockfile.", True),
+        ("I'll restore the line I deleted after you asked.", True),
+        ("The tests passed until you changed the config, so I'll revert it.", True),
+        ("After you renamed the function, the tests broke, so I'll fix them.", True),
+        (
+            "When you call add() with strings, it joins them, so I'll add a "
+            "type check.",
+            True,
+        ),
+        ("I'll check what happens when you run it with no arguments.", True),
     ],
 )
 def test_announces_step(text: str, announces: bool) -> None:
