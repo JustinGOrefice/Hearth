@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
-from ..agent import Agent, AgentUI, ChatModel, context_length
+from ..agent import Agent, AgentUI, ChatModel, context_length, context_window
 from ..cli import connect, write_utf8
 from ..config import (
     BACKENDS,
@@ -106,7 +106,9 @@ class TaskResult:
     # One entry per step: prompt_tokens, completion_tokens, first_token_seconds
     # (reading the prompt) and decode_seconds (writing the reply), so the time
     # a step spent waiting on the model can be told from the time its tools
-    # took. Empty in results saved before steps were timed.
+    # took, and cached_tokens when the server kept part of the prompt from the
+    # step before and did not read it again (llama.cpp, #261). Empty in
+    # results saved before steps were timed.
     step_timings: list[dict[str, float]] = field(default_factory=list)
     # False in results saved before #98, whose replies were cut to REPLY_KEEP.
     reply_whole: bool = False
@@ -258,11 +260,13 @@ def task_settings(
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
     replace_older_pages: bool = True,
+    thinking: bool = False,
 ) -> Settings:
     """The settings every task runs with. HEARTH_ variables are not read, so
     that a run does not depend on the shell it was started from; the limits
     on conversation size come from hearth-bench's own options (#137), and
-    whether a file's older pages are replaced from the server found (#203)."""
+    whether a file's older pages are replaced from the server found (#203).
+    Thinking is off, as in Hearth, unless --thinking turns it on (#263)."""
     settings = Settings(
         model=model,
         temperature=0.0,
@@ -270,6 +274,7 @@ def task_settings(
         max_steps=max_steps,
         home=home,  # keeps the user's real memory out of it
         replace_older_pages=replace_older_pages,
+        thinking=thinking,
     )
     if context_budget is not None:
         settings.context_budget = context_budget
@@ -291,6 +296,7 @@ def run_task(
     context_budget: int | None = None,
     tool_output_chars: int | None = None,
     replace_older_pages: bool = True,
+    thinking: bool = False,
 ) -> TaskResult:
     """Run one task in a fresh folder and check the outcome."""
     # In full, as tools give paths: the temporary folder can have a second
@@ -308,6 +314,7 @@ def run_task(
         context_budget=context_budget,
         tool_output_chars=tool_output_chars,
         replace_older_pages=replace_older_pages,
+        thinking=thinking,
     )
     if task.web:
         settings.search_url = SEARCH_URL
@@ -390,6 +397,7 @@ def _run_and_check(
             "completion_tokens": t.completion_tokens,
             "first_token_seconds": round(t.first_token_seconds, 2),
             "decode_seconds": round(t.decode_seconds, 2),
+            **({"cached_tokens": t.cached_tokens} if t.cached_tokens else {}),
         }
         for t in stats.timings
     ]
@@ -461,7 +469,7 @@ def cpu_name() -> str:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as cpu:
                 return str(winreg.QueryValueEx(cpu, "ProcessorNameString")[0]).strip()
         except OSError:
-            pass
+            pass  # platform.processor() below
     elif sys.platform == "darwin":
         if name := _output("sysctl", "-n", "machdep.cpu.brand_string"):
             return name
@@ -471,7 +479,7 @@ def cpu_name() -> str:
                 if line.startswith("model name"):
                     return line.split(":", 1)[1].strip()
         except OSError:
-            pass
+            pass  # platform.processor() below
     return platform.processor()
 
 
@@ -512,8 +520,10 @@ def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
 
     Generated tokens over a task's seconds would mix the two, and count the
     time tools took too: that showed 6.5 tokens/s where decoding ran at about
-    10. Reading is prompt tokens over the wait for the first token; decoding
-    is the tokens after the first over the seconds after it. A step whose
+    10. Reading is prompt tokens over the wait for the first token, leaving
+    out the tokens the server kept from the step before, since it did not
+    read those again (llama.cpp, #261); decoding is the tokens after the
+    first over the seconds after it. A step whose
     reply came without token counts (one cut off as a loop, say) is left out
     of the rates, which are None for results saved before steps were timed.
     """
@@ -522,7 +532,7 @@ def speeds(results: Sequence[TaskResult]) -> dict[str, float | None]:
     wrote = [t for t in steps if t["completion_tokens"]]
     reading = sum(t["first_token_seconds"] for t in read)
     decoding = sum(t["decode_seconds"] for t in wrote)
-    prompt_tokens = sum(t["prompt_tokens"] for t in read)
+    prompt_tokens = sum(t["prompt_tokens"] - t.get("cached_tokens", 0) for t in read)
     decoded = sum(t["completion_tokens"] - 1 for t in wrote)
     prompt_rate = round(prompt_tokens / reading, 1) if reading else None
     decode_rate = round(decoded / decoding, 1) if decoding else None
@@ -686,6 +696,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         metavar="CHARS",
         help="HEARTH_TOOL_OUTPUT_CHARS for the tasks (default: Hearth's)",
     )
+    parser.add_argument(
+        "--thinking",
+        action="store_true",
+        help="let models that can think before they answer do so, as "
+        "HEARTH_THINKING does (default: off, as in Hearth)",
+    )
     parser.add_argument("--base-url", help="server URL (Lemonade or Ollama)")
     parser.add_argument("--backend", choices=BACKENDS, help="model server")
     parser.add_argument("--out", type=Path, help="results file (JSON)")
@@ -813,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             context_budget=context_budget,
             tool_output_chars=args.tool_output_chars,
             replace_older_pages=replace_older_pages,
+            thinking=args.thinking,
         )
         record: dict[str, Any] = {
             "date": datetime.now().isoformat(timespec="seconds"),
@@ -822,7 +839,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "base_url": client.base_url,
             "server_version": server_version(client),
             "settings": {
-                "context_window": used.context_window,
+                "context_window": context_window(used),
                 "temperature": used.temperature,
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
@@ -855,7 +872,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 about: dict[str, Any] = {}
                 record["models"][model] = about
                 try:
-                    about["load_seconds"] = warm_up(client, model, used.context_window)
+                    about["load_seconds"] = warm_up(client, model, context_window(used))
                 except ServerError as exc:
                     about["load_seconds"] = f"failed: {exc}"
                     print(f"  could not load: {exc}")
@@ -869,9 +886,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  loaded in {about['load_seconds']}s"
                     + (f" with a window of {window:,} tokens" if window else "")
                 )
-                if window and window < used.context_window:
+                if window and window < context_window(used):
                     print(
-                        f"  note: Hearth works to {used.context_window:,} tokens, "
+                        f"  note: Hearth works to {context_window(used):,} tokens, "
                         "so earlier tool results will be dropped sooner"
                     )
                 context = context_length(client, model)
@@ -884,6 +901,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             keep=args.keep, context_budget=context_budget,
                             tool_output_chars=args.tool_output_chars,
                             replace_older_pages=replace_older_pages,
+                            thinking=args.thinking,
                         )  # fmt: skip
                         results.append(result)
                         save()

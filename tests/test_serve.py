@@ -14,9 +14,10 @@ import httpx
 import pytest
 
 from hearth import cli
-from hearth.agent import LOOP_NOTE, Agent
+from hearth.agent import LOOP_NOTE, MAX_NUDGES, THINKING_NOTE, Agent, AgentUI
 from hearth.config import Settings
 from hearth.llm import LemonadeClient
+from hearth.permissions import PermissionPolicy
 from hearth.serve import (
     READ_ONLY_NOTE,
     BadRequest,
@@ -1222,6 +1223,37 @@ def test_transcript_parts_the_messages_of_one_reply() -> None:
     page.finish("It has two lines.")
     assert "".join(out) == "I will read the file.\n\nIt has two lines."
     assert "".join(thought) == "The user wants the file.\n\nNow I know."
+
+
+def test_an_answer_left_in_the_thinking_shows_in_the_terminal_and_the_chat(
+    tmp_path: Path,
+) -> None:
+    # As Lemonade's llama.cpp streams it: no content, and a plain "stop" (#269).
+    stream = sse(
+        delta(role="assistant", content=None),
+        delta(reasoning_content="The door "),
+        delta(reasoning_content="is locked."),
+        delta(finish_reason="stop"),
+        "[DONE]",
+    )
+    answer = f"The door is locked.\n\n{THINKING_NOTE}"
+
+    def ask(ui: AgentUI) -> str:
+        client = LemonadeClient(
+            "http://lemonade.test/v1", transport=httpx.MockTransport(lemonade(stream))
+        )
+        settings = Settings(home=tmp_path / "home", model="Qwen3.5-9B-GGUF")
+        policy = PermissionPolicy("auto")
+        return Agent(client, settings, policy, tmp_path, ui=ui).run("Is it locked?")
+
+    thinking = "The door is locked.\n" * (MAX_NUDGES + 1)
+    screen = io.StringIO()
+    assert ask(cli.TerminalUI(out=screen, color=False)) == answer
+    assert screen.getvalue() == (f"{thinking}The door is locked.\n{THINKING_NOTE}\n")
+
+    page, out = transcript()
+    page.finish(ask(page))
+    assert "".join(out) == answer  # once, though `run` returns it too
 
 
 def test_transcript_adds_what_did_not_stream() -> None:

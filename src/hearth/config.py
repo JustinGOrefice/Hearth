@@ -23,7 +23,7 @@ BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
 # Tokens of the window kept back for estimation error. The tool schemas are
 # measured and kept back on their own (Settings.schema_tokens, #159): Hearth's
-# own take about 1,300, and each MCP server adds its tools'.
+# own take about 1,600, and each MCP server adds its tools'.
 CONTEXT_MARGIN = 768
 OFF = ("off", "0", "false", "no")
 
@@ -76,23 +76,9 @@ class Settings:
     search_url: str | None = None
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
     # Estimated tokens of every tool schema sent with each request: None for
-    # Hearth's own tools only. Set when MCP servers add theirs.
+    # Hearth's own tools only. Set when MCP servers add theirs. See
+    # agent.tool_tokens and agent.context_window.
     schema_tokens: int | None = None
-
-    @property
-    def tool_tokens(self) -> int:
-        if self.schema_tokens is not None:
-            return self.schema_tokens
-        from .agent import schema_tokens
-        from .tools import default_tools
-
-        return schema_tokens(default_tools(self.search_url).values())
-
-    @property
-    def context_window(self) -> int:
-        """The window Hearth asks the server for: the budget, a reply, the tool
-        schemas and the margin."""
-        return self.context_budget + self.max_tokens + self.tool_tokens + CONTEXT_MARGIN
 
     @property
     def mcp_config_path(self) -> Path:
@@ -227,15 +213,13 @@ def normalize_search_url(url: str) -> str:
 def parse_search_url(value: str) -> str:
     """HEARTH_SEARCH_URL, refused at start-up when it cannot be a URL, so a
     typo is not first seen as every web_search failing."""
-    url = normalize_search_url(value)
+    reason = "it needs an http or https URL with a host"
     try:
-        parsed = httpx.URL(url)
+        url = httpx.URL(normalize_search_url(value))
+        if url.scheme in ("http", "https") and url.host:
+            return value.strip()
     except httpx.InvalidURL as exc:
-        parsed, reason = None, str(exc)
-    if parsed is not None and parsed.scheme in ("http", "https") and parsed.host:
-        return value.strip()
-    if parsed is not None:
-        reason = "it needs an http or https URL with a host"
+        reason = str(exc)
     raise ValueError(
         f"HEARTH_SEARCH_URL={value!r}: {reason}. Give your SearXNG's address, "
         "such as localhost:8888"

@@ -9,7 +9,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   that", "tell me which one", "if you'd like"), is an answer and gets no
   nudge. Nudged after such an offer, `ornith-1.5:9b` wrote that the task was
   not finished, and after a second nudge turned on the garage light it had
-  only offered to (#240).
+  only offered to (#240). A curly apostrophe counts as a straight one:
+  `Qwen3.5-4B-NPU` sometimes writes "I’ll", and one such reply, "I’ll use
+  the mail_send_email function…", ended its turn with nothing sent (#288).
 - **Commands written as text.** Told to make the call, the model often writes
   the command instead (`sed -i ...`, bare or in a ```` ```bash ```` block). A
   reply that is only one such command, or some words and then a
@@ -47,7 +49,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   which reads `cmd` as `command`: `["bash", "-lc", "ls"]` as `ls`. Permissions
   are checked on the command inside. Its `repo_browser.search` runs `grep`,
   which leaves out `max_results`. A name that starts with `file` has its verb
-  second: `file_write` runs `write_file`.
+  second: `file_write` runs `write_file`. A name that starts like an
+  [MCP server](MCP-Servers#using-them)'s runs none of Hearth's own tools.
 - **Other names for parameters.** Every tool reads a model's usual names for
   its parameters as its own: `file_path` as `path`, `old_content` or
   `old_string` as `old_text`, `new_content` or `new_string` as `new_text`,
@@ -85,7 +88,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   whose token count reaches the limit counts as cut off whatever it ends
   with (#107). Hearth then asks for that reply once more, with a limit of
   all the room left in the model's window after the prompt, less 256 tokens,
-  and shows a note that it did (#125). Telling the model to send less does
+  and shows a note that it did (#125). The prompt's size is the server's
+  count; on Lemonade's llama.cpp backend that comes from llama-server's
+  timings (#261). Telling the model to send less does
   not help on its own: it writes the whole file again each time. Asked for a
   file of thirty functions with a limit of 600 tokens, Hearth without the
   second ask was cut off 11 to 25 times and wrote no file in 5 runs of 5.
@@ -119,6 +124,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   different place, and one that came in Ollama's error has no text to
   compare (#211). A call that is not cut off starts the count again. A
   longer reply that is cut off too counts once.
+- **Answers left in the thinking.** With `HEARTH_THINKING` on, the GGUF
+  builds of Qwen3.5 sometimes write a whole reply as thinking: 22 of 591
+  replies from the 4B and 49 of 533 from the 9B (#263). Hearth does not take
+  it for the answer straight away. In 7 of the runs that passed, it was a plan
+  or an answer given too early, such as a summary of one of two emails. The
+  model is told that its reply was all thinking and asked to go on, at most
+  twice per request. If that does not help, or no step is left to ask in, the
+  thinking is shown as the answer, with a note that says so. It used to be
+  thrown away, and the request ended with "The model gave an empty reply" (#269).
 - **Replies stuck in a loop.** A small model sometimes writes one piece
   over and over ("user\n\nuser\n\n...") until the token limit. When a
   streamed reply ends in a piece repeated across 600 characters, it is cut
@@ -354,10 +368,12 @@ Less text in the conversation means less to read on every step:
   it loads the model: on the test machine that was 31,535 tokens one day and
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
   the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
-  2,048 tokens for the tool list (20,096 at the defaults). A model already
+  the tools' schemas (about 1,600 tokens for Hearth's own) + a margin of 768
+  (20,416 at the defaults, more with `HEARTH_SEARCH_URL` or MCP servers,
+  whose tools add to the schemas). A model already
   loaded with at least that much is left as it is. A model that something
   else loads, such as an editor through `hearth serve`, still gets
   Lemonade's own choice. `hearth --doctor` loads the model the same way,
   reports its window and fails when the window is too small, with the
-  Lemonade setting to change: `lemonade config set ctx_size=20096` (or your
-  own total), then `lemonade unload`.
+  Lemonade setting to change: `lemonade config set ctx_size=20416` (or the
+  window `hearth --doctor` asks for), then `lemonade unload`.

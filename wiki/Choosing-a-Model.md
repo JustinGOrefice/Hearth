@@ -1,3 +1,11 @@
+On Lemonade the default model is `Qwen3.5-4B-NPU`. On a Ryzen AI laptop with
+32 GB of RAM, `Qwen3.5-9B-GGUF` on the graphics chip, with
+`HEARTH_THINKING=on`, passed the most of the benchmark's tasks, and
+`Qwen3.5-4B-GGUF` was the fastest and used the least battery a task: see
+[GGUF models on the graphics chip](#gguf-models-on-the-graphics-chip). On
+Ollama the default is
+`bonsai-2:27b` (see [Running on a GPU](Running-on-a-GPU#comparing-models)).
+
 `hearth-bench` runs the assistant on thirty-seven tasks, each in a scratch folder.
 The first ten are finding files, searching code, reading config, arithmetic
 over JSON, explaining a script, fixing a bug, a multi-file rename and creating
@@ -201,7 +209,13 @@ numbers below were measured then.
 `trimmed` in the summary counts the runs in which the conversation had to be
 cut to fit, and `--context-budget` and `--tool-output-chars` run the tasks
 with other limits than Hearth's (they set `HEARTH_CONTEXT_BUDGET` and
-`HEARTH_TOOL_OUTPUT_CHARS` for the tasks alone).
+`HEARTH_TOOL_OUTPUT_CHARS` for the tasks alone). The tasks run with thinking
+off, as Hearth does, and `--thinking` turns it on for them, as
+[`HEARTH_THINKING`](Configuration) does in Hearth. It matters most on
+llama.cpp: there the GGUF builds of Qwen3.5 think only when asked, while the
+NPU build thinks a little either way (#263). The results file records it under
+`settings`. `--report` merges files by model, task and run, so report runs
+with and without thinking separately.
 
 On a Ryzen AI 9 365 with 32 GB of RAM (each task three times, 15-step limit):
 
@@ -223,7 +237,10 @@ picks models, `--report` compares saved runs), and switch models with
 `/model`. The results file lists, for each run, the tool calls that failed
 and the edits `edit_file` made only by ignoring blank lines or indentation,
 and for each step its prompt and reply tokens, the seconds to the first token
-(reading the prompt) and the seconds after it (decoding). The summary shows
+(reading the prompt) and the seconds after it (decoding). llama.cpp keeps the
+start of the prompt from the step before and reads only the rest; the file
+gives the part it kept as `cached_tokens`, and the reading speed leaves it out
+(#261). The summary shows
 the two speeds apart, as `prompt tok/s` and `decode tok/s`; its `gen tok/s`
 column, generated tokens over all the task's seconds, mixed them up with the
 time tools took, and showed 6.5 when decoding ran at about 10.
@@ -232,7 +249,8 @@ The file also says what the run was on: the CPU, any NVIDIA GPU, the commit
 (`-dirty` when files differ from it), the server and its version, each model's
 window as loaded, and the settings the tasks ran with, which are Hearth's
 defaults for the server whatever `HEARTH_` variables are set. Each model is
-loaded with Hearth's window (20,096 tokens on Lemonade, 36,096 on Ollama), as
+loaded with Hearth's window (at the defaults, 20,416 tokens on Lemonade and
+36,416 on Ollama), as
 `hearth` does: left to choose, Lemonade
 fits the window to the memory free at the time, once 4,501 tokens, and the
 tasks then fail for want of room. If the server keeps a smaller window, the
@@ -266,3 +284,98 @@ checkout's `.venv`, which `which python` shows. The report lists each such run
 with the line that named the source, and `--report` does not check its reply
 again. The check goes by paths, so a model that copied the source elsewhere
 under another name first would not be caught; none has been seen to.
+
+## GGUF models on the graphics chip
+
+Lemonade can also run GGUF models through llama.cpp, on the graphics chip
+built into the Ryzen AI (a Radeon 880M on the Ryzen AI 9 365) instead of on
+the NPU. Two GGUF builds of the default model's family did better than the
+NPU build. Each model ran the 37 tasks three times with thinking off and
+three times with it on (#29, #263: Lemonade 2026.49.0, llama.cpp b12633 on
+Vulkan, Hearth's window, 2026-12-12). Memory was measured with main at
+63faf30 on 2026-12-17, with thinking off for the first two and on for the
+9B. GB are 10⁹ bytes.
+
+| | `Qwen3.5-4B-NPU` | `Qwen3.5-4B-GGUF` | `Qwen3.5-9B-GGUF` |
+|---|---|---|---|
+| Passed of 111, thinking off | 85 | 94 | 98 |
+| Passed of 111, thinking on | 85 | 94 | **108** |
+| Median s per task, thinking off / on | 54 / 55 | **18** / 32 | 24 / 49 |
+| Median s per step, thinking off / on | 14 / 15 | **4.5** / 8.6 | 7.0 / 13 |
+| On disk | 6.9 GB | 3.6 GB | 6.9 GB |
+| Seconds to load | 14–16 | 7 | 12–13 |
+| RAM taken once loaded | 6.3–6.5 GB | 5.4 GB | 8.1–8.3 GB |
+| Most RAM taken while working | **8.5 GB** | 12.9 GB | 14.6 GB |
+
+- **With 32 GB of RAM, use `Qwen3.5-9B-GGUF` with `HEARTH_THINKING=on`.**
+  It passed the most, in about the NPU model's time per task. Thinking is
+  what did it: with thinking off the 9B passed 98 (three of its misses were
+  the count check's mistake, #262).
+- **For quicker answers, use `Qwen3.5-4B-GGUF` with thinking off.** It
+  passed more than the NPU model in a third of the time per task. With
+  thinking on it passed no more and took longer.
+- **With less memory, use `Qwen3.5-4B-NPU`.** It stays the default: it takes
+  the least memory while working and leaves the graphics chip free. It draws
+  the least power, but it is slower, so a task takes no less of the battery
+  (see **Battery** below). Thinking made no difference to it.
+
+To set one up, install Lemonade's llama.cpp backend and pull the model, in
+PowerShell:
+
+```powershell
+lemonade backends install llamacpp:vulkan
+lemonade pull Qwen3.5-9B-GGUF
+```
+
+Then start Hearth with it, and with thinking on for the 9B:
+
+```bash
+export HEARTH_MODEL=Qwen3.5-9B-GGUF HEARTH_THINKING=on
+uv run hearth --doctor
+```
+
+`/model Qwen3.5-9B-GGUF` switches to it in a running Hearth, but thinking is
+set only when Hearth starts. Lemonade holds one model at a time, so loading a
+GGUF model unloads the NPU model.
+
+**Why they are faster.** llama.cpp keeps the part of the prompt it has
+already read and reads only what is new: 76–85% of each step's prompt was
+read before. The NPU reads the whole conversation again on every step. It
+reads faster, 500–540 tokens a second against 150–270, but its median step
+took 14 s against the 4B's 4.5. The first token usually comes sooner on
+llama.cpp too (a median of 1.1–2.1 s against 5.5–6), but later when a
+conversation starts or its beginning changes, as when it is cut to fit: in
+one step of ten it took 9–12 s, against about 7 on the NPU.
+
+**Memory.** On llama.cpp the memory taken grows as Hearth works, by 5–8 GB
+over the 37 tasks, and levels off after about 24 of them: the 9B's peaked
+during the 23rd task and stayed 1–2 GB below that for the last 14. The NPU
+model's memory stopped growing during the first task. The likely cause is
+llama-server's prompt cache, which keeps earlier prompts in RAM, up to 8,192
+MiB unless told otherwise (`--cache-ram`); Lemonade sets no limit. Whether a
+smaller cache keeps the memory down, and what it costs, is not measured. On
+the 32 GB laptop, with about 14 GB already in use before a model was loaded,
+the 9B left 2.5 GB free at the lowest, and the tasks took no longer than
+in the earlier runs. Both GGUF models took more than 12 GB at their peak, so with 16 GB
+of RAM the NPU model is the one likely to fit.
+
+**Battery.** Unplugged, while working, the laptop drew 17 W from its battery
+with the NPU model and about 41 W with either GGUF model. The GGUF models
+finish sooner, so a task took less of the battery on the 4B GGUF than on the
+NPU model: 0.37 Wh against 0.51, or 19 tasks for each 10% of the battery
+against 14. The 9B with thinking on took 0.92 Wh a task, 8 for each 10%.
+Working without a break, a full charge (69.9 Wh) would last about 4 hours on
+the NPU model and 1.7 on either GGUF model. A model that is loaded but not
+working drew no power that could be measured, on either backend. This was 8
+of the tasks, twice for each model, on Windows' Balanced plan at brightness
+69, with main at 81f6556 (#264).
+
+With thinking on, these builds sometimes write a whole reply as thinking,
+and Hearth asks them to go on (see "Answers left in the thinking" in
+[Keeping steps few and short](Keeping-Steps-Short)). Lemonade passes on no
+token counts from llama.cpp, so Hearth reads them from llama-server's own
+timings at the end of each reply (#261). Before that, a tool call cut off at
+`HEARTH_MAX_TOKENS` was not asked for again, and the token counts read 0.
+
+All of this is from one laptop (Ryzen AI 9 365, Radeon 880M, 32 GB of RAM),
+plugged in except for the battery figures.

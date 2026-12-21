@@ -750,8 +750,10 @@ def test_xml_text_parameters_stay_as_written(content: str) -> None:
     "content",
     [
         # The issue's example: Qwen3.5 does not escape the tags in a value.
-        "Qwen3.5 ends a value with </parameter> and a call with </function>.\n"
-        "Second line.",
+        (
+            "Qwen3.5 ends a value with </parameter> and a call with </function>.\n"
+            "Second line."
+        ),
         # Each closing tag on a line of its own, then more of the file.
         "a\n</parameter>\n</function>\nb",
         # Hearth's own source, with a call's text in it.
@@ -839,6 +841,42 @@ def test_a_value_holding_a_parameter_the_tool_lacks_is_unclear() -> None:
         f"{UNCLEAR_XML}, or a parameter has a name write_file does not have "
         "(offset): its parameters are content, path"
     )
+
+
+LIVE_CONTEXT_NAMES = {
+    "function": {
+        "name": "home_homeassistant__GetLiveContext",
+        "parameters": {"properties": {"area": {}, "domain": {}, "name": {}}},
+    }
+}
+
+
+def test_a_name_no_value_comes_before_is_only_a_name_the_tool_lacks() -> None:
+    # Qwen3.5-4B-NPU asking Home Assistant about a floor (#257): told that a
+    # value may hold </parameter>, it sent the same call again.
+    tool = "home_homeassistant__GetLiveContext"
+    names_only = (
+        f"a parameter has a name {tool} does not have (floor): "
+        "its parameters are area, domain, name"
+    )
+    (call,) = parse_text_tool_calls(
+        xml_call(tool, floor="upstairs"), [LIVE_CONTEXT_NAMES]
+    )
+    assert call.arguments == {} and call.parse_error == names_only
+    # First, with a parameter the tool has after it: still only the name.
+    text = xml_call(tool, floor="upstairs", domain="sensor")
+    (call,) = parse_text_tool_calls(text, [LIVE_CONTEXT_NAMES])
+    assert call.arguments == {} and call.parse_error == names_only
+    # After another parameter, it may be text in that one's value.
+    text = xml_call(tool, domain="sensor", floor="upstairs")
+    (call,) = parse_text_tool_calls(text, [LIVE_CONTEXT_NAMES])
+    assert call.parse_error == f"{UNCLEAR_XML}, or {names_only}"
+    # Opening the block's second call, it may be text in the first's last value.
+    first = xml_call(tool, area="Kitchen").removesuffix("</tool_call>")
+    second = xml_call(tool, floor="upstairs").removeprefix("<tool_call>")
+    calls = parse_text_tool_calls(first + second, [LIVE_CONTEXT_NAMES])
+    assert calls[0].parse_error == UNCLEAR_XML
+    assert calls[1].parse_error == f"{UNCLEAR_XML}, or {names_only}"
 
 
 def test_a_models_usual_parameter_names_are_read_as_hearths() -> None:
@@ -1077,6 +1115,70 @@ def test_what_is_not_declared_a_string_is_read_as_json(spec: dict) -> None:
     assert call.arguments == {"n": 1}
 
 
+# Home Assistant's, as its MCP server sends it (#160).
+LIVE_CONTEXT = {
+    "type": "function",
+    "function": {
+        "name": "home_homeassistant__GetLiveContext",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                "area": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ('["light"]', ["light"]),
+        ('["light", "sensor"]', ["light", "sensor"]),
+        ("light", "light"),
+        ('"light"', '"light"'),
+        ("[light", "[light"),
+        ("12", "12"),  # a number where the tool takes no number is text
+        ('{"a": 1}', '{"a": 1}'),  # and so is an object where it takes none
+    ],
+)
+def test_a_list_for_a_parameter_that_takes_text_or_a_list_is_a_list(
+    written: str, read: Any
+) -> None:
+    # Kept as text, ["light"] matched no domain of the house (#256).
+    tool = "home_homeassistant__GetLiveContext"
+    (call,) = parse_text_tool_calls(xml_call(tool, domain=written), [LIVE_CONTEXT])
+    assert call.arguments == {"domain": read}
+    assert json.loads(call.raw_arguments) == call.arguments
+    # Where the tool takes only text, the value stays as written (#83).
+    (call,) = parse_text_tool_calls(xml_call(tool, area=written), [LIVE_CONTEXT])
+    assert call.arguments == {"area": written}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"type": ["string", "object"]},
+        {"oneOf": [{"type": "object"}, {"type": "string"}]},
+        {"anyOf": [{"type": "null"}, {"anyOf": [{"type": "string"}, {"type": "object"}]}]},
+    ],
+)  # fmt: skip
+def test_an_object_for_a_parameter_that_takes_text_or_an_object_is_one(
+    spec: dict,
+) -> None:
+    save = {"function": {"name": "save", "parameters": {"properties": {"v": spec}}}}
+    (call,) = parse_text_tool_calls(xml_call("save", v='{"a": [1]}'), [save])
+    assert call.arguments == {"v": {"a": [1]}}
+    (call,) = parse_text_tool_calls(xml_call("save", v='["a"]'), [save])
+    assert call.arguments == {"v": '["a"]'}  # it takes no list
+
+
 def test_a_streamed_xml_call_is_read_with_the_tools_of_the_request() -> None:
     body = sse(
         delta(content="Write the config.\n</think>\n\n"),
@@ -1234,6 +1336,41 @@ def test_a_reply_that_used_every_token_is_cut_off_whatever_it_says() -> None:
     assert not result.tool_calls[0].cut_off and result.finish_reason == "stop"
     # With no count to go by, "stop" is taken at its word, as before.
     assert not npu_reply(CUT_OFF_XML, written=None).tool_calls[0].cut_off
+
+
+def llamacpp_end(finish_reason: str, cached: int, read: int, written: int) -> dict:
+    """The last chunk of a reply as Lemonade's llama.cpp backend sends it (#29,
+    b12633): no usage, but llama-server's own timings."""
+    return {
+        "choices": [{"finish_reason": finish_reason, "index": 0, "delta": {}}],
+        "object": "chat.completion.chunk",
+        "timings": {"cache_n": cached, "prompt_n": read, "prompt_ms": 255.86,
+                    "prompt_per_second": 164.15, "predicted_n": written,
+                    "predicted_ms": 2470.59, "predicted_per_second": 17.4},
+    }  # fmt: skip
+
+
+def test_llamacpp_timings_give_the_token_counts() -> None:
+    # Without them a cut-off call was never asked for again and the token line
+    # read 0 (#261). Of the prompt, cache_n was kept from the request before.
+    end = llamacpp_end("stop", cached=2239, read=42, written=44)
+    result = chat_reply(delta(content="There are 4."), end, model="Qwen3.5-4B-GGUF")
+    assert result.usage == {
+        "prompt_tokens": 2281,
+        "completion_tokens": 44,
+        "prompt_tokens_details": {"cached_tokens": 2239},
+    }
+    # A usage object, where the server sends one, is taken as it is.
+    usage = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    result = chat_reply(delta(content="Hi"), llamacpp_end("stop", 0, 9, 3), usage)
+    assert result.usage == {"prompt_tokens": 10, "completion_tokens": 2}
+    # A llama-server older than cache_n: all of the prompt was read.
+    end = llamacpp_end("stop", 0, read=120, written=3)
+    del end["timings"]["cache_n"]
+    assert chat_reply(delta(content="Hi"), end).usage["prompt_tokens"] == 120
+    # Timings without the counts give none.
+    del end["timings"]["predicted_n"]
+    assert chat_reply(delta(content="Hi"), end).usage == {}
 
 
 def test_a_json_call_cut_off_by_the_token_limit_is_marked() -> None:
