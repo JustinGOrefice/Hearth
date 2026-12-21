@@ -424,8 +424,14 @@ _ASKED_OF_USER = (
 # An imperative to the user, or "you need to", that starts the sentence...
 _USER_FIRST = (
     r"^((please|just|first),? )*(you('ll| will)? (need|have) to\b|"
-    # "Sign in again with ...", not "Sign in failed, so I'll retry".
-    r"(sign|log)( back)? in(\s*[,.]|\s+(again|with|to|first|now|using|and)\b)|"
+    # "Sign in again with ...", not "Sign in failed, so I'll retry", nor with
+    # a failure later in its clause: "Sign in to the calendar failed, so I'll
+    # try again" (#298's review). The clause ends at a comma, or at and, so,
+    # then or but: "Sign in again and I'll check why it failed" is the user's.
+    r"(sign|log)( back)? in(?!((?!\b(and|so|then|but)\b)[^,.;])*\b(failed|fails|"
+    r"failing|timed out|times out|errored|errors|didn't|did not|doesn't|does not|"
+    r"isn't|wasn't|won't|worked|works|succeeded|returned|broke)\b)"
+    r"(\s*[,.]|\s+(again|with|to|first|now|using|and)\b)|"
     r"re-?authenticate\b|authori[sz]e\b|approve\b|"
     # ...where a verb that is also a noun ("Type errors remain, so I'll fix
     # them", "Install failed, so I'll retry") or a plan of its own ("First,

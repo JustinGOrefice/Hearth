@@ -2876,6 +2876,8 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("Once you have signed in, I'll check again.", False),
         ("Log back in, and I'll check your mail.", False),
         ("Sign in with `hearth mcp login mail` and I'll read it.", False),
+        ("Sign in again and I'll check why it failed.", False),
+        ("Sign in to Google, and I'll read your mail.", False),
         ("Approve the permission prompt, and I'll send it.", False),
         ("After you run `hearth mcp login mail`, I'll read your inbox.", False),
         ("When you have reconnected, I'll read your mail.", False),
@@ -2943,6 +2945,9 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("The build is running. I'll wait.", True),
         ("Sign-in failed, so I'll retry it.", True),
         ("Sign in failed for the calendar, so I'll try again.", True),
+        ("Sign in to the calendar failed, so I'll try again.", True),
+        ("Log in with the saved token failed, so I'll retry.", True),
+        ("Sign in now fails on the calendar, so I'll retry.", True),
         # "You" in what happens or happened, with a step of its own after it.
         (
             "Found the test that broke after you renamed the function, so I'll "
