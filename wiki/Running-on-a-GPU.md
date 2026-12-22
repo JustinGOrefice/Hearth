@@ -78,13 +78,28 @@ forms, and in neither was the model told that its reply had been cut off:
 
 Hearth now treats both as a call cut off at the token limit, as on the NPU
 (see [Keeping steps few and short](Keeping-Steps-Short)). An empty reply that
-ended at the limit is answered with the advice to send less at once, and
+ended at the limit, with no thinking, is first asked for once more with all
+the room left in the window, as a cut-off call is on the NPU and on
+Lemonade's llama.cpp backend (#125). The room is worked out from the larger
+of Ollama's `prompt_eval_count` and Hearth's own estimate of the prompt, in
+case Ollama leaves out of its count the start of the prompt it kept from the
+request before. When the longer reply is cut off too, or the window has no
+room for it, the reply is answered with the advice to send less at once, and
 after three in a row the request ends with a note that names
 `HEARTH_MAX_TOKENS`. The error is taken back as a `write_file` call that was
 not run, with the same advice; so is an `error parsing tool call` whose
 reason is `unexpected end of JSON input`. Five such calls in a row end the
-request with the same note. A reply that says a few words before its call is
-cut off is not covered: it has text, so it reads as an answer.
+request with the same note. The error has no token count, so it is not asked
+for again. A reply that says a few words before its call is cut off is not
+covered: it has text, so it reads as an answer.
+
+The second ask has not been run on a GPU yet. It is still to be checked
+with the prompts of 2026-12-11 on `bonsai-2:27b` and `ornith-1.5:9b`, and
+with a stream logged to see what `prompt_eval_count` counts when Ollama
+reuses the start of the prompt. It has a cost: on the NPU, in 2 runs of 10,
+the longer reply ran on far past what was asked until the window was full.
+On Ollama the room is up to about 34,000 tokens, about five minutes at the
+105 tokens a second these models write.
 
 Run on 2026-12-10 (main at ba31973, three runs per case), the advice reached
 both models in all 18 runs, and 12 of them ended with the file written,
