@@ -55,6 +55,7 @@ Hearth's own keys, per server:
 | `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one (see [Keeping steps short](Keeping-Steps-Short)) |
 | `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
 | `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)). Leave out the tools that list or search |
+| `instructions` | a line of your own on how to use the server, put in the system prompt while its tools are offered. The entry on [Home Assistant](Home-Assistant) gives one. Keep it short: the model reads it again on every step |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
 | `start_timeout` | seconds the server has to start (default 30). Raise it for one that is slow the first time, such as an `npx` or `docker` command that downloads first. `hearth mcp login` gives it at least 6 minutes, for the sign-in |
@@ -74,7 +75,7 @@ repository start programs on your computer.
 
 Each tool is offered as `<server>_<tool>`, such as `home_intent__HassTurnOn`.
 A model that calls a tool by its bare name (`intent__HassTurnOn`) gets the one
-it meant, if only one server has it. The system prompt names each connected server.
+it meant, if only one server has it. The system prompt names each connected server, with its `instructions`.
 
 If a model gets the group wrong, for example `home_intent__HassLightSet`
 instead of `home_light__HassLightSet`, Hearth suggests the matching action

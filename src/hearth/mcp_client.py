@@ -219,6 +219,10 @@ class McpBridge:
             return None
         return state.error if state is not None else ""
 
+    def instructions(self) -> dict[str, str]:
+        """By server, the `instructions` of its entry in mcp.json (#302)."""
+        return {s.name: s.instructions for s in self.config.servers if s.instructions}
+
     def take_notices(self) -> list[str]:
         """What happened to servers since the last call: one line each."""
         with self._lock:

@@ -19,8 +19,9 @@ from typing import Any
 _STDIO_KEYS = {"command", "args", "env", "cwd"}
 _HTTP_KEYS = {"url", "headers"}
 _HEARTH_KEYS = {
-    "type", "tools", "read_only", "always_ask", "from_others", "enabled", "auth",
-    "client_id", "client_secret", "scopes", "timeout", "start_timeout",
+    "type", "tools", "read_only", "always_ask", "from_others", "instructions",
+    "enabled", "auth", "client_id", "client_secret", "scopes", "timeout",
+    "start_timeout",
 }  # fmt: skip
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
@@ -60,6 +61,9 @@ class ServerConfig:
     # Tools whose results hold text someone else wrote, such as an email:
     # the agent marks each as not the user's instructions (#258).
     from_others: frozenset[str] = frozenset()
+    # The user's own words on using the server, put in the system prompt
+    # while its tools are offered (#302).
+    instructions: str = ""
     enabled: bool = True
     # "oauth" to sign in with `hearth mcp login NAME`.
     auth: str | None = None
@@ -176,6 +180,8 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
     server.read_only = frozenset(_strings(entry, "read_only"))
     server.always_ask, server.ask_unless = _always_ask(entry)
     server.from_others = frozenset(_strings(entry, "from_others"))
+    if "instructions" in entry:
+        server.instructions = _str(entry, "instructions").strip()
     if both := server.read_only & server.always_ask:
         raise ConfigError(f"{sorted(both)[0]!r} is in both read_only and always_ask")
     auth = entry.get("auth")

@@ -1614,6 +1614,16 @@ _WHICH = {
     },
 }  # fmt: skip
 _AREA_OR_NAME = {key: _WHICH[key] for key in ("name", "area", "floor")}
+# The `instructions` of the wiki's Home Assistant entry (#302). Asked to dim
+# the living room lights, Qwen3.5-4B-NPU read the house by the name "living
+# room", found one of its two lights, and set that one: 0 of 5 runs without
+# this, 7 of 10 with it.
+HOME_NOTE = (
+    "A room is an area. To change or read the devices in a room, such "
+    'as the bedroom lights, call with area "Bedroom" and domain '
+    '"light", not a name: one call reaches every light in the room. A '
+    "name matches only one device's own name."
+)
 HOME_SERVER = FakeServer(
     name="home",
     tools=[
@@ -1734,6 +1744,7 @@ HOME_SERVER = FakeServer(
     # As the wiki's entry for Home Assistant has it. The tasks run in auto
     # mode, where this changes nothing about what runs without asking.
     read_only=[LIVE_CONTEXT],
+    instructions=HOME_NOTE,
 )  # fmt: skip
 _UPSTAIRS, _DOWNSTAIRS = 19.5, 21.5
 _DIMMED = 30

@@ -137,6 +137,8 @@ def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> 
         ({"command": "x", "start_timeout": -1}, "start_timeout must be above 0"),
         ({"command": "x", "start_timeout": True}, "start_timeout is a number"),
         ({"command": "x", "from_others": "a"}, "from_others must be a list"),
+        ({"command": "x", "instructions": ["a"]}, "instructions must be a string"),
+        ({"command": "x", "instructions": ""}, "instructions must be a string"),
         (
             {"command": "x", "read_only": ["a"], "always_ask": ["a"]},
             "'a' is in both read_only and always_ask",
@@ -1286,6 +1288,8 @@ class FakeBridge:
         self.servers = [t.server for t in tools] + list(self.stopped)
         self.version = 0
         self.notices: list[str] = []
+        # By server, the `instructions` of its entry.
+        self.notes: dict[str, str] = {}
 
     def list_tools(self, taken: Any = ()) -> dict[str, Any]:
         names, notices = unique_names([(t.server, t.bare_name) for t in self.tools],
@@ -1299,6 +1303,9 @@ class FakeBridge:
 
     def not_running(self, server: str) -> str | None:
         return self.stopped.get(server)
+
+    def instructions(self) -> dict[str, str]:
+        return self.notes
 
 
 class Model:
@@ -2078,6 +2085,39 @@ def test_the_prompt_names_each_server(tmp_path: Path) -> None:
                                  mcp_servers=["home", "notes"])  # fmt: skip
     assert "- Connected through MCP: home, notes (each one's tools start with" in prompt
     assert "Connected through MCP" not in build_system_prompt(tmp_path, tmp_path, "m")
+
+
+def test_the_prompt_gives_each_offered_servers_instructions(tmp_path: Path) -> None:
+    # A line from the user on how to use a server: Qwen3.5-4B-NPU read a room
+    # by name and found one of its two lights (#302).
+    notes = {"home": "A room is an area.", "mail": "Read every one.", "off": "x"}
+    prompt = build_system_prompt(tmp_path, tmp_path / "m.md", "m",
+                                 mcp_servers=["home", "notes", "mail"],
+                                 mcp_instructions=notes)  # fmt: skip
+    assert (
+        "How to use the MCP servers:\n- home: A room is an area.\n- mail: Read every one."
+        in prompt
+    )
+    # A server whose tools are not offered gets none.
+    assert "- off:" not in prompt
+    bare = build_system_prompt(tmp_path, tmp_path / "m.md", "m", mcp_servers=["notes"],
+                               mcp_instructions=notes)  # fmt: skip
+    assert "How to use the MCP servers" not in bare
+
+
+def test_an_entrys_instructions_reach_the_model(
+    settings: Settings, tmp_path: Path
+) -> None:
+    server = parse_server("home", {"command": "x", "instructions": " Rooms are areas. "},
+                          {})  # fmt: skip
+    assert server.instructions == "Rooms are areas."
+    assert parse_server("home", {"command": "x"}, {}).instructions == ""
+    bridge = FakeBridge([mcp_tool(Host({}))])
+    bridge.notes = {"home": server.instructions}
+    model = Model(Completion("Done."))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("lights")
+    assert "- home: Rooms are areas." in model.requests[0]["messages"][0]["content"]
 
 
 def test_slash_mcp_with_no_servers(settings: Settings, tmp_path: Path) -> None:
