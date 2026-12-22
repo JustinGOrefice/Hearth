@@ -9,10 +9,12 @@ by [Ollama](https://ollama.com).
 **What can leave the machine.** Your messages, and the files and output the
 model reads, go only to that model server, which is on your own computer
 unless you set `HEARTH_BASE_URL` to another one. Hearth reaches other services only
-through its tools, and in `ask` mode, the default, it asks before either of
+through its tools, and in `ask` mode, the default, it asks before any of
 these:
 
 - `web_fetch` sends the URL it fetches.
+- `web_search`, offered only with `HEARTH_SEARCH_URL` set, sends the query to
+  your SearXNG, which passes it on to search engines.
 - `bash` runs the commands you allow, and a command can reach the network
   (`curl`, `git push`, `pip install`).
 

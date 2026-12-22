@@ -771,6 +771,65 @@ def test_no_note_when_no_call_is_let_through(tool: McpTool) -> None:
     assert tool.description in ("Turn on.", "Turn off.")
 
 
+def wiki_house(page: str, tool: str) -> McpTool:
+    """One of Home Assistant's tools, held back as the example entry on a wiki
+    page has it."""
+    text = (Path(__file__).parent.parent / "wiki" / page).read_text(encoding="utf-8")
+    blocks = re.findall(r"^```json\n(.*?)^```", text, re.M | re.S)
+    whole = next(b for b in blocks if "mcpServers" in b)  # others are fragments
+    entry = json.loads(whole)["mcpServers"]["home"]
+    config = parse_server("home", entry, {"HA_TOKEN": "x"})
+    return McpTool(
+        Host(), "home", tool, "", HASS_SCHEMA,
+        read_only=tool in config.read_only,
+        always_ask=tool in config.always_ask,
+        unless=config.ask_unless.get(tool),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("page", ["Home-Assistant.md", "MCP-Servers.md"])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("intent__HassTurnOn", {"name": "Garage Door"}),
+        ("intent__HassTurnOn", {"area": "Garage"}),
+        ("intent__HassTurnOff", {"name": "Front Door"}),
+        ("intent__HassSetPosition", {"name": "Garage Door", "position": 100}),
+        ("intent__HassSetPosition", {"domain": ["cover"], "position": 50}),
+        # The same button can open, close and stop a door.
+        ("intent__HassStopMoving", {"name": "Garage Door"}),
+    ],
+)
+def test_the_wikis_entry_asks_every_time_for_a_lock_or_a_garage_door(
+    page: str, tool: str, args: dict[str, Any]
+) -> None:
+    # The entry once left HassSetPosition out, so a garage door with a
+    # position moved in auto mode without a question (#160).
+    held = wiki_house(page, tool)
+    asked: list[str] = []
+    policy = PermissionPolicy("auto", confirm=answering("a", asked))
+    assert policy.check(held, args).allowed and policy.check(held, args).allowed
+    assert asked == [held.name, held.name] and not policy.always_allow
+    # hearth serve cannot ask anyone.
+    assert not PermissionPolicy("auto").check(held, args).allowed
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("intent__HassTurnOff", LIGHTS),
+        ("light__HassLightSet", {"area": "Kitchen", "brightness": 0}),
+        ("climate__HassClimateSetTemperature", {"temperature": 21}),
+        ("homeassistant__GetLiveContext", {}),
+    ],
+)
+def test_the_wikis_entry_lets_lights_and_heating_run_in_auto_mode(
+    tool: str, args: dict[str, Any]
+) -> None:
+    free = wiki_house("Home-Assistant.md", tool)
+    assert PermissionPolicy("auto").check(free, args).allowed
+
+
 def test_always_covers_an_external_tool_for_the_session() -> None:
     asked: list[str] = []
     policy = PermissionPolicy("ask", confirm=answering("a", asked))
