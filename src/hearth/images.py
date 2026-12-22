@@ -12,6 +12,10 @@ not the data, so a resumed one shows the name too.
 
 No library reads the images: their size comes from the file's header, and
 Ollama scales a large one down for the model itself.
+
+A model in READ_APART reads each image in a request of its own before the
+turn. The image then keeps what it read under "read", and not its data, and
+the model sees that reading in the image's note.
 """
 
 from __future__ import annotations
@@ -44,10 +48,12 @@ _FEWEST_IMAGE_TOKENS = 11
 # (#169). Alone with a short prompt, any image fits, as the server scales a
 # large one to about 2,000 tokens. The conversation keeps what it read.
 READ_APART = ("Qwen3.5-4B-NPU",)
+# Plain words: told it was the eyes of an assistant that cannot see, the
+# model spent a thousand tokens on whether it could see the picture.
 READ_APART_PROMPT = (
-    "You are the eyes of an assistant that cannot see pictures. The user sent "
-    "this picture with the message below. Say what the picture shows that "
-    "bears on the message, and copy any text in it exactly, line by line."
+    "The user sent this picture with the message below. Say what the picture "
+    "shows that bears on the message, and copy any text in it exactly, line "
+    "by line."
 )
 # The most of the user's message that goes with the image: a long one
 # would not leave the image room.
@@ -281,12 +287,21 @@ def name_note(image: dict[str, Any]) -> str:
 def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
     """The request in which a READ_APART model reads one image."""
     message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
-    return with_images(
-        [
-            {"role": "system", "content": READ_APART_PROMPT},
-            {"role": "user", "content": f"The message: {message}", KEY: [image]},
-        ]
-    )
+    # Without the file's path: the model read "1366x768" in a name as what
+    # the picture shows.
+    content = [image_part(image), {"type": "text", "text": f"The message: {message}"}]
+    return [
+        {"role": "system", "content": READ_APART_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def image_part(image: dict[str, Any]) -> dict[str, Any]:
+    """The image as a request's `image_url` part."""
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{image['type']};base64,{image['data']}"},
+    }
 
 
 def what_was_read(reply: str) -> str:
@@ -347,15 +362,7 @@ def with_images(
         text = "\n".join([*seen, str(message.get("content") or ""), *notes]).strip()
         if shown:
             sent["content"] = [
-                *(
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{image['type']};base64,{image['data']}"
-                        },
-                    }
-                    for image in shown
-                ),
+                *(image_part(image) for image in shown),
                 {"type": "text", "text": text},
             ]
         else:

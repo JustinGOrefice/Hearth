@@ -290,24 +290,46 @@ photo of a whiteboard, a chart (#169).
   a file on the prompt and press Enter, or type a question after it. So is one in
   `hearth -p "what does ~/shot.png say?"`. On WSL, a Windows path such as
   `C:\Users\me\shot.png` is the file under `/mnt/c`.
-- **Kinds.** PNG, JPEG, GIF, WebP and BMP, up to 20 MB.
+- **Kinds.** PNG, JPEG, GIF, WebP and BMP, up to 20 MB. Lemonade's GGUF
+  models run on llama.cpp, which cannot read WebP: for those, `/image`
+  says so, and a PNG or JPEG of the same picture works.
 - **Which models.** `/models` shows `vision` beside the models that read
   images. On Ollama, `bonsai-2:27b`, `ornith-1.5:9b` and
   `mimo-v2.6:9b-q8_0` say they do, and the first two read the text in a
-  test picture exactly; `gpt-oss:20b` does not. For a model that does not, `/image` says so and
-  names the models that do, and a path in a message stays text. Whether a
-  model on Lemonade's NPU reads images is not checked yet.
+  test picture exactly; `gpt-oss:20b` does not. On Lemonade, the NPU's
+  `Qwen3.5-4B-NPU` reads them, though Lemonade does not label it so: it
+  read a test picture's text in all five kinds, and the error in a
+  screenshot. The GGUF models labelled `vision` read them too:
+  `Qwen3.5-4B-GGUF` and `Qwen3.5-9B-GGUF` on the laptop's GPU read the
+  same picture and screenshot. `Qwen3-VL-4B-Instruct-NPU` reads images,
+  but takes at most 2,048 tokens, less than Hearth's prompt. For a model
+  that does not, `/image` says so and names the models that do, and a
+  path in a message stays text.
+- **On the NPU, each image is read on its own first.** With an image,
+  `Qwen3.5-4B-NPU`'s server takes at most 4,096 tokens of prompt, and
+  Hearth's own is about 2,400, so a 1920×1080 screenshot would not fit.
+  So the model reads each image in a short request of its own, with your
+  message, and writes down what it sees and any text in it. That reading
+  shows dimmed, as thinking does, and the conversation keeps it in place
+  of the image: later questions are answered from the reading, not the
+  picture. To ask about something it left out, attach the image again
+  with that question.
 - **What it costs.** On Ollama's Qwen3.5 models, about a token for each 32
   by 32 pixels: a 1920×1080 screenshot is about 2,000 tokens. Ollama scales
   a larger image down, so none costs more than about 4,100, and the largest
-  took about 3 s to read on an RTX 4080 SUPER. The images attached to one
-  message can take up to half the [context
+  took about 3 s to read on an RTX 4080 SUPER. Lemonade's GGUF models cost
+  the same within a few tokens, and on the laptop's GPU a 1920×1080
+  screenshot took 15 s to read on `Qwen3.5-4B-GGUF` and 21 s on
+  `Qwen3.5-9B-GGUF`, and the largest 40 s and 64 s. The NPU scales an
+  image larger than 1920×1080 down to about 2,000 tokens; NPU_TIMES The
+  images attached to one message can take up to half the [context
   budget](Configuration): `/image` says when one more would not fit.
 - **How long the model sees it.** For the message it came with and the one
   after, as with a tool's long output. Then, or sooner where the
   conversation grows past the budget, the model gets `[image: name]` in
   its place. A saved conversation keeps the image's path, not the image, so
-  a resumed one has the name.
+  a resumed one has the name. On the NPU the reading is text, and stays
+  as other text does; a saved conversation keeps it.
 
 ## Reminders and timers
 

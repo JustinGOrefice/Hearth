@@ -385,9 +385,7 @@ def test_the_npu_model_reads_each_image_on_its_own_first(
     ], "a short prompt, without Hearth's own"
     parts = first_question(chart)
     assert parts[0]["type"] == "image_url"
-    assert parts[-1]["text"] == (
-        "[image attached: /pics/chart.png]\nThe message: what does it show?"
-    )
+    assert parts[-1]["text"] == ("The message: what does it show?")
     assert first_question(table)[0]["type"] == "image_url"
     assert first_question(answer).startswith(SEEN), "what it read, as text"
     assert "[image: table.png. You read it on its own first" in first_question(answer)
