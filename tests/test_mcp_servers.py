@@ -297,17 +297,24 @@ def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(
 
 def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
     missing = parse_server("gone", {"command": "no-such-program-hearth"}, {})
-    silent = parse_server(
-        "silent",
-        {"command": sys.executable, "args": ["-c", "import time; time.sleep(60)"]},
-        {},
-    )
+    # Three that say nothing, each with a short limit of its own. The test
+    # server keeps the default: importing the SDK alone can take it over 2
+    # seconds, so a limit shared with these failed it under load.
+    limit = 4
+    sleep = {"command": sys.executable, "args": ["-c", "import time; time.sleep(60)"],
+             "start_timeout": limit}  # fmt: skip
+    silent = [parse_server(name, sleep, {}) for name in ("hush", "mute", "quiet")]
     start = time.monotonic()
-    with bridge_for(missing, silent, stdio(), home=home, start_timeout=2) as bridge:
-        assert time.monotonic() - start < 10  # in parallel, each within the limit
+    with bridge_for(missing, *silent, stdio(), home=home) as bridge:
+        # One after another, the three would take their limits and more.
+        assert time.monotonic() - start < 3 * limit
         notices = bridge.take_notices()
         assert any("gone is not running: cannot run" in n for n in notices)
-        assert any("did not start within 2 seconds" in n for n in notices)
+        for server in silent:
+            assert (
+                f"MCP server {server.name} is not running: it did not start within "
+                f"{limit} seconds. Its tools are left out."
+            ) in notices
         assert set(t.split("_")[0] for t in bridge.list_tools()) == {"t"}
 
 
@@ -550,8 +557,9 @@ def test_lists_and_calls_tools_over_http(home: Path) -> None:
 def test_an_http_server_that_is_not_there(home: Path) -> None:
     from .mcp_servers import free_port
 
-    server = parse_server("web", {"url": f"http://127.0.0.1:{free_port()}/mcp"}, {})
-    with bridge_for(server, home=home, start_timeout=10) as bridge:
+    url = f"http://127.0.0.1:{free_port()}/mcp"
+    server = parse_server("web", {"url": url, "start_timeout": 10}, {})
+    with bridge_for(server, home=home) as bridge:
         assert bridge.servers["web"].status == "failed"
         assert bridge.list_tools() == {}
 
@@ -979,6 +987,28 @@ def test_mcp_login_and_logout_commands(
     assert cli.main(["mcp", "logout", "mail"]) == 0
     assert "Signed out of mail" in out.getvalue()
     assert not (settings.home / "mcp-auth" / "mail.json").exists()
+
+
+def test_a_login_gives_the_server_six_minutes_to_start_or_its_own_if_longer(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its start includes the sign-in in the browser."""
+    limits: list[float] = []
+
+    class Bridge(McpBridge):
+        def start(self) -> None:  # left starting, so the login fails
+            limits.extend(s.config.start_timeout for s in self.servers.values())
+
+    monkeypatch.setattr(mcp_client, "McpBridge", Bridge)
+    terminal(monkeypatch)
+    url = "http://127.0.0.1:1/mcp"
+    write_config(settings.home, {
+        "mail": {"url": url, "auth": "oauth", "start_timeout": 5},
+        "docs": {"url": url, "auth": "oauth", "start_timeout": 900},
+    })  # fmt: skip
+    assert cli.main(["mcp", "login", "mail"]) == 1
+    assert cli.main(["mcp", "login", "docs"]) == 1
+    assert limits == [360.0, 900.0]
 
 
 def test_login_says_signed_in_only_with_tokens_and_doctor_says_when_not(

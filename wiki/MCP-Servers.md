@@ -57,6 +57,7 @@ Hearth's own keys, per server:
 | `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)). Leave out the tools that list or search |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
+| `start_timeout` | seconds the server has to start (default 30). Raise it for one that is slow the first time, such as an `npx` or `docker` command that downloads first. `hearth mcp login` gives it at least 6 minutes, for the sign-in |
 | `auth` | `"oauth"` to sign in; see below |
 | `client_id`, `client_secret` | for an OAuth server that does not let clients register themselves |
 | `scopes` | what a sign-in asks for, with `offline_access` where the sign-in service lists it. Without them, it asks for every scope the server lists. A call that needs a scope they leave out is refused: add it, and run `hearth mcp login` again |
@@ -96,9 +97,10 @@ model is told that server is not running and why, such as a sign-in to renew,
 with no suggestion, so a model working in `auto` mode doesn't change a device
 on the other server instead.
 
-- Servers start in parallel when Hearth starts, each within 30 seconds, and
-  stop when it exits. One that fails to start, or stops later, gets a notice,
-  and its tools are taken away; the session goes on.
+- Servers start in parallel when Hearth starts, each within its
+  `start_timeout` (30 seconds unless its entry says), and stop when it exits.
+  One that fails to start, or stops later, gets a notice, and its tools are
+  taken away; the session goes on.
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
 - Text in a result is passed on; an image or audio is a short

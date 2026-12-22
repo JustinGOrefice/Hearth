@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import math
 import os
@@ -1108,11 +1109,12 @@ def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) ->
         return 0
     store.logout()  # a fresh sign-in, not the tokens that may have failed
     listener = LoginListener()
-    single = type(config)(servers=[server], path=config.path)
+    # Starting includes the sign-in in the browser: at least six minutes.
+    limit = max(server.start_timeout, 360.0)
+    signing_in = dataclasses.replace(server, start_timeout=limit)
+    single = type(config)(servers=[signing_in], path=config.path)
     try:
-        with McpBridge(
-            single, settings.home, login=listener, say=ui.info, start_timeout=360.0
-        ) as bridge:
+        with McpBridge(single, settings.home, login=listener, say=ui.info) as bridge:
             bridge.start()
             state = bridge.servers[server.name]
             if state.status != "running":

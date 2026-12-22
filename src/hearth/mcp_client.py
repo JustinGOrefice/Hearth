@@ -42,7 +42,7 @@ from mcp.shared.exceptions import MCPError
 
 from . import __version__
 from .mcp_auth import LoginListener, LoginNeeded, TokenStore, oauth_provider
-from .mcp_config import START_TIMEOUT, McpConfig, ServerConfig
+from .mcp_config import McpConfig, ServerConfig
 from .mcp_tools import (
     Form,
     FormAnswer,
@@ -111,7 +111,6 @@ class McpBridge:
         *,
         debug_log: Path | None = None,
         output_limit: int = 6000,
-        start_timeout: float = START_TIMEOUT,
         login: LoginListener | None = None,
         say: Callable[[str], None] = print,
         ask: Callable[[Form], FormAnswer] | None = None,
@@ -119,7 +118,6 @@ class McpBridge:
         self.config = config
         self.home = home
         self.output_limit = output_limit
-        self.start_timeout = start_timeout
         self.login = login
         self.say = say
         # Puts a server's question to the user, on the thread that made the
@@ -147,7 +145,7 @@ class McpBridge:
     # -- public -------------------------------------------------------------------
 
     def start(self) -> None:
-        """Start every server, in parallel, each within the time limit."""
+        """Start every server, in parallel, each within its `start_timeout`."""
         if self.servers:
             self._run(self._start_all(), None)
 
@@ -307,14 +305,15 @@ class McpBridge:
         ready = asyncio.Event()
         state.stop = asyncio.Event()
         state.task = asyncio.create_task(self._hold(state, ready))
+        limit = state.config.start_timeout
         try:
-            await asyncio.wait_for(ready.wait(), self.start_timeout)
+            await asyncio.wait_for(ready.wait(), limit)
         except TimeoutError:
             state.task.cancel()
             with contextlib.suppress(BaseException):
                 await state.task
             state.status = "failed"
-            state.error = f"it did not start within {self.start_timeout:g} seconds"
+            state.error = f"it did not start within {limit:g} seconds"
 
     async def _hold(self, state: ServerState, ready: asyncio.Event) -> None:
         """Open the server, list its tools, and keep it open until stopped."""

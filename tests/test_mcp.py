@@ -134,6 +134,8 @@ def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> 
         ({"command": "x", "enabled": "no"}, "enabled must be true or false"),
         ({"command": "x", "timeout": 0}, "timeout must be above 0"),
         ({"command": "x", "timeout": "5"}, "timeout is a number"),
+        ({"command": "x", "start_timeout": -1}, "start_timeout must be above 0"),
+        ({"command": "x", "start_timeout": True}, "start_timeout is a number"),
         ({"command": "x", "from_others": "a"}, "from_others must be a list"),
         (
             {"command": "x", "read_only": ["a"], "always_ask": ["a"]},
@@ -233,6 +235,7 @@ def test_oauth_entry(tmp_path: Path) -> None:
             "client_secret": "${SECRET}",
             "scopes": ["read", "send"],
             "timeout": 5,
+            "start_timeout": 90,
         },
         {"SECRET": "s3"},
     )
@@ -242,6 +245,8 @@ def test_oauth_entry(tmp_path: Path) -> None:
         "s3",
     )
     assert server.scopes == ["read", "send"] and server.timeout == 5.0
+    assert server.start_timeout == 90.0
+    assert parse_server("x", {"command": "x"}, {}).start_timeout == 30.0
 
 
 def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) -> None:
