@@ -365,6 +365,12 @@ Vulkan, Hearth's window, 2026-12-12). Memory was measured with main at
   the least memory while working and leaves the graphics chip free. It draws
   the least power, but it is slower, so a task takes no less of the battery
   (see **Battery** below). Thinking made no difference to it.
+- **For questions about long files, don't use `Qwen3.5-4B-NPU`.** Asked to
+  compare a file of 638 lines with one of 1,017 (`long-compare`), it reads
+  the first page of each, then describes them instead of answering. It passed
+  in none of its three runs, with thinking off or on, and the changes to
+  Hearth tried for it did not fix that (#174). `Qwen3.5-9B-GGUF` with thinking
+  on passed all three.
 
 To set one up, install Lemonade's llama.cpp backend and pull the model, in
 PowerShell:
