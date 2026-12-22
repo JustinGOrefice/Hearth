@@ -1344,11 +1344,132 @@ def test_lines_waiting_sees_a_line_that_is_there_already(
             assert cli.lines_waiting() is False
             os.write(keys, b"pasted\n")
             assert cli.lines_waiting() is True
-            # Not tried on Windows, so not relied on there.
-            assert cli.lines_waiting(windows=True) is False
         assert cli.lines_waiting() is False  # closed
     finally:
         os.close(keys)
+
+
+class ConsoleInput(io.StringIO):
+    """Standard input that says it is a terminal, as the Windows console does."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_lines_waiting_asks_the_windows_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Windows select does not take the console, so a paste was read a line
+    # to a turn there (#188). The console is asked for keys not read yet.
+    monkeypatch.setattr(sys, "stdin", ConsoleInput())
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: True)
+    assert cli.lines_waiting(windows=True) is True
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: False)
+    assert cli.lines_waiting(windows=True) is False
+    # Lines piped in stay a line to a turn there too.
+    monkeypatch.setattr(sys, "stdin", io.StringIO("one\ntwo\n"))
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: True)
+    assert cli.lines_waiting(windows=True) is False
+
+
+def test_keys_waiting_waits_for_the_rest_of_a_paste() -> None:
+    # The console's check looks once, and the rest of a paste can come a
+    # moment after its first line, as through Windows Terminal's pipe.
+    answers = iter([False, False, True])
+    assert cli.keys_waiting(lambda: next(answers), wait=5) is True
+    start = time.monotonic()
+    assert cli.keys_waiting(lambda: False, wait=0.05) is False
+    assert 0.05 <= time.monotonic() - start < 1
+
+
+CONSOLE_SCRIPT = r"""
+import ctypes, json, msvcrt, os, sys, threading, time, traceback
+from ctypes import wintypes
+
+from hearth import cli
+
+
+class Key(ctypes.Structure):
+    _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD),
+                ("vk", wintypes.WORD), ("scan", wintypes.WORD),
+                ("char", wintypes.WCHAR), ("state", wintypes.DWORD)]
+
+
+class Record(ctypes.Structure):
+    _fields_ = [("type", wintypes.WORD), ("key", Key)]
+
+
+def press(text):
+    # Key presses into this process's console, as the console's own paste
+    # makes them: a press and a release for each character, Enter as "\r".
+    records = []
+    for char in text:
+        vk = 0x0D if char == "\r" else ctypes.windll.user32.VkKeyScanW(ord(char)) & 0xFF
+        for down in (True, False):
+            records.append(Record(1, Key(down, 1, vk, 0, char, 0)))
+    written = wintypes.DWORD()
+    array = (Record * len(records))(*records)
+    assert ctypes.windll.kernel32.WriteConsoleInputW(
+        wintypes.HANDLE(msvcrt.get_osfhandle(0)), array, len(records),
+        ctypes.byref(written),
+    ), ctypes.WinError()
+
+
+def keys():
+    time.sleep(0.3)
+    press("one\rtwo\rthree\r")  # a paste
+    time.sleep(1.5)
+    press("typed\r")  # a line typed on its own
+    time.sleep(1.5)
+    press("\x1a\r")  # Ctrl-Z: the input ends
+
+
+# Started with a console of its own and pipes for its standard handles:
+# read from the console, as Hearth does in one.
+os.dup2(os.open("CONIN$", os.O_RDWR), 0)
+os.dup2(os.open("CONOUT$", os.O_RDWR), 1)
+sys.stdin = open(0, "r", closefd=False, encoding="utf-8")
+sys.stdout = open(1, "w", closefd=False, encoding="utf-8")
+
+
+def failed(args):
+    # Without its keys the main thread would wait for input for ever.
+    traceback.print_exception(args.exc_value, file=sys.stderr)
+    os._exit(3)
+
+
+threading.excepthook = failed
+threading.Thread(target=keys, daemon=True).start()
+messages = []
+try:
+    while True:
+        messages.append(cli.read_message("> ", "... "))
+except EOFError:
+    pass
+with open(sys.argv[1], "w", encoding="utf-8") as out:
+    json.dump(messages, out)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows console")
+def test_a_paste_into_the_windows_console_is_one_message(tmp_path: Path) -> None:
+    # The console reads a line when Enter comes and leaves the rest of the
+    # paste in its input, where the check finds it (#188).
+    script = tmp_path / "console.py"
+    script.write_text(CONSOLE_SCRIPT, encoding="utf-8")
+    result = tmp_path / "messages.json"
+    child = subprocess.run(
+        [sys.executable, str(script), str(result)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 0, child.stderr
+    assert json.loads(result.read_text(encoding="utf-8")) == [
+        ["one\ntwo\nthree", False],
+        ["typed", True],
+    ]
 
 
 # Input piped to -p (#162)

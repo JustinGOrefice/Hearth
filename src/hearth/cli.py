@@ -1920,18 +1920,47 @@ def lines_waiting(windows: bool = os.name == "nt") -> bool:
     before, so a line that is there by then came in the same paste.
 
     Tried on Linux with GNU readline, with libedit and with no line editor.
-    Not on Windows, where select does not take the console and no other
-    check has been tried: there a paste is still read a line at a time.
-    Input that is piped in is left as it is, a line to a turn.
+    select does not take the Windows console, so there the console is asked
+    for keys it holds that are not read yet (#188). Tried in a console window
+    and through a pseudo console, as Windows Terminal pastes, with no line
+    editor; not with pyreadline3. Input that is piped in is left as it is, a
+    line to a turn.
     """
-    if windows:
-        return False
     try:
         if not sys.stdin.isatty():
             return False
+        if windows:
+            return keys_waiting(console_key_waiting)
         return bool(select.select([sys.stdin], [], [], PASTE_WAIT)[0])
     except (OSError, ValueError, AttributeError):  # closed, or not a real file
         return False
+
+
+def keys_waiting(hit: Callable[[], bool], wait: float = PASTE_WAIT) -> bool:
+    """Whether hit() says a key is waiting, asked until wait seconds are up.
+
+    select waits for input itself; the console's check only looks once, and
+    the rest of a paste may still be on its way.
+    """
+    end = time.monotonic() + wait
+    while not hit():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+def console_key_waiting() -> bool:
+    """Whether the Windows console holds a key press not read yet.
+
+    The console reads a line when Enter comes, and leaves the rest of a paste
+    in its input for the next read (#188).
+    """
+    if sys.platform != "win32":
+        return False
+    import msvcrt
+
+    return msvcrt.kbhit()
 
 
 def stdin_is_terminal() -> bool:
