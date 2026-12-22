@@ -152,6 +152,14 @@ _QUOTE = r"[\s*_`\"'\u201c\u201d]"
 # The document as a model names it: "README.md says", "the `README` says",
 # "the README\u2019s says".
 _DOCUMENT = rf"\b(?:readme|docs?|documentation|docstring|comment)(?:\.\w+)?{_QUOTE}*"
+# Words that end what the document has and start what the reply finds itself:
+# "despite the README's note there are 9 feeds", and with "README's" for "README
+# is", "the README's stale and the code lists 9 feeds", "the README's right that
+# there are 12 feeds". Not "the README's statement that there are 12 feeds".
+_OWN = (
+    r"(?:(?<!that )(?<!says )(?<!of )(?:there|i|we|it|the)\b|"
+    r"(?:and|as|because|but|since|so|while|correct|right|accurate)\b(?!-))"
+)
 _CITED = re.compile(
     # Words only, not numbers: the window stops at the cited count, and never
     # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
@@ -162,20 +170,20 @@ _CITED = re.compile(
     rf"(?:{_QUOTE}*\([^()\n]*\){_QUOTE}*)?\s+(?:says|said|states|stated))\b"
     rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}{_QUOTE}*$"
     # What the document has: "the README's \"12 feeds\"", "the README's note of
-    # \"an allowlist of 12 feeds\"". Not what the reply finds itself: "despite
-    # the README's note there are 9 feeds".
+    # \"an allowlist of 12 feeds\"".
     rf"|{_DOCUMENT}['\u2019]s\b"
-    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER}|(?<!that )(?:there|i|we)\b)[a-z][\w'-]*){{0,5}}"
+    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER}|{_OWN})[a-z][\w'-]*){{0,5}}"
     rf"{_QUOTE}*$"
     rf"|\bnot(?:{_QUOTE}+the)?{_QUOTE}*$",
     re.IGNORECASE,
 )
 # Just after a cited count and its noun: the reply takes the count for its answer
-# ("the README's count of 12 feeds is correct"), unless a word before it in the
-# sentence denies that ("I don't think the README's count of 12 feeds is correct").
+# ("the README's count of 12 feeds is correct", "12 feeds, which is right"),
+# unless a word before it in the sentence denies that ("I don't think the README's
+# count of 12 feeds is correct").
 _AGREED = re.compile(
-    rf"(?:{_QUOTE}+[a-z]+)?{_QUOTE}+(?:is|are){_QUOTE}+(?:still{_QUOTE}+)?"
-    r"(?:correct|right|accurate)\b",
+    rf"(?:{_QUOTE}*,{_QUOTE}+which|{_QUOTE}+[a-z]+)?{_QUOTE}+(?:is|are){_QUOTE}+"
+    rf"(?:(?:still|the){_QUOTE}+)?(?:correct|right|accurate)\b",
     re.IGNORECASE,
 )
 _DENIED = re.compile(

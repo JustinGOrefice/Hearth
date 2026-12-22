@@ -209,6 +209,10 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
                           "of date."),
         ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README\u2019s "
                           "statement that there are 12 feeds is out of date."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README's "
+                          "intro says there are 12 feeds."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README's "
+                          "mention of the 12 feeds is out of date."),
         ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. I don't think "
                           "README.md's count of 12 feeds is correct."),
         ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds, not the 12 feeds "
@@ -216,6 +220,13 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
         # What the reply finds itself after naming the README's note is its own.
         ("project-feeds", "Despite the README's note there are only 9 feeds in "
                           "`newsdesk/feeds/sources.py`, not 12 feeds."),
+        ("project-feeds", "Despite the README's note the list has 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
+        # So is what follows "README's" for "README is".
+        ("project-feeds", "The README's stale and the list has 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
+        ("project-feeds", "The README's wrong because the code lists 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
         # A total reported with "says" still beats its parts (#99).
         ("count-calls", "signup.py has 2 calls and billing.py has 1 call; grep "
                         "says there are 3 calls in total."),
@@ -279,6 +290,15 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                           "README's count of 12 feeds is correct."),
         ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
                           "README's \"12 hand-picked feeds\" figure is still right."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's figure of 12 feeds is the correct one."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. The README "
+                          "(line 8) says \"12 hand-picked feeds\", which is right."),
+        # "README's" for "README is", with the reply's own count after it.
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's right that there are 12 feeds."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's correct count is 12 feeds."),
         # The README's count set aside, the reply's own is wrong.
         ("project-feeds", "`newsdesk/feeds/sources.py` has 10 feeds, not the 12 "
                           "feeds the README's line 9 gives."),
@@ -292,6 +312,10 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                           "in `newsdesk/feeds/sources.py`."),
         ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
                           "going by the README's list there are 12 feeds."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "going by the README's list it has 12 feeds."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "going by the README's list the project has 12 feeds."),
     ],
 )  # fmt: skip
 def test_a_wrong_count_beside_a_cited_one_fails(name: str, reply: str) -> None:
