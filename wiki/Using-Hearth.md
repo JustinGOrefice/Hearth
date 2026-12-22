@@ -321,9 +321,16 @@ photo of a whiteboard, a chart (#169).
   the same within a few tokens, and on the laptop's GPU a 1920×1080
   screenshot took 15 s to read on `Qwen3.5-4B-GGUF` and 21 s on
   `Qwen3.5-9B-GGUF`, and the largest 40 s and 64 s. The NPU scales an
-  image larger than 1920×1080 down to about 2,000 tokens; NPU_TIMES The
-  images attached to one message can take up to half the [context
-  budget](Configuration): `/image` says when one more would not fit.
+  image larger than 1920×1080 down to about 2,000 tokens. It is slower
+  with images: the model thinks over the picture at length before it
+  writes the reading, even with thinking off, and again before it
+  answers. Through Hearth, a question about a picture of two lines of
+  text took 41 s, and one about a 1920×1080 screenshot of an error 138
+  s; `Qwen3.5-4B-GGUF` answered about that screenshot in 40 s, loading
+  the model included. For many images, `/model Qwen3.5-4B-GGUF` is the
+  quicker way. The images attached to one message can take up to half
+  the [context budget](Configuration): `/image` says when one more would
+  not fit.
 - **How long the model sees it.** For the message it came with and the one
   after, as with a tool's long output. Then, or sooner where the
   conversation grows past the budget, the model gets `[image: name]` in
