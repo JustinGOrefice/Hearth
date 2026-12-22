@@ -704,8 +704,9 @@ LONGER_REPLY_MARGIN = 256
 # bonsai-2:27b and ornith-1.5:9b, the count was up to 1.40 times the estimate,
 # and up to 2,536 tokens over it. The worst were conversations holding a CSV
 # file, since these models give each digit a token of its own: the file alone
-# came to 1.8 times its estimate, so a long prompt of little else can still be
-# over. On a short prompt the room is OLLAMA_LONGER_REPLY either way (#125).
+# came to 1.9 times its estimate, as text in Chinese does, so a long prompt of
+# little else can still be over. On a short prompt the room is
+# OLLAMA_LONGER_REPLY either way (#125).
 UNCOUNTED_PROMPT = 1.5
 # The most room a second ask has on Ollama. Ollama sends nothing of a tool call
 # until the call is whole, so a reply that runs on sends nothing at all, and
@@ -715,13 +716,17 @@ UNCOUNTED_PROMPT = 1.5
 # 8,799 tokens (#125).
 OLLAMA_LONGER_REPLY = 16_384
 # A reply that ends at the limit on Ollama with some text and no call held a
-# call that Ollama dropped, if its text and thinking come to less than this
-# share of the tokens Ollama counted for it. In the GPU runs for #125,
-# bonsai-2:27b wrote 81 to 683 characters before such a call, 1 to 10% of the
-# reply's 2,048 tokens at CHARS_PER_TOKEN. Of 330 whole answers of more
-# than 20 tokens, saved from runs on Ollama, none came to less than 58%. An
-# answer of nothing but digits, a token each, would come to 29%.
-DROPPED_CALL_SHARE = 0.25
+# call that Ollama dropped, if its text and thinking have fewer bytes than
+# this for each token Ollama counted for it. Every token of text is at least
+# one byte, in any language, so a reply with fewer bytes than tokens is
+# missing some; the rest is for the few that do not show, such as line breaks
+# at the end. Characters would not do: these models take one or two tokens for
+# an Amharic letter, and six for the two characters of a flag. In the GPU runs
+# for #125, bonsai-2:27b wrote 81 to 685 bytes before such a call, of a reply
+# of 2,048 tokens: 0.33 at most. Of 330 whole answers of more than 20 tokens,
+# saved from runs on Ollama, none had less than 2.2. An answer of nothing but
+# digits, a token each, has 1.
+DROPPED_CALL_BYTES = 0.8
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
     "part at a time."
@@ -1292,10 +1297,10 @@ class Agent:
         A model may say a few words before its call: "I'll write the file in
         parts…", and then nothing more of the reply's 2,048 tokens. Those
         words are not an answer. An answer that the limit cut short accounts
-        for the tokens the server counted, so a reply that comes to less than
-        DROPPED_CALL_SHARE of them held a call. The server's count includes
-        the thinking, so that is added to the text: otherwise a short answer
-        after a long think would look like a dropped call.
+        for the tokens the server counted, so a reply with fewer bytes than
+        DROPPED_CALL_BYTES for each of them held a call. The server's count
+        includes the thinking, so that is added to the text: otherwise a short
+        answer after a long think would look like a dropped call.
         """
         if (
             not getattr(self.client, "drops_cut_off_calls", False)
@@ -1307,9 +1312,9 @@ class Agent:
         text, thinking = completion.content.strip(), completion.reasoning.strip()
         if not text:
             return not thinking
-        arrived = (len(text) + len(thinking)) / CHARS_PER_TOKEN
+        arrived = len((text + thinking).encode(errors="replace"))
         written = int(completion.usage.get("completion_tokens", 0))
-        return arrived < written * DROPPED_CALL_SHARE
+        return arrived < written * DROPPED_CALL_BYTES
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None

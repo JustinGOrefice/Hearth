@@ -1347,20 +1347,27 @@ def test_words_before_every_dropped_call_are_never_the_answer(tmp_path: Path) ->
 
 # A reply's worth of prose, about four characters to a token.
 FULL_ANSWER = " ".join(f"Point {n} is that the port must be open." for n in range(200))
+# The same in Amharic. By the vocabulary these models share, its 1,420
+# characters are 1,970 tokens: fewer than one character to a token.
+AMHARIC_ANSWER = "".join(f"ነጥብ {n}፡ ወደቡ ክፍት መሆን አለበት። " for n in range(55))
+# Flags, six tokens for the two characters of each.
+FLAGS = "".join(chr(0x1F1E6 + n // 26) + chr(0x1F1E6 + n % 26) for n in range(341))
 
 
 @pytest.mark.parametrize(
     ("thinking", "text"),
     [
         ("", FULL_ANSWER),
-        # Digits are the fewest characters a token: these models give each one
-        # a token of its own.
+        # Digits are the fewest bytes a token: these models give each one a
+        # token of its own.
         ("", "".join(str(n * n % 9973) for n in range(600))[:2048]),
+        ("", AMHARIC_ANSWER.strip()),
+        ("", FLAGS),
         # With HEARTH_THINKING on, the count includes the thinking. It used up
         # most of the limit here, and the answer had only begun.
         (FULL_ANSWER[:-200], "To open the port, first"),
     ],
-    ids=["prose", "digits", "after a long think"],
+    ids=["prose", "digits", "Amharic", "flags", "after a long think"],
 )
 def test_an_answer_that_fills_the_limit_is_not_taken_for_a_dropped_call(
     thinking: str, text: str, tmp_path: Path

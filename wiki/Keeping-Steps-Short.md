@@ -131,19 +131,20 @@ Small models waste steps in a few regular ways, and the agent handles each:
   since Ollama may leave out of its count the start of the prompt it kept
   from the request before. The error has no token count, so there the prompt
   is taken to be one and a half times Hearth's estimate. A few words count
-  as a dropped call, and not as a short answer, when the reply's text and
-  thinking come to less than a quarter of the tokens Ollama counted for it.
-  The words have been shown by then, and may come again with the longer
-  reply; the note that Hearth is asking again stands between the two. On the
-  GPU the second ask after an empty reply took `bonsai-2:27b` from 3 to 6
-  whole files of 7; after the error, and after a few words, it has not been
-  run on a GPU yet (see [Running on a GPU](Running-on-a-GPU)). After three
-  such replies in a row with no call, or five cut-off calls in a row, the
-  request ends with a note that says so and names `HEARTH_MAX_TOKENS`. The
-  calls need their own count: the repeat check misses them, since each one
-  stops at a different place, and one that came in Ollama's error has no
-  text to compare (#211). A call that is not cut off starts the count again.
-  A longer reply that is cut off too counts once.
+  as a dropped call, and not as an answer, when the reply's text and thinking
+  have fewer than 0.8 bytes for each token Ollama counted for it: a token of
+  text is at least one byte, so some of the reply is missing. The words have
+  been shown by then, and may come again with the longer reply; the note that
+  Hearth is asking again stands between the two. On the GPU the second ask
+  after an empty reply took `bonsai-2:27b` from 3 to 6 whole files of 7;
+  after the error, and after a few words, it has not been run on a GPU yet
+  (see [Running on a GPU](Running-on-a-GPU)). After three such replies in a
+  row with no call, or five cut-off calls in a row, the request ends with a
+  note that says so and names `HEARTH_MAX_TOKENS`. The calls need their own
+  count: the repeat check misses them, since each one stops at a different
+  place, and one that came in Ollama's error has no text to compare (#211). A
+  call that is not cut off starts the count again. A longer reply that is cut
+  off too counts once.
   An answer in plain text that reaches the limit is not asked for again:
   it is the answer as far as it got. It used to stop in the middle of a
   sentence with nothing to say why. Hearth now adds a note that it stopped

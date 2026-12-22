@@ -100,12 +100,13 @@ that changes nothing. When Ollama drops the call, the reply holds only those
 words: `bonsai-2:27b` wrote "I'll write the file in parts. First, the header
 and the first batch of functions.", its call was dropped, and Hearth took the
 words as the answer. Hearth now treats such a reply as it does the empty one,
-if its text and thinking come to less than a quarter of the tokens in Ollama's
-`eval_count`. In the runs below the words were 1 to 10% of them, and in the
-saved runs no whole answer of more than 20 tokens came to less than 58%. An
-answer that fills the limit with text is still an answer, and ends with
-Hearth's note that it stopped at the limit and that a higher
-`HEARTH_MAX_TOKENS` allows longer ones.
+if its text and thinking have fewer than 0.8 bytes for each token in Ollama's
+`eval_count`. A token of text is at least one byte in any language, so such a
+reply is missing some. In the runs below the words were 81 to 685 bytes of
+2,048-token replies, 0.33 a token at most, and in the saved runs no whole
+answer of more than 20 tokens had less than 2.2. An answer that fills the
+limit with text is still an answer, and ends with Hearth's note that it
+stopped at the limit and that a higher `HEARTH_MAX_TOKENS` allows longer ones.
 
 The second ask after the error, and after a few words, has not been run on a
 GPU yet. In the runs of 2026-12-22 below it came after an empty reply only.
