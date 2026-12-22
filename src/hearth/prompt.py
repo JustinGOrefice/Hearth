@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import platform
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -90,6 +90,7 @@ def build_system_prompt(
     server: str | None = None,
     mcp_servers: Sequence[str] = (),
     web_search: bool = False,
+    mcp_instructions: Mapping[str, str] | None = None,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -100,6 +101,8 @@ def build_system_prompt(
     program the user chose to connect, and can reach beyond the machine.
     web_search: whether the tool is offered, so the model is told when to use
     it, and that its query leaves the machine (#163).
+    mcp_instructions: by server, the `instructions` of its entry in mcp.json.
+    Those of a server in mcp_servers are given (#302).
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -143,6 +146,13 @@ def build_system_prompt(
     if web_search:
         identity = identity.replace("\n- Be brief.", f"\n{SEARCH_LINE}\n- Be brief.")
     sections = [identity, environment]
+    notes = [
+        f"- {name}: {text}"
+        for name in mcp_servers
+        if (text := (mcp_instructions or {}).get(name))
+    ]
+    if notes:
+        sections.append("How to use the MCP servers:\n" + "\n".join(notes))
     if project := read_project_instructions(cwd):
         name, text = project
         sections.append(f"Project instructions from {name}:\n{text}")

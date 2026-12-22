@@ -557,6 +557,9 @@ class McpSource(Protocol):
     def not_running(self, server: str) -> str | None:
         """Why the server is not running ("" if not known), or None if it is."""
 
+    def instructions(self) -> dict[str, str]:
+        """By server, the `instructions` of its entry in mcp.json."""
+
 
 class AgentUI:
     """Hooks for showing progress. The default shows nothing."""
@@ -872,6 +875,11 @@ class Agent:
             )
         )
 
+    @property
+    def mcp_instructions(self) -> dict[str, str]:
+        """By server, the `instructions` of its entry in mcp.json (#302)."""
+        return self.mcp.instructions() if self.mcp is not None else {}
+
     def reset(self) -> None:
         self.messages.clear()
         self.ctx.todos.clear()
@@ -1150,6 +1158,7 @@ class Agent:
             if getattr(self.client, "backend", "")
             else None,
             mcp_servers=self.mcp_servers,
+            mcp_instructions=self.mcp_instructions,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)

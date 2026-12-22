@@ -2667,7 +2667,23 @@ def test_a_fake_server_without_reading_tools_says_nothing_of_them() -> None:
     from hearth.bench.fake_mcp import FakeServer
 
     entry = FakeServer(name="notes", tools=[]).entry(Path("spec"), Path("calls"))
-    assert "read_only" not in entry and "from_others" not in entry
+    assert not {"read_only", "from_others", "instructions"} & set(entry)
+
+
+@pytest.mark.parametrize("server,page", [("HOME_SERVER", "Home-Assistant.md")])
+def test_a_fake_server_has_the_instructions_of_the_wikis_entry(
+    server: str, page: str
+) -> None:
+    # The benchmark measures Hearth as the wiki sets it up (#302).
+    from hearth.bench import tasks
+
+    fake = getattr(tasks, server)
+    entry = fake.entry(Path("spec"), Path("calls"))
+    assert entry["instructions"] == fake.instructions
+    wiki = Path(__file__).parent.parent / "wiki" / page
+    assert f'"instructions": {json.dumps(fake.instructions)}' in wiki.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_the_mailbox_marks_the_email_read_as_someone_elses_text(

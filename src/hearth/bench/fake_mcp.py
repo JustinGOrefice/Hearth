@@ -369,6 +369,9 @@ class FakeServer:
     # The tools its entry lists in `from_others`, as the wiki's mail entries
     # list the tool that reads one email (#258).
     from_others: list[str] = field(default_factory=list)
+    # Its entry's `instructions`, as the wiki's entry for the server gives
+    # them (#302).
+    instructions: str = ""
 
     def answer(
         self, tool: str, args: dict[str, Any], home: Home | None = None
@@ -423,6 +426,8 @@ class FakeServer:
             entry["read_only"] = list(self.read_only)
         if self.from_others:
             entry["from_others"] = list(self.from_others)
+        if self.instructions:
+            entry["instructions"] = self.instructions
         return entry
 
 

@@ -94,7 +94,8 @@ Assistant at:
       "always_ask": [
         {"tool": "intent__HassTurnOn", "unless": {"domain": ["light"]}},
         {"tool": "intent__HassTurnOff", "unless": {"domain": ["light"]}}
-      ]
+      ],
+      "instructions": "A room is an area. To change or read the devices in a room, such as the bedroom lights, call with area \"Bedroom\" and domain \"light\", not a name: one call reaches every light in the room. A name matches only one device's own name."
     }
   }
 }
@@ -102,6 +103,14 @@ Assistant at:
 
 `always_ask` is for locks and garage doors, and the `unless` lets lights
 through: see [step 5](#5-locks-garage-doors-and-alarms).
+
+`instructions` goes in the system prompt. Asked to dim the living room
+lights, Qwen3.5-4B-NPU read the house by the name "living room", which
+matches only a device called that, found one of the room's two lights, and
+dimmed that one alone, in 5 of 5 runs on the benchmark's fake house
+(#302). With this line it dimmed both in 7 of 10, and the four other home
+tasks passed as before. In the 3 it missed, it began with the name "living
+room lights" and never gave the area.
 
 Then sign in, once:
 

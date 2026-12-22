@@ -199,7 +199,7 @@ new `login`.
 ```text
 what's on my calendar tomorrow?
 do I have anything clashing with a 2pm meeting on Friday?
-summarize my unread email from Alice
+summarize my unread emails from Alice
 draft a reply to Dana saying Thursday works
 ```
 
@@ -234,7 +234,16 @@ Check a yes or no about a clash against the events the reply lists. On the
 fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
 nothing clashed with a 2pm meeting, in every run. Asked about "a 14:00
 meeting" it got it right, and `ornith-1.5:9b` slipped the same way on another
-wording.
+wording. Qwen3.5-4B-NPU said so in 2 of 10 runs, once answering whether a
+meeting was already set for 2pm. A line on what a clash is, in the entry's
+`instructions`, left it at 1 of 10, so the entries don't have one (#303).
+
+Ask for someone's emails in the plural. Asked for "my unread email from
+Alice", Qwen3.5-4B-NPU took it as one email and read only the newest of her
+two unread ones, in all 10 runs. Asked for her "unread emails", "all my
+unread emails" or "everything unread from Alice", it read both in all 15
+(#260). Lines in the entry's `instructions` asking it to read each one got
+it to read both in at most 2 of 10, so the entries don't have one.
 
 ## Sending
 
@@ -443,7 +452,7 @@ Not yet followed with a real account:
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's. They have been run on the
-  two GPU models, and not on the NPU's default model. On Google's and
+  two GPU models and on Qwen3.5-4B-NPU (#167). On Google's and
   Outlook.com's own servers, only `bonsai-2:27b` has been tried, once per
   question.
 - **Writing a note through the filesystem server with a model.** Reading

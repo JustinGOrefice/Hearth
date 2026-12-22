@@ -78,6 +78,15 @@ def test_lists_and_calls_tools_over_stdio(home: Path, tmp_path: Path) -> None:
     assert "ValueError: nope" in log.read_text(encoding="utf-8")
 
 
+def test_the_bridge_gives_each_entrys_instructions(home: Path) -> None:
+    # Read from the entries, so a server that has not started has them too.
+    bridge = McpBridge(
+        McpConfig(servers=[stdio("home", instructions="Rooms are areas."), stdio("t")]),
+        home,
+    )
+    assert bridge.instructions() == {"home": "Rooms are areas."}
+
+
 def test_only_the_tools_listed_are_offered(home: Path) -> None:
     with bridge_for(stdio(tools=["add", "echo"]), home=home) as bridge:
         assert set(bridge.list_tools()) == {"t_add", "t_echo"}
