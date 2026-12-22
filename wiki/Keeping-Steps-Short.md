@@ -123,11 +123,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   empty, or the request ends with an error. Hearth answers both as a
   cut-off call. The empty reply, if it has no thinking either, is asked
   for once more in the same way: the bigger limit needs only the request,
-  not the call. Its prompt's size is the larger of Ollama's count and
+  not the call. On Ollama the room is at most 16,384 tokens: Ollama sends
+  nothing of a call until it is whole, so a longer reply that ran on sent
+  nothing until Hearth's 600-second request timeout lost the request. Its
+  prompt's size is the larger of Ollama's count and
   Hearth's own estimate, since Ollama may leave out of its count the start
   of the prompt it kept from the request before. The error has no token
-  count, so it is not asked again. The second ask on Ollama has not been
-  run on a GPU yet (see [Running on a GPU](Running-on-a-GPU)). After three
+  count, so it is not asked again. On the GPU the second ask took
+  `bonsai-2:27b` from 3 to 6 whole files of 7 (see
+  [Running on a GPU](Running-on-a-GPU)). After three
   empty replies in a row at the limit, or five cut-off calls in a row, the
   request ends with
   a note that says so and names `HEARTH_MAX_TOKENS`. The calls need their

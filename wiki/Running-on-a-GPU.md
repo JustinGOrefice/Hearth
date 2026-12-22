@@ -80,10 +80,12 @@ Hearth now treats both as a call cut off at the token limit, as on the NPU
 (see [Keeping steps few and short](Keeping-Steps-Short)). An empty reply that
 ended at the limit, with no thinking, is first asked for once more with all
 the room left in the window, as a cut-off call is on the NPU and on
-Lemonade's llama.cpp backend (#125). The room is worked out from the larger
+Lemonade's llama.cpp backend (#125), but with no more than 16,384 tokens
+(see below). The room is worked out from the larger
 of Ollama's `prompt_eval_count` and Hearth's own estimate of the prompt, in
 case Ollama leaves out of its count the start of the prompt it kept from the
-request before. When the longer reply is cut off too, or the window has no
+request before. Ollama 0.40.19 counted the whole prompt either way. When
+the longer reply is cut off too, or the window has no
 room for it, the reply is answered with the advice to send less at once, and
 after three in a row the request ends with a note that names
 `HEARTH_MAX_TOKENS`. The error is taken back as a `write_file` call that was
@@ -95,13 +97,25 @@ covered: it has text, so it reads as an answer. It now ends with Hearth's
 note that the answer stopped at the limit and that a higher
 `HEARTH_MAX_TOKENS` allows longer ones, as any answer cut off there does.
 
-The second ask has not been run on a GPU yet. It is still to be checked
-with the prompts of 2026-12-11 on `bonsai-2:27b` and `ornith-1.5:9b`, and
-with a stream logged to see what `prompt_eval_count` counts when Ollama
-reuses the start of the prompt. It has a cost: on the NPU, in 2 runs of 10,
-the longer reply ran on far past what was asked until the window was full.
-On Ollama the room is up to about 34,000 tokens, about five minutes at the
-105 tokens a second these models write.
+Run on 2026-12-22 on an RTX 4080 SUPER with Ollama 0.40.19, with the
+prompts of 2026-12-11 at the default 2,048 tokens (#125), `ornith-1.5:9b`
+never got the second ask: every call the limit cut short came back as the
+error. `bonsai-2:27b` wrote 3 of 7 files whole without the second ask, 5 of
+7 with all the room left in the window, and 6 of 7 with the room capped at
+16,384 tokens. Without the second ask it wrote `utils.py` a part at a time
+after two empty replies, and on the other prompts stopped after three. With
+all the room, one second ask sent nothing until Hearth's 600-second request
+timeout lost the request: Ollama sends nothing of a call until it is whole,
+and at the 56 tokens a second `bonsai-2:27b` writes, a room of 33,800 tokens
+takes ten minutes to fill. Another came back as one call of 21,159 tokens
+with 280 repeated sections. With the cap, 6 of 12 second asks came back with
+a whole `write_file` call, of 2,368 to 8,799 tokens in 38 to 149 seconds.
+The other 6 ran to the cap with nothing, about four and a half minutes each,
+and were then answered with the advice to send less. #210's run at a limit
+of 600 tokens wrote the same file in 33 seconds without the second ask and
+in 306 with it. Each second ask was counted the same in `prompt_eval_count`
+as the reply it repeated, though Ollama kept the prompt and took a fraction
+of the time over it.
 
 Run on 2026-12-10 (main at ba31973, three runs per case), the advice reached
 both models in all 18 runs, and 12 of them ended with the file written,
