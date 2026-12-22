@@ -514,9 +514,14 @@ def conversation_key(turns: list[dict[str, Any]]) -> Conversation:
     """Who said what, to tell whether a request carries on a kept conversation.
 
     Spacing is left out: an editor may tidy the spaces and line breaks of a
-    reply before it sends it back.
+    reply before it sends it back. So are images, and with them a message
+    that was only an image: an editor may not send its images back.
     """
-    return tuple((turn["role"], " ".join(turn["content"].split())) for turn in turns)
+    return tuple(
+        (turn["role"], text)
+        for turn in turns
+        if (text := " ".join(turn["content"].split()))
+    )
 
 
 class Sessions:

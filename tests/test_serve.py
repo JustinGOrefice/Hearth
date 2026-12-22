@@ -1135,9 +1135,8 @@ def test_a_message_that_is_only_an_image_is_a_request(serve, tmp_path: Path) -> 
     log: list[str] = []
     settings = agent_settings(tmp_path)
     settings.model = "Qwen3.5-4B-GGUF"
-    client = serve(
-        lemonade(in_turn(step("A cat."), step("Grey.")), seen), log, settings
-    )
+    replies = in_turn(step("A cat."), step("Grey."), step("Small."))
+    client = serve(lemonade(replies, seen), log, settings)
     only = {"role": "user", "content": [image_part()]}
     first = said(ask_agent(client, messages=[only]))
     assert seen[0]["messages"][1]["content"] == [
@@ -1145,8 +1144,18 @@ def test_a_message_that_is_only_an_image_is_a_request(serve, tmp_path: Path) -> 
         {"type": "text", "text": "[image attached: image 1]"},
     ]
     answered = {"role": "assistant", "content": first}
-    ask_agent(client, messages=[only, answered, {"role": "user", "content": "Colour?"}])
+    colour = {"role": "user", "content": "Colour?"}
+    second = said(ask_agent(client, messages=[only, answered, colour]))
     assert agent_log(log)[-1].endswith("carrying on the conversation")
+
+    # An editor that does not send the image back leaves that message with
+    # nothing in it, and the conversation still carries on.
+    without_it = {"role": "user", "content": []}
+    size = {"role": "user", "content": "Size?"}
+    again = [without_it, answered, colour, {"role": "assistant", "content": second}]
+    ask_agent(client, messages=[*again, size])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[2]["messages"][-1] == size
 
     # On the NPU the image is read on its own first, with no message to read
     # it for, and the answer has the reading alone.

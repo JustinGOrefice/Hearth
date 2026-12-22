@@ -99,7 +99,7 @@ How it differs from the editor's own agent:
   Hearth keeps the run, with its tool results, and when the next request is
   the same conversation plus one new message, it goes on from there instead
   of reading the same files again. Spacing is ignored when comparing, and so
-  is the editor's own prompt. If an earlier message was edited, a reply asked
+  are images and the editor's own prompt. If an earlier message was edited, a reply asked
   for again, or the chat is a new one, the request starts a new run. Hearth
   keeps the 4 most recently used chats, each for 30 minutes after its last
   message, and trims their history at `HEARTH_CONTEXT_BUDGET` as the terminal
