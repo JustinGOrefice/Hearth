@@ -121,14 +121,25 @@ Small models waste steps in a few regular ways, and the agent handles each:
   out, so the editor sees a reply that ended at its length limit.
   Ollama does not pass a cut-off call on at all: the reply comes back
   empty, or the request ends with an error. Hearth answers both as a
-  cut-off call, but does not ask again, since none of the call arrived
-  (see [Running on a GPU](Running-on-a-GPU)). After three empty replies in
-  a row at the limit, or five cut-off calls in a row, the request ends with
+  cut-off call. The empty reply, if it has no thinking either, is asked
+  for once more in the same way: the bigger limit needs only the request,
+  not the call. Its prompt's size is the larger of Ollama's count and
+  Hearth's own estimate, since Ollama may leave out of its count the start
+  of the prompt it kept from the request before. The error has no token
+  count, so it is not asked again. The second ask on Ollama has not been
+  run on a GPU yet (see [Running on a GPU](Running-on-a-GPU)). After three
+  empty replies in a row at the limit, or five cut-off calls in a row, the
+  request ends with
   a note that says so and names `HEARTH_MAX_TOKENS`. The calls need their
   own count: the repeat check misses them, since each one stops at a
   different place, and one that came in Ollama's error has no text to
   compare (#211). A call that is not cut off starts the count again. A
   longer reply that is cut off too counts once.
+  An answer in plain text that reaches the limit is not asked for again:
+  it is the answer as far as it got. It used to stop in the middle of a
+  sentence with nothing to say why. Hearth now adds a note that it stopped
+  at the limit of so many tokens, that "continue" gets the rest, and that a
+  higher `HEARTH_MAX_TOKENS` allows longer answers (#125).
 - **Answers left in the thinking.** With `HEARTH_THINKING` on, the GGUF
   builds of Qwen3.5 sometimes write a whole reply as thinking: 22 of 591
   replies from the 4B and 49 of 533 from the 9B (#263). Hearth does not take

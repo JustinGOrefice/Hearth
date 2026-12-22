@@ -14,7 +14,14 @@ import httpx
 import pytest
 
 from hearth import cli
-from hearth.agent import LOOP_NOTE, MAX_NUDGES, THINKING_NOTE, Agent, AgentUI
+from hearth.agent import (
+    CUT_OFF_ANSWER_NOTE,
+    LOOP_NOTE,
+    MAX_NUDGES,
+    THINKING_NOTE,
+    Agent,
+    AgentUI,
+)
 from hearth.config import Settings
 from hearth.llm import LemonadeClient
 from hearth.permissions import PermissionPolicy
@@ -1254,6 +1261,37 @@ def test_an_answer_left_in_the_thinking_shows_in_the_terminal_and_the_chat(
     page, out = transcript()
     page.finish(ask(page))
     assert "".join(out) == answer  # once, though `run` returns it too
+
+
+def test_an_answer_cut_off_at_the_limit_says_so_in_the_terminal_and_the_chat(
+    tmp_path: Path,
+) -> None:
+    # It stopped in the middle of a sentence, and nothing said why.
+    text = "To turn on dark mode, open Settings and choose"
+    stream = sse(
+        delta(role="assistant", content=None),
+        delta(content=text),
+        delta(finish_reason="length"),
+        "[DONE]",
+    )
+    note = CUT_OFF_ANSWER_NOTE.format(limit=2048)
+
+    def ask(ui: AgentUI) -> str:
+        client = LemonadeClient(
+            "http://lemonade.test/v1", transport=httpx.MockTransport(lemonade(stream))
+        )
+        settings = Settings(home=tmp_path / "home", model="Qwen3.5-4B-GGUF")
+        policy = PermissionPolicy("auto")
+        agent = Agent(client, settings, policy, tmp_path, ui=ui)
+        return agent.run("How do I turn on dark mode?")
+
+    screen = io.StringIO()
+    assert ask(cli.TerminalUI(out=screen, color=False)) == f"{text}\n\n{note}"
+    assert screen.getvalue() == f"{text}\n{note}\n"
+
+    page, out = transcript()
+    page.finish(ask(page))
+    assert "".join(out) == f"{text}\n\n{note}"  # once, though `run` returns it too
 
 
 def test_transcript_adds_what_did_not_stream() -> None:

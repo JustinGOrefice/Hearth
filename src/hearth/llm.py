@@ -1295,6 +1295,10 @@ class ChatClient:
     # Whether a file's older pages are replaced by a note as the model reads
     # on in it: Settings.replace_older_pages on this server.
     replaces_older_pages = True
+    # Whether the server leaves out a tool call the token limit cut short, so
+    # that the reply comes back with no text, thinking or call, ending at the
+    # limit (Ollama). The agent asks for such a reply again, with room (#125).
+    drops_cut_off_calls = False
 
     def __init__(
         self,
@@ -1621,7 +1625,8 @@ class OllamaClient(ChatClient):
     A call cut off at the token limit does not come at all. Ollama either
     drops it, and the reply ends with ``done_reason: "length"`` and no call,
     or ends the request with an error (see :func:`unparsed_call`). The agent
-    answers both as a cut-off call.
+    answers both as a cut-off call, and asks for the empty reply again with
+    room for the whole call.
     """
 
     name = "Ollama"
@@ -1642,6 +1647,9 @@ class OllamaClient(ChatClient):
     # about 25,000 tokens to 9,400 (#203). The 32,000 budget has room for the
     # files whole, and these models answer from them.
     replaces_older_pages = False
+    # bonsai-2:27b's long write_file came back as an empty reply that ended at
+    # the limit, with nothing of the call (#125).
+    drops_cut_off_calls = True
 
     def __init__(
         self,

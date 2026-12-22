@@ -511,6 +511,13 @@ class _WatchedModel:
         self._check()  # before the model is put to work for nobody
         return self._client.chat(messages, **arguments, on_event=self._check)
 
+    def __getattr__(self, name: str) -> Any:
+        # What the agent reads of its server, as in the terminal: its name for
+        # the system prompt, and whether it drops a cut-off call (#125).
+        if name.startswith("_"):  # not looked for on the server
+            raise AttributeError(name)
+        return getattr(self._client, name)
+
 
 def is_local_name(host: str) -> bool:
     """True for a name or address that means this computer."""

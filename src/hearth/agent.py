@@ -159,6 +159,13 @@ CUT_OFF_NOTE = (
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
 )
+# After an answer that the token limit cut short, which otherwise stops in the
+# middle of a sentence with nothing to say why.
+CUT_OFF_ANSWER_NOTE = (
+    "(The answer stopped at the limit of {limit:,} tokens before it was done. "
+    "Say 'continue' for the rest. For longer answers, set HEARTH_MAX_TOKENS "
+    "higher and start Hearth again.)"
+)
 # Replies in a row whose tool call the token limit cut short, after which the
 # request ends with CUT_OFF_NOTE. The repeat check misses these, since each
 # call reaches a different place, and a call that came in Ollama's error
@@ -830,6 +837,9 @@ class Agent:
     _tests_asked: bool = field(default=False, init=False, repr=False)
     _guarded_tests: set[Path] = field(default_factory=set, init=False, repr=False)
     _refused_tests: set[Path] = field(default_factory=set, init=False, repr=False)
+    # Hearth's own estimate of the last request's prompt, the tools' schemas
+    # included, in tokens.
+    _sent_tokens: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.tools:
@@ -982,11 +992,18 @@ class Agent:
                 _count(completion, stats)
                 if longer := self._longer_reply(completion):
                     # The same request with room for the whole call (#125).
-                    cut_call = next(c for c in completion.tool_calls if c.cut_off)
+                    # Ollama sends nothing of the call to name.
+                    cut_call = next(
+                        (c for c in completion.tool_calls if c.cut_off), None
+                    )
+                    where = (
+                        f"in the middle of a {cut_call.name} call"
+                        if cut_call
+                        else "before a tool call or an answer was complete"
+                    )
                     self.ui.notice(
                         f"(The reply reached its limit of {self.settings.max_tokens} "
-                        f"tokens in the middle of a {cut_call.name} call: asking again "
-                        f"with room for {longer}.)"
+                        f"tokens {where}: asking again with room for {longer}.)"
                     )
                     completion = self._complete(schemas, max_tokens=longer)
                     _count(completion, stats)
@@ -1102,6 +1119,12 @@ class Agent:
                             {"role": "user", "content": run_tests_nudge(tests)}
                         )
                         continue
+                    if completion.finish_reason == "length":
+                        # The limit it had: a longer one if it was asked again.
+                        limit = longer or self.settings.max_tokens
+                        note = CUT_OFF_ANSWER_NOTE.format(limit=limit)
+                        self.ui.notice(note)
+                        return f"{completion.content}\n\n{note}"
                     return completion.content
                 self.ctx.reply_calls = [
                     (c.name, c.arguments) for c in completion.tool_calls
@@ -1190,16 +1213,41 @@ class Agent:
         the whole round came again. The model stops when the call is done, so
         more room costs nothing then. A call stuck repeating itself is not
         asked again (LOOPED_CALL): more room would only repeat it longer.
+
+        Ollama sends nothing of such a call. When it drops the call and the
+        reply comes back empty (_dropped_call), the reply is asked again all
+        the same: the bigger limit needs the request, not the call. The
+        prompt is then the larger of Ollama's count and Hearth's own
+        estimate: Ollama may count only the part of the prompt it did not
+        keep from the request before, and a room worked out from that would
+        run past the window. When it ends the request with an error instead
+        (unparsed_call), there is no count, and the call is not asked again.
         """
-        if not any(
+        prompt = int(completion.usage.get("prompt_tokens", 0))
+        if self._dropped_call(completion):
+            prompt = max(prompt, self._sent_tokens)
+        elif not any(
             c.cut_off and c.parse_error == CUT_OFF for c in completion.tool_calls
         ):
             return None
-        prompt = int(completion.usage.get("prompt_tokens", 0))
         if not prompt:  # without the server's count, the room is not known
             return None
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
         return room if room > self.settings.max_tokens else None
+
+    def _dropped_call(self, completion: Completion) -> bool:
+        """Whether the reply is a tool call the server left out because the
+        token limit cut it short: on Ollama, a reply that ends at the limit
+        with no text, thinking or call. A reply that spent the limit on
+        thinking is not one, and more room would only let it think longer.
+        """
+        return bool(
+            getattr(self.client, "drops_cut_off_calls", False)
+            and completion.finish_reason == "length"
+            and not (completion.tool_calls or completion.unread_call)
+            and not completion.content.strip()
+            and not completion.reasoning.strip()
+        )
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None
@@ -1222,6 +1270,9 @@ class Agent:
         messages = self._fit_context(whole)
         if messages is not whole:
             self.last_stats.trimmed += 1
+        self._sent_tokens = estimate_tokens(messages) + schema_tokens(
+            self.tools.values()
+        )
         try:
             return self.client.chat(
                 with_images(messages, self.reads_images),

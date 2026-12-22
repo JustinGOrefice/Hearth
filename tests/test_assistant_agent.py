@@ -14,6 +14,7 @@ from hearth.agent import (
     COMPACT_OVER,
     COPIED_NOTE,
     CUT_OFF_ADVICE,
+    CUT_OFF_ANSWER_NOTE,
     CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
@@ -365,6 +366,70 @@ def test_a_call_cut_off_on_llamacpp_is_asked_for_again(
     assert agent.last_stats.longer_replies == 1
     # The cut-off reply's prompt counts too: it was read.
     assert agent.last_stats.prompt_tokens == 3000 + 3000 + 3090
+
+
+@pytest.mark.parametrize("server", ["npu", "llamacpp"])
+def test_an_empty_reply_at_the_limit_is_not_asked_for_again_on_lemonade(
+    server: str, settings: Settings, tmp_path: Path
+) -> None:
+    # On Ollama such a reply is a call the server dropped, and it is asked for
+    # again with room (#125). Lemonade sends what a cut-off call got to, so an
+    # empty reply there is not one, and is told it was cut off as before. On
+    # the NPU a second ask with all the room once ran for 25 minutes (#217).
+    settings.model = "Qwen3.5-4B-NPU" if server == "npu" else "Qwen3.5-4B-GGUF"
+    settings.max_tokens = 600
+
+    def reply(delta: dict[str, Any], finish: str, written: int) -> bytes:
+        # The NPU ends a reply at the limit with "stop", and its token count
+        # shows the cut (#107); llama.cpp counts only in its timings (#261).
+        last: dict[str, Any] = {
+            "choices": [{"index": 0, "delta": {},
+                         "finish_reason": "stop" if server == "npu" else finish}],
+        }  # fmt: skip
+        if server == "npu":
+            last["usage"] = {"prompt_tokens": 3000, "completion_tokens": written}
+        else:
+            last["timings"] = {"cache_n": 2800, "prompt_n": 200,
+                               "predicted_n": written}  # fmt: skip
+        first = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in (first, last)).encode()
+
+    arguments = json.dumps({"path": "a.py", "content": "x = 1\n"})
+    write = {"index": 0, "id": "c1",
+             "function": {"name": "write_file", "arguments": arguments}}  # fmt: skip
+    replies = [
+        reply({}, "length", 600),
+        reply({"tool_calls": [write]}, "tool_calls", 20),
+        reply({"content": "Done."}, "stop", 3),
+    ]
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        body = replies[len(sent) - 1]
+        return httpx.Response(
+            200, content=body, headers={"content-type": "text/event-stream"}
+        )
+
+    client = LemonadeClient(
+        "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=RecordingUI(),
+    )
+    agent.context_tokens = 20416
+
+    assert agent.run("write a.py") == "Done."
+
+    assert [body["max_tokens"] for body in sent] == [600, 600, 600]
+    assert agent.last_stats.longer_replies == 0
+    asked = [m["content"] for m in agent.messages if m["role"] == "user"]
+    assert asked[1:] == [CUT_OFF_NUDGE]
+    assert (tmp_path / "a.py").read_text() == "x = 1\n"
 
 
 def test_each_step_keeps_how_much_of_its_prompt_was_not_read_again(
@@ -3169,6 +3234,8 @@ def test_an_empty_reply_at_the_length_limit_is_told_it_was_cut_off(
 ) -> None:
     # Ollama drops a call the token limit cut short, so the reply is empty.
     # Told only that it was empty, the model sent the same long call again.
+    # (With room in the window, Ollama's is first asked for again: see
+    # test_ollama.py.)
     model = FakeModel(
         Completion("", finish_reason="length"),
         Completion("", tool_calls=[call("write_file", path="a.py", content="x = 1\n")]),
@@ -3189,6 +3256,35 @@ def test_an_empty_reply_at_the_length_limit_is_told_it_was_cut_off(
     assert agent.run("write b.py") == CUT_OFF_NOTE
     assert agent.ui.events[-1] == ("notice", CUT_OFF_NOTE)
     assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_an_answer_cut_off_at_the_limit_says_so(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It stopped in the middle of a sentence, and nothing said why.
+    settings.max_tokens = 600
+    cut = "To turn on dark mode:\n1. Open Settings.\n2. Choose"
+    model = FakeModel(
+        Completion(cut, finish_reason="length"),
+        Completion("You're welcome.", finish_reason="stop"),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    note = CUT_OFF_ANSWER_NOTE.format(limit=600)
+
+    assert agent.run("How do I turn on dark mode?") == f"{cut}\n\n{note}"
+
+    assert note.startswith("(The answer stopped at the limit of 600 tokens")
+    assert "HEARTH_MAX_TOKENS" in note
+    assert agent.ui.events[-2:] == [("text", cut), ("notice", note)]
+    # The model keeps its own words; the note is for the user.
+    assert agent.messages[-1] == {"role": "assistant", "content": cut}
+    # An answer, not a cut-off call: not asked again, and no nudge.
+    assert model.max_tokens == [600]
+    assert agent.last_stats.nudges == 0
+
+    # An answer that ended on its own gets no note.
+    assert agent.run("Thanks") == "You're welcome."
+    assert agent.ui.events[-1] == ("text", "You're welcome.")
 
 
 def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
