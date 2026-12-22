@@ -420,6 +420,77 @@ def test_whether_a_model_reads_images() -> None:
     assert cli.reads_images(Models(None), "seer") is None  # type: ignore[arg-type]
 
 
+# Lemonade's entries for models #169 tried on the NPU machine.
+LEMONADE = Models(
+    [
+        {
+            "id": "Qwen3.5-4B-NPU",
+            "recipe": "ryzenai-llm",
+            "labels": ["chat", "reasoning"],
+        },
+        {"id": "Phi-4-NPU", "recipe": "ryzenai-llm", "labels": ["chat"]},
+        {
+            "id": "Qwen3.5-4B-GGUF",
+            "recipe": "llamacpp",
+            "labels": ["chat", "vision", "tool-calling"],
+        },
+    ]
+)
+
+
+def test_the_npu_model_reads_images_though_lemonade_does_not_say() -> None:
+    assert cli.reads_images(LEMONADE, "Qwen3.5-4B-NPU") is True  # type: ignore[arg-type]
+    assert cli.reads_images(LEMONADE, "Phi-4-NPU") is False  # type: ignore[arg-type]
+    assert cli.image_readers(LEMONADE) == [  # type: ignore[arg-type]
+        "Qwen3.5-4B-NPU",
+        "Qwen3.5-4B-GGUF",
+    ]
+
+
+def test_models_shows_vision_beside_the_npu_model(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent = agent_for(FakeModel(), settings, tmp_path)
+    assert cli.handle_command("/models", agent, LEMONADE, ui)  # type: ignore[arg-type]
+    assert "Qwen3.5-4B-NPU  [ryzenai-llm] chat, reasoning, vision\n" in said(ui)
+    assert "Phi-4-NPU  [ryzenai-llm] chat\n" in said(ui)
+    assert "Qwen3.5-4B-GGUF  [llamacpp] chat, vision, tool-calling\n" in said(ui)
+
+
+@pytest.mark.parametrize(
+    ("server", "model", "taken"),
+    [
+        (LEMONADE, "Qwen3.5-4B-GGUF", False),
+        (LEMONADE, "Qwen3.5-4B-NPU", True),
+        (SERVER, "seer", True),
+    ],
+)
+def test_a_webp_is_refused_where_llama_cpp_would_fail_on_it(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    server: Models,
+    model: str,
+    taken: bool,
+) -> None:
+    agent = agent_for(FakeModel(), settings, tmp_path)
+    agent.settings.model = model
+    (tmp_path / "shot.webp").write_bytes(webp(b"VP8L", 1366, 768))
+    (tmp_path / "shot.png").write_bytes(png(40, 30))
+    pending: list[dict[str, Any]] = []
+    cli.image_command("shot.webp", agent, server, ui, pending)  # type: ignore[arg-type]
+    if taken:
+        assert [image["name"] for image in pending] == ["shot.webp"]
+        return
+    assert pending == []
+    assert (
+        "Qwen3.5-4B-GGUF runs on llama.cpp, which cannot read WebP images, so "
+        "shot.webp was not attached. Save it as a PNG or JPEG, and attach that."
+    ) in said(ui)
+    cli.image_command("shot.png", agent, server, ui, pending)  # type: ignore[arg-type]
+    assert [image["name"] for image in pending] == ["shot.png"]
+
+
 @pytest.fixture
 def ui() -> cli.TerminalUI:
     return cli.TerminalUI(out=io.StringIO(), color=False)
