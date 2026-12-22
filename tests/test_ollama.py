@@ -1012,6 +1012,56 @@ def test_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
     assert roles == ["user", "assistant", "tool", "assistant"]
 
 
+def test_hearth_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
+    tmp_path: Path,
+) -> None:
+    # In `hearth serve` the agent's server is wrapped, to stop it when the
+    # editor stops reading. The wrapper hid that Ollama drops a cut-off call,
+    # and the server's name, so hearth-agent did not ask again.
+    requests: list[httpx.Request] = []
+    upstream = client_for(
+        replies(
+            dropped(prompt=12_000),
+            lines(end(tool_calls=[LONG_WRITE])),
+            lines(message(content="It is written."), end()),
+            requests=requests,
+        )
+    )
+    settings = Settings(
+        home=tmp_path / "home", model="bonsai-2:27b", permission_mode="auto"
+    )
+    server = ProxyServer(
+        ("127.0.0.1", 0), upstream, settings, cwd=tmp_path, context_tokens=WINDOW
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    request = "Write long.py with thirty small functions"
+    try:
+        with httpx.Client(base_url=server.url, trust_env=False, timeout=10) as http:
+            response = http.post(
+                "/chat/completions",
+                json={
+                    "model": "hearth-agent",
+                    "messages": [{"role": "user", "content": request}],
+                },
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        upstream.close()
+
+    assert num_predict(requests) == [2048, 24_160, 2048]
+    assert (tmp_path / "long.py").read_text() == LONG
+    reply = response.json()["choices"][0]["message"]["content"]
+    assert "asking again with room for 24160.)" in reply
+    assert reply.endswith("It is written.")
+    # The system prompt names the server, as the terminal's does.
+    system = json.loads(requests[0].content)["messages"][0]["content"]
+    assert "- Model: bonsai-2:27b on Ollama" in system
+
+
 @pytest.mark.real_schema_tokens
 def test_the_room_is_never_worked_out_from_less_than_hearths_estimate(
     tmp_path: Path,
