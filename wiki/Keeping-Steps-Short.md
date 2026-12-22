@@ -119,26 +119,31 @@ Small models waste steps in a few regular ways, and the agent handles each:
   at once. A call stuck repeating itself is not asked for again. When
   `hearth serve` passes a model's reply on to an editor, it leaves the call
   out, so the editor sees a reply that ended at its length limit.
-  Ollama does not pass a cut-off call on at all: the reply comes back
-  empty, or the request ends with an error. Hearth answers both as a
-  cut-off call. The empty reply, if it has no thinking either, is asked
-  for once more in the same way: the bigger limit needs only the request,
-  not the call. On Ollama the room is at most 16,384 tokens: Ollama sends
+  Ollama does not pass a cut-off call on at all: the reply comes back empty,
+  or with only the few words the model said before the call, or the request
+  ends with an error. Hearth answers all three as a cut-off call, and first
+  asks for the reply once more in the same way: the bigger limit needs only
+  the request, not the call. An empty reply that has thinking is not asked
+  for again. On Ollama the room is at most 16,384 tokens: Ollama sends
   nothing of a call until it is whole, so a longer reply that ran on sent
   nothing until Hearth's 600-second request timeout lost the request. Its
-  prompt's size is the larger of Ollama's count and
-  Hearth's own estimate, since Ollama may leave out of its count the start
-  of the prompt it kept from the request before. The error has no token
-  count, so it is not asked again. On the GPU the second ask took
-  `bonsai-2:27b` from 3 to 6 whole files of 7 (see
-  [Running on a GPU](Running-on-a-GPU)). After three
-  empty replies in a row at the limit, or five cut-off calls in a row, the
-  request ends with
-  a note that says so and names `HEARTH_MAX_TOKENS`. The calls need their
-  own count: the repeat check misses them, since each one stops at a
-  different place, and one that came in Ollama's error has no text to
-  compare (#211). A call that is not cut off starts the count again. A
-  longer reply that is cut off too counts once.
+  prompt's size is the larger of Ollama's count and Hearth's own estimate,
+  since Ollama may leave out of its count the start of the prompt it kept
+  from the request before. The error has no token count, so there the prompt
+  is taken to be one and a half times Hearth's estimate. A few words count
+  as a dropped call, and not as a short answer, when the reply's text and
+  thinking come to less than a quarter of the tokens Ollama counted for it.
+  The words have been shown by then, and may come again with the longer
+  reply; the note that Hearth is asking again stands between the two. On the
+  GPU the second ask after an empty reply took `bonsai-2:27b` from 3 to 6
+  whole files of 7; after the error, and after a few words, it has not been
+  run on a GPU yet (see [Running on a GPU](Running-on-a-GPU)). After three
+  such replies in a row with no call, or five cut-off calls in a row, the
+  request ends with a note that says so and names `HEARTH_MAX_TOKENS`. The
+  calls need their own count: the repeat check misses them, since each one
+  stops at a different place, and one that came in Ollama's error has no
+  text to compare (#211). A call that is not cut off starts the count again.
+  A longer reply that is cut off too counts once.
   An answer in plain text that reaches the limit is not asked for again:
   it is the answer as far as it got. It used to stop in the middle of a
   sentence with nothing to say why. Hearth now adds a note that it stopped
