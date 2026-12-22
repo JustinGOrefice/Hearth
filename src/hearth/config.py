@@ -56,10 +56,12 @@ class Settings:
     context_budget_set: bool = False
     # Whether a model that can think before it answers is left to. The NPU
     # writes under 10 tokens a second, so thinking is a good part of a reply's
-    # time. Off does not stop Qwen3.5 thinking when it has tools, as it always
-    # has here: it thinks for less long.
-    # On hearth-bench (2026-12-06, Qwen3.5-4B-NPU, 20 runs each way) turning
-    # it off passed 20 runs against 18 and took 27.9 s a task against 34.5 s.
+    # time. Off does not stop Qwen3.5-4B-NPU thinking, and two measurements
+    # of turning it off differ. In #42 (2026-12-06, 20 runs each way) off
+    # passed 20 runs against 18 and took 27.9 s a task against 34.5 s. In
+    # #263, over 111 runs each way, it made no difference: a median of 88
+    # tokens a reply off against 91 on, and 85 passed both ways. On
+    # Lemonade's llama.cpp backend, the GGUF models', off means no thinking.
     thinking: bool = False
     # How long Ollama keeps the model loaded after a request (#110): a
     # duration such as "30m", seconds as a number, -1 for as long as Ollama

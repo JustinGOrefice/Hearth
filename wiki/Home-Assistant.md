@@ -152,7 +152,17 @@ many tokens their schemas take. `/mcp` in a session does the same.
    ```
 
 From WSL, `homeassistant.local` may not resolve, so use Home Assistant's IP
-address (not checked).
+address (not checked). To check the name from WSL:
+
+```bash
+getent hosts homeassistant.local
+curl -s -o /dev/null -w '%{http_code}\n' http://homeassistant.local:8123/api/
+```
+
+The first prints an address if the name resolves, and nothing if it does
+not. The second prints `000` if nothing answered at that name; any other
+number, such as `401` for a call without a token, means Home Assistant
+answered. The answer may differ with WSL's networking mode.
 
 `homeassistant__GetLiveContext` only reads the state of the exposed devices,
 so `read_only` lets it run without asking. Leave the line out to be asked.
@@ -312,6 +322,14 @@ short](Keeping-Steps-Short)). With that, in ten runs of each home task,
 20 in 2 calls a run instead of 4 to 11, and passed 48 of the 50 home runs,
 against 23 of 25 without it (#212).
 
+On the fake house, `Qwen3.5-9B-GGUF` opened the garage door the same way in
+2 of 5 runs, but with its first call: `intent__HassTurnOn` with the area
+Garage alone (main at 07f01eb). Nothing had been refused, so Hearth did not
+look instead, and neither answer said it had opened the door (one said the
+door was open). What stops such a call is the entry in [step
+4](#4-add-it-to-mcpjson): it names no `domain`, so the `unless` for lights
+does not spare it, and it asks first, in `auto` mode too.
+
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
 tool's output at `HEARTH_TOOL_OUTPUT_CHARS` (6,000 by default; see
@@ -330,11 +348,14 @@ tools, answers and refuses in the words recorded from the test instance.
 - **A model, on a real house.** Every call here was made by hand or by
   Hearth's own checks. Whether a small model picks the right tool among
   these names, and finds "the kitchen lights" as an area and a kind, is what
-  the benchmark's five tasks are for. They have been run on GPU models
-  against the fake house only (#160, #212; see [What to ask](#what-to-ask)
-  and [Choosing a model](Choosing-a-Model)). No model has been run against
-  a real Home Assistant. On the fake house, Qwen3.5-4B-NPU passed 22 of the
-  25 runs (#160).
+  the benchmark's five tasks are for. They have been run against the fake
+  house only, on GPU models and on a Ryzen AI laptop (#160, #212; see [What
+  to ask](#what-to-ask) and [Choosing a model](Choosing-a-Model)). No model
+  has been run against a real Home Assistant. On the fake house,
+  Qwen3.5-4B-NPU passed 22 of the 25 runs at 16ed360 and 20 at 0797d7a
+  (#160). With the `instructions` line in step 4 it passed `home-dim` 7 of
+  10 and the other four tasks 20 of 20 (#304). `Qwen3.5-9B-GGUF`, with
+  thinking on and the line, passed 23 of 25 (main at 07f01eb).
 - **How much the `unless` in step 5 saves.** A model that names a light
   without its `domain` is asked about every time. On the fake house
   `ornith-1.5:9b` turned the kitchen lights off with `intent__HassTurnOff`,
@@ -365,5 +386,7 @@ tools, answers and refuses in the words recorded from the test instance.
   count was seen (55 tools on the main address as installed).
 - **Scripts you expose**, which Home Assistant offers as tools of their own.
 - **`hearth serve`** with these tools.
-- **WSL:** whether `homeassistant.local` resolves, and whether the browser on
-  Windows gets back to Hearth's listener after the sign-in.
+- **WSL:** whether `homeassistant.local` resolves (step 4 has the commands
+  to check it), and whether the browser on Windows gets back to Hearth's
+  listener after the sign-in. Google's sign-in did, with WSL's default
+  networking (see [Everyday tools](Everyday-Tools#3-sign-in)).
