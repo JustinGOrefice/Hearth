@@ -13,7 +13,17 @@ from typing import Any, Protocol
 
 from .config import CONTEXT_MARGIN, Settings
 from .images import KEY as ATTACHED
-from .images import drop_images, notes_chars, part_tokens, shown_tokens, with_images
+from .images import (
+    READ_APART,
+    apart_request,
+    drop_images,
+    notes_chars,
+    part_tokens,
+    shown_tokens,
+    what_was_read,
+    with_images,
+    without_data,
+)
 from .llm import (
     ATTRIBUTES,
     CUT_OFF,
@@ -851,6 +861,35 @@ class Agent:
         )
         return min(room, self.settings.context_budget)
 
+    @property
+    def reads_apart(self) -> bool:
+        """Whether the model reads each image in a request of its own, as its
+        server takes only short prompts with an image (images.READ_APART)."""
+        return self.reads_images and self.settings.model in READ_APART
+
+    def _read_apart(self, image: dict[str, Any], text: str) -> dict[str, Any]:
+        """The image as the conversation keeps it once the model has read it
+        on its own: what it read, and not the image's data. The reading
+        streams as thinking does, so the user sees it."""
+        self.ui.notice(
+            f"(Reading {image.get('name', 'the image')} on its own first: with "
+            f"an image, {self.settings.model} takes only a short prompt.)"
+        )
+        try:
+            completion = self.client.chat(
+                apart_request(image, text),
+                model=self.settings.model,
+                max_tokens=self.settings.max_tokens,
+                temperature=self.settings.temperature,
+                on_text=self.ui.reasoning,
+                on_reasoning=self.ui.reasoning,
+                repair_final_chunk=self.settings.model.endswith("-NPU"),
+                options=None if self.settings.thinking else {"enable_thinking": False},
+            )
+        finally:
+            self.ui.end_message()
+        return {**without_data(image), "read": what_was_read(completion.content)}
+
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:
         a server that stopped has its tools taken away."""
@@ -892,6 +931,8 @@ class Agent:
         images: what images.read_image gave for each image attached to it.
         """
         self._compact_old_turns()
+        if images and self.reads_apart:
+            images = [self._read_apart(image, user_text) for image in images]
         message: dict[str, Any] = {"role": "user", "content": user_text}
         if images:
             message[ATTACHED] = list(images)

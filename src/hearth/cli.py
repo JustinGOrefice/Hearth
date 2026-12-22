@@ -48,6 +48,7 @@ from .config import (
     normalize_base_url,
 )
 from .images import (
+    READ_APART,
     ImageError,
     as_path,
     describe,
@@ -1435,19 +1436,16 @@ def _same_model(listed: Any, model: str) -> bool:
     return listed in (model, f"{model}:latest") or f"{listed}:latest" == model
 
 
-# Models that read images though the server's list of models does not say
-# so. Lemonade labels none of its NPU models `vision`, and Qwen3.5-4B-NPU
-# read a test picture's text in each kind Hearth attaches, and the error in a
-# screenshot (#169).
-READS_IMAGES = ("Qwen3.5-4B-NPU",)
-
 # The model recipe on Lemonade whose server cannot load a WebP image: it
 # answers "Failed to load image or audio file" (#169).
 NO_WEBP_RECIPE = "llamacpp"
 
 
 def _reads(entry: dict[str, Any]) -> bool | None:
-    if entry.get("id") in READS_IMAGES:
+    # Lemonade labels none of its NPU models `vision`. Qwen3.5-4B-NPU read a
+    # test picture's text in each kind Hearth attaches, and the error in a
+    # screenshot, on its own (#169).
+    if entry.get("id") in READ_APART:
         return True
     labels = [str(label).lower() for label in entry.get("labels") or []]
     return "vision" in labels if labels else None

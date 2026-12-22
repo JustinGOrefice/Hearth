@@ -38,6 +38,21 @@ _PATCH = 32
 MOST_IMAGE_TOKENS = 4100
 _FEWEST_IMAGE_TOKENS = 11
 
+# Models that read images in a request of their own. Qwen3.5-4B-NPU reads
+# them, but its server refuses a prompt that holds one past 4,096 tokens, and
+# Hearth's own prompt is about 2,400: a 1920 by 1080 screenshot would not fit
+# (#169). Alone with a short prompt, any image fits, as the server scales a
+# large one to about 2,000 tokens. The conversation keeps what it read.
+READ_APART = ("Qwen3.5-4B-NPU",)
+READ_APART_PROMPT = (
+    "You are the eyes of an assistant that cannot see pictures. The user sent "
+    "this picture with the message below. Say what the picture shows that "
+    "bears on the message, and copy any text in it exactly, line by line."
+)
+# The most of the user's message that goes with the image: a long one
+# would not leave the image room.
+READ_APART_CHARS = 2000
+
 KEY = "attached"
 SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 KINDS = "PNG, JPEG, GIF, WebP or BMP"
@@ -254,7 +269,31 @@ def _a_file(word: str, cwd: Path, wsl: bool) -> Path | None:
 
 
 def name_note(image: dict[str, Any]) -> str:
-    return f"[image: {image.get('name', 'image')}]"
+    """What stands for an image not sent: its name, and what the model read
+    in it where it read the image on its own."""
+    name = image.get("name", "image")
+    if "read" in image:
+        seen = image["read"] or "(nothing: the reading came back empty)"
+        return f"[image: {name}. You read it on its own first, and saw:\n{seen}\n]"
+    return f"[image: {name}]"
+
+
+def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
+    """The request in which a READ_APART model reads one image."""
+    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    return with_images(
+        [
+            {"role": "system", "content": READ_APART_PROMPT},
+            {"role": "user", "content": f"The message: {message}", KEY: [image]},
+        ]
+    )
+
+
+def what_was_read(reply: str) -> str:
+    """The reading in a reply, without thinking the server let through: with
+    an image, Qwen3.5-4B-NPU thinks with thinking off, and ends it with
+    </think> in the text."""
+    return reply.rpartition("</think>")[2].strip()
 
 
 def without_data(image: dict[str, Any]) -> dict[str, Any]:
