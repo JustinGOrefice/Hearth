@@ -2,8 +2,10 @@
 > Hearth (4 and 5) and every tool named here were tried on Home Assistant
 > 2026.12.2 with its demo devices, in December 2026 (#160). No real hardware
 > was behind it, no model drove it, and Home Assistant's own screens (steps 1
-> to 3) were not opened: see [Not checked](#not-checked). Please correct the
-> page when you follow it at home.
+> to 3) were not opened: see [Not checked](#not-checked). The checks left for a
+> real house are in
+> [#315](https://github.com/JustinGOrefice/Hearth/issues/315). Please correct
+> the page when you follow it at home.
 
 Hearth can work the lights, switches, thermostats and other devices of a
 [Home Assistant](https://www.home-assistant.io) house through Home Assistant's
@@ -73,7 +75,8 @@ Expose**. This list is the real limit on what Hearth can do in the house.
 
 As installed, Home Assistant exposes lights, switches, thermostats, fans,
 media players, vacuums, some sensors and **covers, which include garage doors
-and gates**. Locks and alarm panels are not exposed until you expose them.
+and gates**, and does the same with new ones you add later. Locks, valves,
+alarm panels and scripts are not exposed until you expose them.
 
 **Look through the list, and take off the garage door, the gate and anything
 else you do not want Hearth able to work.** For what you leave on, see step 5.
@@ -93,7 +96,9 @@ Assistant at:
       "read_only": ["homeassistant__GetLiveContext"],
       "always_ask": [
         {"tool": "intent__HassTurnOn", "unless": {"domain": ["light"]}},
-        {"tool": "intent__HassTurnOff", "unless": {"domain": ["light"]}}
+        {"tool": "intent__HassTurnOff", "unless": {"domain": ["light"]}},
+        "intent__HassSetPosition",
+        "intent__HassStopMoving"
       ],
       "instructions": "A room is an area. To change or read the devices in a room, such as the bedroom lights, call with area \"Bedroom\" and domain \"light\", not a name: one call reaches every light in the room. A name matches only one device's own name."
     }
@@ -101,8 +106,10 @@ Assistant at:
 }
 ```
 
-`always_ask` is for locks and garage doors, and the `unless` lets lights
-through: see [step 5](#5-locks-garage-doors-and-alarms).
+`always_ask` is for locks, garage doors and gates, and the `unless` lets
+lights through: see [step 5](#5-locks-garage-doors-and-alarms). If Hearth says
+at each start that the last two names are not tools of the server, no cover or
+valve is exposed: see [the notice](#the-notice-about-the-last-two-names).
 
 `instructions` goes in the system prompt. Asked to dim the living room
 lights, Qwen3.5-4B-NPU read the house by the name "living room", which
@@ -201,6 +208,11 @@ reading the house, and take about 1,000 tokens:
           "climate__HassClimateSetTemperature", "homeassistant__GetLiveContext"]
 ```
 
+With these five, a cover can be opened and closed, but not set partway or
+stopped. Keep the whole `always_ask` all the same: Hearth checks its names
+against every tool the server has, not only the ones in `tools`, so a short
+`tools` list brings no notice, and they hold if you add those tools later.
+
 The names are matched exactly. Home Assistant's documentation gives them
 without the group (`HassTurnOn`), as this page did until it was tried, and an
 older version may too. If the entry names a tool the server does not have,
@@ -218,13 +230,18 @@ instance:
   it. The tools' own descriptions say so.
 - **A garage door or gate:** `intent__HassTurnOn` opens it and
   `intent__HassTurnOff` closes it. So does a call for a whole area, or for
-  every `cover`.
-- **An alarm panel:** neither tool works it, and no other tool in Device
-  control does. Hearth can read whether it is armed, and cannot arm or
-  disarm it this way.
+  every `cover`. `intent__HassSetPosition` opens or closes one that has a
+  position to set. The demo's garage door has none, and refused it.
+  `intent__HassStopMoving` stops one.
+- **A valve,** such as a water shut-off: the same four tools (from Home
+  Assistant's source, not tried).
+- **An alarm panel:** neither `intent__HassTurnOn` nor `intent__HassTurnOff`
+  works it, and no other tool in Device control does. Hearth can read whether
+  it is armed, and cannot arm or disarm it this way.
 
-The same two tools turn lights on and off. So the entry above puts both in
-`always_ask`, with an `unless` for lights:
+`intent__HassTurnOn` and `intent__HassTurnOff` also turn lights on and off. So
+the entry above puts all four tools in `always_ask`, and those two with an
+`unless` for lights:
 
 - A call to `intent__HassTurnOn` or `intent__HassTurnOff` asks, in every
   mode, and "always" is not offered. The prompt shows the arguments, so you
@@ -248,15 +265,53 @@ The same two tools turn lights on and off. So the entry above puts both in
 - Add a domain to the `unless` only if nothing you would mind is in it. A
   `switch` is whatever is plugged into it, and some garage door openers show
   up as one. Never add `lock` or `cover`.
-- If no lock, garage door or gate is exposed (step 3), you can leave
-  `always_ask` out.
-- `intent__HassSetPosition` moves covers too. The demo's garage door refused
-  it, as it has no position to set, but a door or gate that has one would
-  take it: add it to `always_ask` if you expose one.
+- **`intent__HassSetPosition` and `intent__HassStopMoving` ask every time,**
+  for blinds too. They reach covers and valves only, so there are no lights to
+  let through.
+- **A stop asks because it could also start a door.** Some openers have one
+  button for everything. Home Assistant's own [example for such a garage
+  door](https://www.home-assistant.io/integrations/template/#state-based-cover---optimistic-garage-door-with-momentary-switch)
+  presses the same switch to open, close and stop, so a stop sent while the
+  door stands still could set it moving (from its documentation, not tried).
+  Do not count on Hearth to stop a door in a hurry: use the button.
+- If no lock, garage door, gate or valve is exposed (step 3), you can leave
+  `always_ask` out. Put it back before you add one: as installed, Home
+  Assistant exposes a new cover by itself.
 - `hearth serve` cannot ask anyone, so there a call that would ask every
-  time is refused. One the `unless` lets through runs in `auto` mode.
+  time is refused: no lock or cover can be worked from it. A call the
+  `unless` lets through runs in `auto` mode.
 
-`hearth --doctor` shows it as `always asks, unless domain is light`.
+`hearth --doctor` shows the first two as `always asks, unless domain is light`
+and the other two as `always asks`.
+
+**The rest of [the tools](#the-tools) cannot work a lock, cover, valve or
+alarm.** Each reaches one kind of device (lights, thermostats, fans,
+humidifiers, vacuums, media players or voice satellites), a to-do list, or no
+device at all (from Home Assistant's source).
+
+**Scripts are the exception, and the entry above does not cover them.** Home
+Assistant offers each script you expose as a tool of its own, named
+`script__` and the script's name, and it does whatever the script does. One
+that opens the garage would run in `auto` mode without asking. So do not
+expose such a script, or add its tool's name to `always_ask`. An intent script
+in Home Assistant's configuration is a tool too, `intent_script__` and its
+name, and is offered without being exposed: add its name. Neither was tried.
+
+### The notice about the last two names
+
+Home Assistant offers `intent__HassSetPosition` and `intent__HassStopMoving`
+only while a cover or a valve is exposed. Without one, Hearth says this at
+each start, once for each of the two:
+
+```text
+MCP server home: `always_ask` in its entry names 'intent__HassSetPosition', which is not one of its tools, so no tool is held back for it in auto mode. `hearth --doctor` lists its tools.
+```
+
+Nothing is wrong: the tool is not there, so there is nothing to hold back. You
+can take the two names out to stop the notice, but put them back before you
+expose a cover or a valve. If the notice also names `intent__HassTurnOn`, the
+tools have other names in your version of Home Assistant, and nothing is held
+back until the entry has those: see [the tools](#the-tools).
 
 ## What to ask
 
@@ -343,6 +398,9 @@ tools, answers and refuses in the words recorded from the test instance.
 
 ## Not checked
 
+How to check these in a real house, and what to write down, is in
+[#315](https://github.com/JustinGOrefice/Hearth/issues/315).
+
 - **Real hardware.** The demo devices are pretend: a real lock, garage door or
   thermostat may be slower, refuse, or report its state late.
 - **A model, on a real house.** Every call here was made by hand or by
@@ -384,7 +442,10 @@ tools, answers and refuses in the words recorded from the test instance.
   instance.
 - **The Home Assistant set** and sets other integrations add: only their
   count was seen (55 tools on the main address as installed).
-- **Scripts you expose**, which Home Assistant offers as tools of their own.
+- **Scripts you expose**, which Home Assistant offers as tools of their own
+  (see [step 5](#5-locks-garage-doors-and-alarms)).
+- **A cover with a position, and a stop.** That both ask in `auto` mode is
+  tested with Hearth's own permission check, not with a real door.
 - **`hearth serve`** with these tools.
 - **WSL:** whether `homeassistant.local` resolves (step 4 has the commands
   to check it), and whether the browser on Windows gets back to Hearth's
