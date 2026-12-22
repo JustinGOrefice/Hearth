@@ -400,6 +400,22 @@ def test_the_npu_model_reads_each_image_on_its_own_first(
     assert images.as_saved(agent.messages[0])["attached"][0]["read"] == READING
 
 
+def test_an_image_shown_to_another_model_goes_as_its_name_after_a_switch(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """In the request it would pass the NPU server's 4,096 tokens."""
+    model = FakeModel(reply("A bar chart."), reply("Sales."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what is this?", [picture()])
+    assert "data" in agent.messages[0]["attached"][0]
+    agent.settings.model = "Qwen3.5-4B-NPU"  # as /model does
+    agent.run("what does it show?")
+    request = model.requests[1]
+    assert first_question(request) == "what is this?\n[image: chart.png]"
+    assert not any(isinstance(m.get("content"), list) for m in request)
+    assert "data" not in agent.messages[0]["attached"][0]
+
+
 def test_a_reading_that_fails_leaves_no_message(
     settings: Settings, tmp_path: Path
 ) -> None:

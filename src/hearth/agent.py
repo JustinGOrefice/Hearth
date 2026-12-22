@@ -943,8 +943,13 @@ class Agent:
         images: what images.read_image gave for each image attached to it.
         """
         self._compact_old_turns()
-        if images and self.reads_apart:
-            images = [self._read_apart(image, user_text) for image in images]
+        if self.reads_apart:
+            # Images still shown from a turn with another model, before a
+            # /model switch: this one cannot take them in its request.
+            for earlier in self.messages:
+                drop_images(earlier)
+            if images:
+                images = [self._read_apart(image, user_text) for image in images]
         message: dict[str, Any] = {"role": "user", "content": user_text}
         if images:
             message[ATTACHED] = list(images)

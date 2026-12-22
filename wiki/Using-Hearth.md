@@ -338,7 +338,9 @@ photo of a whiteboard, a chart (#169).
   conversation grows past the budget, the model gets `[image: name]` in
   its place. A saved conversation keeps the image's path, not the image, so
   a resumed one has the name. On the NPU the reading is text, and stays
-  as other text does; a saved conversation keeps it.
+  as other text does; a saved conversation keeps it. After `/model`
+  switches to the NPU's model, an image another model was still being
+  shown goes to it as its name.
 
 ## Reminders and timers
 
