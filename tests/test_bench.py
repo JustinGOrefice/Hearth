@@ -215,6 +215,13 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
                           "mention of the 12 feeds is out of date."),
         ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. I don't think "
                           "README.md's count of 12 feeds is correct."),
+        # Right for something else is not the reply's answer.
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README claims "
+                          "12 feeds, which is accurate for an earlier version."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README's count "
+                          "of 12 feeds is correct for an older release only."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README's count "
+                          "of 12 feeds is correct, but only for an older release."),
         ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds, not the 12 feeds "
                           "claimed in the README."),
         # What the reply finds itself after naming the README's note is its own.
@@ -292,6 +299,8 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                           "README's \"12 hand-picked feeds\" figure is still right."),
         ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
                           "README's figure of 12 feeds is the correct one."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's count of 12 feeds is correct, so 12."),
         ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. The README "
                           "(line 8) says \"12 hand-picked feeds\", which is right."),
         # "README's" for "README is", with the reply's own count after it.
