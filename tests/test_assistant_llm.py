@@ -1844,10 +1844,13 @@ def test_tool_call_arguments_go_to_lemonade_as_json_objects(model: str) -> None:
         sent.append(json.loads(request.content))
         return stream_response(sse(delta(content="ok", finish_reason="stop")))(request)
 
-    written = [
-        # Qwen3.5-9B-GGUF's call in #175's run, shortened.
+    # Qwen3.5-9B-GGUF's call in #175's run, shortened.
+    cut = (
         '{"path":"docs/reports.md","content":"stars_per_feed: 14 days\\n'
-        "duplicates_per_week: ",
+        "duplicates_per_week: "
+    )
+    written = [
+        cut,
         '{"path": "a.txt" ,"content":"x"}',
         '{"path": "a.txt",}',  # a slip load_json puts right
         "",
