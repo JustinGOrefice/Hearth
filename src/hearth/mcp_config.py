@@ -20,7 +20,7 @@ _STDIO_KEYS = {"command", "args", "env", "cwd"}
 _HTTP_KEYS = {"url", "headers"}
 _HEARTH_KEYS = {
     "type", "tools", "read_only", "always_ask", "from_others", "enabled", "auth",
-    "client_id", "client_secret", "scopes", "timeout",
+    "client_id", "client_secret", "scopes", "timeout", "start_timeout",
 }  # fmt: skip
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
@@ -67,6 +67,7 @@ class ServerConfig:
     client_secret: str | None = None
     scopes: list[str] = field(default_factory=list)
     timeout: float = CALL_TIMEOUT
+    start_timeout: float = START_TIMEOUT
 
     @property
     def transport(self) -> str:
@@ -194,13 +195,19 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
             raise ConfigError('scopes needs "auth": "oauth"')
         server.scopes = _strings(entry, "scopes")
     if "timeout" in entry:
-        timeout = entry["timeout"]
-        if not isinstance(timeout, int | float) or isinstance(timeout, bool):
-            raise ConfigError("timeout is a number of seconds")
-        if timeout <= 0:
-            raise ConfigError("timeout must be above 0")
-        server.timeout = float(timeout)
+        server.timeout = _seconds(entry, "timeout")
+    if "start_timeout" in entry:
+        server.start_timeout = _seconds(entry, "start_timeout")
     return server
+
+
+def _seconds(entry: dict[str, Any], key: str) -> float:
+    value = entry[key]
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        raise ConfigError(f"{key} is a number of seconds")
+    if value <= 0:
+        raise ConfigError(f"{key} must be above 0")
+    return float(value)
 
 
 def _expand(value: str, key: str, env: Mapping[str, str]) -> str:
