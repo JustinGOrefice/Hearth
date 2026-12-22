@@ -1277,7 +1277,7 @@ GGUF_ENTRY = {
 # One of Lemonade's that reads no images, as it lists it.
 NO_VISION_ENTRY = {"id": AGENT, "recipe": "ryzenai-llm", "labels": ["chat"]}
 NO_WEBP = (
-    f"{GGUF} runs on llama.cpp, which cannot read WebP images, so image 2 was "
+    f"{GGUF} runs on llama.cpp, which cannot read WebP images, so image 3 was "
     "not attached. Save it as a PNG or JPEG, and attach that."
 )
 OVER_HALF = (
@@ -1361,7 +1361,8 @@ def test_an_image_is_sent_where_the_list_of_models_cannot_be_read(
 @pytest.mark.parametrize(
     ("refused", "error"),
     [
-        ([image_part(webp(b"VP8L", 64, 48), "image/webp")], NO_WEBP),
+        # The first is taken: each of a message's images is looked at.
+        ([image_part(), image_part(webp(b"VP8L", 64, 48), "image/webp")], NO_WEBP),
         ([large_image(), large_image()], OVER_HALF),
     ],
     ids=["webp-to-llama-cpp", "over-half-the-budget"],
@@ -1410,6 +1411,21 @@ def test_images_the_agent_refuses_get_a_400_and_the_run_is_kept(
         image_part(),
         {"type": "text", "text": "[image attached: image 2]\nAnd this?"},
     ]
+
+
+def test_the_budget_for_images_is_what_the_window_leaves(serve, tmp_path: Path) -> None:
+    """The image is under half of HEARTH_CONTEXT_BUDGET, but a long reply
+    limit leaves the conversation less of the window than that."""
+    seen: list[dict] = []
+    settings = agent_settings(tmp_path, max_tokens=26000)
+    settings.model = GGUF
+    client = serve(lemonade(b"", seen, listing(GGUF_ENTRY)), settings=settings)
+    response = ask_agent(client, messages=[asked("What is this?", large_image())])
+    assert response.status_code == 400
+    error = response.json()["error"]["message"]
+    assert error.startswith("The images of this message come to about 4,100 tokens")
+    assert "16,000" not in error, "the limit named is the one that applied"
+    assert seen == []
 
 
 def test_a_refused_first_message_leaves_no_run_behind(serve, tmp_path: Path) -> None:

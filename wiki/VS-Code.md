@@ -124,8 +124,9 @@ How it differs from the editor's own agent:
   earlier image for the next message only, as the terminal does, and on the
   NPU keeps what was read in it; a new run has only its name, such as
   `[image: image 1]`. If `hearth serve` runs a model that reads no images,
-  set `"vision": false`. With `true`, that model gets only an image's name.
-  Hearth goes by the server's list of models here: where the list doesn't
-  say, or can't be read, the image is sent.
+  set `"vision": false`. With `true`, that model gets only an image's name,
+  and Hearth doesn't say so in the chat. It goes by the server's list of
+  models here: where the list doesn't say, or can't be read, the image is
+  sent.
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.
