@@ -93,6 +93,20 @@ The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
   it is a terminal. Where a script or a scheduler leaves it open and sends
   nothing, add `< /dev/null`, or Hearth waits.
 
+**Requests that take many steps.** A step is one reply from the model, with
+the tool calls in it, and a request gets at most 25. If it needs more, Hearth
+stops there with a note:
+
+```
+(Stopped after 25 steps. Say 'continue' to let me keep going.)
+```
+
+What was done so far stays done. Send `continue`, and the model goes on from
+there with another 25 steps. No setting or flag changes the number. A plain
+`hearth -p` stops the same way, but its conversation is not saved, so there is
+nothing to go on with. With `hearth -c -p "request"` it is saved, and
+`hearth -c -p "continue"` goes on.
+
 **Permissions.** In `ask` mode (the default), reads run freely. That includes a
 `bash` command whose programs only read (such as `ls`, `grep`, `find` or
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
@@ -434,13 +448,16 @@ Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "wsl.exe" `
-  -Argument "-e bash -lc 'cd ~/Hearth && exec uv run hearth reminders --watch'"
+  -Argument '-e bash -lc "cd ~/Hearth && exec uv run hearth reminders --watch"'
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
 Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
   -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
   -Settings $settings
 ```
+
+Keep the double quotes inside the single ones: `wsl.exe` does not treat single
+quotes as quotes, so with the two swapped `bash` gets only part of the command.
 
 `$settings` lets the watcher start and keep running on battery, with no time
 limit. Without it, Task Scheduler's defaults apply: on battery the watcher
