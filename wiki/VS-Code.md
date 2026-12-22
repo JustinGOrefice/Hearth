@@ -109,16 +109,20 @@ How it differs from the editor's own agent:
   for its own agent with a listing of the workspace. They cost about 500
   tokens for every turn of the conversation. What you attach to a message,
   such as a file, is passed on.
-- **An image attached to a message goes to the agent** as `/image` does in
-  the terminal (see [Images](Using-Hearth#images)), so the entry sets
+- **An image attached to a message goes to the agent**, so the entry sets
   `"vision": true`. On `Qwen3.5-4B-NPU` each image is read on its own
-  first: the chat says so, and the reading shows as thinking. In the
-  terminal a question about a picture took 41 to 138 s that way on the NPU.
-  An image must come in the request, as a `data:` URL: one at an
-  `https://` address, or one that isn't a PNG, JPEG, GIF, WebP or BMP, gets
-  an error. A chat that carries on keeps an earlier image, or what was read
-  in it; a new run has only its name, such as `[image: image 1]`. If
-  `hearth serve` runs a model that reads no images, set `"vision": false`:
-  the agent doesn't check yet, and sends the image all the same (#306).
+  first, as in the terminal (see [Images](Using-Hearth#images)): the chat
+  says so, and the reading shows as thinking. In the terminal a question
+  about a picture took 41 to 138 s that way on the NPU. An image must come
+  in the request, as a `data:` URL: one at an `https://` address, or one
+  that isn't a PNG, JPEG, GIF, WebP or BMP, gets an error. Two of the
+  checks `/image` makes are not made here yet (#306): a WebP sent to one of
+  Lemonade's GGUF models gets Lemonade's own error, and the images of one
+  message have no limit of half the context budget. A chat that carries on
+  keeps an earlier image for the next message only, as the terminal does,
+  and on the NPU keeps what was read in it; a new run has only its name,
+  such as `[image: image 1]`. If `hearth serve` runs a model that reads no
+  images, set `"vision": false`: the agent doesn't check yet, and sends the
+  image all the same (#306).
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.

@@ -19,7 +19,9 @@ agent's text with a line for each tool call. The editor sends the whole
 conversation each time, as text, so the agent of a finished reply is kept for a
 while: when the next request carries on the same conversation, it goes on with
 the tool results it already has instead of starting again. An image sent with
-the new message goes to the agent as one attached in the terminal does.
+the new message goes to the agent with it, so the agent's own handling
+applies, such as reading it on its own first on the NPU. The checks `/image`
+makes in the terminal before it attaches one are not made yet (#306).
 """
 
 from __future__ import annotations
@@ -427,11 +429,11 @@ def agent_turns(
     where it should call the tool, and takes the read-only note for still true.
     So do the notes an editor adds to the user's messages.
 
-    The images of the request go to the agent as images attached in the
-    terminal do, each named by its place in the conversation: "image 1",
+    The images of the request go to the agent in the form of images attached
+    in the terminal, each named by its place in the conversation: "image 1",
     "image 2". An earlier message keeps only their names, as the agent's own
-    old images do. A conversation that carries on has the images themselves,
-    or what the model read in them.
+    old images do. A conversation that carries on keeps them as the terminal
+    does: the image for the next message, or what the model read in it.
     """
     turns: list[dict[str, Any]] = []
     pictures: list[list[Any]] = []  # each turn's image parts
@@ -476,6 +478,24 @@ def _editor_image(part: dict[str, Any], name: str) -> dict[str, Any]:
         return from_data_url(url, name)
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
+
+
+def numbered_after(
+    kept: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    images: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The request's images, numbered after all those a conversation that
+    carries on has had. The editor may not send its earlier images back,
+    while the agent kept for it still has them, under their names."""
+    sent = sum(len(turn.get(ATTACHED) or []) for turn in history)
+    had = sum(len(message.get(ATTACHED) or []) for message in kept)
+    if had <= sent:
+        return images
+    return [
+        {**image, "name": f"image {number}"}
+        for number, image in enumerate(images, had + 1)
+    ]
 
 
 def turn_text(role: str, text: str) -> str:
@@ -783,6 +803,7 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             # Its history holds the earlier turns' tool calls and results.
             agent.client, agent.ui = model, transcript
+            images = numbered_after(agent.messages, history, images)
         # Where the model must, the agent reads each image apart first (#305).
         transcript.finish(agent.run(request, images))
         # Kept before the end of the reply is sent, as the editor may send the

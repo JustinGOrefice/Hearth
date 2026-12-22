@@ -559,6 +559,17 @@ def test_a_long_message_is_cut_for_the_reading() -> None:
     assert len(text) < images.READ_APART_CHARS + 100
 
 
+@pytest.mark.parametrize("text", ["", " \n"])
+def test_an_image_with_no_message_is_read_without_one(text: str) -> None:
+    """An editor can send an image alone (#306): the reading gets no empty
+    "The message:" to read it for."""
+    image = picture()
+    assert images.apart_request(image, text) == [
+        {"role": "system", "content": images.READ_ALONE_PROMPT},
+        {"role": "user", "content": [images.image_part(image)]},
+    ]
+
+
 def test_a_model_that_reads_no_images_gets_their_names(
     settings: Settings, tmp_path: Path
 ) -> None:

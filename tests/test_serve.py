@@ -38,6 +38,7 @@ from hearth.serve import (
     conversation_key,
     from_browser,
     is_local_name,
+    numbered_after,
     plain_message,
     without_editor_notes,
 )
@@ -1146,6 +1147,55 @@ def test_a_message_that_is_only_an_image_is_a_request(serve, tmp_path: Path) -> 
     answered = {"role": "assistant", "content": first}
     ask_agent(client, messages=[only, answered, {"role": "user", "content": "Colour?"}])
     assert agent_log(log)[-1].endswith("carrying on the conversation")
+
+    # On the NPU the image is read on its own first, with no message to read
+    # it for, and the answer has the reading alone.
+    seen.clear()
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    replies = in_turn(read_on_its_own(), step("Done.\n</think>\n\nA note."))
+    client = serve(lemonade(replies, seen), settings=settings)
+    assert said(ask_agent(client, messages=[only])) == f"{READING_NOTICE}\n\nA note."
+    reading, answer = seen
+    assert reading["messages"] == [
+        {"role": "system", "content": images.READ_ALONE_PROMPT},
+        {"role": "user", "content": [image_part()]},
+    ]
+    assert answer["messages"][1] == {
+        "role": "user",
+        "content": "[image: image 1. You read it on its own first, and saw:\n"
+        f"{NPU_READING}\n]",
+    }
+
+
+def test_new_images_are_numbered_after_those_a_kept_run_has(
+    serve, tmp_path: Path
+) -> None:
+    """Whether VS Code sends earlier images back is not known (#306). If it
+    does not, the run that carries on has them still, under their names."""
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-GGUF"
+    replies = in_turn(step("A grey square."), step("A small one."))
+    client = serve(lemonade(replies, seen), log, settings)
+    first = said(ask_agent(client, messages=[asked("What is this?", image_part())]))
+    without_it = {"role": "user", "content": "What is this?"}
+    answered = {"role": "assistant", "content": first}
+    second = asked("And this?", image_part(jpeg(32, 32), "image/jpeg"))
+    ask_agent(client, messages=[without_it, answered, second])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert [m["content"][-1]["text"] for m in seen[1]["messages"][1::2]] == [
+        "[image attached: image 1]\nWhat is this?",
+        "[image attached: image 2]\nAnd this?",
+    ]
+
+    # Where the editor does send them back, the numbers are the same.
+    assert numbered_after(
+        [{"role": "user", "content": "", "attached": [{"name": "image 1"}]}],
+        [{"role": "user", "content": "", "attached": [{"name": "image 1"}]}],
+        [{"name": "image 2"}],
+    ) == [{"name": "image 2"}]
 
 
 def test_images_are_named_by_their_place_in_the_conversation() -> None:

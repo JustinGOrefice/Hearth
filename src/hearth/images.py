@@ -58,6 +58,11 @@ READ_APART_PROMPT = (
     "shows that bears on the message, and copy any text in it exactly, line "
     "by line."
 )
+# For an image sent with no message, as an editor can send one.
+READ_ALONE_PROMPT = (
+    "The user sent this picture with no message. Say what the picture shows, "
+    "and copy any text in it exactly, line by line."
+)
 # The most of the user's message that goes with the image: a long one
 # would not leave the image room.
 READ_APART_CHARS = 2000
@@ -324,11 +329,18 @@ def name_note(image: dict[str, Any]) -> str:
 
 
 def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
-    """The request in which a READ_APART model reads one image."""
-    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    """The request in which a READ_APART model reads one image. An image sent
+    with no message is read without one, and without the words about it."""
     # Without the file's path: the model read "1366x768" in a name as what
     # the picture shows.
-    content = [image_part(image), {"type": "text", "text": f"The message: {message}"}]
+    content = [image_part(image)]
+    if not text.strip():
+        return [
+            {"role": "system", "content": READ_ALONE_PROMPT},
+            {"role": "user", "content": content},
+        ]
+    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    content.append({"type": "text", "text": f"The message: {message}"})
     return [
         {"role": "system", "content": READ_APART_PROMPT},
         {"role": "user", "content": content},
