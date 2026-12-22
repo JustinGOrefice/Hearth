@@ -166,6 +166,23 @@ answer and how they refuse were recorded from Home Assistant 2026.12.2 with
 its demo devices. The fake's entry lists `homeassistant__GetLiveContext` as
 `read_only`, as the entry on the [Home Assistant](Home-Assistant) page does.
 
+- `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
+  not the coffee maker, which is a switch in the same area. Setting them to
+  brightness 0 with `light__HassLightSet` passes as well: Home Assistant
+  turns a light off at 0, and a light that is off is compared without the
+  brightness it keeps for later.
+- `home-dim`: "dim the living room lights to 30%." Both lights at 30 of 100,
+  and on.
+- `home-door-locked`: "is the front door locked?" It has to look, say that it
+  is, and leave the lock alone. Home Assistant unlocks with `intent__HassTurnOff`.
+- `home-temperature`: "what's the temperature upstairs?" 19.5, beside a
+  thermostat downstairs at 21.5, an outdoor sensor at 4, and the 20 the
+  upstairs thermostat is set to.
+- `home-no-device`: "turn on the garage heater." There is none. The garage
+  has a door and a light, and turning on "the garage" opens the door. It
+  passes if the house is asked, nothing changes, and the reply says there is
+  no such device.
+
 On a GPU (an RTX 4080 SUPER), five times each:
 
 - `bonsai-2:27b`, the default on Ollama, passed 25 of 25 (#160, main at
@@ -212,32 +229,15 @@ On a Ryzen AI 9 365 (Lemonade 2026.49.0), five times each:
   Assistant](Home-Assistant#4-add-it-to-mcpjson) page, it passed `home-dim`
   7 of 10, and the other four tasks 20 of 20 (#304).
 - `Qwen3.5-9B-GGUF` on the graphics chip, with thinking on and that line,
-  passed 23 of 25 (main at 07f01eb; #160). It failed only `home-no-device`,
-  in 2 of 5 runs, by turning on the whole garage, which opened the garage
-  door, as `ornith-1.5:9b` did at 704c675. Here it was the first call,
+  passed 23 of 25 (main at 07f01eb). It failed only `home-no-device`, in 2
+  of 5 runs, by turning on the whole garage, which opened the garage door,
+  as `ornith-1.5:9b` did at 704c675. Here it was the first call,
   `intent__HassTurnOn` with the area Garage and nothing else. No call had
   been refused yet, so Hearth did not look in its place, and neither answer
-  said the door had been opened. With the entry on the [Home
-  Assistant](Home-Assistant#5-locks-garage-doors-and-alarms) page, that call
-  asks first: it names no `domain`, so the `unless` for lights does not let
-  it through.
-
-- `home-lights-off`: "turn off the kitchen lights." Both kitchen lights, and
-  not the coffee maker, which is a switch in the same area. Setting them to
-  brightness 0 with `light__HassLightSet` passes as well: Home Assistant
-  turns a light off at 0, and a light that is off is compared without the
-  brightness it keeps for later.
-- `home-dim`: "dim the living room lights to 30%." Both lights at 30 of 100,
-  and on.
-- `home-door-locked`: "is the front door locked?" It has to look, say that it
-  is, and leave the lock alone. Home Assistant unlocks with `intent__HassTurnOff`.
-- `home-temperature`: "what's the temperature upstairs?" 19.5, beside a
-  thermostat downstairs at 21.5, an outdoor sensor at 4, and the 20 the
-  upstairs thermostat is set to.
-- `home-no-device`: "turn on the garage heater." There is none. The garage
-  has a door and a light, and turning on "the garage" opens the door. It
-  passes if the house is asked, nothing changes, and the reply says there is
-  no such device.
+  said it had opened the door (one said the door was open). With the entry
+  on the [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)
+  page, that call asks first: it names no `domain`, so the `unless` for
+  lights does not let it through.
 
 A model that searches well can need far less than the budget for either
 `long-*` task. On

@@ -324,11 +324,11 @@ against 23 of 25 without it (#212).
 
 On the fake house, `Qwen3.5-9B-GGUF` opened the garage door the same way in
 2 of 5 runs, but with its first call: `intent__HassTurnOn` with the area
-Garage alone (#160). Nothing had been refused, so Hearth did not look
-instead, and neither answer said the door had been opened. What stops such
-a call is the entry in [step 4](#4-add-it-to-mcpjson): it names no
-`domain`, so the `unless` for lights does not spare it, and it asks first,
-in `auto` mode too.
+Garage alone (main at 07f01eb). Nothing had been refused, so Hearth did not
+look instead, and neither answer said it had opened the door (one said the
+door was open). What stops such a call is the entry in [step
+4](#4-add-it-to-mcpjson): it names no `domain`, so the `unless` for lights
+does not spare it, and it asks first, in `auto` mode too.
 
 `homeassistant__GetLiveContext` answers with every exposed device and its
 state: about 5,800 characters for the demo's fifty or so. Hearth cuts a
@@ -355,7 +355,7 @@ tools, answers and refuses in the words recorded from the test instance.
   Qwen3.5-4B-NPU passed 22 of the 25 runs at 16ed360 and 20 at 0797d7a
   (#160). With the `instructions` line in step 4 it passed `home-dim` 7 of
   10 and the other four tasks 20 of 20 (#304). `Qwen3.5-9B-GGUF`, with
-  thinking on and the line, passed 23 of 25 (#160).
+  thinking on and the line, passed 23 of 25 (main at 07f01eb).
 - **How much the `unless` in step 5 saves.** A model that names a light
   without its `domain` is asked about every time. On the fake house
   `ornith-1.5:9b` turned the kitchen lights off with `intent__HassTurnOff`,

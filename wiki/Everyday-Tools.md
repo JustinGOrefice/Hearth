@@ -100,6 +100,14 @@ once, in your own Google Cloud project:
    export GOOGLE_CLIENT_SECRET="..."
    ```
 
+   With Hearth on Windows itself, in PowerShell, `setx` keeps it for
+   terminals opened after it, and `$env:` sets it in this one:
+
+   ```powershell
+   setx GOOGLE_CLIENT_SECRET "..."
+   $env:GOOGLE_CLIENT_SECRET = "..."
+   ```
+
 ### 2. Add the servers to `mcp.json`
 
 ```json
@@ -450,9 +458,10 @@ seven:
 }
 ```
 
-They are the server's largest tools, about 4,340 tokens of schema each, so
-the entry's schemas grow from about 6,700 tokens to 15,400. On the NPU every
-1,000 tokens adds about 2.5 seconds to every step (see [What each step
+`create-calendar-event` and `update-calendar-event` are the server's largest
+tools, about 4,340 tokens of schema each, so the entry's schemas grow from
+about 6,700 tokens to 15,400. On the NPU every 1,000 tokens adds about 2.5
+seconds to every step (see [What each step
 costs](MCP-Servers#what-each-step-costs)): about 38 seconds a step instead of
 17.
 
@@ -493,7 +502,7 @@ Not yet followed with a real account:
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's. They have been run on the
-  two GPU models, on Qwen3.5-4B-NPU and on Qwen3.5-9B-GGUF (#167; see
+  two GPU models and on Qwen3.5-4B-NPU (#167), and on Qwen3.5-9B-GGUF (see
   [Choosing a model](Choosing-a-Model)). On Google's and Outlook.com's own
   servers, only `bonsai-2:27b` has been tried, once per question.
 - **Writing a note through the filesystem server on the NPU.** Both GPU

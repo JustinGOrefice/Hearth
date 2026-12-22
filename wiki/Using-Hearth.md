@@ -447,14 +447,19 @@ limit. Without it, Task Scheduler's defaults apply: on battery the watcher
 does not start at login, it stops when the computer goes on battery, and it
 is stopped after 3 days.
 
-To start it now, without signing out, and to remove it:
+To start it now, without signing out:
 
 ```powershell
 Start-ScheduledTask -TaskName "Hearth reminders"
-Unregister-ScheduledTask -TaskName "Hearth reminders" -Confirm:$false
 ```
 
 `hearth --doctor` says `Reminder watcher: running` once it has started.
+
+To remove the task, so it no longer starts at login:
+
+```powershell
+Unregister-ScheduledTask -TaskName "Hearth reminders" -Confirm:$false
+```
 
 The notifications come from Windows, through `powershell.exe`, so WSL needs
 Windows' programs on its `PATH` (the default) or at `/mnt/c`.
