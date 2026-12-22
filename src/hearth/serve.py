@@ -18,12 +18,16 @@ the agent loop here, in the folder the server works in, and the reply is the
 agent's text with a line for each tool call. The editor sends the whole
 conversation each time, as text, so the agent of a finished reply is kept for a
 while: when the next request carries on the same conversation, it goes on with
-the tool results it already has instead of starting again.
+the tool results it already has instead of starting again. An image sent with
+the new message goes to the agent with it, so the agent's own handling
+applies, such as reading it on its own first on the NPU. The checks `/image`
+makes in the terminal before it attaches one are not made yet (#306).
 """
 
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -41,6 +45,8 @@ from urllib.parse import urlsplit
 
 from .agent import Agent, AgentUI, McpSource
 from .config import Settings
+from .images import KEY as ATTACHED
+from .images import ImageError, from_data_url
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
 from .tools import shown_lines
@@ -288,7 +294,8 @@ class Transcript(AgentUI):
         self._ends_with = ""  # "text" or "steps", once something has been said
         self._in_message = False  # the model's current message has shown text
         self._last_shown = False  # the message before this point showed text
-        self._noticed = False  # the agent has added a note of its own
+        # The agent has added a note of its own since the model's last message.
+        self._noticed = False
         self._thinking = False  # the current message has shown thinking
         self._part_thinking = False  # an earlier message has
         self.refused = False  # a call was refused for want of permission
@@ -312,7 +319,7 @@ class Transcript(AgentUI):
     def end_message(self) -> None:
         self._last_shown = self._in_message
         self._part_thinking = self._part_thinking or self._thinking
-        self._in_message = self._thinking = False
+        self._in_message = self._thinking = self._noticed = False
 
     def tool_start(self, tool: str, summary: str) -> None:
         # The tool before this one may have run for minutes, so look again
@@ -343,7 +350,10 @@ class Transcript(AgentUI):
         """Send a reply of which nothing has shown, and the read-only note.
 
         A reply that never closed its thinking streamed only as thinking, so
-        the chat would show no answer at all.
+        the chat would show no answer at all. A note the agent added after
+        the model's last message is in the reply `run` returns, and has shown.
+        One from before it, such as the note that an image is read on its own
+        first, is not.
         """
         if not (self._last_shown or self._noticed):
             self._paragraph(reply.strip())
@@ -407,27 +417,85 @@ def without_editor_notes(text: str) -> str:
     return text
 
 
-def agent_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
-    """The conversation so far and the new request, as the agent takes them.
+def agent_turns(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+    """The conversation so far, and the new request and its images, as the
+    agent takes them.
 
     The agent brings its own system prompt and tools, so only what the user
     and the assistant said is kept, as text. The tool lines of an earlier reply
     go too: a model that reads them as its own words starts writing such lines
     where it should call the tool, and takes the read-only note for still true.
     So do the notes an editor adds to the user's messages.
+
+    The images of the request go to the agent in the form of images attached
+    in the terminal, each named by its place in the conversation: "image 1",
+    "image 2". An earlier message keeps only their names, as the agent's own
+    old images do. A conversation that carries on keeps them as the terminal
+    does: the image for the next message, or what the model read in it.
     """
     turns: list[dict[str, Any]] = []
+    pictures: list[list[Any]] = []  # each turn's image parts
     for message in messages:
         role, content = message["role"], message.get("content")
         if role not in ("user", "assistant"):
             continue
+        parts: list[Any] = []
         if isinstance(content, list):
+            if role == "user":
+                parts = [p for p in content if _is_image_part(p)]
             content = "\n".join(p["text"] for p in content if _is_text_part(p))
-        if text := turn_text(role, content if isinstance(content, str) else ""):
+        text = turn_text(role, content if isinstance(content, str) else "")
+        if text or parts:
             turns.append({"role": role, "content": text})
+            pictures.append(parts)
     if not turns or turns[-1]["role"] != "user":
-        raise BadRequest("the last message must be the user's, and have text")
-    return turns[:-1], turns[-1]["content"]
+        raise BadRequest(
+            "the last message must be the user's, and have text or an image"
+        )
+    names = (f"image {number}" for number in itertools.count(1))
+    for turn, parts in zip(turns[:-1], pictures[:-1], strict=True):
+        if parts:
+            turn[ATTACHED] = [{"name": next(names)} for _ in parts]
+    images = [_editor_image(part, next(names)) for part in pictures[-1]]
+    return turns[:-1], turns[-1]["content"], images
+
+
+def _is_image_part(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def _editor_image(part: dict[str, Any], name: str) -> dict[str, Any]:
+    """An `image_url` part as the agent takes an attached image. Only a
+    `data:` URL is read: the server fetches nothing an editor points to."""
+    url = part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url:
+        raise BadRequest(f"{name} has no url, and an image_url part needs one")
+    try:
+        return from_data_url(url, name)
+    except ImageError as exc:
+        raise BadRequest(str(exc)) from None
+
+
+def numbered_after(
+    kept: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    images: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The request's images, numbered after all those a conversation that
+    carries on has had. The editor may not send its earlier images back,
+    while the agent kept for it still has them, under their names."""
+    sent = sum(len(turn.get(ATTACHED) or []) for turn in history)
+    had = sum(len(message.get(ATTACHED) or []) for message in kept)
+    if had <= sent:
+        return images
+    return [
+        {**image, "name": f"image {number}"}
+        for number, image in enumerate(images, had + 1)
+    ]
 
 
 def turn_text(role: str, text: str) -> str:
@@ -446,9 +514,14 @@ def conversation_key(turns: list[dict[str, Any]]) -> Conversation:
     """Who said what, to tell whether a request carries on a kept conversation.
 
     Spacing is left out: an editor may tidy the spaces and line breaks of a
-    reply before it sends it back.
+    reply before it sends it back. So are images, and with them a message
+    that was only an image: an editor may not send its images back.
     """
-    return tuple((turn["role"], " ".join(turn["content"].split())) for turn in turns)
+    return tuple(
+        (turn["role"], text)
+        for turn in turns
+        if (text := " ".join(turn["content"].split()))
+    )
 
 
 class Sessions:
@@ -705,7 +778,7 @@ class _Handler(BaseHTTPRequestHandler):
         """Answer with Hearth's own agent: its loop and tools run here."""
         self._require_this_computer()
         server = self.server
-        history, request = agent_turns(messages)
+        history, request, images = agent_turns(messages)
         said: list[str] = []  # streamed or not, to know the reply as it was sent
         thought: list[str] = []
         stream = ChunkStream(self._event, AGENT_MODEL) if body.get("stream") else None
@@ -735,7 +808,9 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             # Its history holds the earlier turns' tool calls and results.
             agent.client, agent.ui = model, transcript
-        transcript.finish(agent.run(request))
+            images = numbered_after(agent.messages, history, images)
+        # Where the model must, the agent reads each image apart first (#305).
+        transcript.finish(agent.run(request, images))
         # Kept before the end of the reply is sent, as the editor may send the
         # next message as soon as it has that. A run that fails is not kept.
         turns = [*history, {"role": "user", "content": request}]

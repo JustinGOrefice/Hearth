@@ -1,5 +1,6 @@
 """Tests for `hearth serve`, replaying streams shaped like real NPU output."""
 
+import base64
 import http.client
 import io
 import json
@@ -13,7 +14,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from hearth import cli
+from hearth import cli, images
 from hearth.agent import (
     CUT_OFF_ANSWER_NOTE,
     LOOP_NOTE,
@@ -37,9 +38,12 @@ from hearth.serve import (
     conversation_key,
     from_browser,
     is_local_name,
+    numbered_after,
     plain_message,
     without_editor_notes,
 )
+
+from .test_images import jpeg, png
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -1002,7 +1006,7 @@ def test_kept_conversations_are_forgotten_unused_or_beyond_the_limit() -> None:
         [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yes?"}],
         [{"role": "system", "content": "only this"}],
         [{"role": "user", "content": "  "}],
-        [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}],
+        [{"role": "user", "content": [{"type": "input_audio"}]}],
     ],
 )
 def test_the_agent_needs_a_request_from_the_user(messages: list[dict]) -> None:
@@ -1035,7 +1039,7 @@ def test_an_editors_notes_are_left_out_of_the_users_messages() -> None:
         "```text\nREADME.md\nsrc/\n```\n</workspace_info>\n</system_reminder>"
     )
     stamp = "<current_datetime>2026-12-06T16:11:47.190-05:00</current_datetime>"
-    history, request = agent_turns(
+    history, request, _ = agent_turns(
         [
             {"role": "user", "content": reminder},
             {
@@ -1077,6 +1081,267 @@ def test_an_agent_request_without_one_is_refused(serve) -> None:
     response = ask_agent(client, messages=[{"role": "system", "content": "x"}])
     assert response.status_code == 400
     assert "last message" in response.json()["error"]["message"]
+
+
+# -- an editor's images (#306) ------------------------------------------------------
+
+
+def image_part(data: bytes | None = None, kind: str = "image/png") -> dict[str, Any]:
+    """An image as an editor sends one: a part with a data: URL."""
+    encoded = base64.b64encode(png(64, 48) if data is None else data).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:{kind};base64,{encoded}"}}
+
+
+def asked(text: str, *parts: dict[str, Any]) -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "text", "text": text}, *parts]}
+
+
+def test_an_editors_image_goes_to_the_agent(serve, tmp_path: Path) -> None:
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-GGUF"  # a model that gets images in the request
+    replies = in_turn(step("A grey square."), step("Grey."), step("Grey, still."))
+    client = serve(lemonade(replies, seen), log, settings)
+    question = asked("What is this?", image_part())
+    first = said(ask_agent(client, messages=[question]))
+    assert first == "A grey square."
+    assert seen[0]["messages"][1]["content"] == [
+        image_part(),
+        {"type": "text", "text": "[image attached: image 1]\nWhat is this?"},
+    ]
+
+    # The editor sends the image back with the conversation. The run carries
+    # on, and its agent shows the image it kept for one more turn.
+    answered = {"role": "assistant", "content": first}
+    follow_up = {"role": "user", "content": "And its colour?"}
+    ask_agent(client, messages=[question, answered, follow_up])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[1]["messages"][1]["content"][0] == image_part()
+    assert seen[1]["messages"][-1] == follow_up
+
+    # A new run has only the name of an image from an earlier message.
+    ask_agent(client, messages=[question, answered, follow_up])
+    assert not agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[2]["messages"][1:] == [
+        {"role": "user", "content": "What is this?\n[image: image 1]"},
+        answered,
+        follow_up,
+    ]
+
+
+def test_a_message_that_is_only_an_image_is_a_request(serve, tmp_path: Path) -> None:
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-GGUF"
+    replies = in_turn(step("A cat."), step("Grey."), step("Small."))
+    client = serve(lemonade(replies, seen), log, settings)
+    only = {"role": "user", "content": [image_part()]}
+    first = said(ask_agent(client, messages=[only]))
+    assert seen[0]["messages"][1]["content"] == [
+        image_part(),
+        {"type": "text", "text": "[image attached: image 1]"},
+    ]
+    answered = {"role": "assistant", "content": first}
+    colour = {"role": "user", "content": "Colour?"}
+    second = said(ask_agent(client, messages=[only, answered, colour]))
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+
+    # An editor that does not send the image back leaves that message with
+    # nothing in it, and the conversation still carries on.
+    without_it = {"role": "user", "content": []}
+    size = {"role": "user", "content": "Size?"}
+    again = [without_it, answered, colour, {"role": "assistant", "content": second}]
+    ask_agent(client, messages=[*again, size])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[2]["messages"][-1] == size
+
+    # On the NPU the image is read on its own first, with no message to read
+    # it for, and the answer has the reading alone.
+    seen.clear()
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    replies = in_turn(read_on_its_own(), step("Done.\n</think>\n\nA note."))
+    client = serve(lemonade(replies, seen), settings=settings)
+    assert said(ask_agent(client, messages=[only])) == f"{READING_NOTICE}\n\nA note."
+    reading, answer = seen
+    assert reading["messages"] == [
+        {"role": "system", "content": images.READ_ALONE_PROMPT},
+        {"role": "user", "content": [image_part()]},
+    ]
+    assert answer["messages"][1] == {
+        "role": "user",
+        "content": "[image: image 1. You read it on its own first, and saw:\n"
+        f"{NPU_READING}\n]",
+    }
+
+
+def test_new_images_are_numbered_after_those_a_kept_run_has(
+    serve, tmp_path: Path
+) -> None:
+    """Whether VS Code sends earlier images back is not known (#306). If it
+    does not, the run that carries on has them still, under their names."""
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-GGUF"
+    replies = in_turn(step("A grey square."), step("A small one."))
+    client = serve(lemonade(replies, seen), log, settings)
+    first = said(ask_agent(client, messages=[asked("What is this?", image_part())]))
+    without_it = {"role": "user", "content": "What is this?"}
+    answered = {"role": "assistant", "content": first}
+    second = asked("And this?", image_part(jpeg(32, 32), "image/jpeg"))
+    ask_agent(client, messages=[without_it, answered, second])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert [m["content"][-1]["text"] for m in seen[1]["messages"][1::2]] == [
+        "[image attached: image 1]\nWhat is this?",
+        "[image attached: image 2]\nAnd this?",
+    ]
+
+    # Where the editor does send them back, the numbers are the same.
+    assert numbered_after(
+        [{"role": "user", "content": "", "attached": [{"name": "image 1"}]}],
+        [{"role": "user", "content": "", "attached": [{"name": "image 1"}]}],
+        [{"name": "image 2"}],
+    ) == [{"name": "image 2"}]
+
+
+def test_images_are_named_by_their_place_in_the_conversation() -> None:
+    history, request, attached = agent_turns(
+        [
+            # An image an earlier request could not take is not read again.
+            {"role": "user", "content": [image_part(), image_part(b"x", "text/a")]},
+            {"role": "assistant", "content": "Two pictures."},
+            asked("And these?", image_part(jpeg(640, 480)), image_part()),
+        ]
+    )
+    assert history[0] == {
+        "role": "user",
+        "content": "",
+        "attached": [{"name": "image 1"}, {"name": "image 2"}],
+    }
+    assert request == "And these?"
+    assert [image["name"] for image in attached] == ["image 3", "image 4"]
+    assert attached[0]["type"] == "image/jpeg"
+    assert (attached[0]["width"], attached[0]["height"]) == (640, 480)
+    assert base64.b64decode(attached[0]["data"]) == jpeg(640, 480)
+
+
+@pytest.mark.parametrize(
+    ("part", "error"),
+    [
+        (
+            {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            "image 1 is not a data: URL. Hearth takes an image only with its bytes "
+            "in the request, and fetches none from an address.",
+        ),
+        (
+            image_part(b"some text, not a picture", "text/plain"),
+            "image 1 is not an image Hearth can attach (PNG, JPEG, GIF, WebP or BMP).",
+        ),
+        (
+            {"type": "image_url", "image_url": {}},
+            "image 1 has no url, and an image_url part needs one",
+        ),
+    ],
+    ids=["https", "not-an-image", "no-url"],
+)
+def test_an_image_the_agent_cannot_take_gets_a_400(
+    serve, tmp_path: Path, part: dict[str, Any], error: str
+) -> None:
+    seen: list[dict] = []
+    client = serve(lemonade(step("No."), seen), settings=agent_settings(tmp_path))
+    response = ask_agent(client, messages=[asked("What is this?", part)])
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "message": error,
+        "type": "invalid_request_error",
+    }
+    assert seen == [], "nothing was asked of the model"
+
+
+NPU_READING = "A note that says: buy milk."
+READING_NOTICE = (
+    "(Reading image 1 on its own first: with an image, "
+    "Qwen3.5-4B-NPU takes only a short prompt.)"
+)
+
+
+def read_on_its_own() -> bytes:
+    """The NPU model's reading: with an image it thinks with thinking off,
+    and ends the thinking with </think> in the text (#305)."""
+    return step(f"The user wants the note read.</think>\n\n{NPU_READING}")
+
+
+def test_the_npu_model_reads_an_editors_image_on_its_own_first(
+    serve, tmp_path: Path
+) -> None:
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    replies = in_turn(
+        read_on_its_own(),
+        step("I have the reading.\n</think>\n\nIt says to buy milk."),
+        step("That is all.\n</think>\n\nNothing else."),
+    )
+    client = serve(lemonade(replies, seen), log, settings)
+    question = asked("What does the note say?", image_part())
+    chunks = events(ask_agent(client, messages=[question]))
+
+    # The reading: a short prompt, the image and the message, and no tools.
+    reading, answer = seen
+    assert reading["messages"] == [
+        {"role": "system", "content": images.READ_APART_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                image_part(),
+                {"type": "text", "text": "The message: What does the note say?"},
+            ],
+        },
+    ]
+    assert not reading.get("tools")
+    # The answer: Hearth's own prompt, and the reading in place of the image.
+    assert answer["messages"][0]["content"].startswith("You are Hearth")
+    assert answer["messages"][1] == {
+        "role": "user",
+        "content": "What does the note say?\n[image: image 1. You read it on its "
+        f"own first, and saw:\n{NPU_READING}\n]",
+    }
+    assert "image_url" not in json.dumps(answer)
+    # The reading streams as thinking, and the chat says what is happening.
+    thought = "".join(deltas(chunks, "reasoning_content"))
+    assert thought.startswith("The user wants the note read.")
+    assert thought.endswith(f"{NPU_READING}\n\nI have the reading.\n")
+    first = "".join(deltas(chunks, "content"))
+    assert first == f"{READING_NOTICE}\n\nIt says to buy milk."
+
+    # The next message carries on with the reading kept, and the image the
+    # editor sends back is not read again.
+    answered = {"role": "assistant", "content": first}
+    follow_up = {"role": "user", "content": "Anything else?"}
+    assert said(ask_agent(client, messages=[question, answered, follow_up])) == (
+        "Nothing else."
+    )
+    assert len(seen) == 3
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[2]["messages"][1] == answer["messages"][1]
+
+
+def test_an_answer_left_in_the_thinking_after_a_reading_still_shows(
+    serve, tmp_path: Path
+) -> None:
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    # The answer never reaches </think>, so all of it streams as thinking.
+    replies = in_turn(read_on_its_own(), step("It says to buy milk."))
+    client = serve(lemonade(replies), settings=settings)
+    chunks = events(ask_agent(client, messages=[asked("What?", image_part())]))
+    assert "".join(deltas(chunks, "content")) == (
+        f"{READING_NOTICE}\n\nIt says to buy milk."
+    )
 
 
 def test_stopping_the_agent_stops_lemonade(serve, tmp_path: Path) -> None:
@@ -1317,6 +1582,16 @@ def test_transcript_adds_what_did_not_stream() -> None:
     page.notice("(The model gave an empty reply.)")
     page.finish("(The model gave an empty reply.)")
     assert "".join(out) == "(The model gave an empty reply.)"
+
+    # A note from before the model's last message is not in the reply `run`
+    # returns, such as the one before an image is read on its own (#306).
+    page, out = transcript()
+    page.notice("(Reading image 1 on its own first.)")
+    page.reasoning("A note that says: buy milk.")
+    page.end_message()
+    page.end_message()  # the answer, all of it left in the thinking
+    page.finish("It says to buy milk.")
+    assert "".join(out) == "(Reading image 1 on its own first.)\n\nIt says to buy milk."
 
     # An empty reply adds nothing.
     page, out = transcript()
