@@ -28,7 +28,7 @@ from hearth.images import (
     short_data,
     with_images,
 )
-from hearth.llm import Completion, LemonadeClient
+from hearth.llm import Completion, LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
 
 from .test_assistant_agent import FakeModel, RecordingUI
@@ -304,7 +304,9 @@ def test_a_saved_conversation_keeps_the_path_and_not_the_data(tmp_path: Path) ->
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
-    return Settings(home=tmp_path / "home", max_steps=5)
+    # A model that gets its images in the request itself. The default,
+    # Qwen3.5-4B-NPU, reads them apart (READ_APART), tested on its own below.
+    return Settings(home=tmp_path / "home", max_steps=5, model="Qwen3.5-4B-GGUF")
 
 
 def agent_for(model: FakeModel, settings: Settings, cwd: Path) -> Agent:
@@ -352,6 +354,149 @@ def test_old_images_go_first_when_the_conversation_is_over_the_budget(
     assert first_question(request) == "what is this?\n[image: chart.png]"
     assert any(m.get("content") == "A bar chart." for m in request), "the turn stays"
     assert "data" in agent.messages[0]["attached"][0], "only the request drops it"
+
+
+READING = "A bar chart: sales rose in May."
+SEEN = (
+    "what does it show?\n[image: chart.png. You read it on its own first, "
+    f"and saw:\n{READING}\n]"
+)
+
+
+def test_the_npu_model_reads_each_image_on_its_own_first(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Its server takes at most 4,096 tokens of prompt with an image, and
+    Hearth's own prompt is about 2,400 of them."""
+    settings.model = "Qwen3.5-4B-NPU"
+    model = FakeModel(
+        # With an image, it thinks with thinking off, and says so in the text.
+        reply(f"The user wants the chart read.</think>\n\n{READING}"),
+        reply("A table of May's sales."),
+        reply("Sales rose in May."),
+        reply("No."),
+    )
+    agent = agent_for(model, settings, tmp_path)
+    assert agent.run("what does it show?", [picture(), picture("table.png")])
+    agent.run("anything else?")
+    chart, table, answer, follow_up = model.requests
+    assert [m["content"] for m in chart if m["role"] == "system"] == [
+        images.READ_APART_PROMPT
+    ], "a short prompt, without Hearth's own"
+    parts = first_question(chart)
+    assert parts[0]["type"] == "image_url"
+    assert parts[-1]["text"] == ("The message: what does it show?")
+    assert first_question(table)[0]["type"] == "image_url"
+    assert first_question(answer).startswith(SEEN), "what it read, as text"
+    assert "[image: table.png. You read it on its own first" in first_question(answer)
+    assert first_question(follow_up).startswith(SEEN)
+    assert (
+        "notice",
+        "(Reading chart.png on its own first: with an image, "
+        "Qwen3.5-4B-NPU takes only a short prompt.)",
+    ) in agent.ui.events
+    kept = agent.messages[0]["attached"][0]
+    assert "data" not in kept and kept["read"] == READING
+    assert images.as_saved(agent.messages[0])["attached"][0]["read"] == READING
+
+
+def test_an_image_shown_to_another_model_goes_as_its_name_after_a_switch(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """In the request it would pass the NPU server's 4,096 tokens."""
+    model = FakeModel(reply("A bar chart."), reply("Sales."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what is this?", [picture()])
+    assert "data" in agent.messages[0]["attached"][0]
+    agent.settings.model = "Qwen3.5-4B-NPU"  # as /model does
+    agent.run("what does it show?")
+    request = model.requests[1]
+    assert first_question(request) == "what is this?\n[image: chart.png]"
+    assert not any(isinstance(m.get("content"), list) for m in request)
+    assert "data" not in agent.messages[0]["attached"][0]
+
+
+def test_a_reading_that_fails_leaves_no_message(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Else the image would go again with the next message, and fail again."""
+    settings.model = "Qwen3.5-4B-NPU"
+    model = FakeModel(ServerError("Lemonade error: Failed to load image"))
+    agent = agent_for(model, settings, tmp_path)
+    with pytest.raises(ServerError):
+        agent.run("what does it show?", [picture()])
+    assert agent.messages == []
+
+
+@pytest.mark.parametrize(
+    ("thinking", "said", "kept", "note"),
+    [
+        # Thinking off: the server's thinking comes in the text, and with no
+        # </think> yet, none of it is a reading.
+        (
+            False,
+            "The user wants the chart read. Maybe the bars are",
+            "",
+            "(nothing: the reading stopped at the token limit before it began)",
+        ),
+        (
+            False,
+            "Thinking.</think>\n\nA bar chart: sales",
+            "A bar chart: sales",
+            "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+        # Thinking on: the thinking went apart, so the text is the reading.
+        (
+            True,
+            "A bar chart: sales",
+            "A bar chart: sales",
+            "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+    ],
+)
+def test_a_reading_cut_off_at_the_token_limit_says_so(
+    settings: Settings,
+    tmp_path: Path,
+    thinking: bool,
+    said: str,
+    kept: str,
+    note: str,
+) -> None:
+    """The image's data is gone once read: thinking kept as the reading
+    would stand for the picture for the rest of the conversation."""
+    settings.model = "Qwen3.5-4B-NPU"
+    settings.thinking = thinking
+    cut = Completion(content=said, tool_calls=[], finish_reason="length")
+    model = FakeModel(cut, reply("I could not read it."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what does it show?", [picture()])
+    kept_image = agent.messages[0]["attached"][0]
+    assert kept_image["read"] == kept and kept_image["cut_off"] is True
+    assert first_question(model.requests[1]) == (
+        "what does it show?\n[image: chart.png. You read it on its own first, "
+        f"and saw:\n{note}\n]"
+    )
+    assert (
+        "notice",
+        "(The reading of chart.png stopped at the limit of 2,048 tokens, "
+        "before it was done.)",
+    ) in agent.ui.events
+
+
+def test_what_was_read() -> None:
+    assert images.what_was_read("Thinking.</think>\n\nA chart.") == "A chart."
+    assert images.what_was_read("A chart.\n") == "A chart."
+    assert images.name_note({"name": "a.png", "read": ""}) == (
+        "[image: a.png. You read it on its own first, and saw:\n"
+        "(nothing: the reading came back empty)\n]"
+    )
+
+
+def test_a_long_message_is_cut_for_the_reading() -> None:
+    sent = images.apart_request(picture(), "x" * 5000)
+    text = first_question(sent)[-1]["text"]
+    assert text.endswith("x" * 10 + "…")
+    assert len(text) < images.READ_APART_CHARS + 100
 
 
 def test_a_model_that_reads_no_images_gets_their_names(
@@ -418,6 +563,77 @@ def test_whether_a_model_reads_images() -> None:
     assert cli.reads_images(SERVER, "quiet") is None  # type: ignore[arg-type]
     assert cli.reads_images(SERVER, "missing") is None  # type: ignore[arg-type]
     assert cli.reads_images(Models(None), "seer") is None  # type: ignore[arg-type]
+
+
+# Lemonade's entries for models #169 tried on the NPU machine.
+LEMONADE = Models(
+    [
+        {
+            "id": "Qwen3.5-4B-NPU",
+            "recipe": "ryzenai-llm",
+            "labels": ["chat", "reasoning"],
+        },
+        {"id": "Phi-4-NPU", "recipe": "ryzenai-llm", "labels": ["chat"]},
+        {
+            "id": "Qwen3.5-4B-GGUF",
+            "recipe": "llamacpp",
+            "labels": ["chat", "vision", "tool-calling"],
+        },
+    ]
+)
+
+
+def test_the_npu_model_reads_images_though_lemonade_does_not_say() -> None:
+    assert cli.reads_images(LEMONADE, "Qwen3.5-4B-NPU") is True  # type: ignore[arg-type]
+    assert cli.reads_images(LEMONADE, "Phi-4-NPU") is False  # type: ignore[arg-type]
+    assert cli.image_readers(LEMONADE) == [  # type: ignore[arg-type]
+        "Qwen3.5-4B-NPU",
+        "Qwen3.5-4B-GGUF",
+    ]
+
+
+def test_models_shows_vision_beside_the_npu_model(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent = agent_for(FakeModel(), settings, tmp_path)
+    assert cli.handle_command("/models", agent, LEMONADE, ui)  # type: ignore[arg-type]
+    assert "Qwen3.5-4B-NPU  [ryzenai-llm] chat, reasoning, vision\n" in said(ui)
+    assert "Phi-4-NPU  [ryzenai-llm] chat\n" in said(ui)
+    assert "Qwen3.5-4B-GGUF  [llamacpp] chat, vision, tool-calling\n" in said(ui)
+
+
+@pytest.mark.parametrize(
+    ("server", "model", "taken"),
+    [
+        (LEMONADE, "Qwen3.5-4B-GGUF", False),
+        (LEMONADE, "Qwen3.5-4B-NPU", True),
+        (SERVER, "seer", True),
+    ],
+)
+def test_a_webp_is_refused_where_llama_cpp_would_fail_on_it(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    server: Models,
+    model: str,
+    taken: bool,
+) -> None:
+    agent = agent_for(FakeModel(), settings, tmp_path)
+    agent.settings.model = model
+    (tmp_path / "shot.webp").write_bytes(webp(b"VP8L", 1366, 768))
+    (tmp_path / "shot.png").write_bytes(png(40, 30))
+    pending: list[dict[str, Any]] = []
+    cli.image_command("shot.webp", agent, server, ui, pending)  # type: ignore[arg-type]
+    if taken:
+        assert [image["name"] for image in pending] == ["shot.webp"]
+        return
+    assert pending == []
+    assert (
+        "Qwen3.5-4B-GGUF runs on llama.cpp, which cannot read WebP images, so "
+        "shot.webp was not attached. Save it as a PNG or JPEG, and attach that."
+    ) in said(ui)
+    cli.image_command("shot.png", agent, server, ui, pending)  # type: ignore[arg-type]
+    assert [image["name"] for image in pending] == ["shot.png"]
 
 
 @pytest.fixture

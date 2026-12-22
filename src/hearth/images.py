@@ -12,6 +12,10 @@ not the data, so a resumed one shows the name too.
 
 No library reads the images: their size comes from the file's header, and
 Ollama scales a large one down for the model itself.
+
+A model in READ_APART reads each image in a request of its own before the
+turn. The image then keeps what it read under "read", and not its data, and
+the model sees that reading in the image's note.
 """
 
 from __future__ import annotations
@@ -37,6 +41,23 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _PATCH = 32
 MOST_IMAGE_TOKENS = 4100
 _FEWEST_IMAGE_TOKENS = 11
+
+# Models that read images in a request of their own. Qwen3.5-4B-NPU reads
+# them, but its server refuses a prompt that holds one past 4,096 tokens, and
+# Hearth's own prompt is about 2,400: a 1920 by 1080 screenshot would not fit
+# (#169). Alone with a short prompt, any image fits, as the server scales a
+# large one to about 2,000 tokens. The conversation keeps what it read.
+READ_APART = ("Qwen3.5-4B-NPU",)
+# Plain words: told it was the eyes of an assistant that cannot see, the
+# model spent a thousand tokens on whether it could see the picture.
+READ_APART_PROMPT = (
+    "The user sent this picture with the message below. Say what the picture "
+    "shows that bears on the message, and copy any text in it exactly, line "
+    "by line."
+)
+# The most of the user's message that goes with the image: a long one
+# would not leave the image room.
+READ_APART_CHARS = 2000
 
 KEY = "attached"
 SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -254,7 +275,46 @@ def _a_file(word: str, cwd: Path, wsl: bool) -> Path | None:
 
 
 def name_note(image: dict[str, Any]) -> str:
-    return f"[image: {image.get('name', 'image')}]"
+    """What stands for an image not sent: its name, and what the model read
+    in it where it read the image on its own."""
+    name = image.get("name", "image")
+    if "read" not in image:
+        return f"[image: {name}]"
+    read, cut_off = image["read"], image.get("cut_off")
+    if read and cut_off:
+        seen = f"{read}\n(The reading stopped there, at the token limit.)"
+    elif cut_off:
+        seen = "(nothing: the reading stopped at the token limit before it began)"
+    else:
+        seen = read or "(nothing: the reading came back empty)"
+    return f"[image: {name}. You read it on its own first, and saw:\n{seen}\n]"
+
+
+def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
+    """The request in which a READ_APART model reads one image."""
+    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    # Without the file's path: the model read "1366x768" in a name as what
+    # the picture shows.
+    content = [image_part(image), {"type": "text", "text": f"The message: {message}"}]
+    return [
+        {"role": "system", "content": READ_APART_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def image_part(image: dict[str, Any]) -> dict[str, Any]:
+    """The image as a request's `image_url` part."""
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{image['type']};base64,{image['data']}"},
+    }
+
+
+def what_was_read(reply: str) -> str:
+    """The reading in a reply, without thinking the server let through: with
+    an image, Qwen3.5-4B-NPU thinks with thinking off, and ends it with
+    </think> in the text."""
+    return reply.rpartition("</think>")[2].strip()
 
 
 def without_data(image: dict[str, Any]) -> dict[str, Any]:
@@ -308,15 +368,7 @@ def with_images(
         text = "\n".join([*seen, str(message.get("content") or ""), *notes]).strip()
         if shown:
             sent["content"] = [
-                *(
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{image['type']};base64,{image['data']}"
-                        },
-                    }
-                    for image in shown
-                ),
+                *(image_part(image) for image in shown),
                 {"type": "text", "text": text},
             ]
         else:
