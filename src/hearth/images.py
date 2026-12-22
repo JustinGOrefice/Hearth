@@ -6,6 +6,9 @@ and its bytes as base64 ("data"). The message's text stays a string, as
 everywhere else in Hearth. Only the request turns the images into
 `image_url` parts, which the Ollama client turns into Ollama's own form.
 
+An image an editor sends to `hearth serve`'s agent comes as a `data:` URL,
+and has a name such as "image 1" but no path.
+
 An image is dropped as old tool output is: its data goes, and the model
 sees `[image: name]` in its place. A saved conversation keeps the path and
 not the data, so a resumed one shows the name too.
@@ -54,6 +57,11 @@ READ_APART_PROMPT = (
     "The user sent this picture with the message below. Say what the picture "
     "shows that bears on the message, and copy any text in it exactly, line "
     "by line."
+)
+# For an image sent with no message, as an editor can send one.
+READ_ALONE_PROMPT = (
+    "The user sent this picture with no message. Say what the picture shows, "
+    "and copy any text in it exactly, line by line."
 )
 # The most of the user's message that goes with the image: a long one
 # would not leave the image room.
@@ -174,25 +182,55 @@ def read_image(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ImageError(f"{path} is not a file.")
     if size > MAX_IMAGE_BYTES:
-        raise ImageError(
-            f"{name} is {size / 1024 / 1024:.1f} MB, and an image can be at most "
-            f"{MAX_IMAGE_BYTES // 1024 // 1024} MB. Make it smaller, or save it "
-            "as a JPEG, and attach it again."
-        )
+        raise _too_big(name, size)
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise ImageError(f"Could not read {name}: {exc.strerror or exc}") from None
-    kind = image_type(data[:32])
-    if kind is None:
-        raise ImageError(f"{name} is not an image Hearth can attach ({KINDS}).")
-    pixels = dimensions(data, kind)
+    image = _attached(name, data)
     # One form for a file however it was named, `../a.png` or through a link,
     # so it is attached once. A path that will not resolve is kept as named.
     with contextlib.suppress(OSError, RuntimeError):
         path = path.resolve()
+    return {"path": str(path), **image}
+
+
+def from_data_url(url: str, name: str) -> dict[str, Any]:
+    """An image sent as a `data:` URL, as an editor sends one to `hearth
+    serve`, to attach to a message. It has the name given, and no path.
+    ImageError says why not: an address such as https:// is not fetched."""
+    head, comma, data = url.partition(",")
+    if head[:5].lower() != "data:" or not comma:
+        raise ImageError(
+            f"{name} is not a data: URL. Hearth takes an image only with its "
+            "bytes in the request, and fetches none from an address."
+        )
+    if not head.lower().endswith(";base64"):
+        raise ImageError(f"{name} is a data: URL without base64, which Hearth needs.")
+    try:
+        raw = base64.b64decode("".join(data.split()), validate=True)
+    except ValueError:  # binascii.Error
+        raise ImageError(f"{name} is not valid base64.") from None
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise _too_big(name, len(raw))
+    return _attached(name, raw)
+
+
+def _too_big(name: str, size: int) -> ImageError:
+    return ImageError(
+        f"{name} is {size / 1024 / 1024:.1f} MB, and an image can be at most "
+        f"{MAX_IMAGE_BYTES // 1024 // 1024} MB. Make it smaller, or save it "
+        "as a JPEG, and attach it again."
+    )
+
+
+def _attached(name: str, data: bytes) -> dict[str, Any]:
+    """The image in data as a message carries it, but for its path."""
+    kind = image_type(data[:32])
+    if kind is None:
+        raise ImageError(f"{name} is not an image Hearth can attach ({KINDS}).")
+    pixels = dimensions(data, kind)
     return {
-        "path": str(path),
         "name": name,
         "type": kind,
         "width": pixels[0] if pixels else None,
@@ -291,11 +329,18 @@ def name_note(image: dict[str, Any]) -> str:
 
 
 def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
-    """The request in which a READ_APART model reads one image."""
-    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    """The request in which a READ_APART model reads one image. An image sent
+    with no message is read without one, and without the words about it."""
     # Without the file's path: the model read "1366x768" in a name as what
     # the picture shows.
-    content = [image_part(image), {"type": "text", "text": f"The message: {message}"}]
+    content = [image_part(image)]
+    if not text.strip():
+        return [
+            {"role": "system", "content": READ_ALONE_PROMPT},
+            {"role": "user", "content": content},
+        ]
+    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
+    content.append({"type": "text", "text": f"The message: {message}"})
     return [
         {"role": "system", "content": READ_APART_PROMPT},
         {"role": "user", "content": content},
@@ -354,7 +399,9 @@ def with_images(
 ) -> list[dict[str, Any]]:
     """The messages as the request carries them: each attached image as an
     `image_url` part before the text, or as `[image: name]` once dropped or
-    for a model that reads no images. The messages given are not changed."""
+    for a model that reads no images. The messages given are not changed.
+    An image an editor sent through `hearth serve` has no path, and goes by
+    its name."""
     out: list[dict[str, Any]] = []
     for message in messages:
         attached = message.get(KEY)
@@ -364,7 +411,9 @@ def with_images(
         sent = {key: value for key, value in message.items() if key != KEY}
         shown = [image for image in attached if "data" in image and reads_images]
         notes = [name_note(image) for image in attached if image not in shown]
-        seen = [f"[image attached: {image['path']}]" for image in shown]
+        seen = [
+            f"[image attached: {image.get('path') or image['name']}]" for image in shown
+        ]
         text = "\n".join([*seen, str(message.get("content") or ""), *notes]).strip()
         if shown:
             sent["content"] = [
