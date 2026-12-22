@@ -27,7 +27,8 @@ server's README:
     "home": {
       "url": "http://192.168.1.20:8123/api/mcp",
       "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
+      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff",
+                     "intent__HassSetPosition", "intent__HassStopMoving"]
     },
     "notes": {
       "command": "npx",
