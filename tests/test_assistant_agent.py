@@ -14,6 +14,7 @@ from hearth.agent import (
     COMPACT_OVER,
     COPIED_NOTE,
     CUT_OFF_ADVICE,
+    CUT_OFF_ANSWER_NOTE,
     CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
@@ -3255,6 +3256,35 @@ def test_an_empty_reply_at_the_length_limit_is_told_it_was_cut_off(
     assert agent.run("write b.py") == CUT_OFF_NOTE
     assert agent.ui.events[-1] == ("notice", CUT_OFF_NOTE)
     assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_an_answer_cut_off_at_the_limit_says_so(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It stopped in the middle of a sentence, and nothing said why.
+    settings.max_tokens = 600
+    cut = "To turn on dark mode:\n1. Open Settings.\n2. Choose"
+    model = FakeModel(
+        Completion(cut, finish_reason="length"),
+        Completion("You're welcome.", finish_reason="stop"),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    note = CUT_OFF_ANSWER_NOTE.format(limit=600)
+
+    assert agent.run("How do I turn on dark mode?") == f"{cut}\n\n{note}"
+
+    assert note.startswith("(The answer stopped at the limit of 600 tokens")
+    assert "HEARTH_MAX_TOKENS" in note
+    assert agent.ui.events[-2:] == [("text", cut), ("notice", note)]
+    # The model keeps its own words; the note is for the user.
+    assert agent.messages[-1] == {"role": "assistant", "content": cut}
+    # An answer, not a cut-off call: not asked again, and no nudge.
+    assert model.max_tokens == [600]
+    assert agent.last_stats.nudges == 0
+
+    # An answer that ended on its own gets no note.
+    assert agent.run("Thanks") == "You're welcome."
+    assert agent.ui.events[-1] == ("text", "You're welcome.")
 
 
 def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(

@@ -159,6 +159,13 @@ CUT_OFF_NOTE = (
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
 )
+# After an answer that the token limit cut short, which otherwise stops in the
+# middle of a sentence with nothing to say why.
+CUT_OFF_ANSWER_NOTE = (
+    "(The answer stopped at the limit of {limit:,} tokens before it was done. "
+    "Say 'continue' for the rest. For longer answers, set HEARTH_MAX_TOKENS "
+    "higher and start Hearth again.)"
+)
 # Replies in a row whose tool call the token limit cut short, after which the
 # request ends with CUT_OFF_NOTE. The repeat check misses these, since each
 # call reaches a different place, and a call that came in Ollama's error
@@ -1112,6 +1119,12 @@ class Agent:
                             {"role": "user", "content": run_tests_nudge(tests)}
                         )
                         continue
+                    if completion.finish_reason == "length":
+                        # The limit it had: a longer one if it was asked again.
+                        limit = longer or self.settings.max_tokens
+                        note = CUT_OFF_ANSWER_NOTE.format(limit=limit)
+                        self.ui.notice(note)
+                        return f"{completion.content}\n\n{note}"
                     return completion.content
                 self.ctx.reply_calls = [
                     (c.name, c.arguments) for c in completion.tool_calls

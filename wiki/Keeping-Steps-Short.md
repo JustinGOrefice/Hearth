@@ -135,6 +135,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   different place, and one that came in Ollama's error has no text to
   compare (#211). A call that is not cut off starts the count again. A
   longer reply that is cut off too counts once.
+  An answer in plain text that reaches the limit is not asked for again:
+  it is the answer as far as it got. It used to stop in the middle of a
+  sentence with nothing to say why. Hearth now adds a note that it stopped
+  at the limit of so many tokens, that "continue" gets the rest, and that a
+  higher `HEARTH_MAX_TOKENS` allows longer answers (#125).
 - **Answers left in the thinking.** With `HEARTH_THINKING` on, the GGUF
   builds of Qwen3.5 sometimes write a whole reply as thinking: 22 of 591
   replies from the 4B and 49 of 533 from the 9B (#263). Hearth does not take

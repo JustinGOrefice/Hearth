@@ -91,7 +91,9 @@ not run, with the same advice; so is an `error parsing tool call` whose
 reason is `unexpected end of JSON input`. Five such calls in a row end the
 request with the same note. The error has no token count, so it is not asked
 for again. A reply that says a few words before its call is cut off is not
-covered: it has text, so it reads as an answer.
+covered: it has text, so it reads as an answer. It now ends with Hearth's
+note that the answer stopped at the limit and that a higher
+`HEARTH_MAX_TOKENS` allows longer ones, as any answer cut off there does.
 
 The second ask has not been run on a GPU yet. It is still to be checked
 with the prompts of 2026-12-11 on `bonsai-2:27b` and `ornith-1.5:9b`, and

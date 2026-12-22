@@ -12,6 +12,7 @@ import pytest
 from hearth import cli
 from hearth.agent import (
     CUT_OFF_ADVICE,
+    CUT_OFF_ANSWER_NOTE,
     CUT_OFF_CALLS_BEFORE_STOP,
     CUT_OFF_NOTE,
     CUT_OFF_NUDGE,
@@ -1054,6 +1055,25 @@ def test_a_longer_reply_ollama_cuts_off_too_is_told_so_once(tmp_path: Path) -> N
     asked = [m["content"] for m in agent.messages if m["role"] == "user"]
     assert asked[1:] == [CUT_OFF_NUDGE]
     assert agent.last_stats.longer_replies == 1
+
+
+def test_an_answer_cut_off_after_the_second_ask_names_the_limit_it_had(
+    tmp_path: Path,
+) -> None:
+    text = "Here is long.py:\n\ndef f0():\n    return 0\n\ndef f1():"
+    agent = ollama_agent(
+        tmp_path,
+        dropped(prompt=12_000),
+        lines(message(content=text), end("length")),
+    )
+    agent.context_tokens = WINDOW
+
+    note = CUT_OFF_ANSWER_NOTE.format(limit=24_160)
+    assert agent.run("Write long.py with thirty small functions") == (
+        f"{text}\n\n{note}"
+    )
+    assert isinstance(agent.ui, Notices)
+    assert agent.ui.notices[-1] == note
 
 
 @pytest.mark.parametrize(
