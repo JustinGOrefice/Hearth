@@ -13,7 +13,7 @@ already exist. This page has an `mcp.json` entry for each.
 | Notes | a folder of Markdown files | works today |
 | Email | Google's Gmail MCP server | partly checked: reads mail. Writing drafts is in the entry, not yet tried. [Sending](#sending) is yours to turn on |
 | Calendar | Google's Calendar MCP server | partly checked: reads events. Creating and changing them is in the entry, not yet tried |
-| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | partly checked: reads mail and writes drafts, reads events. [Changing events](#creating-and-changing-events) is yours to turn on |
+| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | partly checked: reads mail and events. Writing drafts is in the entry, not yet tried. [Changing events](#creating-and-changing-events) is yours to turn on |
 | Email and calendar, Microsoft 365 at work | | not covered: see [Outlook.com](#outlookcom-mail-and-calendar) |
 
 ## Notes
@@ -409,6 +409,47 @@ To let the model add and move events, add `create-calendar-event` and
 `always_ask`, and sign in again: they need `Calendars.ReadWrite`. An event
 with guests sends them an invitation.
 
+To see what the sign-in will ask for, then sign in with the seven tools:
+
+```bash
+MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --list-permissions \
+  --enabled-tools '^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event|create-calendar-event|update-calendar-event)$'
+MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login \
+  --enabled-tools '^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event|create-calendar-event|update-calendar-event)$'
+```
+
+The first should list `Calendars.ReadWrite`. Then the entry, with the same
+seven:
+
+```json
+{
+  "mcpServers": {
+    "outlook": {
+      "command": "npx",
+      "args": [
+        "-y", "@softeria/ms-365-mcp-server@0.204.1", "--enabled-tools",
+        "^(list-mail-messages|get-mail-message|create-draft-email|get-calendar-view|get-calendar-event|create-calendar-event|update-calendar-event)$"
+      ],
+      "env": {
+        "MS365_MCP_TENANT_ID": "consumers",
+        "MS365_MCP_DEFAULT_TIMEZONE": "America/New_York"
+      },
+      "tools": [
+        "list-mail-messages", "get-mail-message", "create-draft-email",
+        "get-calendar-view", "get-calendar-event",
+        "create-calendar-event", "update-calendar-event"
+      ],
+      "read_only": [
+        "list-mail-messages", "get-mail-message",
+        "get-calendar-view", "get-calendar-event"
+      ],
+      "always_ask": ["create-calendar-event", "update-calendar-event"],
+      "from_others": ["get-mail-message"]
+    }
+  }
+}
+```
+
 They are the server's largest tools, about 4,340 tokens of schema each, so
 the entry's schemas grow from about 6,700 tokens to 15,400. On the NPU every
 1,000 tokens adds about 2.5 seconds to every step (see [What each step
@@ -452,12 +493,14 @@ Not yet followed with a real account:
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's. They have been run on the
-  two GPU models and on Qwen3.5-4B-NPU (#167). On Google's and
-  Outlook.com's own servers, only `bonsai-2:27b` has been tried, once per
-  question.
-- **Writing a note through the filesystem server with a model.** Reading
-  and finding were tried with both GPU models. `write_file` was tried by
-  hand only.
+  two GPU models, on Qwen3.5-4B-NPU and on Qwen3.5-9B-GGUF (#167; see
+  [Choosing a model](Choosing-a-Model)). On Google's and Outlook.com's own
+  servers, only `bonsai-2:27b` has been tried, once per question.
+- **Writing a note through the filesystem server on the NPU.** Both GPU
+  models wrote notes right in all 18 runs (see [Notes](#notes)).
+  Qwen3.5-4B-NPU has written notes only to the benchmark's fake notes
+  server, 5 of 5 runs twice (#167), not through the filesystem server
+  (#252).
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
 - **Outlook.com, past listing mail and reading the calendar.** Checked in
