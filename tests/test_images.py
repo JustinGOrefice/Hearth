@@ -181,6 +181,58 @@ def test_read_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         read_image(big)
 
 
+def data_url(data: bytes, kind: str = "image/png") -> str:
+    return f"data:{kind};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def test_an_image_sent_as_a_data_url() -> None:
+    """As an editor sends one to `hearth serve`'s agent (#306)."""
+    image = images.from_data_url(data_url(png(1920, 1080)), "image 1")
+    assert image == {
+        "name": "image 1",
+        "type": "image/png",
+        "width": 1920,
+        "height": 1080,
+        "tokens": 2042,
+        "data": base64.b64encode(png(1920, 1080)).decode("ascii"),
+    }
+    # The type is the one its bytes have, whatever the URL says, and base64
+    # broken into lines is read.
+    encoded = base64.encodebytes(jpeg(640, 480)).decode("ascii")
+    photo = images.from_data_url(f"data:image/png;base64,{encoded}", "image 2")
+    assert photo["type"] == "image/jpeg" and photo["tokens"] == 302
+    assert base64.b64decode(photo["data"]) == jpeg(640, 480)
+
+
+@pytest.mark.parametrize(
+    ("url", "error"),
+    [
+        ("https://example.com/cat.png", "image 1 is not a data: URL"),
+        ("data:image/png;base64", "image 1 is not a data: URL"),
+        ("data:image/png,%89PNG", "image 1 is a data: URL without base64"),
+        ("data:image/png;base64,not base64!", "image 1 is not valid base64"),
+        ("data:image/png;base64,QUJ", "image 1 is not valid base64"),
+        (
+            data_url(b"some text, not a picture", "text/plain"),
+            r"image 1 is not an image Hearth can attach \(PNG, JPEG",
+        ),
+    ],
+    ids=["https", "no-data", "not-base64", "bad-base64", "cut-base64", "text"],
+)
+def test_a_data_url_that_is_not_an_image_is_refused(url: str, error: str) -> None:
+    with pytest.raises(ImageError, match=error):
+        images.from_data_url(url, "image 1")
+
+
+def test_a_data_url_past_the_limit_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(images, "MAX_IMAGE_BYTES", 1024 * 1024)
+    big = png(4, 4) + b"\x00" * (3 * 1024 * 1024 // 2)
+    with pytest.raises(
+        ImageError, match=r"image 1 is 1\.5 MB, and an image can be at most 1 MB"
+    ):
+        images.from_data_url(data_url(big), "image 1")
+
+
 def test_paths_in_a_message(tmp_path: Path) -> None:
     (tmp_path / "a.png").write_bytes(png(4, 4))
     (tmp_path / "my photo.jpg").write_bytes(jpeg(4, 4))
@@ -234,6 +286,14 @@ def test_the_request_carries_the_image_before_its_text() -> None:
     ]
     assert "attached" not in request[0]
     assert stored[0]["content"] == "what is this?" and "attached" in stored[0]
+
+    # An image an editor sent has no path, and goes by its name.
+    sent = images.from_data_url(data_url(png(4, 4)), "image 1")
+    editor = with_images([{"role": "user", "content": "and this?", "attached": [sent]}])
+    assert editor[0]["content"][1] == {
+        "type": "text",
+        "text": "[image attached: image 1]\nand this?",
+    }
 
 
 def test_a_dropped_image_or_a_model_without_eyes_gets_the_name() -> None:

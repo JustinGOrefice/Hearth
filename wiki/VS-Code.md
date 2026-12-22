@@ -40,6 +40,12 @@ has loaded the model on Lemonade, its window is 20,416 at the defaults (see
 `maxInputTokens` to 18368; `hearth --doctor` reports the window. A request that sets no temperature
 or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
 
+Keep `"vision": false` here. This entry sends an image to the model as the
+editor gave it, and with an image `Qwen3.5-4B-NPU`'s server takes at most
+4,096 tokens of prompt. Reading the image on its own first, as the terminal
+does, is part 2 of #306. For images, use
+[`hearth-agent`](VS-Code#agent-work-in-the-editor).
+
 With this entry the editor runs its own agent loop and tools, so Hearth's
 tools, permissions, memory and nudges are not used, and the benchmark results
 above do not carry over. Plain chat (VS Code's **Ask**) works. VS Code's own
@@ -65,7 +71,7 @@ text into the chat, with two quoted lines for each tool call.
   "name": "Hearth agent (NPU)",
   "url": "http://localhost:13315/v1/chat/completions",
   "toolCalling": false,
-  "vision": false,
+  "vision": true,
   "maxInputTokens": 30720,
   "maxOutputTokens": 2048
 }
@@ -103,5 +109,16 @@ How it differs from the editor's own agent:
   for its own agent with a listing of the workspace. They cost about 500
   tokens for every turn of the conversation. What you attach to a message,
   such as a file, is passed on.
+- **An image attached to a message goes to the agent** as `/image` does in
+  the terminal (see [Images](Using-Hearth#images)), so the entry sets
+  `"vision": true`. On `Qwen3.5-4B-NPU` each image is read on its own
+  first: the chat says so, and the reading shows as thinking. In the
+  terminal a question about a picture took 41 to 138 s that way on the NPU.
+  An image must come in the request, as a `data:` URL: one at an
+  `https://` address, or one that isn't a PNG, JPEG, GIF, WebP or BMP, gets
+  an error. A chat that carries on keeps an earlier image, or what was read
+  in it; a new run has only its name, such as `[image: image 1]`. If
+  `hearth serve` runs a model that reads no images, set `"vision": false`:
+  the agent doesn't check yet, and sends the image all the same (#306).
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.
