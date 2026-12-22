@@ -19,6 +19,7 @@ from hearth.agent import (
     EMPTY_NUDGE,
     LONGER_REPLY_MARGIN,
     MAX_NUDGES,
+    OLLAMA_LONGER_REPLY,
     REPEATED_FAILURE,
     Agent,
     AgentUI,
@@ -988,7 +989,7 @@ def test_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
     requests: list[httpx.Request] = []
     agent = ollama_agent(
         tmp_path,
-        dropped(prompt=12_000),
+        dropped(prompt=22_000),
         lines(end(tool_calls=[LONG_WRITE])),
         lines(message(content="It is written."), end()),
         requests=requests,
@@ -997,15 +998,15 @@ def test_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
 
     assert agent.run("Write long.py with thirty small functions") == "It is written."
 
-    # All the window has room for: 36,416 - 12,000 - 256.
-    assert num_predict(requests) == [2048, 24_160, 2048]
+    # All the window has room for: 36,416 - 22,000 - 256.
+    assert num_predict(requests) == [2048, 14_160, 2048]
     assert (tmp_path / "long.py").read_text() == LONG
     assert agent.last_stats.longer_replies == 1
     assert agent.last_stats.steps == 2
     assert isinstance(agent.ui, Notices)
     assert agent.ui.notices == [
         "(The reply reached its limit of 2048 tokens before a tool call or an "
-        "answer was complete: asking again with room for 24160.)"
+        "answer was complete: asking again with room for 14160.)"
     ]
     # The empty reply is not kept, so the model is not told it was cut off.
     roles = [m["role"] for m in agent.messages]
@@ -1021,7 +1022,7 @@ def test_hearth_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
     requests: list[httpx.Request] = []
     upstream = client_for(
         replies(
-            dropped(prompt=12_000),
+            dropped(prompt=22_000),
             lines(end(tool_calls=[LONG_WRITE])),
             lines(message(content="It is written."), end()),
             requests=requests,
@@ -1052,10 +1053,10 @@ def test_hearth_agent_asks_again_with_room_when_ollama_drops_a_cut_off_call(
         server.server_close()
         upstream.close()
 
-    assert num_predict(requests) == [2048, 24_160, 2048]
+    assert num_predict(requests) == [2048, 14_160, 2048]
     assert (tmp_path / "long.py").read_text() == LONG
     reply = response.json()["choices"][0]["message"]["content"]
-    assert "asking again with room for 24160.)" in reply
+    assert "asking again with room for 14160.)" in reply
     assert reply.endswith("It is written.")
     # The system prompt names the server, as the terminal's does.
     system = json.loads(requests[0].content)["messages"][0]["content"]
@@ -1076,23 +1077,53 @@ def test_the_room_is_never_worked_out_from_less_than_hearths_estimate(
         lines(message(content="It is written."), end()),
         requests=requests,
     )
-    agent.context_tokens = WINDOW
+    # A window small enough that the room stays under OLLAMA_LONGER_REPLY.
+    agent.context_tokens = window = 16_000
 
     agent.run("Write long.py with thirty small functions")
 
     sent = json.loads(requests[0].content)["messages"]
     estimate = estimate_tokens(sent) + schema_tokens(agent.tools.values())
     assert estimate > 40
-    assert num_predict(requests)[1] == WINDOW - estimate - LONGER_REPLY_MARGIN
+    assert num_predict(requests)[1] == window - estimate - LONGER_REPLY_MARGIN
     assert (tmp_path / "long.py").read_text() == LONG
+
+
+def test_a_second_ask_on_ollama_has_room_for_at_most_ollama_longer_reply(
+    tmp_path: Path,
+) -> None:
+    # Ollama sends nothing of a call until it is whole. On a short prompt,
+    # bonsai-2:27b asked again with room for 33,804 tokens ran on past
+    # Settings.request_timeout, and the request was lost (#125).
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        dropped(prompt=2_356),
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run("Write long.py with thirty small functions") == "It is written."
+
+    assert WINDOW - 2_356 - LONGER_REPLY_MARGIN > OLLAMA_LONGER_REPLY
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY, 2048]
+    assert (tmp_path / "long.py").read_text() == LONG
+    notice = (
+        "(The reply reached its limit of 2048 tokens before a tool call or an "
+        f"answer was complete: asking again with room for {OLLAMA_LONGER_REPLY}.)"
+    )
+    assert isinstance(agent.ui, Notices)
+    assert agent.ui.notices == [notice]
 
 
 def test_a_longer_reply_ollama_cuts_off_too_is_told_so_once(tmp_path: Path) -> None:
     requests: list[httpx.Request] = []
     agent = ollama_agent(
         tmp_path,
-        dropped(prompt=12_000),
-        dropped(prompt=12_000),
+        dropped(prompt=22_000),
+        dropped(prompt=22_000),
         lines(end(tool_calls=[SHORT_WRITE])),
         lines(message(content="It is written."), end()),
         requests=requests,
@@ -1101,7 +1132,7 @@ def test_a_longer_reply_ollama_cuts_off_too_is_told_so_once(tmp_path: Path) -> N
 
     assert agent.run("Write long.py with thirty small functions") == "It is written."
 
-    assert num_predict(requests) == [2048, 24_160, 2048, 2048]
+    assert num_predict(requests) == [2048, 14_160, 2048, 2048]
     asked = [m["content"] for m in agent.messages if m["role"] == "user"]
     assert asked[1:] == [CUT_OFF_NUDGE]
     assert agent.last_stats.longer_replies == 1
@@ -1113,12 +1144,12 @@ def test_an_answer_cut_off_after_the_second_ask_names_the_limit_it_had(
     text = "Here is long.py:\n\ndef f0():\n    return 0\n\ndef f1():"
     agent = ollama_agent(
         tmp_path,
-        dropped(prompt=12_000),
+        dropped(prompt=22_000),
         lines(message(content=text), end("length")),
     )
     agent.context_tokens = WINDOW
 
-    note = CUT_OFF_ANSWER_NOTE.format(limit=24_160)
+    note = CUT_OFF_ANSWER_NOTE.format(limit=14_160)
     assert agent.run("Write long.py with thirty small functions") == (
         f"{text}\n\n{note}"
     )

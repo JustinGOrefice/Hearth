@@ -697,6 +697,13 @@ CUT_OFF_ADVICE = (
 # Kept free in the window besides the prompt the server counted, when a
 # request is sent again with all the room left for its reply (#125).
 LONGER_REPLY_MARGIN = 256
+# The most room a second ask has on Ollama. Ollama sends nothing of a tool call
+# until the call is whole, so a reply that runs on sends nothing at all, and
+# one that runs past Settings.request_timeout loses the request: on the GPU,
+# bonsai-2:27b filled a room of 33,804 tokens at about 56 a second and timed
+# out at 600 s. The longest whole call it sent, with or without the cap, took
+# 8,799 tokens (#125).
+OLLAMA_LONGER_REPLY = 16_384
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
     "part at a time."
@@ -1220,8 +1227,17 @@ class Agent:
         prompt is then the larger of Ollama's count and Hearth's own
         estimate: Ollama may count only the part of the prompt it did not
         keep from the request before, and a room worked out from that would
-        run past the window. When it ends the request with an error instead
+        run past the window. (On the GPU, Ollama 0.40.19 counted the whole
+        prompt either way.) When it ends the request with an error instead
         (unparsed_call), there is no count, and the call is not asked again.
+
+        On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
+        reply arrives until its call is whole, so a call that runs on, as
+        bonsai-2:27b's sometimes did, sends nothing until the room is full,
+        and with all the window's room that took past the request timeout.
+        A capped reply that fills its room ends as a dropped call again, and
+        gets CUT_OFF_NUDGE. With HEARTH_MAX_TOKENS at the cap or above, there
+        is no second ask on Ollama.
         """
         prompt = int(completion.usage.get("prompt_tokens", 0))
         if self._dropped_call(completion):
@@ -1233,6 +1249,8 @@ class Agent:
         if not prompt:  # without the server's count, the room is not known
             return None
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
+        if getattr(self.client, "drops_cut_off_calls", False):
+            room = min(room, OLLAMA_LONGER_REPLY)
         return room if room > self.settings.max_tokens else None
 
     def _dropped_call(self, completion: Completion) -> bool:
