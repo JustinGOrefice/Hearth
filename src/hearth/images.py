@@ -278,10 +278,16 @@ def name_note(image: dict[str, Any]) -> str:
     """What stands for an image not sent: its name, and what the model read
     in it where it read the image on its own."""
     name = image.get("name", "image")
-    if "read" in image:
-        seen = image["read"] or "(nothing: the reading came back empty)"
-        return f"[image: {name}. You read it on its own first, and saw:\n{seen}\n]"
-    return f"[image: {name}]"
+    if "read" not in image:
+        return f"[image: {name}]"
+    read, cut_off = image["read"], image.get("cut_off")
+    if read and cut_off:
+        seen = f"{read}\n(The reading stopped there, at the token limit.)"
+    elif cut_off:
+        seen = "(nothing: the reading stopped at the token limit before it began)"
+    else:
+        seen = read or "(nothing: the reading came back empty)"
+    return f"[image: {name}. You read it on its own first, and saw:\n{seen}\n]"
 
 
 def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:

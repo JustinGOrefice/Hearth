@@ -313,7 +313,9 @@ photo of a whiteboard, a chart (#169).
   shows dimmed, as thinking does, and the conversation keeps it in place
   of the image: later questions are answered from the reading, not the
   picture. To ask about something it left out, attach the image again
-  with that question.
+  with that question. A reading that reaches the reply's token limit
+  (`HEARTH_MAX_TOKENS`) stops there: Hearth says so, and so does the note
+  the model gets.
 - **What it costs.** On Ollama's Qwen3.5 models, about a token for each 32
   by 32 pixels: a 1920×1080 screenshot is about 2,000 tokens. Ollama scales
   a larger image down, so none costs more than about 4,100, and the largest

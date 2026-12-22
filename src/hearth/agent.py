@@ -888,7 +888,19 @@ class Agent:
             )
         finally:
             self.ui.end_message()
-        return {**without_data(image), "read": what_was_read(completion.content)}
+        read = what_was_read(completion.content)
+        if completion.finish_reason != "length":
+            return {**without_data(image), "read": read}
+        # Cut off at the token limit. With thinking off the server's thinking
+        # comes in the text, so with no </think> yet the text is all thinking,
+        # and not a reading. Asking again would get the same reply.
+        if not self.settings.thinking and "</think>" not in completion.content:
+            read = ""
+        self.ui.notice(
+            f"(The reading of {image.get('name', 'the image')} stopped at the "
+            f"limit of {self.settings.max_tokens:,} tokens, before it was done.)"
+        )
+        return {**without_data(image), "read": read, "cut_off": True}
 
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:

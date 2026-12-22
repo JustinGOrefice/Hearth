@@ -412,6 +412,61 @@ def test_a_reading_that_fails_leaves_no_message(
     assert agent.messages == []
 
 
+@pytest.mark.parametrize(
+    ("thinking", "said", "kept", "note"),
+    [
+        # Thinking off: the server's thinking comes in the text, and with no
+        # </think> yet, none of it is a reading.
+        (
+            False,
+            "The user wants the chart read. Maybe the bars are",
+            "",
+            "(nothing: the reading stopped at the token limit before it began)",
+        ),
+        (
+            False,
+            "Thinking.</think>\n\nA bar chart: sales",
+            "A bar chart: sales",
+            "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+        # Thinking on: the thinking went apart, so the text is the reading.
+        (
+            True,
+            "A bar chart: sales",
+            "A bar chart: sales",
+            "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+    ],
+)
+def test_a_reading_cut_off_at_the_token_limit_says_so(
+    settings: Settings,
+    tmp_path: Path,
+    thinking: bool,
+    said: str,
+    kept: str,
+    note: str,
+) -> None:
+    """The image's data is gone once read: thinking kept as the reading
+    would stand for the picture for the rest of the conversation."""
+    settings.model = "Qwen3.5-4B-NPU"
+    settings.thinking = thinking
+    cut = Completion(content=said, tool_calls=[], finish_reason="length")
+    model = FakeModel(cut, reply("I could not read it."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what does it show?", [picture()])
+    kept_image = agent.messages[0]["attached"][0]
+    assert kept_image["read"] == kept and kept_image["cut_off"] is True
+    assert first_question(model.requests[1]) == (
+        "what does it show?\n[image: chart.png. You read it on its own first, "
+        f"and saw:\n{note}\n]"
+    )
+    assert (
+        "notice",
+        "(The reading of chart.png stopped at the limit of 2,048 tokens, "
+        "before it was done.)",
+    ) in agent.ui.events
+
+
 def test_what_was_read() -> None:
     assert images.what_was_read("Thinking.</think>\n\nA chart.") == "A chart."
     assert images.what_was_read("A chart.\n") == "A chart."
