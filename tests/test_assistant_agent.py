@@ -374,7 +374,7 @@ def test_a_call_cut_off_on_llamacpp_without_room_does_not_stop_the_turn(
     # In #175's run, the window cut Qwen3.5-9B-GGUF off in the middle of a
     # write_file with too little room left to ask again. The cut call stayed
     # in the conversation, and llama-server, which reads each call's
-    # arguments as JSON, refused the next request and every one after (#312).
+    # arguments as JSON, refused the next request (#312).
     settings.model = "Qwen3.5-9B-GGUF"
     cut = (
         '{"path":"docs/reports.md","content":"stars_per_feed: 14 days\\n'
