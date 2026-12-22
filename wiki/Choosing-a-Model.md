@@ -341,7 +341,9 @@ NPU build. Each model ran the 37 tasks three times with thinking off and
 three times with it on (#29, #263: Lemonade 2026.49.0, llama.cpp b12633 on
 Vulkan, Hearth's window, 2026-12-12). Memory was measured with main at
 63faf30 on 2026-12-17, with thinking off for the first two and on for the
-9B. GB are 10⁹ bytes.
+9B. GB are 10⁹ bytes. These runs were made while Hearth still replaced a long
+file's older pages for the GGUF models, as it does on the NPU; they now keep
+them ([Keeping steps few and short](Keeping-Steps-Short), #175).
 
 | | `Qwen3.5-4B-NPU` | `Qwen3.5-4B-GGUF` | `Qwen3.5-9B-GGUF` |
 |---|---|---|---|

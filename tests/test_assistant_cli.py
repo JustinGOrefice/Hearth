@@ -199,7 +199,8 @@ def test_connect_keeps_a_files_older_pages_for_a_gguf_model(
     model: str, replaced: bool, settings: Settings
 ) -> None:
     # The notes keep Qwen3.5 on the NPU to the request (#58). Qwen3.5-9B-GGUF
-    # wrote down only what was on the pages they had not replaced (#175).
+    # documented the 5 reports on the 2 pages they left, and one from a page
+    # they replaced, with the wrong days (#263, #175).
     settings.model = model
     cli.connect(settings, fake_lemonade(models=WITH_GGUF))
     assert settings.replace_older_pages is replaced

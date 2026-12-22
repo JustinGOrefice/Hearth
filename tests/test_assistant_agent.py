@@ -751,6 +751,30 @@ def test_on_the_npu_only_the_newest_page_of_each_long_file_stays_in_view(
     assert lines_in_view(model.requests[-1]) < total / 3
 
 
+def test_for_a_gguf_model_the_budget_still_drops_the_first_pages_read(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Lemonade's GGUF models keep a file's older pages (#175), but at
+    # Lemonade's budget of 16,000 the two files of long-compare don't fit
+    # whole, so the first pages read are dropped to fit. Whether these models
+    # get Ollama's 32,000, which holds both, waits on #175's measurement.
+    total = write_atom_files(tmp_path)
+    settings.max_steps = 25  # Hearth's own: the files take 12 reads
+    assert LemonadeClient.default_context_budget is None  # Settings' 16,000
+    settings.replace_older_pages = False  # cli.replaces_older_pages, llamacpp
+    model = ReadsThrough(ATOM_PY, LEGACY_ATOM_PY)
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = context_window(settings)
+
+    assert agent.run("Which fields does the old importer keep?") == "Done."
+    assert agent.last_stats.trimmed > 0
+    results = [m["content"] for m in model.requests[-1] if m["role"] == "tool"]
+    assert results[0] == DROPPED_OUTPUT  # atom.py's first page
+    # 3 of the 12 pages were dropped when this was written; on the NPU, with
+    # older pages replaced, less than a third of the lines stay (above).
+    assert total / 2 < lines_in_view(model.requests[-1]) < total
+
+
 def test_a_made_up_tool_name_runs_the_tool_it_plainly_meant(
     settings: Settings, tmp_path: Path
 ) -> None:

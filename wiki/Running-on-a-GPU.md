@@ -249,6 +249,9 @@ more than 8,000 characters, so it only ever had the newest page of a file: its
 largest prompt fell from about 25,000 tokens to 9,400, and it read the same
 files again until it was stopped, 50 `read_file` calls in `long-compare`. The
 32,000 budget has room for these files whole, which is what it is for.
+Lemonade's GGUF models, which run on llama.cpp, keep a file's older pages too
+([Choosing a model](Choosing-a-Model#gguf-models-on-the-graphics-chip), #175),
+but their budget is still Lemonade's 16,000.
 
 More tool output did not help. With `HEARTH_TOOL_OUTPUT_CHARS` at 12,000
 instead of 6,000, `bonsai-2:27b` passed 69 at both 32,000 and 60,000, the same,

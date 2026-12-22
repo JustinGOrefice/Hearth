@@ -365,6 +365,12 @@ Less text in the conversation means less to read on every step:
   8,000 characters, so a model never had more than the newest page of a long
   file, and one that reads a file through to answer from it could not
   ([Running on a GPU](Running-on-a-GPU#how-much-conversation-to-send), #203).
+  Every page stays for Lemonade's GGUF models too, which run on llama.cpp
+  ([Choosing a model](Choosing-a-Model#gguf-models-on-the-graphics-chip)).
+  Before they kept them, `Qwen3.5-9B-GGUF` read all 11 pages of the file
+  `long-report-doc` asks about, had 9 of them replaced, and documented 6 of
+  its 42 reports, in each of 3 runs (#263, #175). At Lemonade's budget of
+  16,000 the first pages of a file that long are still dropped to fit.
 - When you send a new request, long tool results from before the previous
   request are dropped; the answers they led to stay.
 - History is trimmed at `HEARTH_CONTEXT_BUDGET` tokens (about 40 s of reading

@@ -1469,10 +1469,11 @@ class Agent:
         steps, where it had found the line and passed.
 
         Only where Settings.replace_older_pages says so, which is not on
-        Ollama: two whole pages are already over PAGES_KEPT, so a model that
-        needs a long file whole only ever has its newest page. bonsai-2:27b,
-        which read reports.py through and answered from it, read it again and
-        again instead until it was stopped (#203).
+        Ollama or for Lemonade's GGUF models (cli.replaces_older_pages, #175):
+        two whole pages are already over PAGES_KEPT, so a model that needs a
+        long file whole only ever has its newest page. bonsai-2:27b, which
+        read reports.py through and answered from it, read it again and again
+        instead until it was stopped (#203).
         """
         numbers = _NUMBERED_LINE.findall(result)
         if not numbers:

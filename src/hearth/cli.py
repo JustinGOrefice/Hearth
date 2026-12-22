@@ -1475,11 +1475,12 @@ def replaces_older_pages(client: ChatClient, model: str) -> bool:
     for a model Lemonade runs on llama.cpp.
 
     The notes keep Qwen3.5 on the NPU to the request (#58). Lemonade gave
-    them to its GGUF models too, and Qwen3.5-9B-GGUF read all 11 pages of
-    reports.py for long-report-doc, then listed only the 6 functions on the
-    2 pages still shown, in each of 3 runs (#175). Ollama keeps the pages
-    for the same reason (#203). A model the server does not list keeps the
-    server's choice.
+    them to its GGUF models too. Qwen3.5-9B-GGUF, thinking, read all 11
+    pages of reports.py for long-report-doc and had 9 replaced. It then
+    listed 6 of the 42 reports: the 5 on the 2 pages still shown, and one
+    from a replaced page with the wrong days, in each of 3 runs (#263,
+    #175). Ollama keeps the pages for the same reason (#203). A model the
+    server does not list keeps the server's choice.
     """
     if not client.replaces_older_pages:
         return False
