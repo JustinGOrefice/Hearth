@@ -701,7 +701,8 @@ LONGER_REPLY_MARGIN = 256
 # until the call is whole, so a reply that runs on sends nothing at all, and
 # one that runs past Settings.request_timeout loses the request: on the GPU,
 # bonsai-2:27b filled a room of 33,804 tokens at about 56 a second and timed
-# out at 600 s. The longest whole call it sent there took 8,784 tokens (#125).
+# out at 600 s. The longest whole call it sent, with or without the cap, took
+# 8,799 tokens (#125).
 OLLAMA_LONGER_REPLY = 16_384
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
