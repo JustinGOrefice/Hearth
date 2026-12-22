@@ -30,16 +30,16 @@ window's title.
 - **A backslash.** A typed line that ends in `\` goes on in the next line.
 - **A paste.** Lines pasted together are one message, kept as pasted. That
   was tried on Linux, which WSL is too, with both of Python's line editors
-  (GNU readline and libedit) and with none. It was not tried on macOS, where
-  it should work the same way. On Windows outside WSL it does not: each
-  pasted line is still a turn of its own there, so open a block with `"""`
-  first, then paste.
+  (GNU readline and libedit) and with none, and on Windows, in a console
+  window and through a pseudo console as Windows Terminal uses. It was not
+  tried on macOS, where it should work the same way. When the last pasted
+  line has no line break, it waits on its own line, with no prompt, for
+  Enter.
 
 A block or a paste that begins with `/`, such as a path, is a message:
 commands are one line on their own. Code pasted into a block keeps its
 docstrings: an indented `"""` does not end the block, and neither does one
-with more of the paste after it (on Windows outside WSL, where a paste cannot
-be told from typing, that one does). Ctrl-C drops a message that is not sent
+with more of the paste after it. Ctrl-C drops a message that is not sent
 yet. Lines piped to `hearth` are still a turn each.
 
 **Picking a conversation up again.** Each conversation is saved after every
