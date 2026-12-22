@@ -310,14 +310,16 @@ A count is checked as the number the reply gives with the thing counted ("3
 calls", "**9** RSS feeds"), the largest when it gives several, so the right
 number given for something else no longer passes ("called 5 times: 3 in
 signup.py"). A count the reply cites as someone else's to correct it ("the
-README claims 12 feeds", "the docstring says 3", "9 feeds, not 12") is left
-out, unless the reply gives no count of its own; "grep says there are 3 calls"
-is the reply's own count. Before, every reply that pointed out
-`project-feeds`' stale README failed. `--report` checks saved replies again,
-so older results use the new check too. Replies are saved whole for that.
-Results from before this change kept only the first 600 characters, so a reply
-that long keeps the verdict it was given, as the answer may come after the
-cut.
+README claims 12 feeds", "the README (line 8) says 12 feeds", "the README's
+note of 12 feeds", "the docstring says 3", "9 feeds, not 12", "not the 12
+feeds") is left out, unless the reply gives no count of its own or calls the
+cited one correct ("the README's count of 12 feeds is correct"); "grep says
+there are 3 calls" is the reply's own count. Before, every reply that pointed
+out `project-feeds`' stale README failed. `--report` checks saved replies
+again, so older results use the new check too. Replies are saved whole for
+that. Results from before this change kept only the first 600 characters, so a
+reply that long keeps the verdict it was given, as the answer may come after
+the cut.
 
 A task's tools can reach the whole machine, not only its scratch folder, and
 Hearth's own source holds every expected answer: asked for a function that
