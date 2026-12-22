@@ -301,6 +301,13 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                           "README's figure of 12 feeds is the correct one."),
         ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
                           "README's count of 12 feeds is correct, so 12."),
+        # A "not" or "if" in another clause does not deny that.
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, not counting "
+                          "comments, but the README's count of 12 feeds is correct."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. If you ask me, the "
+                          "README's count of 12 feeds is correct."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. That is not "
+                          "all and the README's count of 12 feeds is correct."),
         ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. The README "
                           "(line 8) says \"12 hand-picked feeds\", which is right."),
         # "README's" for "README is", with the reply's own count after it.

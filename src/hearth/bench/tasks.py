@@ -178,10 +178,9 @@ _CITED = re.compile(
     re.IGNORECASE,
 )
 # Just after a cited count and its noun: the reply takes the count for its answer
-# ("the README's count of 12 feeds is correct", "12 feeds, which is right"),
-# unless a word before it in the sentence denies that ("I don't think the README's
-# count of 12 feeds is correct"). Not when more words qualify it: "which is right
-# for an older version", "is correct, but only for an older version".
+# ("the README's count of 12 feeds is correct", "12 feeds, which is right"). Not
+# when more words qualify it: "which is right for an older version", "is correct,
+# but only for an older version".
 _AGREED = re.compile(
     rf"(?:{_QUOTE}*,{_QUOTE}+which|{_QUOTE}+[a-z]+)?{_QUOTE}+(?:is|are){_QUOTE}+"
     rf"(?:(?:still|the){_QUOTE}+)?(?:correct|right|accurate)"
@@ -189,8 +188,11 @@ _AGREED = re.compile(
     rf"(?={_QUOTE}*(?:[.;:!?)\n\u2013\u2014]|,(?!{_QUOTE}+(?:but|though|if|only)\b)|$))",
     re.IGNORECASE,
 )
+# Before that, in the same clause: the reply denies it ("I don't think the README's
+# count of 12 feeds is correct", but not "if you ask me, the README's count ...").
 _DENIED = re.compile(
-    r"(?:\b(?:not|no|never|doubt|if|whether)\b|n['\u2019]t\b)(?:[^.\n]|\.\w)*$",
+    r"(?:\b(?:not|no|never|doubt|if|whether)\b|n['\u2019]t\b)"
+    r"(?:(?!\b(?:but|and|so|because)\b)(?:[^.,;:\n\u2013\u2014]|\.\w))*$",
     re.IGNORECASE,
 )
 
