@@ -778,7 +778,8 @@ def connect(
     settings.backend becomes the server found. When no model was chosen and
     that server is not Lemonade, the model becomes the server's default; so
     does the context budget, if none was chosen and the server has one.
-    Whether a file's older pages are replaced is the server's choice too.
+    Whether a file's older pages are replaced follows the server and the
+    model (replaces_older_pages).
     """
     errors: list[str] = []
     tried: list[str] = []
@@ -792,9 +793,9 @@ def connect(
             errors.append(str(exc))
             continue
         settings.backend = client.backend
-        settings.replace_older_pages = client.replaces_older_pages
         if settings.model == DEFAULT_MODEL:
             settings.model = client.default_model
+        settings.replace_older_pages = replaces_older_pages(client, settings.model)
         if not settings.context_budget_set and client.default_context_budget:
             settings.context_budget = client.default_context_budget
             if isinstance(client, OllamaClient):  # made with the old window
@@ -1436,9 +1437,10 @@ def _same_model(listed: Any, model: str) -> bool:
     return listed in (model, f"{model}:latest") or f"{listed}:latest" == model
 
 
-# The model recipe on Lemonade whose server cannot load a WebP image: it
-# answers "Failed to load image or audio file" (#169).
-NO_WEBP_RECIPE = "llamacpp"
+# The model recipe on Lemonade that runs GGUF models on llama.cpp. Its server
+# cannot load a WebP image: it answers "Failed to load image or audio file"
+# (#169). Its models keep a file's older pages (replaces_older_pages).
+LLAMACPP_RECIPE = "llamacpp"
 
 
 def _reads(entry: dict[str, Any]) -> bool | None:
@@ -1465,6 +1467,24 @@ def reads_images(client: ChatClient, model: str) -> bool | None:
     Ollama's capabilities, Lemonade's labels. None where it does not say."""
     entry = _entry(client, model)
     return _reads(entry) if entry else None
+
+
+def replaces_older_pages(client: ChatClient, model: str) -> bool:
+    """Whether a file's older pages are replaced by a note as the model reads
+    on in it (Settings.replace_older_pages): where the server does it, but not
+    for a model Lemonade runs on llama.cpp.
+
+    The notes keep Qwen3.5 on the NPU to the request (#58). Lemonade gave
+    them to its GGUF models too, and Qwen3.5-9B-GGUF read all 11 pages of
+    reports.py for long-report-doc, then listed only the 6 functions on the
+    2 pages still shown, in each of 3 runs (#175). Ollama keeps the pages
+    for the same reason (#203). A model the server does not list keeps the
+    server's choice.
+    """
+    if not client.replaces_older_pages:
+        return False
+    entry = _entry(client, model) or {}
+    return entry.get("recipe") != LLAMACPP_RECIPE
 
 
 def image_readers(client: ChatClient) -> list[str]:
@@ -1502,7 +1522,7 @@ def attach_image(
     image = read_image(path)
     if image["type"] == "image/webp":
         entry = _entry(client, agent.settings.model) or {}
-        if entry.get("recipe") == NO_WEBP_RECIPE:
+        if entry.get("recipe") == LLAMACPP_RECIPE:
             raise ImageError(
                 f"{agent.settings.model} runs on llama.cpp, which cannot read "
                 f"WebP images, so {path.name} was not attached. Save it as a "
@@ -1622,6 +1642,7 @@ def handle_command(
             agent.settings.model = arg
             agent.context_tokens = load_or_warn(client, agent.settings, ui)
             agent.reads_images = reads_images(client, arg) is not False
+            agent.settings.replace_older_pages = replaces_older_pages(client, arg)
             ui.info(f"Switched to {arg}.")
             if note := small_window_note(agent):
                 ui.info(note)

@@ -31,7 +31,7 @@ from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 from ..agent import Agent, AgentUI, ChatModel, context_length, context_window
-from ..cli import connect, write_utf8
+from ..cli import connect, replaces_older_pages, write_utf8
 from ..config import (
     BACKENDS,
     Settings,
@@ -265,7 +265,8 @@ def task_settings(
     """The settings every task runs with. HEARTH_ variables are not read, so
     that a run does not depend on the shell it was started from; the limits
     on conversation size come from hearth-bench's own options (#137), and
-    whether a file's older pages are replaced from the server found (#203).
+    whether a file's older pages are replaced from the server found and the
+    model (#203, #175).
     Thinking is off, as in Hearth, unless --thinking turns it on (#263)."""
     settings = Settings(
         model=model,
@@ -815,8 +816,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
     context_budget = settings.context_budget
-    # The server's, as connect() left it: tasks run as Hearth does there.
-    replace_older_pages = settings.replace_older_pages
 
     out = args.out or Path("bench-results") / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     results: list[TaskResult] = []
@@ -828,7 +827,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(),
             context_budget=context_budget,
             tool_output_chars=args.tool_output_chars,
-            replace_older_pages=replace_older_pages,
             thinking=args.thinking,
         )
         record: dict[str, Any] = {
@@ -844,13 +842,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "max_tokens": used.max_tokens,
                 "context_budget": used.context_budget,
                 "tool_output_chars": used.tool_output_chars,
-                "replace_older_pages": used.replace_older_pages,
                 "thinking": used.thinking,
                 "max_steps": used.max_steps,
             },
             "repeat": args.repeat,
-            # Per model: load_seconds, and the window it was loaded with as the
-            # server reports it, beside the one Hearth worked to (#97).
+            # Per model: load_seconds, the window it was loaded with as the
+            # server reports it, beside the one Hearth worked to (#97), and
+            # whether a file's older pages were replaced (#175).
             "models": {},
         }
 
@@ -893,6 +891,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 context = context_length(client, model)
                 about["context_tokens"] = context
+                # As Hearth runs this model: on Lemonade, a GGUF model keeps a
+                # file's older pages and an NPU model has them replaced.
+                replace_older_pages = replaces_older_pages(client, model)
+                about["replace_older_pages"] = replace_older_pages
                 for task in tasks:
                     for run in range(1, args.repeat + 1):
                         result = run_task(

@@ -1521,6 +1521,40 @@ def test_serve_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert f"{tmp_path / 'gone'} is not a folder." in ui.out.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("model", "replaced"), [("Qwen3.5-4B-NPU", True), ("Qwen3.5-9B-GGUF", False)]
+)
+def test_serve_keeps_a_files_older_pages_for_a_gguf_model(
+    model: str, replaced: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # hearth-agent works with these settings, as Hearth does in a terminal (#175).
+    listed = [
+        {"id": "Qwen3.5-4B-NPU", "recipe": "ryzenai-llm"},
+        {"id": "Qwen3.5-9B-GGUF", "recipe": "llamacpp"},
+    ]
+    upstream = lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": listed})
+        return upstream(request)
+
+    served: list[ProxyServer] = []
+
+    def until_ctrl_c(server: ProxyServer) -> None:
+        served.append(server)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ProxyServer, "serve_forever", until_ctrl_c)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    settings = Settings(
+        base_url="http://lemonade.test/v1", model=model, home=tmp_path / "home"
+    )
+    transport = httpx.MockTransport(handler)
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
+    assert served[0].settings.replace_older_pages is replaced
+
+
 def test_main_runs_serve(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str, int, Path | None]] = []
     monkeypatch.setattr(

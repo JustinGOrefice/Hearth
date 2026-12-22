@@ -1293,7 +1293,8 @@ class ChatClient:
     # The context budget when none was chosen; None keeps Settings' own.
     default_context_budget: int | None = None
     # Whether a file's older pages are replaced by a note as the model reads
-    # on in it: Settings.replace_older_pages on this server.
+    # on in it: Settings.replace_older_pages on this server, except for
+    # Lemonade's GGUF models (cli.replaces_older_pages).
     replaces_older_pages = True
     # Whether the server leaves out a tool call the token limit cut short, so
     # that the reply comes back with no text, thinking or call, ending at the

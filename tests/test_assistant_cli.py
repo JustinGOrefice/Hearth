@@ -30,6 +30,17 @@ MODELS = {
         {"id": "Phi-4-NPU", "recipe": "ryzenai-llm", "labels": ["chat"]},
     ]
 }
+# With a GGUF model, which Lemonade runs on llama.cpp.
+WITH_GGUF = {
+    "data": [
+        *MODELS["data"],
+        {
+            "id": "Qwen3.5-9B-GGUF",
+            "recipe": "llamacpp",
+            "labels": ["chat", "vision", "tool-calling"],
+        },
+    ]
+}
 
 
 def fake_lemonade(
@@ -40,13 +51,14 @@ def fake_lemonade(
     window: int | None = None,
     load_error: str | None = None,
     asked: list[str] | None = None,
+    models: dict[str, Any] = MODELS,
 ) -> httpx.MockTransport:
     """A Lemonade that loads models with the window asked for.
 
     loaded maps the models already loaded to their windows, and loads collects
     the load requests. With window set, every load gets that window whatever
     was asked, as when Lemonade ignores ctx_size. asked collects the last
-    message of each chat request.
+    message of each chat request. models is its list of models.
     """
     loaded = {} if loaded is None else loaded
 
@@ -75,7 +87,7 @@ def fake_lemonade(
             loaded[body["model_name"]] = window or body["ctx_size"]
             return httpx.Response(200, json={"status": "success"})
         if path.endswith("/models"):
-            return httpx.Response(200, json=MODELS)
+            return httpx.Response(200, json=models)
         if "/models/" in path:
             name = path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={"context_length": loaded.get(name, 32768)})
@@ -175,6 +187,34 @@ def test_connect_failure_explains_wsl_fix(
         cli.connect(settings, down())
 
 
+@pytest.mark.parametrize(
+    ("model", "replaced"),
+    [
+        ("Qwen3.5-4B-NPU", True),
+        ("Qwen3.5-9B-GGUF", False),
+        ("Missing-GGUF", True),  # not listed: the server's choice
+    ],
+)
+def test_connect_keeps_a_files_older_pages_for_a_gguf_model(
+    model: str, replaced: bool, settings: Settings
+) -> None:
+    # The notes keep Qwen3.5 on the NPU to the request (#58). Qwen3.5-9B-GGUF
+    # wrote down only what was on the pages they had not replaced (#175).
+    settings.model = model
+    cli.connect(settings, fake_lemonade(models=WITH_GGUF))
+    assert settings.replace_older_pages is replaced
+
+
+def test_connect_decides_on_the_pages_for_the_servers_default_model(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With no model chosen, the model is known only once the server is.
+    monkeypatch.setattr(LemonadeClient, "default_model", "Qwen3.5-9B-GGUF")
+    cli.connect(settings, fake_lemonade(models=WITH_GGUF))
+    assert settings.model == "Qwen3.5-9B-GGUF"
+    assert not settings.replace_older_pages
+
+
 def test_doctor(settings: Settings, ui: cli.TerminalUI) -> None:
     loads: list[dict[str, Any]] = []
     assert cli.doctor(settings, ui, fake_lemonade(loads=loads)) == 0
@@ -244,8 +284,15 @@ def test_load_model_leaves_a_model_with_enough_room_alone(
     assert "Loading Qwen3.5-4B-NPU with a context window of 20,096" in output(ui)
 
 
-def make_agent(settings: Settings, tmp_path: Path, ui: cli.TerminalUI):
-    client = LemonadeClient(settings.base_url or "", transport=fake_lemonade())
+def make_agent(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    models: dict[str, Any] = MODELS,
+):
+    client = LemonadeClient(
+        settings.base_url or "", transport=fake_lemonade(models=models)
+    )
     agent = Agent(
         client=client,
         settings=settings,
@@ -279,6 +326,20 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
     assert run("/reset") and "new conversation" in output(ui)
     assert run("/bogus") and "Unknown command /bogus" in output(ui)
     assert not run("/exit")
+
+
+def test_model_command_keeps_a_files_older_pages_only_for_a_gguf_model(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # As connect() decides at the start, for the model switched to (#175).
+    agent, client = make_agent(settings, tmp_path, ui, models=WITH_GGUF)
+    for model, replaced in [
+        ("Qwen3.5-9B-GGUF", False),
+        ("Qwen3.5-4B-NPU", True),
+        ("Qwen3.5-9B-GGUF", False),
+    ]:
+        assert cli.handle_command(f"/model {model}", agent, client, ui)
+        assert agent.settings.replace_older_pages is replaced
 
 
 FACTS = [

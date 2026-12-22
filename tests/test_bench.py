@@ -1348,6 +1348,7 @@ class Server(ScriptedModel):
 
     backend = "ollama"
     base_url = "http://localhost:11434"
+    replaces_older_pages = True  # ChatClient's own
 
     def __enter__(self) -> "Server":
         return self
@@ -1483,11 +1484,19 @@ def test_main_turns_thinking_on_only_with_the_option(
     assert record["results"][0]["passed"]
 
 
-@pytest.mark.parametrize("replaced", [True, False])
-def test_main_replaces_a_files_older_pages_only_where_the_server_does(
-    replaced: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("server_replaces", "replaced"),
+    [(True, [True, False]), (False, [False, False])],
+)
+def test_main_replaces_a_files_older_pages_as_hearth_does_for_each_model(
+    server_replaces: bool,
+    replaced: list[bool],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A task runs as Hearth does on that server: not replaced on Ollama (#203).
+    # Each model's tasks run as Hearth runs that model: on Lemonade, the NPU
+    # model's older pages are replaced and a GGUF model keeps them (#175); on
+    # Ollama no model's are (#203).
     out = tmp_path / "results.json"
     seen: list[bool] = []
     real_run_task = run_task
@@ -1496,20 +1505,31 @@ def test_main_replaces_a_files_older_pages_only_where_the_server_does(
         seen.append(kwargs["replace_older_pages"])
         return real_run_task(*args, **kwargs)
 
-    class Loading(Server):
+    class TwoModels(Server):
+        replaces_older_pages = server_replaces
+
+        def list_models(self) -> list[dict[str, Any]]:
+            return [
+                {"id": "Qwen3.5-4B-NPU", "recipe": "ryzenai-llm"},
+                {"id": "Qwen3.5-9B-GGUF", "recipe": "llamacpp"},
+            ]
+
+        def loaded_models(self) -> list[str]:
+            return []
+
         def load(self, model: str, window: int) -> None:
             pass
 
-    def connect(settings: Settings) -> Server:
-        settings.replace_older_pages = replaced  # as connect() does
-        return Loading(Completion("OK"), Completion("There are 4 test files."))
-
-    monkeypatch.setattr("hearth.bench.run.connect", connect)
+    replies = [Completion("OK"), Completion("There are 4 test files.")] * 2
+    monkeypatch.setattr("hearth.bench.run.connect", lambda s: TwoModels(*replies))
     monkeypatch.setattr("hearth.bench.run.run_task", spy)
-    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    names = ["Qwen3.5-4B-NPU", "Qwen3.5-9B-GGUF"]
+    argv = ["-m", ",".join(names), "-t", "count-tests", "--out", str(out)]
+    assert main(argv) == 0
 
-    assert seen == [replaced]
-    assert json.loads(out.read_text())["settings"]["replace_older_pages"] is replaced
+    assert seen == replaced
+    models = json.loads(out.read_text())["models"]
+    assert [models[name]["replace_older_pages"] for name in names] == replaced
 
 
 @pytest.mark.parametrize("replaced", [True, False])
@@ -1602,12 +1622,12 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
         "max_tokens": 2048,
         "context_budget": 16000,
         "tool_output_chars": 6000,
-        "replace_older_pages": True,
         "thinking": False,
         "max_steps": 25,
     }
     about = record["models"]["m"]
     assert (about["window"], about["context_tokens"]) == (20096, 20096)
+    assert about["replace_older_pages"] is True
     assert isinstance(about["load_seconds"], float)
     assert set(record["machine"]) == {"cpu", "gpus", "os"}
     assert isinstance(record["commit"], str)
