@@ -2,6 +2,7 @@
 
     uv run hearth-bench                          # all downloaded NPU chat models
     uv run hearth-bench -m Qwen3-4B-Instruct-2507-NPU -t fix-bug,sum-orders
+    uv run hearth-bench -t long-write            # one that runs only when named
     uv run hearth-bench --repeat 3 -v            # three runs each, show tool calls
     uv run hearth-bench --report bench-results/*.json   # compare saved runs
 
@@ -30,6 +31,7 @@ from datetime import datetime
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
+from .. import cli
 from ..agent import Agent, AgentUI, ChatModel, context_length, context_window
 from ..cli import connect, write_utf8
 from ..config import (
@@ -39,6 +41,7 @@ from ..config import (
     parse_count,
     parse_tokens,
 )
+from ..images import read_image
 from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..mcp_config import INSTALL_HINT, McpConfig, extra_installed, parse_server
 from ..permissions import PermissionPolicy
@@ -54,6 +57,13 @@ DEFAULT_MAX_STEPS = Settings().max_steps
 REPLY_KEEP = 600
 FAILURE_KEEP = 300  # characters of each failed call's arguments and error kept
 SOURCE_KEEP = 200  # characters kept of the line that named the benchmark's source
+
+# The tasks a run without -t has, and those it leaves out (Task.only_named).
+STANDARD = [t.name for t in TASKS if not t.only_named]
+ONLY_NAMED = [t.name for t in TASKS if t.only_named]
+# Why a model is not given a task with a picture: its answer would be a guess,
+# and a wrong one would read as a picture misread.
+NO_IMAGES = "the model reads no images"
 
 # The checkout this runs from, if it is one (src/hearth/bench/run.py in it).
 # Its tasks.py and tests hold every expected answer, and a model searching the
@@ -366,7 +376,9 @@ def _run_and_check(
     start = time.monotonic()
     crashed = False
     try:
-        reply = agent.run(task.prompt)
+        # Attached as /image attaches one, so Qwen3.5-4B-NPU reads it in a
+        # request of its own first (images.READ_APART).
+        reply = agent.run(task.prompt, [read_image(work / i) for i in task.images])
     except ServerError as exc:
         reply = ""
         result.error = str(exc)[:300]
@@ -567,6 +579,7 @@ def summarize(results: Sequence[TaskResult]) -> list[dict[str, Any]]:
                 "nudges": sum(r.nudges for r in mine),
                 "step_limits": sum(r.hit_step_limit for r in mine),
                 "trimmed_runs": sum(r.trimmed_steps > 0 for r in mine),
+                "longer_replies": sum(r.longer_replies for r in mine),
                 "request_errors": sum(bool(r.error) for r in mine),
                 **speeds(mine),
             }
@@ -583,7 +596,7 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
     header = ("model", "passed", "answered", "median s", "total s", "tool errs",
               "nudges", "step limit", "trimmed", "prompt tok/s",
               "decode tok/s")  # fmt: skip
-    lines = [header] + [
+    lines: list[tuple[str, ...]] = [header] + [
         (
             r["model"],
             f"{r['passed']}/{r['runs']}",
@@ -599,7 +612,13 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
         )
         for r in rows
     ]
-    widths = [max(len(line[i]) for line in lines) for i in range(len(header))]
+    # How often Hearth asked again with more room after a cut-off call (#125):
+    # a last column, only where it happened. Not in older summaries.
+    longer = [r.get("longer_replies", 0) for r in rows]
+    if any(longer):
+        column = ["asked again", *map(str, longer)]
+        lines = [(*line, cell) for line, cell in zip(lines, column, strict=True)]
+    widths = [max(len(line[i]) for line in lines) for i in range(len(lines[0]))]
     out = []
     for n, line in enumerate(lines):
         out.append(
@@ -613,8 +632,33 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
     return "\n".join(out)
 
 
+def by_set(
+    results: Sequence[TaskResult],
+) -> tuple[list[TaskResult], list[TaskResult]]:
+    """The results of the standard tasks, and those of tasks run only when named."""
+    return (
+        [r for r in results if r.task not in ONLY_NAMED],
+        [r for r in results if r.task in ONLY_NAMED],
+    )
+
+
+def format_totals(results: Sequence[TaskResult]) -> str:
+    """The comparison table of the standard tasks and, apart from it, that of
+    the tasks run only when named: a total out of 111 (37 tasks, three runs
+    each) stays one of the same tasks."""
+    standard, named = by_set(results)
+    tables = [format_table(summarize(standard))] if standard or not named else []
+    if named:
+        names = ", ".join(dict.fromkeys(r.task for r in named))
+        where = "not counted above" if standard else "not in the standard set"
+        tables.append(
+            f"Run only when named, {where}: {names}\n{format_table(summarize(named))}"
+        )
+    return "\n\n".join(tables)
+
+
 def format_grid(results: Sequence[TaskResult]) -> str:
-    """Task by model: how many runs passed."""
+    """Task by model: how many runs passed, or "-" where there was none."""
     models = list(dict.fromkeys(r.model for r in results))
     tasks = list(dict.fromkeys(r.task for r in results))
     width = max(len(t) for t in tasks)
@@ -626,7 +670,7 @@ def format_grid(results: Sequence[TaskResult]) -> str:
             mine = [r for r in results if r.model == model and r.task == task]
             ok = sum(r.passed for r in mine)
             mark = "✓" if ok == len(mine) else ("✗" if ok == 0 else f"{ok}/{len(mine)}")
-            cells.append(mark.center(len(label)))
+            cells.append((mark if mine else "-").center(len(label)))
         lines.append(task.ljust(width) + "  " + "  ".join(cells))
     return "\n".join(lines)
 
@@ -681,7 +725,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         prog="hearth-bench", description="Compare models on the assistant's tasks."
     )
     parser.add_argument("-m", "--models", help="comma-separated model names")
-    parser.add_argument("-t", "--tasks", help="comma-separated task names")
+    parser.add_argument(
+        "-t",
+        "--tasks",
+        help=f"comma-separated task names (default: the {len(STANDARD)} standard "
+        f"tasks; run only when named here: {', '.join(ONLY_NAMED)})",
+    )
     parser.add_argument("--repeat", type=int, default=1, help="runs per task")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     parser.add_argument(
@@ -719,12 +768,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def pick_tasks(names: str | None) -> list[Task]:
+    """The tasks named, or by default the standard set: every task but those
+    run only when named."""
     if not names:
-        return list(TASKS)
+        return [t for t in TASKS if not t.only_named]
     by_name = {t.name: t for t in TASKS}
     wanted = [n.strip() for n in names.split(",") if n.strip()]
     if unknown := [n for n in wanted if n not in by_name]:
-        raise SystemExit(f"Unknown task(s): {', '.join(unknown)}")
+        raise SystemExit(
+            f"Unknown task(s): {', '.join(unknown)}\n"
+            f"Tasks: {', '.join(STANDARD)}\n"
+            f"Run only when named: {', '.join(ONLY_NAMED)}"
+        )
     return [by_name[n] for n in wanted]
 
 
@@ -773,7 +828,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.report:
         saved = load_results(args.report)
-        print(format_table(summarize(saved)) + "\n\n" + format_grid(saved))
+        print(format_totals(saved) + "\n\n" + format_grid(saved))
         if failures := format_failures(saved):
             print("\n" + failures)
         elif any(r.tool_errors for r in saved):
@@ -781,13 +836,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if reads := format_source_reads(saved):
             print("\n" + reads)
         return 0
-    tasks = pick_tasks(args.tasks)
+    # --list shows every task there is, unless -t names some.
+    tasks = list(TASKS) if args.list and not args.tasks else pick_tasks(args.tasks)
     if not extra_installed() and (skipped := [t.name for t in tasks if t.mcp]):
         print(f"Skipping {', '.join(skipped)}: {INSTALL_HINT}.", file=sys.stderr)
         tasks = [t for t in tasks if not t.mcp]
     if args.list:
         for task in tasks:
-            print(f"{task.name:18} {task.skill:18} {task.prompt}")
+            only = "(only when named) " if task.only_named else ""
+            print(f"{task.name:18} {task.skill:18} {only}{task.prompt}")
         return 0
 
     try:
@@ -857,7 +914,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         def save() -> None:
             """Write what there is so far: a stopped run keeps its results (#96)."""
             record["stopped"] = stopped
-            record["summary"] = summarize(results)
+            standard, named = by_set(results)
+            record["summary"] = summarize(standard)
+            if named:  # apart, as format_totals shows them
+                record["summary_only_named"] = summarize(named)
             record["results"] = [asdict(r) for r in results]
             out.parent.mkdir(parents=True, exist_ok=True)
             partial = out.with_name(out.name + ".part")
@@ -894,6 +954,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 context = context_length(client, model)
                 about["context_tokens"] = context
                 for task in tasks:
+                    if task.images and cli.reads_images(client, model) is False:
+                        about.setdefault("skipped", {})[task.name] = NO_IMAGES
+                        print(f"  - {task.name:18} skipped: {NO_IMAGES}", flush=True)
+                        if results:  # else the first result saves it
+                            save()
+                        continue
                     for run in range(1, args.repeat + 1):
                         result = run_task(
                             client, model, task, run=run, context_tokens=context,
@@ -907,6 +973,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         save()
                         mark = "✓" if result.passed else "✗"
                         detail = "" if result.passed else f"  ({result.reason})"
+                        if result.longer_replies:  # with more room (#125)
+                            detail = f", {result.longer_replies} asked again" + detail
                         print(
                             f"  {mark} {task.name:18} {result.seconds:6.1f}s  "
                             f"{result.tool_calls} tools, {result.tool_errors} errors, "
@@ -921,7 +989,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not results:
         return 130 if stopped else 1
-    print("\n" + format_table(summarize(results)) + "\n\n" + format_grid(results))
+    print("\n" + format_totals(results) + "\n\n" + format_grid(results))
     if failures := format_failures(results):
         print("\n" + failures)
     if reads := format_source_reads(results):

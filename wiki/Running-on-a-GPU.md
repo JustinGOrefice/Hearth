@@ -117,6 +117,18 @@ in 306 with it. Each second ask was counted the same in `prompt_eval_count`
 as the reply it repeated, though Ollama kept the prompt and took a fraction
 of the time over it.
 
+To repeat the `utils.py` runs, use the benchmark's `long-write` task, which
+has the same prompt and runs only when named (see [Choosing a
+model](Choosing-a-Model)):
+
+```bash
+uv run hearth-bench -m bonsai-2:27b,ornith-1.5:9b -t long-write --repeat 3
+```
+
+It checks the file for 60 different functions. The summary's `asked again`
+column counts the second asks, and the results file has them for each run, as
+`longer_replies`. The other prompts of those runs are not in the benchmark.
+
 Run on 2026-12-10 (main at ba31973, three runs per case), the advice reached
 both models in all 18 runs, and 12 of them ended with the file written,
 against 1 of 18 before (#211). At a 200-token limit neither model could write
