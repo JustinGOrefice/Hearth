@@ -69,11 +69,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   project can be meant. The correction is made before you are asked for
   permission, and the model is told. A path into another folder that exists is
   left alone, also when a folder further down is misspelt: a wrong path to a
-  note used to change the project's file of that name instead (#354). A name
-  cut short in a `bash` command (`sed ... inventory.`) gets the rest of the one
-  file it can be. A word inside a quoted message, as in `git commit -m "Update
-  the README. Fix typos"`, is left as written, and so is one in a heredoc's
-  text or after a `#` that starts a comment.
+  note used to change the project's file of that name instead (#354). A folder
+  at the root of the disk counts only for a file directly in it, since made-up
+  paths such as `/home/user/project/calc.py` begin with one. A name cut short
+  in a `bash` command (`sed ... inventory.`) gets the rest of the one file it
+  can be. A word inside a quoted message, as in `git commit -m "Update the
+  README. Fix typos"`, is left as written, and so is one in a heredoc's text or
+  after a `#` that starts a comment.
 - **True or false as a string.** The model sends `"ignore_case": "False"`,
   which as text used to count as true: `grep` ignored case, and `edit_file`
   with `"replace_all": "false"` replaced every match. A boolean argument given

@@ -189,16 +189,20 @@ class ToolContext:
     def in_another_folder(self, path: str | Path) -> bool:
         """Whether a path that does not exist leads into another real folder.
 
-        The folder is the nearest one above the path that exists: with
-        notes/list/todo.md for notes/lists/todo.md, notes is meant all the
-        same. One that holds the working directory does not count, as the path
-        has more likely lost a folder on the way. Nor does one at the root,
-        such as /home, unless the path is directly in it: made-up paths begin
-        with those.
+        The folder is the path itself, where a file was wanted, or the nearest
+        one above it that exists: with notes/list/todo.md for
+        notes/lists/todo.md, notes is meant all the same. One that holds the
+        working directory does not count, as the path has more likely lost a
+        folder on the way. Nor does one at the root, such as /home, unless the
+        path is directly in it: made-up paths begin with those.
         """
         named = self.cwd / os.path.expanduser(path)
-        folder = next((p for p in named.parents if os.path.isdir(p)), None)
-        if folder is None or (folder != named.parent and len(folder.parts) <= 2):
+        if ".." in named.parts:
+            # Outside Windows, made-up/../notes is no folder, though notes is.
+            named = self.resolve(str(named.parent)) / named.name
+        above = (named, *named.parents)
+        folder = next((p for p in above if os.path.isdir(p)), None)
+        if folder is None or (folder not in above[:2] and len(folder.parts) <= 2):
             return False
         folder = folder.resolve()
         # Both forms: `cd` through a link leaves cwd as it was given.

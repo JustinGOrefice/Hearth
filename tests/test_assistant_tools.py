@@ -1690,11 +1690,14 @@ def test_repair_leaves_a_path_in_another_real_folder_alone(ctx: ToolContext) -> 
         {"path": str(outside / "notes" / "todo.")},  # for todo.md, cut short
         {"path": str(outside / "notes" / "list" / "todo.md")},  # for lists
         {"path": "../notes/list/deeper/todo.md"},
+        {"path": "../made-up/../notes/todo.md"},
         {"path": str(outside / "notes" / "home" / "boiler.md")},
     ]:
         assert ReadFileTool().repair(untouched, ctx) == (untouched, "")
-    # A folder is left alone in the same way.
-    make_tree(ctx.cwd, "archive/a.md")
+    # A folder is left alone in the same way, and so is one given for a file.
+    make_tree(ctx.cwd, "archive/a.md", "notes")
+    folder = {"path": str(outside / "notes")}
+    assert ReadFileTool().repair(folder, ctx) == (folder, "")
     replace = {"path": str(outside / "notes" / "archive"), "old": "x", "new": "y"}
     assert ReplaceInFilesTool().repair(replace, ctx) == (replace, "")
 
