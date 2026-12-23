@@ -300,7 +300,11 @@ them in both lists if you add them. They need a wider scope,
 `https://www.googleapis.com/auth/gmail.modify` (not checked).
 
 Calendar changes ask every time in the entry above: `create_event` with
-guests sends them an invitation.
+guests sends them an invitation. Check the day and the time in words at the
+top of the question, half hours above all, before you say yes. Asked to add a
+call from 1:30 to 2:30, `bonsai-2:27b` sent 1:00 to 2:00 and then said it had
+added 1:30 to 2:30 (#251). See [Dates and
+times](MCP-Servers#dates-and-times).
 
 ## Outlook.com: mail and calendar
 
@@ -420,6 +424,14 @@ To let the model add and move events, add `create-calendar-event` and
 `update-calendar-event` to `--enabled-tools` and `tools`, put both in
 `always_ask`, and sign in again: they need `Calendars.ReadWrite`. An event
 with guests sends them an invitation.
+
+Check the day and the time in words at the top of the question before you say
+yes. The server tells the model that UTC is simplest, so the times may be in
+UTC: then the line under them has the time on this computer's clock, and that
+is the one to check. With no time zone after the times, the call names none,
+and the server may take them as UTC (not checked): say no, and ask for your
+time zone. `MS365_MCP_DEFAULT_TIMEZONE` is only for the times it gives back.
+See [Dates and times](MCP-Servers#dates-and-times).
 
 To see what the sign-in will ask for, then sign in with the seven tools:
 

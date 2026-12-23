@@ -217,6 +217,62 @@ sign that something the model read is steering it. An `n` ends the turn, so
 the model cannot send the same call again, or one changed a little, until you
 write to it.
 
+### Dates and times
+
+A calendar's tool takes times such as `2026-12-25T13:00:00`, which are easy to
+approve without reading. Asked for a call from 1:30 to 2:30, `bonsai-2:27b`
+sent 13:00 to 14:00, and then said it had added 1:30 to 2:30 (#251). So the
+prompt shows dates and times in words first, above the arguments:
+
+```text
+Allow calendar_create_event (create_event, from the MCP server calendar)?
+  Friday, December 25, 2026, 1:00 PM to 2:00 PM
+  {
+    "summary": "Call",
+    "startTime": "2026-12-25T13:00:00",
+    "endTime": "2026-12-25T14:00:00"
+  }
+  [y]es / [n]o:
+```
+
+A time in another time zone than the computer's is shown on this computer's
+clock too:
+
+```text
+  Friday, December 25, 2026, 6:30 PM to 7:30 PM (UTC)
+    On this computer's clock: Friday, December 25, 2026, 1:30 PM to 2:30 PM
+```
+
+- The words are worked out from what is sent, which still shows below them as
+  before, with a long argument cut at 200 characters. Read them before you
+  answer: the model's reply afterwards can say something else.
+- A time with no time zone is shown as it is, and Hearth does not say whose
+  time it is: the server decides. Google's says it takes yours. A zone
+  Hearth cannot read is shown in quotes, with a line that says so.
+  Windows' names, such as "Eastern Standard Time", are among those, and with
+  Hearth on Windows itself so is every name but UTC.
+- An offset in the time counts before a time zone named beside it. If the two
+  differ, or Hearth cannot read the zone's name, a line says so: which one the
+  server goes by is not known.
+- A time zone named beside a time is taken to be that time's. A tool that
+  only reads can have one for its reply instead: Outlook.com's
+  `get-calendar-view` takes a time with no offset as UTC, whatever `timezone`
+  says.
+- Any server's tool gets this, and so do Hearth's own, but for `bash`: a date
+  or a time is known by how it is written (`2026-12-25`, or that with a time),
+  when it is all there is in the argument. A date inside a longer text shows
+  no line, nor does one that does not exist, such as February 30. A time with
+  no date (`13:00`) shows none either.
+- A start and an end are one line when their names say that they belong
+  together, as `startTime` and `endTime` do. With more in the call than that,
+  or less, each line starts with the argument's name: `startTime: Friday, ...`.
+  A `from` and a `to` get a line each, as they can be the old time and the new
+  one.
+- An end before its start is pointed out.
+- For an event the call says is all day, the prompt names the last day too.
+  Google and Outlook take the day after it as the end.
+- Past 20 dates and times, Hearth only says how many more there are.
+
 ### When a server asks you something
 
 A server can put a question of its own to you in the middle of a call (MCP

@@ -117,7 +117,9 @@ the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
 and you get the prompt back to say what to do instead. The prompt shows characters a terminal would not, such
 as a carriage return, an escape sequence or a newline, as escapes like `\r`,
 `\x1b` or `\n`, so a command cannot hide part of itself; a command that has any
-also shows each backslash doubled. For `bash`, `a` covers one program (or one subcommand,
+also shows each backslash doubled. A date or a time in a call's arguments is
+also shown in words above them, as `Friday, December 25, 2026, 1:00 PM to
+2:00 PM`: see [Dates and times](MCP-Servers#dates-and-times). For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`
 or `docker compose ps`, the word after it too; for a subcommand that runs a
 program, such as `uv run pytest`, that program too). It never covers a command that chains,
