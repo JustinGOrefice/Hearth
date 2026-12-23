@@ -186,20 +186,35 @@ class ToolContext:
             candidate = self.cwd / candidate
         return candidate.resolve()
 
+    def in_another_folder(self, path: Path) -> bool:
+        """Whether path is in a folder that exists and is not the project's.
+
+        Such a folder is likely meant, where one that does not exist was made
+        up. One that holds the working directory does not count: a path in it
+        has more likely lost a folder on the way.
+        """
+        folder = path.parent
+        # Both forms: `cd` through a link leaves cwd as it was given.
+        here = (self.cwd, self.cwd.resolve())
+        return folder.is_dir() and not any(
+            folder.is_relative_to(cwd) or cwd.is_relative_to(folder) for cwd in here
+        )
+
     def missing(self, what: str, path: Path) -> ToolError:
         """The error for a path that does not exist.
 
         Small models often make up an absolute path from the working directory
         (dropping a folder, or inventing one), so a missing path outside it
-        gets a pointer back, and to a file of the same name if there is one.
-        When several files in the project have that name, they are listed.
+        gets a pointer back, and to a file of the same name if there is one,
+        unless the path is in another folder that exists (#354). When several
+        files in the project have that name, they are listed.
         """
         message = f"no such {what}: {path}"
         if not path.is_relative_to(self.cwd):
             message += (
                 f". The working directory is {self.cwd}; give paths relative to it"
             )
-            if (self.cwd / path.name).exists():
+            if (self.cwd / path.name).exists() and not self.in_another_folder(path):
                 message += f", such as {path.name}"
         elif what != "folder":
             found = self.candidates(str(path.relative_to(self.cwd)), "file")
@@ -383,6 +398,12 @@ class Tool(ABC):
         Returns the arguments to use and a note for the model, empty when
         nothing was changed. This runs before the permission check, so the
         user is asked about the file that will really be touched.
+
+        A path in another folder that exists is left alone: asked to change
+        notes/todo.md, which was in notes/lists, edit_file changed the
+        project's todo.md (#354). Unless it is a path in the project with a
+        slash too many: on Linux /lib/x.js can mean lib/x.js, though /lib
+        exists.
         """
         given = args.get("path")
         if self.path_kind is None or not isinstance(given, str) or not given:
@@ -392,7 +413,14 @@ class Tool(ABC):
         found = ctx.candidates(given, self.path_kind)
         if len(found) != 1:
             return args, ""
-        relative = found[0].relative_to(ctx.cwd).as_posix() or "."
+        inside = found[0].relative_to(ctx.cwd)
+        path = Path(given)
+        extra_slash = (
+            path.root and not path.drive and path.parts[1:-1] == inside.parts[:-1]
+        )
+        if not extra_slash and ctx.in_another_folder(ctx.resolve(given)):
+            return args, ""
+        relative = inside.as_posix() or "."
         note = f"(There is no {self.path_kind} at {given}; used {relative} instead.)"
         return {**args, "path": relative}, note
 
