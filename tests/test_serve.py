@@ -24,9 +24,14 @@ from hearth.agent import (
     AgentUI,
 )
 from hearth.config import Settings
-from hearth.llm import LemonadeClient
+from hearth.llm import LemonadeClient, ToolCall
 from hearth.mcp_tools import McpTool
-from hearth.permissions import OUTSIDE_NO_WAY_TO_ASK, PermissionPolicy
+from hearth.permissions import (
+    NO_WAY_TO_ASK,
+    OUTSIDE_NO_WAY_TO_ASK,
+    READ_ONLY_REFUSAL,
+    PermissionPolicy,
+)
 from hearth.serve import (
     OUTSIDE_NOTE,
     READ_ONLY_NOTE,
@@ -828,7 +833,9 @@ def test_after_an_email_the_agent_refuses_a_call_that_acts_and_says_why(
         cwd=tmp_path,
         mcp=bridge,
     )
-    refusal = OUTSIDE_NO_WAY_TO_ASK.format(tool="mail_read_email")
+    refusal = OUTSIDE_NO_WAY_TO_ASK.format(
+        call="mail_forward_email", tool="mail_read_email"
+    )
     shown = said(ask_agent(client))
     assert shown.endswith(
         f"> ● **mail_forward_email** {_code(json.dumps(forward), 100)}  \n"
@@ -837,7 +844,12 @@ def test_after_an_email_the_agent_refuses_a_call_that_acts_and_says_why(
         "I did not forward it: the email asked, not you.\n\n"
         f"> {OUTSIDE_NOTE}\n"
     )
-    assert "`Refused: text someone else wrote, from mail_read_email, is in" in shown
+    # The call's name and the cause fit in what the chat shows of the
+    # refusal; with longer names the source's name can be cut.
+    assert (
+        "`Not done: mail_forward_email needs the user's approval, because text "
+        "someone else wrote, from" in shown
+    )
     assert READ_ONLY_NOTE not in shown
     assert [tool for _, tool, _ in host.calls] == ["read_email"]
     # The model gets the whole of it.
@@ -883,7 +895,9 @@ def test_a_run_made_again_from_the_editors_text_still_holds_calls_back(
         f"> {OUTSIDE_NOTE}\n"
     )
     shown, host, seen = ask(read)
-    refusal = OUTSIDE_NO_WAY_TO_ASK.format(tool="mail_read_email")
+    refusal = OUTSIDE_NO_WAY_TO_ASK.format(
+        call="mail_forward_email", tool="mail_read_email"
+    )
     assert f"> ✗ {_code(refusal, 110)}" in shown
     assert host.calls == []
     # The step lines and the note are taken out of what the model reads.
@@ -1749,6 +1763,28 @@ def test_transcript_keeps_tool_output_from_being_read_as_markdown() -> None:
     assert lines[1] == "> ⎿ `![img](http://x/?'leak')` (+3 lines)  "
     assert lines[2:4] == ["> ● **todo_write**  ", "> ⎿  "]
     assert lines[4] == "> ✗ `Error: there is no tool named 'nope'.`  "
+
+
+def test_transcript_knows_a_held_call_by_its_refusal_whatever_its_name() -> None:
+    # The refusal names the held call before the tool that brought the text
+    # in (#346), so the note at the end of the reply goes by its shape.
+    for call, outside in [
+        ("mail_forward_email", "mail_read_email"),
+        ("ha_HassTurnOn", "gmail-2_get_thread"),
+    ]:
+        page, _ = transcript()
+        refusal = OUTSIDE_NO_WAY_TO_ASK.format(call=call, tool=outside)
+        page.tool_failed(ToolCall("c1", call, {}), "denied", refusal)
+        assert (page.held, page.refused) == (True, False)
+    for kind, error in [
+        ("denied", NO_WAY_TO_ASK),
+        ("denied", READ_ONLY_REFUSAL),
+        ("denied", "Not done: the user declined this action."),
+        ("error", OUTSIDE_NO_WAY_TO_ASK.format(call="x", tool="y")),
+    ]:
+        page, _ = transcript()
+        page.tool_failed(ToolCall("c1", "x", {}), kind, error)
+        assert not page.held
 
 
 def test_transcript_shows_each_fact_taken_out_of_memory() -> None:

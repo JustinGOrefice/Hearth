@@ -289,8 +289,14 @@ _STEP_LINE = re.compile(
 )
 # The line a call starts with, which names its tool.
 _CALL_LINE = re.compile(r"^> ● \*\*(?P<tool>[^*\n]+)\*\*", re.MULTILINE)
-# How the refusal of a call held for someone else's text begins.
-_HELD = OUTSIDE_NO_WAY_TO_ASK.split("{tool}")[0]
+# How the refusal of a call held for someone else's text begins, up to the
+# tool that brought the text in: "Not done: NAME needs the user's approval,
+# because text someone else wrote, from ".
+_HELD = re.compile(
+    re.escape(OUTSIDE_NO_WAY_TO_ASK.split("{tool}")[0]).replace(
+        re.escape("{call}"), r"\S+"
+    )
+)
 
 
 class Transcript(AgentUI):
@@ -366,7 +372,7 @@ class Transcript(AgentUI):
         # its refusal says why (#339): --mode auto would not change it.
         if kind == "denied" and error.startswith(READ_ONLY_REFUSAL):
             self.refused = True
-        if kind == "denied" and error.startswith(_HELD):
+        if kind == "denied" and _HELD.match(error):
             self.held = True
 
     def notice(self, text: str) -> None:
