@@ -129,9 +129,12 @@ pipes, redirects or nests others, one with an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
-everything; `readonly` refuses all changes. Commands such as `rm -rf /`,
-`mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are always
-blocked, with the device quoted or not (a command that only reads, such as
+everything, but for the MCP servers' tools that ask every time (see [MCP
+servers](MCP-Servers#permissions)), among them every one that acts once an
+email is read (see "Text from outside" below); `readonly` refuses all
+changes. Commands such as `rm -rf /`, `mkfs`, `dd` onto a disk or output
+sent to one (`> /dev/sda`) are always blocked, with the device quoted or not
+(a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
 terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
 last-resort safety net, not a sandbox:
@@ -220,7 +223,16 @@ about 70 tokens a result. Search results get none, and nor does what `read_file`
 - **Your files.** A file in your project is yours, and "do what TODO.md
   says" asks for what it says.
 
-See [Trust](MCP-Servers#trust) for how much the notes stop.
+See [Trust](MCP-Servers#trust) for how much the notes stop: a small model
+still often does what an email tells it to. So once a result of a tool in
+`from_others` is in the conversation, every call to an MCP server's tool
+that acts asks first, in `auto` mode too, with no "always" to answer, until
+`/reset` (#339). The question says so: "Text someone else wrote is in the
+conversation, from mail_get_thread." Tools in the entry's `read_only` or
+`drafts` run as before, and so do Hearth's own: a web page holds nothing back,
+or coding in `auto` mode would ask after every page read. `hearth serve`
+has nobody to ask, and refuses such a call, saying why. See [After someone
+else's text](MCP-Servers#after-someone-elses-text).
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.

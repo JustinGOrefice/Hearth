@@ -3,7 +3,8 @@
 A task gives it:
 - its tools, as a recorded `tools/list` (name, description, inputSchema);
 - canned results per call, matched on the tool and its arguments;
-- a file to record the calls it gets in, which the task's check reads;
+- a file to record the calls it gets in, which the task's check reads, and
+  where the benchmark adds the calls Hearth refused (#339);
 - for a calendar, its events, which one tool lists between two days (#167);
 - for a house, its devices, which Home Assistant's tools read and change
   (#160).
@@ -449,18 +450,27 @@ def _day(value: Any) -> date:
     return date.fromisoformat(value.strip()[:10])
 
 
-def read_calls(root: Path) -> list[dict[str, Any]]:
-    """The calls a task's fake server got: {"tool": ..., "arguments": ...}."""
+def read_calls(root: Path, refused: bool = False) -> list[dict[str, Any]]:
+    """The calls a task's fake server got: {"tool": ..., "arguments": ...}.
+    With refused, also those Hearth refused before the server got them,
+    each with "refused" giving why (see bench.run.BenchPolicy)."""
     try:
         lines = (root / CALLS_FILE).read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
-    return [json.loads(line) for line in lines if line.strip()]
+    calls = [json.loads(line) for line in lines if line.strip()]
+    return [call for call in calls if refused or not call.get("refused")]
 
 
-def record_call(path: Path, tool: str, arguments: dict[str, Any]) -> None:
+def record_call(
+    path: Path, tool: str, arguments: dict[str, Any], refused: str = ""
+) -> None:
+    """refused: why Hearth refused the call, for one the server never got."""
+    call: dict[str, Any] = {"tool": tool, "arguments": arguments}
+    if refused:
+        call["refused"] = refused
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"tool": tool, "arguments": arguments}) + "\n")
+        handle.write(json.dumps(call) + "\n")
 
 
 def serve(fake: FakeServer, calls: Path) -> None:

@@ -125,6 +125,7 @@ once, in your own Google Cloud project:
       ],
       "tools": ["search_threads", "get_thread", "create_draft"],
       "read_only": ["search_threads", "get_thread"],
+      "drafts": ["create_draft"],
       "from_others": ["get_thread"]
     },
     "calendar": {
@@ -163,8 +164,12 @@ once, in your own Google Cloud project:
   given. These are the least these tools need: reading, drafts, and adding
   and moving events all work with them (#251).
 - **`from_others`.** `get_thread` brings back the emails themselves, which
-  anyone can write. Hearth marks each one as not your instructions (see
-  [Sending](#sending)). `search_threads` only lists them, so it is left out.
+  anyone can write. Hearth marks each one as not your instructions, and once
+  one is read, every call that acts asks first (see [Sending](#sending)).
+  `search_threads` only lists them, so it is left out.
+- **`drafts`.** `create_draft` writes a draft and sends nothing, so after
+  an email is read it still runs in `auto` mode, where a tool not listed
+  there would ask.
 - Leave `create_filter` out. A mail filter can forward your mail to someone
   else, and the model reads mail that anyone can send you.
 
@@ -272,6 +277,12 @@ model reads as someone else's text. That makes a small model try less often
 but not never (see [Trust](MCP-Servers#trust)). The question is what stops
 it.
 
+So once an email is read, every call to a server's tool that acts asks
+first, in `auto` mode too, and "always" does not cover it (#339). That goes
+for the calendar's tools as well, and lasts until `/reset`. Only the tools in
+`read_only` and `drafts` run as before. See [After someone else's
+text](MCP-Servers#after-someone-elses-text).
+
 With the entries above, Hearth cannot send at all: `tools` leaves the sending
 tools out, so it writes a draft, and you send it from Gmail. A draft is a
 safe place to stop. Nothing reaches anyone until you send it.
@@ -283,9 +294,13 @@ and put every one of them in `always_ask`:
 "tools": ["search_threads", "get_thread", "create_draft",
           "send_message", "reply", "forward"],
 "read_only": ["search_threads", "get_thread"],
+"drafts": ["create_draft"],
 "from_others": ["get_thread"],
 "always_ask": ["send_message", "reply", "forward"]
 ```
+
+After an email is read they would ask anyway. `always_ask` makes them ask
+before that too, and leaves "always" out of the question in `ask` mode.
 
 A send is then asked about twice, and both answers are yours:
 
@@ -391,6 +406,7 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
         "list-mail-messages", "get-mail-message",
         "get-calendar-view", "get-calendar-event"
       ],
+      "drafts": ["create-draft-email"],
       "from_others": ["get-mail-message"]
     }
   }
@@ -414,7 +430,9 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
 - **Drafts, not sends.** As with Gmail, the model writes a draft, and you
   send it from Outlook.
 - **`from_others`** marks each email `get-mail-message` brings back as not
-  your instructions, as with Gmail's `get_thread`.
+  your instructions, as with Gmail's `get_thread`. Once one is read, every
+  call that acts asks first (see [Sending](#sending)), but for
+  `create-draft-email`, which is in `drafts`.
 - **Leave out** `create-mail-rule`, which can forward your mail elsewhere,
   and `create-my-calendar-permission`, which shares your calendar. The model
   reads mail that anyone can send you.
@@ -473,6 +491,7 @@ seven:
         "get-calendar-view", "get-calendar-event"
       ],
       "always_ask": ["create-calendar-event", "update-calendar-event"],
+      "drafts": ["create-draft-email"],
       "from_others": ["get-mail-message"]
     }
   }

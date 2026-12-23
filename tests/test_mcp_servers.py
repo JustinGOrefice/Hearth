@@ -2188,6 +2188,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
                       "unlock",
                       {"tool": "echo", "unless": {"text": ["hi", "bye"]}},
                   ],
+                  "drafts": ["comment"],
                   "from_others": ["echo"]},
             "gone": {"command": "no-such-program-hearth"},
         },
@@ -2200,6 +2201,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
     assert "t_unlock: always asks, ~" in text and "destructiveHint=True" in text
     assert "t_echo: always asks, unless text is bye or hi, from others, ~" in text
+    assert "t_comment: asks in ask mode, drafts, ~" in text
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
 
@@ -2207,7 +2209,12 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    entry = {"command": sys.executable, "args": [SERVER], "from_others": ["echo"]}
+    entry = {
+        "command": sys.executable,
+        "args": [SERVER],
+        "from_others": ["echo"],
+        "drafts": ["comment"],
+    }
     write_config(settings.home, {"t": entry})
     monkeypatch.setattr(cli, "SCHEMA_WARNING", 10)
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
@@ -2223,6 +2230,7 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         assert "t · running · " in ui.out.getvalue()  # type: ignore[attr-defined]
         assert "  t_add\n" in ui.out.getvalue()  # type: ignore[attr-defined]
         assert "  t_echo  [from others]\n" in ui.out.getvalue()  # type: ignore[attr-defined]
+        assert "  t_comment  [drafts]\n" in ui.out.getvalue()  # type: ignore[attr-defined]
     finally:
         cli.close_mcp(bridge)
 
@@ -2237,6 +2245,24 @@ def test_from_others_marks_its_tools_and_a_name_that_is_no_tool_is_said(
             "MCP server t: `from_others` in its entry names 'ech', which is not "
             "one of its tools, so no result is marked as someone else's text "
             "for it. Did you mean 'echo'? `hearth --doctor` lists its tools."
+        ]
+
+
+def test_drafts_marks_its_tools_and_a_name_that_is_no_tool_is_said(
+    home: Path,
+) -> None:
+    # Once an email is in, a tool not in drafts asks in auto mode (#339): a
+    # name that matches nothing would make the user's own drafts ask.
+    with bridge_for(stdio(drafts=["echo", "ech"]), home=home) as bridge:
+        tools = bridge.list_tools()
+        assert tools["t_echo"].draft and not tools["t_add"].draft
+        assert not tools["t_echo"].asks_after_outside_text({"text": "hi"})
+        assert tools["t_add"].asks_after_outside_text({"a": 1, "b": 2})
+        assert bridge.take_notices() == [
+            "MCP server t: `drafts` in its entry names 'ech', which is not one "
+            "of its tools, so nothing is let through as a draft for it once "
+            "someone else's text is in the conversation. Did you mean 'echo'? "
+            "`hearth --doctor` lists its tools."
         ]
 
 

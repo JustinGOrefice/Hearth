@@ -1476,7 +1476,7 @@ def test_the_user_is_asked_about_the_corrected_path(
     (tmp_path / "api.py").write_text("old\n")
     asked: list[dict[str, Any]] = []
 
-    def confirm(tool: Tool, args: dict[str, Any]) -> str:
+    def confirm(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append(args)
         return "y"
 
@@ -1514,7 +1514,7 @@ def test_a_no_ends_the_turn_instead_of_the_model_asking_again(
     # each (#230). The second reply here is never asked for.
     asked: list[str] = []
 
-    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+    def refuse(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append(args["command"])
         return "n"
 
@@ -1557,7 +1557,7 @@ def test_calls_after_a_no_in_the_same_reply_are_not_asked_about_or_run(
     (tmp_path / "notes.txt").write_text("buy milk\n")
     asked: list[str] = []
 
-    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+    def refuse(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append(tool.name)
         return "n"
 
@@ -1601,7 +1601,7 @@ def test_with_nobody_to_answer_a_call_is_refused_and_the_turn_goes_on(
         Completion("I could not run the tests here."),
     )
     agent = make_agent(model, settings, tmp_path, mode="ask")
-    agent.policy.confirm = lambda tool, args: None
+    agent.policy.confirm = lambda tool, args, outside: None
 
     assert agent.run("run the tests") == "I could not run the tests here."
     assert tool_results(agent) == [NO_WAY_TO_ASK]
@@ -1707,7 +1707,7 @@ def test_the_same_call_that_keeps_failing_ends_the_turn(
     agent = make_agent(model, settings, tmp_path, mode="ask")
     asked: list[str] = []
 
-    def confirm(tool: Tool, args: dict[str, Any]) -> str:
+    def confirm(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append(args["when"])
         return "y"
 
@@ -3016,7 +3016,7 @@ def test_the_model_corrects_and_forgets_what_it_remembered(
     before = settings.memory_path.read_text(encoding="utf-8")
     model = FakeModel(Completion("", tool_calls=[call("forget", fact="pnpm")]))
     agent = make_agent(model, settings, tmp_path, mode="ask")
-    agent.policy.confirm = lambda tool, args: "n"
+    agent.policy.confirm = lambda tool, args, outside: "n"
     assert agent.run("forget what I use") == DECLINED_NOTE.format(tool="forget")
     assert settings.memory_path.read_text(encoding="utf-8") == before
 
@@ -4141,7 +4141,7 @@ def test_a_call_written_as_json_needs_permission_like_any_call(
     path = inventory(tmp_path)
     asked: list[tuple[str, dict[str, Any]]] = []
 
-    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+    def refuse(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append((tool.name, args))
         return "n"
 
@@ -4464,7 +4464,7 @@ def test_a_call_written_as_python_needs_permission_like_any_call(
     path = inventory(tmp_path)
     asked: list[tuple[str, dict[str, Any]]] = []
 
-    def refuse(tool: Tool, args: dict[str, Any]) -> str:
+    def refuse(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
         asked.append((tool.name, args))
         return "n"
 

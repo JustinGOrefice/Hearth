@@ -302,6 +302,12 @@ class Tool(ABC):
         """Whether this call asks in every mode, with no "always" to answer."""
         return self.always_ask
 
+    def asks_after_outside_text(self, args: dict[str, Any]) -> bool:
+        """Whether this call asks as asks_always does once text someone else
+        wrote is in the conversation (#339). None of Hearth's own tools do:
+        a web page would make coding in auto mode ask after every fetch."""
+        return False
+
     def always_covers(self, args: dict[str, Any]) -> str | None:
         """What an "always" answer to this call covers when that is less than
         the whole tool, in words for the prompt. None for the whole tool."""

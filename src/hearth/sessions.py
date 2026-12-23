@@ -64,6 +64,12 @@ class Session:
     title: str = ""
     # The file it was read from or is written to; set by save and load.
     path: Path | None = None
+    # The tool that first brought text someone else wrote into it, such as
+    # an email, which makes every MCP call that acts ask (Agent.outside_from,
+    # #339). outside_saved is False for a file saved before that, which kept
+    # no such record: see `outside`.
+    outside_from: str | None = None
+    outside_saved: bool = True
 
     @property
     def file_name(self) -> str:
@@ -71,6 +77,13 @@ class Session:
 
     def turns(self, is_turn_start: Callable[[dict[str, Any]], bool]) -> int:
         return sum(1 for m in self.messages if is_turn_start(m))
+
+    def outside(
+        self, found_in: Callable[[list[dict[str, Any]]], str | None]
+    ) -> str | None:
+        """outside_from, or for a file saved before #339 what found_in finds
+        in the messages (agent.outside_source)."""
+        return self.outside_from if self.outside_saved else found_in(self.messages)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -85,6 +98,7 @@ class Session:
             "backend": self.backend,
             "todos": self.todos,
             "short_ids": self.short_ids,
+            "outside_from": self.outside_from,
             "messages": [as_saved(message) for message in self.messages],
         }
 
@@ -184,6 +198,9 @@ def load(path: Path) -> Session:
             for pair in short_ids.values()
         ):
             raise TypeError("short_ids is not a table of names")
+        outside = data.get("outside_from")
+        if outside is not None and not isinstance(outside, str):
+            raise TypeError("outside_from is not a tool's name")
         started = datetime.fromisoformat(data["started"])
         updated = datetime.fromisoformat(data.get("updated") or data["started"])
         return Session(
@@ -202,6 +219,8 @@ def load(path: Path) -> Session:
             id=str(data.get("id", "")),
             title=str(data.get("title", "")),
             path=path,
+            outside_from=outside,
+            outside_saved="outside_from" in data,
         )
     except (KeyError, TypeError, ValueError) as exc:
         what = f"{exc.args[0]} is missing" if isinstance(exc, KeyError) else str(exc)
