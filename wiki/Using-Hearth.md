@@ -403,7 +403,10 @@ mode; listing them does not.
   Windows PowerShell on Windows and from WSL). A reminder is shown once,
   either by the watcher or by a session. If the watcher was not running when
   one came due, the next session shows it, with the time it was due; so
-  does it when a notification fails. Where there is no way to show one
+  does it when a notification fails. With Do Not Disturb on, Windows puts the
+  notification in the notification centre (Win+N) and shows nothing on screen.
+  The reminder then counts as shown, so no session shows it again (tried from
+  WSL on Windows 11, #214). Where there is no way to show one
   (Linux without `notify-send`), the watcher does not start.
   `hearth --doctor` says whether the watcher is running.
 - **When a repeat is missed.** It shows once, late, with the last time it was

@@ -101,8 +101,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   id (see [Long ids](MCP-Servers#long-ids)). A wrong name is refused, never
   put right to the closest one. It also saves the tokens of those ids on
   every step. With a scripted model that copies an id that way, the event moves
-  in 2 steps, where it was still not moved after 25 before. No real model has
-  been run with it yet (#251).
+  in 2 steps, where it was still not moved after 25 before. With the short
+  names `bonsai-2:27b` moved the right event in 10 of 10 runs on a made-up
+  mailbox, and then on a real Outlook.com calendar (#251). With whole ids it
+  was 8 of 10 (see [Choosing a model](Choosing-a-Model)).
 - **Arguments that are almost JSON.** gpt-oss writes a trailing comma
   (`{"path": "notes.txt",}`) or a stray quote after a number
   (`"limit": 50"}`), and asking again for valid JSON costs a step. Outside
