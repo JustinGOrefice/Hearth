@@ -1873,13 +1873,15 @@ def test_a_message_sent_in_pieces_is_put_back_together() -> None:
     assert rejoined([later, answer, shown, alone]) == [later, answer, shown, alone]
 
 
+AND_NOW = "<current_datetime>9:42</current_datetime>\n\nAnd now?"
+
+
 @pytest.mark.parametrize(
     "following",
     [
-        "<current_datetime>9:42</current_datetime>\n\nAnd now?",
+        AND_NOW,
         # With text selected in the editor, that comes before the time.
-        "<ide_selection>\nx = 1\n</ide_selection>\n\n"
-        "<current_datetime>9:42</current_datetime>\n\nAnd now?",
+        f"<ide_selection>\nx = 1\n</ide_selection>\n\n{AND_NOW}",
         # Typed while a request that failed is made again.
         "Never mind.",
         # /compact
