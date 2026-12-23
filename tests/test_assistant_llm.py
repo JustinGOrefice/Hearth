@@ -1832,6 +1832,59 @@ def test_gpt_oss_requests_are_flattened_and_others_are_not() -> None:
     assert sent[1]["messages"] == history
 
 
+@pytest.mark.parametrize("model", ["Qwen3.5-9B-GGUF", "Qwen3.5-4B-NPU"])
+def test_tool_call_arguments_go_to_lemonade_as_json_objects(model: str) -> None:
+    # llama-server reads each call's arguments in the conversation as JSON,
+    # and refused the whole request at a write_file call the window had cut
+    # off (#312). Arguments that are an object go as they were written, for
+    # llama.cpp's prompt cache.
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return stream_response(sse(delta(content="ok", finish_reason="stop")))(request)
+
+    # Qwen3.5-9B-GGUF's call in #175's run, shortened.
+    cut = (
+        '{"path":"docs/reports.md","content":"stars_per_feed: 14 days\\n'
+        "duplicates_per_week: "
+    )
+    written = [
+        cut,
+        '{"path": "a.txt" ,"content":"x"}',
+        '{"path": "a.txt",}',  # a slip load_json puts right
+        "",
+        "[]",
+    ]
+    history: list[dict[str, Any]] = [{"role": "user", "content": "document it"}]
+    for n, arguments in enumerate(written):
+        history += [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{n}", "type": "function",
+                 "function": {"name": "write_file", "arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": f"c{n}", "content": "Error: x"},
+        ]  # fmt: skip
+
+    make_client(handler).chat(history, model=model)
+
+    def arguments_in(messages: list[dict[str, Any]]) -> list[str]:
+        return [
+            call["function"]["arguments"]
+            for message in messages
+            for call in message.get("tool_calls", [])
+        ]
+
+    assert arguments_in(sent[0]["messages"]) == [
+        "{}",
+        '{"path": "a.txt" ,"content":"x"}',
+        '{"path": "a.txt"}',
+        "{}",
+        "{}",
+    ]
+    # The conversation keeps the calls as they were written.
+    assert arguments_in(history) == written
+
+
 def test_harmony_reply_with_a_stray_role_prefix() -> None:
     body = sse(
         delta(content="assistant<|channel|>analysis<|message|>Check.<|end|>"),
