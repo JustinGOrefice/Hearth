@@ -501,7 +501,8 @@ def parse_repeat(text: str) -> Repeat | None:
         if rest[: clock.start()].endswith("in "):
             raise unreadable  # "in 3 weekdays" is a day, not 15:00
         rest = rest[: clock.start()] + " " + rest[clock.end() :]
-    if any(word not in _FILLER and word != "and" for word in rest.split()):
+    # "every morning this weekend" is over on Sunday, so "this" is no filler here.
+    if any(word == "this" or word not in {*_FILLER, "and"} for word in rest.split()):
         raise unreadable
     if len(parts) > 1 or (_EVERY_DAY in named and len(named) > 1):
         raise unreadable  # "daily on weekdays"
@@ -513,7 +514,11 @@ def parse_repeat(text: str) -> Repeat | None:
     part = parts[0] if parts else None
     [(hour, minute)] = _hours(clock, part, True, original)
     if part in ("evening", "night") and 5 <= hour < 17:
-        raise unreadable  # "every night at 12", or at 1
+        # "every night at 12", or at 1. Hearth can do it once it knows which.
+        raise TimeError(
+            f"{original!r} is not clear. Ask the user if the time is am or pm, "
+            "then give it with the days alone, as in 'every day at 12am'."
+        )
     return Repeat(frozenset().union(*named) or _EVERY_DAY, hour, minute)
 
 

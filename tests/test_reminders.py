@@ -603,8 +603,8 @@ def test_reads_a_repeat_and_its_first_time(
         "every monday at 9 and thursday at 10", "every weekday except friday at 9",
         "every day until friday at 9", "every day at 9 for 2 weeks",
         "daily on weekdays at 9", "every morning and evening at 8",
-        "every day at 8 tonight", "in 3 weekdays", "every night at 12",
-        "every night at 1",
+        "every day at 8 tonight", "in 3 weekdays", "every morning this weekend",
+        "every evening this friday at 8", "every weekday this week at 9",
     ],
 )  # fmt: skip
 def test_a_repeat_it_does_not_do_is_refused_with_those_it_does(text: str) -> None:
@@ -619,6 +619,21 @@ def test_a_repeat_it_does_not_do_is_refused_with_those_it_does(text: str) -> Non
 def test_a_repeat_with_no_time_of_day_is_not_guessed(text: str) -> None:
     with pytest.raises(TimeError, match="gives no time of day. Ask the user for one"):
         parse_repeat(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["every night at 12", "every night at 1", "every evening at 4",
+     "every friday night at 12:30"],
+)  # fmt: skip
+def test_an_hour_that_is_not_at_night_is_asked_about(text: str) -> None:
+    """Hearth reads 12 as noon and 1 as 13:00, and does midnight every day:
+    the user must not be told that it does not."""
+    with pytest.raises(TimeError, match="if the time is am or pm") as refused:
+        parse_repeat(text)
+    assert "do not work" not in str(refused.value)
+    for shown in re.findall(r"as in '([^']+)'", str(refused.value)):
+        assert str(repeat(shown)) == "every day at 00:00"
 
 
 def test_a_repeat_at_no_time_of_day_is_an_error() -> None:
@@ -749,6 +764,14 @@ def test_a_repeat_on_time_after_missed_days_is_not_called_late(path: Path) -> No
     at = NINE + DAY + timedelta(seconds=20)
     [taken] = reminders.take_due(path, at)
     assert reminders.announcement(taken, at) == "standup"
+
+
+def test_a_clock_set_back_does_not_show_a_repeat_twice(path: Path) -> None:
+    set_repeat(path)
+    assert len(reminders.take_due(path, NINE + timedelta(seconds=1))) == 1
+    for minutes in (-5, 0, 1):
+        assert reminders.take_due(path, NINE + timedelta(minutes=minutes)) == []
+    assert [r.due for r in reminders.pending(path)] == [NINE + DAY]
 
 
 def test_a_session_and_the_watcher_at_once_deliver_a_repeat_once(path: Path) -> None:

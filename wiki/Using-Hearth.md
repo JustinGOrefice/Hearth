@@ -379,12 +379,13 @@ mode; listing them does not.
   thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
   set for every weekday at 09:00, first on Fri 11 Dec, 09:00 (in 18 hours):
   join standup`. A repeat needs a time of day, and has only one: `every
-  monday` is refused. A part of the day is a time: `every morning` is 9:00,
-  `every afternoon` 15:00, `every evening` 18:00 and `every night` 20:00. The
-  time of day stays the same across a change of the clocks. Cancelling a
-  repeat ends it. Hearth does not do repeats by the hour, every other week, by
-  the month or year, or with an end date; it refuses them and says which it
-  does.
+  monday` is refused. As above, with no am or pm, 1 to 6 is afternoon: `every
+  weekday at 6` is 18:00. A part of the day is a time: `every morning` is
+  9:00, `every afternoon` 15:00, `every evening` 18:00 and `every night`
+  20:00. The time of day stays the same across a change of the clocks. The
+  list shows how a reminder repeats, and cancelling it ends the repeat. Hearth
+  does not do repeats by the hour, every other week, by the month or year, or
+  with an end date; it refuses them and says which it does.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
