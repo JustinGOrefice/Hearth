@@ -14,6 +14,9 @@ Logging in needs a terminal, so only `hearth mcp login NAME` does it.
 `hearth`, `-p` and `serve` use the tokens saved then, and say which command
 to run when there are none. When they cannot be refreshed, they say why, and
 what helps: a new login does not help against a wrong client secret.
+
+A login keeps what it gets in memory, and leaves the saved sign-in alone until
+the server has started with the new one (see `TokenStore.replace_saved`).
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import webbrowser
@@ -30,11 +34,15 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
-from mcp.client.auth import OAuthClientProvider
+from mcp.client.auth import (
+    OAuthClientProvider,
+    OAuthRegistrationError,
+    OAuthTokenError,
+)
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
     issuers_match,
@@ -47,8 +55,10 @@ from mcp.shared.auth import (
     OAuthToken,
 )
 
-from . import __version__
+from . import __version__, reminders
 from .mcp_config import ServerConfig
+
+T = TypeVar("T")
 
 KEYRING_SERVICE = "hearth-mcp"
 # How long the listener waits for the browser to come back.
@@ -76,7 +86,11 @@ class LoginNeeded(Exception):
         self.server = server
 
 
-# -- a renewal that failed --------------------------------------------------------
+class LoginRefused(Exception):
+    """The sign-in service gave a login no tokens: why, in Hearth's words."""
+
+
+# -- a sign-in or renewal that failed ---------------------------------------------
 
 # An OAuth error code: lower-case words with underscores between them, as every
 # registered one is. What a service sends in its place is not shown, as it is
@@ -93,6 +107,15 @@ class FailedRenewal:
 
     status: int
     code: str = ""  # its OAuth error code, or "" without one that can be shown
+
+    @property
+    def said(self) -> str:
+        """All that is shown of the answer."""
+        return f"HTTP {self.status}" + (f", {self.code}" if self.code else "")
+
+    @property
+    def about_client(self) -> bool:
+        return self.code in {"invalid_client", "unauthorized_client"}
 
     @property
     def refused(self) -> bool:
@@ -118,7 +141,7 @@ def why_not_renewed(server: ServerConfig, failed: FailedRenewal) -> str:
     """Why the saved sign-in was not renewed, and what to do about it. Names
     the entry's keys and the environment variables they come from, never a
     value."""
-    said = f"HTTP {failed.status}" + (f", {failed.code}" if failed.code else "")
+    said = failed.said
     login = f"run `hearth mcp login {server.name}`"
     if not failed.refused:
         return (
@@ -131,23 +154,39 @@ def why_not_renewed(server: ServerConfig, failed: FailedRenewal) -> str:
             f"({said}). To sign in again, {login}"
         )
     why = "its sign-in was not renewed: the sign-in service "
-    about_client = failed.code in {"invalid_client", "unauthorized_client"}
-    if server.client_id is None or is_this_machine(server.client_id):
-        # No client of the user's own to check: Hearth registered itself, or
-        # goes by its own address, and does so again at a login.
-        why += "does not accept Hearth any more" if about_client else "refused"
+    if (client := _own_client(server)) is None:
+        why += "does not accept Hearth any more" if failed.about_client else "refused"
         return f"{why} ({said}). To sign in again, {login}"
+    not_taken, check = client
+    why += not_taken if failed.about_client else "refused"
+    if failed.code == "invalid_client":
+        return f"{why} ({said}). {check}. A new login would send the same, and fail"
+    return f"{why} ({said}). {check}. If nothing is wrong there, {login}"
+
+
+def why_not_signed_in(server: ServerConfig, failed: FailedRenewal) -> str:
+    """The same for a login that got no tokens."""
+    client = _own_client(server)
+    if client is None or not (failed.refused and failed.about_client):
+        return f"the sign-in service gave no tokens ({failed.said})"
+    not_taken, check = client
+    return f"the sign-in service {not_taken} ({failed.said}). {check}"
+
+
+def _own_client(server: ServerConfig) -> tuple[str, str] | None:
+    """How to say that a client of the user's own was refused, and what to check
+    then. None where Hearth registers itself, or goes by its own address, and
+    does so again at a login."""
+    if server.client_id is None or is_this_machine(server.client_id):
+        return None
     sent, keys = "client ID", "`client_id`"
     if server.client_secret:
         sent, keys = "client ID or secret", "`client_id` and `client_secret`"
-    why += f"does not accept the {sent} it was sent" if about_client else "refused"
     check = f"Check the {keys} in its entry in mcp.json"
     if names := server.client_variables:
         kind = "variable" if len(names) == 1 else "variables"
         check += f", and the environment {kind} {' and '.join(names)}"
-    if failed.code == "invalid_client":
-        return f"{why} ({said}). {check}. A new login would send the same, and fail"
-    return f"{why} ({said}). {check}. If nothing is wrong there, {login}"
+    return f"does not accept the {sent} it was sent", check
 
 
 def auth_folder(home: Path) -> Path:
@@ -199,6 +238,10 @@ class TokenStore:
     (0600, in a 0700 folder). It always holds the registered client, which is
     not secret, and holds the tokens too when there is no keyring or the
     keyring refused them (Windows Credential Manager takes about 2.5 KB).
+
+    With `login`, it starts with nothing and holds what it is given in memory,
+    so that no old token, registration or address is sent again, and a login
+    that fails has changed nothing. `replace_saved` then saves it whole.
     """
 
     def __init__(
@@ -208,6 +251,7 @@ class TokenStore:
         redirect_uri: str | None = None,
         keyring: Any | None = None,
         warn: Callable[[str], None] | None = None,
+        login: bool = False,
     ) -> None:
         self.server = server
         self.path = auth_folder(home) / f"{server.name}.json"
@@ -221,11 +265,17 @@ class TokenStore:
         # The last renewal of these tokens, if it failed, until one works or
         # there is a new sign-in. The provider sets it, and it is not saved.
         self.failed_renewal: FailedRenewal | None = None
+        # What a login has got and not saved yet: what the file would hold.
+        self._held: dict[str, Any] | None = {} if login else None
+        # Which sign-in the tokens last read are of, "" for one from before
+        # they had a name, None before any were read.
+        self._sign_in: str | None = None
 
     # The SDK's four methods.
 
     async def get_tokens(self) -> OAuthToken | None:
-        saved = self.read_tokens()
+        data, saved = self._saved()
+        self._sign_in = data.get("sign_in", "")
         if saved is None:
             return None
         self.expires_at = saved.get("expires_at")
@@ -266,9 +316,7 @@ class TokenStore:
         return info
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
-        data = self._read_file()
-        data["client"] = client_info.model_dump(mode="json", exclude_none=True)
-        self._write_file(data)
+        self._save(client=client_info.model_dump(mode="json", exclude_none=True))
 
     # Hearth's own.
 
@@ -291,53 +339,142 @@ class TokenStore:
         parts = urlsplit(self._redirect())
         return f"{parts.scheme}://{parts.netloc}/"
 
+    @property
+    def held(self) -> bool:
+        """Whether this is a login that has not replaced the saved sign-in."""
+        return self._held is not None
+
     def read_tokens(self) -> dict[str, Any] | None:
-        """The saved tokens, from the keyring first and then the file."""
-        if self.keyring is not None:
-            try:
-                text = self.keyring.get_password(KEYRING_SERVICE, self.server.name)
-            except Exception:  # noqa: BLE001 - a locked or broken keyring
-                text = None
-            if text:
-                with contextlib.suppress(ValueError):
-                    saved = json.loads(text)
-                    if isinstance(saved, dict):
-                        return saved
-        saved = self._read_file().get("tokens")
-        return saved if isinstance(saved, dict) else None
+        """The saved tokens, with when they run out."""
+        return self._saved()[1]
+
+    def _saved(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """What the file holds, and the tokens that go with it.
+
+        The file's own tokens come first: it has them only since the keyring
+        was not there or did not take them, so the keyring's are older.
+        """
+        data = self._read_file()
+        while True:
+            tokens = data.get("tokens")
+            if isinstance(tokens, dict):
+                return data, tokens
+            if self.held or self.keyring is None:
+                return data, None
+            tokens = self._in_keyring(self._entries(data)[0])
+            now = self._read_file()
+            if tokens is not None or now.get("sign_in") == data.get("sign_in"):
+                return data, tokens
+            data = now  # a login in another terminal has just replaced it
 
     def save_tokens(self, tokens: OAuthToken) -> None:
         self.expires_at = (
             time.time() + tokens.expires_in if tokens.expires_in is not None else None
         )
-        saved = {
-            "tokens": tokens.model_dump(mode="json", exclude_none=True),
-            "expires_at": self.expires_at,
+        changes: dict[str, Any] = {
+            "tokens": {
+                "tokens": tokens.model_dump(mode="json", exclude_none=True),
+                "expires_at": self.expires_at,
+            }
         }
-        before = self._read_file()
-        data = dict(before)  # a copy, so what changes below shows against it
         if self.server.client_id and is_this_machine(self.server.client_id):
             # Where this sign-in came back to: a later run reads it to send
             # the same client ID (see `client_id`). It is not a secret.
-            data["client"] = {"redirect_uris": [self._redirect()]}
-        if self.keyring is not None:
-            try:
-                self.keyring.set_password(
-                    KEYRING_SERVICE, self.server.name, json.dumps(saved)
-                )
-            except Exception as exc:  # noqa: BLE001 - too large, or locked
-                self.warn(
-                    f"MCP server {self.server.name}: the keyring did not take its "
-                    f"tokens ({type(exc).__name__}), so they are kept in "
-                    f"{self.path}, readable by you only."
-                )
-            else:
-                data.pop("tokens", None)
-                if data != before:
-                    self._write_file(data)
+            changes["client"] = {"redirect_uris": [self._redirect()]}
+        self._save(**changes)
+
+    def _save(self, **changes: Any) -> None:
+        """Change the saved sign-in, unless it is no longer the one that was
+        read: a login or a logout in another terminal has the last word, not
+        a run that renews the tokens it started with."""
+        if self._held is not None:
+            self._held.update(changes)
+            return
+        with reminders.locked(self.path, error=TimeoutError):
+            before = self._read_file()
+            if self._sign_in not in (None, before.get("sign_in", "")):
                 return
-        data["tokens"] = saved
-        self._write_file(data)
+            data = {**before, **changes}
+            entries = self._entries(before)
+            if "tokens" in changes:
+                if "tokens" in before:
+                    self._forget(*entries)  # from before the file had them
+                if self._keyring_took(entries[0], changes["tokens"]):
+                    del data["tokens"]
+            if data != before:
+                self._write_file(data)
+            if "tokens" in data:
+                self._forget(*entries)
+
+    def replace_saved(self) -> None:
+        """Save a login's sign-in in place of the one from before, and leave no
+        copy of that one's tokens. Nothing to do without a login's tokens.
+
+        Replacing the file is the one step that counts: it names the sign-in,
+        and the keyring entry its tokens are in. The new tokens go to an entry
+        of their own before it, and the old entry is removed after it, so a
+        login cut off anywhere leaves the old sign-in or the new one. To write
+        over the entry would not do: macOS deletes it first, and Windows keeps
+        a copy of what it held.
+        """
+        if self._held is None or "tokens" not in self._held:
+            return
+        with reminders.locked(self.path, error=TimeoutError):
+            used, free = self._entries(self._read_saved_file())
+            data = {**self._held, "sign_in": secrets.token_hex(8)}
+            self._forget(free)  # what a login that was cut off left there
+            if self._keyring_took(free, data["tokens"]):
+                del data["tokens"]
+                data["keyring_entry"] = free
+            try:
+                self._write_file(data)
+            except OSError:
+                self._forget(free)
+                raise
+            self._held, self._sign_in = None, data["sign_in"]
+            self._forget(used)
+
+    def _entries(self, data: dict[str, Any]) -> tuple[str, str]:
+        """The keyring entry of this sign-in's tokens, and the next login's. No
+        server can be named like the second: `#` is not allowed."""
+        first, second = self.server.name, f"{self.server.name}#2"
+        if data.get("keyring_entry") == second:
+            return second, first
+        return first, second
+
+    def _in_keyring(self, entry: str) -> dict[str, Any] | None:
+        assert self.keyring is not None
+        try:
+            saved = json.loads(self.keyring.get_password(KEYRING_SERVICE, entry) or "")
+        except Exception:  # noqa: BLE001 - not there, or a locked or broken keyring
+            return None
+        return saved if isinstance(saved, dict) else None
+
+    def _keyring_took(self, entry: str, saved: dict[str, Any]) -> bool:
+        if self.keyring is None:
+            return False
+        try:
+            self.keyring.set_password(KEYRING_SERVICE, entry, json.dumps(saved))
+        except Exception as exc:  # noqa: BLE001 - too large, or locked
+            self.warn(
+                f"MCP server {self.server.name}: the keyring did not take its "
+                f"tokens ({type(exc).__name__}), so they are kept in "
+                f"{self.path}, readable by you only."
+            )
+            return False
+        return True
+
+    def _forget(self, *entries: str) -> bool:
+        """Remove these from the keyring. True if one was there."""
+        if self.keyring is None:
+            return False
+        found = False
+        for entry in entries:
+            with contextlib.suppress(Exception):
+                if self.keyring.get_password(KEYRING_SERVICE, entry):
+                    self.keyring.delete_password(KEYRING_SERVICE, entry)
+                    found = True
+        return found
 
     def read_endpoints(self) -> OAuthMetadata | None:
         """What the sign-in service said about itself at the last sign-in."""
@@ -352,13 +489,8 @@ class TokenStore:
     def save_endpoints(self, endpoints: OAuthMetadata | None) -> None:
         """Keep the sign-in service's addresses with the tokens. They are not
         secret, and a later run needs them to refresh the tokens."""
-        if endpoints is None:
-            return
-        data = self._read_file()
-        saved = endpoints.model_dump(mode="json", exclude_none=True)
-        if data.get("endpoints") != saved:
-            data["endpoints"] = saved
-            self._write_file(data)
+        if endpoints is not None:
+            self._save(endpoints=endpoints.model_dump(mode="json", exclude_none=True))
 
     @property
     def not_renewed(self) -> str:
@@ -376,21 +508,33 @@ class TokenStore:
 
     def logout(self) -> bool:
         """Forget the tokens and the registered client. True if any were kept."""
-        found = False
-        if self.keyring is not None:
-            with contextlib.suppress(Exception):
-                if self.keyring.get_password(KEYRING_SERVICE, self.server.name):
-                    self.keyring.delete_password(KEYRING_SERVICE, self.server.name)
+        with reminders.locked(self.path, error=TimeoutError):
+            found = self._forget(*self._entries({}))
+            for path in (self.path, self._temporary):
+                with contextlib.suppress(FileNotFoundError):
+                    _once_free(path.unlink)
                     found = True
-        with contextlib.suppress(FileNotFoundError):
-            self.path.unlink()
-            found = True
         return found
 
+    @property
+    def _temporary(self) -> Path:
+        # Always the same name, so one left by a run that was killed is
+        # written over or removed, not kept with old tokens in it.
+        return self.path.with_suffix(".tmp")
+
     def _read_file(self) -> dict[str, Any]:
+        """What is saved, or for a login what it has got so far."""
+        if self._held is not None:
+            return dict(self._held)
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return self._read_saved_file()
+        except OSError:
+            return {}
+
+    def _read_saved_file(self) -> dict[str, Any]:
+        try:
+            data = json.loads(_once_free(lambda: self.path.read_text("utf-8")))
+        except (FileNotFoundError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -399,14 +543,34 @@ class TokenStore:
         folder.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):  # Windows keeps its own permissions
             os.chmod(folder, 0o700)
-        temporary = self.path.with_suffix(".tmp")
+        temporary = self._temporary
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(temporary, flags, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=1)
-        with contextlib.suppress(OSError):
-            os.chmod(temporary, 0o600)
-        os.replace(temporary, self.path)
+        try:
+            fd = os.open(temporary, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=1)
+                handle.flush()
+                # On the disk before it takes the old one's place, or a power
+                # cut could leave an empty file.
+                os.fsync(handle.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temporary, 0o600)
+            _once_free(lambda: os.replace(temporary, self.path))
+        except OSError:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+
+
+def _once_free(action: Callable[[], T]) -> T:
+    """Windows does not read, replace or delete a file in the moment another
+    process has it open: try for a second."""
+    for _ in range(20 if reminders.WINDOWS else 0):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
 
 
 def is_this_machine(client_id: str) -> bool:
@@ -460,6 +624,8 @@ class _Provider(OAuthClientProvider):
     - Why a renewal failed. The SDK logs the status, forgets the tokens and
       goes on without a sign-in, which reads as one that was never made, and
       with a server that lists its tools to anyone, as nothing wrong at all.
+    - Why a sign-in failed, without the service's answer, which the SDK's own
+      words give in full. A service may send back what it was sent.
     """
 
     store: TokenStore
@@ -491,7 +657,11 @@ class _Provider(OAuthClientProvider):
                         response = httpx2.Response(401, request=sent)
                 if response.is_success and self._describes_the_service(sent):
                     response = await self._as_named(response)
-                sent = await flow.asend(response)
+                try:
+                    sent = await flow.asend(response)
+                except OAuthRegistrationError:
+                    said = (await what_failed(response)).said
+                    raise OAuthRegistrationError(said) from None
         except StopAsyncIteration:
             return
         finally:
@@ -558,7 +728,11 @@ class _Provider(OAuthClientProvider):
             self.store.failed_renewal = None
 
     async def _handle_token_response(self, response: Any) -> None:
-        await super()._handle_token_response(response)
+        try:
+            await super()._handle_token_response(response)
+        except (OAuthTokenError, ValueError):
+            why = why_not_signed_in(self.store.server, await what_failed(response))
+            raise LoginRefused(why) from None
         self.store.failed_renewal = None
         self.store.save_endpoints(self.context.oauth_metadata)
 
@@ -595,6 +769,7 @@ def oauth_provider(
         redirect_uri=login.redirect_uri if login else None,
         keyring=usable_keyring(),
         warn=warn,
+        login=login is not None,
     )
     if not login:
         saved = store._read_file().get("client")
@@ -691,12 +866,15 @@ class LoginListener:
             )
         result = self._result
         if "code" not in result:
-            why = result.get("error_description") or result.get("error") or "no code"
-            raise PermissionError(f"the sign-in was refused: {why}")
+            # Not its `error_description`: see _ERROR_CODE.
+            code = result.get("error", "")
+            why = f": {code}" if _ERROR_CODE.fullmatch(code) else ""
+            raise PermissionError(f"the sign-in was refused{why}")
         return AuthorizationCodeResult(
             code=result["code"], state=result.get("state"), iss=result.get("iss")
         )
 
     def close(self) -> None:
+        self._done.set()  # ends a wait Ctrl-C left behind, which Python joins
         self.server.shutdown()
         self.server.server_close()

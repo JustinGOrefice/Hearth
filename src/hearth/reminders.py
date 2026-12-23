@@ -658,8 +658,11 @@ def _write(path: Path, data: dict[str, Any]) -> None:
 
 
 @contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    """Hold reminders.lock while the file is read and written back."""
+def locked(
+    path: Path, error: Callable[[str], Exception] = ReminderFileError
+) -> Iterator[None]:
+    """Hold the file's lock, reminders.lock for reminders.json, while it is read
+    and written back. `error` is raised if another process does not let go."""
     lock = path.with_name(path.stem + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + LOCK_WAIT
@@ -682,7 +685,7 @@ def _locked(path: Path) -> Iterator[None]:
             except FileNotFoundError:
                 continue
             if time.monotonic() > deadline:
-                raise ReminderFileError(
+                raise error(
                     f"{lock} has been held for over {LOCK_WAIT:g} seconds. If no "
                     "other Hearth is running, delete it."
                 ) from None
@@ -701,7 +704,7 @@ def _locked(path: Path) -> Iterator[None]:
 
 def _change(path: Path, change: Callable[[dict[str, Any]], Any]) -> Any:
     try:
-        with _locked(path):
+        with locked(path):
             data = _read(path)
             result = change(data)
             data["version"] = max(VERSION, int(data.get("version", VERSION)))
