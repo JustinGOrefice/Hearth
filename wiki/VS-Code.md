@@ -45,13 +45,16 @@ or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
 editor's own prompt may need. So the model reads each image on its own first,
 with your message, as in the terminal (see [Images](Using-Hearth#images)). The
 reading shows as thinking, and the request goes on with it in the image's
-place (#306). A reading takes from half a minute to two minutes on the NPU.
-Hearth keeps the 64 most recently used ones while it runs, so an image that
-comes back with the rest of the chat is not read again. A new question with the
-same image attached is. An image must come in the request, as a `data:` URL, and be
-a PNG, JPEG, GIF, WebP or BMP; anything else gets an error that says why. Any
-other model gets an image as the editor sent it, so set `"vision": false` for
-one that reads none.
+place (#306). That can take a minute or two on the NPU. VS Code sends the
+whole chat again with each message, so Hearth keeps what was read in the 64
+images used most recently while it runs, and an image already asked about is
+not read again. It is for a new question with the same image attached.
+
+An image must come in the request, as a `data:` URL, which is how VS Code
+sends one, and be a PNG, JPEG, GIF, WebP or BMP. Anything else gets an error
+that says why. When you carry on in the same chat, the model gets only that
+image's name, such as `[image: image 1]`. Any other model gets an image as the
+editor sent it, so set `"vision": false` for one that reads none.
 
 With this entry the editor runs its own agent loop and tools, so Hearth's
 tools, permissions, memory and nudges are not used, and the benchmark results

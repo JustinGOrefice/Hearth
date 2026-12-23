@@ -528,6 +528,47 @@ def _editor_image(part: dict[str, Any], name: str) -> dict[str, Any]:
         raise BadRequest(str(exc)) from None
 
 
+def answered_messages(messages: list[dict[str, Any]]) -> int:
+    """How many of the messages the assistant has answered: those before its
+    last reply. An empty reply, as one stopped by the user can be, is none."""
+    replies = (
+        at
+        for at, message in enumerate(messages)
+        if message["role"] == "assistant"
+        and (message["content"] or message.get("tool_calls"))
+    )
+    return max(replies, default=0)
+
+
+def editor_images(
+    messages: list[dict[str, Any]], answered: int
+) -> list[dict[int, dict[str, Any]]]:
+    """Each message's images, by their place among its parts, and named by
+    their place in the conversation, as agent_turns names them.
+
+    BadRequest says why an image of the user's new message cannot be read. In
+    any other message such an image has only its name: the user cannot take it
+    back, and the rest of the chat would be refused with it.
+    """
+    asking = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+    names = (f"image {number}" for number in itertools.count(1))
+    out: list[dict[int, dict[str, Any]]] = []
+    for at, message in enumerate(messages):
+        content, images = message["content"], {}
+        for place, part in enumerate(content if isinstance(content, list) else []):
+            if not _is_image_part(part):
+                continue
+            name = next(names)
+            try:
+                images[place] = _editor_image(part, name)
+            except BadRequest:
+                if at == asking and at >= answered:
+                    raise
+                images[place] = {"name": name}
+        out.append(images)
+    return out
+
+
 def numbered_after(
     kept: list[dict[str, Any]],
     history: list[dict[str, Any]],
@@ -691,9 +732,9 @@ class Readings:
     def find(
         self, model: str, image: dict[str, Any], text: str, new: bool
     ) -> dict[str, Any] | None:
-        """What was read in the image, or None. A new message asks something
-        of its own, so the reading must be one for that text. For a message
-        already answered any reading of the image will do: the editor may not
+        """What was read in the image, or None. A message not answered yet asks
+        something of its own, so the reading must be one for that text. For
+        an answered one any reading of the image will do: the editor may not
         send its text back as it was."""
         key = self._key(model, image, text)
         with self._lock:
@@ -927,24 +968,13 @@ class _Handler(BaseHTTPRequestHandler):
         """The messages with what the model read in each image in its place.
 
         The readings go to think as they stream, as in the terminal. One made
-        for an earlier request is used again. BadRequest says which image
-        cannot be read, before any is.
+        for an earlier request is used again. BadRequest says which image of
+        the new message cannot be read, before any is.
         """
-        server = self.server
-        names = (f"image {number}" for number in itertools.count(1))
-        pictures = [
-            {
-                place: _editor_image(part, next(names))
-                for place, part in enumerate(message["content"])
-                if _is_image_part(part)
-            }
-            if isinstance(message["content"], list)
-            else {}
-            for message in messages
-        ]
-        watched = _WatchedModel(server.client, self._check_client)
+        answered = answered_messages(messages)
         out: list[dict[str, Any]] = []
-        for message, images in zip(messages, pictures, strict=True):
+        for at, images in enumerate(editor_images(messages, answered)):
+            message = messages[at]
             if not images:
                 out.append(message)
                 continue
@@ -952,24 +982,40 @@ class _Handler(BaseHTTPRequestHandler):
             text = without_editor_notes(
                 "\n".join(part["text"] for part in parts if _is_text_part(part))
             ).strip()
-            new = message is messages[-1]
             for place, image in images.items():
-                read = server.readings.find(model, image, text, new)
-                if read is None:
-                    think(apart_notice(image, model) + "\n\n")
-                    read = read_apart(
-                        watched, server.settings, model, image, text, think
-                    )
-                    if read.get("cut_off"):
-                        limit = server.settings.max_tokens
-                        think("\n\n" + cut_off_notice(image, limit))
-                    think("\n\n")
-                    server.readings.keep(model, image, text, read)
-                    server.log(f"  {model}: read {image['name']} on its own first")
-                note = name_note({**read, "name": image["name"]})
-                parts[place] = {"type": "text", "text": note}
+                name = image["name"]  # one that cannot be read has only this
+                if "data" in image:
+                    read = self._reading(model, image, text, at >= answered, think)
+                    image = {**read, "name": name}
+                parts[place] = {"type": "text", "text": name_note(image)}
             out.append(plain_message({**message, "content": parts}))
         return out
+
+    def _reading(
+        self,
+        model: str,
+        image: dict[str, Any],
+        text: str,
+        new: bool,
+        think: Callable[[str], None],
+    ) -> dict[str, Any]:
+        """What the model read in the image for a message, now or before."""
+        settings, readings = self.server.settings, self.server.readings
+        read = readings.find(model, image, text, new)
+        # Asked again, a reading that was cut off may come out whole, but not
+        # at a temperature of 0.
+        again = new and settings.temperature > 0
+        if read is not None and not (again and read.get("cut_off")):
+            return read
+        think(apart_notice(image, model) + "\n\n")
+        watched = _WatchedModel(self.server.client, self._check_client)
+        read = read_apart(watched, settings, model, image, text, think)
+        if read.get("cut_off"):
+            think("\n\n" + cut_off_notice(read, settings.max_tokens))
+        think("\n\n")
+        readings.keep(model, image, text, read)
+        self.server.log(f"  {model}: read {image['name']} on its own first")
+        return read
 
     def _log_usage(self, model: str, completion: Completion) -> None:
         """Log what a reply cost, before the end of the reply is sent.

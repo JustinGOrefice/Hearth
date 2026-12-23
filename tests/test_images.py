@@ -28,7 +28,7 @@ from hearth.images import (
     short_data,
     with_images,
 )
-from hearth.llm import Completion, LemonadeClient, ServerError
+from hearth.llm import REPETITION, Completion, LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
 
 from .test_assistant_agent import FakeModel, RecordingUI
@@ -540,6 +540,37 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
         "notice",
         "(The reading of chart.png stopped at the limit of 2,048 tokens, "
         "before it was done.)",
+    ) in agent.ui.events
+
+
+@pytest.mark.parametrize(
+    ("said", "seen"),
+    [
+        # With no </think> yet it is all thinking, and none of it a reading.
+        ("A look.", "(nothing: you began to repeat yourself before the reading began)"),
+        (
+            "A look.</think>\n\nA chart.",
+            "A chart.\n(The reading stopped there, as it began to repeat itself.)",
+        ),
+    ],
+    ids=["in-the-thinking", "in-the-reading"],
+)
+def test_a_reading_that_repeats_itself_is_not_taken_as_done(
+    settings: Settings, tmp_path: Path, said: str, seen: str
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    looped = Completion(content=said, finish_reason=REPETITION)
+    model = FakeModel(looped, reply("I can't say."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what is this?", [picture()])
+    assert first_question(model.requests[1]) == (
+        f"what is this?\n[image: chart.png. You read it on its own first, and saw:\n"
+        f"{seen}\n]"
+    )
+    assert (
+        "notice",
+        "(The reading of chart.png was stopped before it was done, as the model "
+        "began to repeat itself.)",
     ) in agent.ui.events
 
 

@@ -68,6 +68,10 @@ READ_ALONE_PROMPT = (
 # the question after the files attached to it.
 READ_APART_CHARS = 2000
 
+# Why a reading ended before it was done, under the image's "cut_off", which
+# is True where the token limit ended it.
+LOOPED = "looped"
+
 KEY = "attached"
 SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 KINDS = "PNG, JPEG, GIF, WebP or BMP"
@@ -401,7 +405,14 @@ def name_note(image: dict[str, Any]) -> str:
         return f"[image: {name}]"
     read, cut_off = image["read"], image.get("cut_off")
     if read and cut_off:
-        seen = f"{read}\n(The reading stopped there, at the token limit.)"
+        why = (
+            "as it began to repeat itself"
+            if cut_off == LOOPED
+            else "at the token limit"
+        )
+        seen = f"{read}\n(The reading stopped there, {why}.)"
+    elif cut_off == LOOPED:
+        seen = "(nothing: you began to repeat yourself before the reading began)"
     elif cut_off:
         seen = "(nothing: the reading stopped at the token limit before it began)"
     else:
@@ -439,10 +450,16 @@ def apart_notice(image: dict[str, Any], model: str) -> str:
 
 
 def cut_off_notice(image: dict[str, Any], max_tokens: int) -> str:
-    """Said to the user after a reading that the token limit ended."""
+    """Said to the user after a reading that ended before it was done."""
+    name = image.get("name", "the image")
+    if image.get("cut_off") == LOOPED:
+        return (
+            f"(The reading of {name} was stopped before it was done, as the "
+            "model began to repeat itself.)"
+        )
     return (
-        f"(The reading of {image.get('name', 'the image')} stopped at the "
-        f"limit of {max_tokens:,} tokens, before it was done.)"
+        f"(The reading of {name} stopped at the limit of {max_tokens:,} "
+        "tokens, before it was done.)"
     )
 
 

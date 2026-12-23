@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from .config import CONTEXT_MARGIN, Settings
 from .images import KEY as ATTACHED
 from .images import (
+    LOOPED,
     READ_APART,
     apart_notice,
     apart_request,
@@ -1047,7 +1048,7 @@ class Agent:
         finally:
             self.ui.end_message()
         if read.get("cut_off"):
-            self.ui.notice(cut_off_notice(image, self.settings.max_tokens))
+            self.ui.notice(cut_off_notice(read, self.settings.max_tokens))
         return read
 
     def sync_mcp_tools(self) -> None:
@@ -2519,7 +2520,8 @@ def read_apart(
 ) -> dict[str, Any]:
     """The image once the model has read it in a request of its own, for the
     message in text: what it read, and not the image's data. "cut_off" is set
-    where the token limit ended the reading. show gets it as it streams.
+    where the token limit ended the reading, or the client did because the
+    model repeated itself. show gets it as it streams.
 
     The agent reads images this way, and so does `hearth serve` for a request
     it passes on to the model (#306)."""
@@ -2534,14 +2536,15 @@ def read_apart(
         options=None if settings.thinking else {"enable_thinking": False},
     )
     read = what_was_read(completion.content)
-    if completion.finish_reason != "length":
+    if completion.finish_reason not in ("length", REPETITION):
         return {**without_data(image), "read": read}
-    # Cut off at the token limit. With thinking off the server's thinking
-    # comes in the text, so with no </think> yet the text is all thinking,
-    # and not a reading. Asking again would get the same reply.
+    # Cut off. With thinking off the server's thinking comes in the text, so
+    # with no </think> yet the text is all thinking, and not a reading. At a
+    # temperature of 0, asking again would get the same reply.
     if not settings.thinking and "</think>" not in completion.content:
         read = ""
-    return {**without_data(image), "read": read, "cut_off": True}
+    cut_off = LOOPED if completion.finish_reason == REPETITION else True
+    return {**without_data(image), "read": read, "cut_off": cut_off}
 
 
 def context_length(client: ChatClient, model: str, default: int = 32768) -> int:

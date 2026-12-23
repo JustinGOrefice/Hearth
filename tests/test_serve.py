@@ -1705,6 +1705,7 @@ def test_an_image_passed_on_to_the_npu_model_is_read_on_its_own_first(
         },
     ]
     assert not reading.get("tools") and reading["max_tokens"] == Settings().max_tokens
+    assert reading["enable_thinking"] is False and reading["temperature"] == 0
     # The request as the editor sent it, with the reading in the image's place.
     assert main["tools"] == [tool] and main["max_tokens"] == 50
     assert main["messages"] == [
@@ -1780,12 +1781,17 @@ def test_each_image_is_read_for_the_message_it_came_with(serve) -> None:
     assert len(seen) == 5
     assert seen[4]["messages"][0]["content"].endswith(seen_as("image 1", "Grey fur."))
 
+    made_call = {
+        "id": "a",
+        "type": "function",
+        "function": {"name": "create_file", "arguments": "{}"},
+    }
     # In the editor's own agent loop the newest message is a tool's result.
     # The question before it has been read for, though its text may come back
     # changed, as a time or a list of files in it would be.
     looping = [
         asked("At 9:42: what colour is it?", cat),
-        {"role": "assistant", "content": None, "tool_calls": []},
+        {"role": "assistant", "content": None, "tool_calls": [made_call]},
         {"role": "tool", "tool_call_id": "a", "content": "done"},
     ]
     ask(client, model=NPU, messages=looping)
@@ -1803,6 +1809,68 @@ def test_an_image_the_npu_model_cannot_take_gets_a_400(serve) -> None:
     error = response.json()["error"]["message"]
     assert error.startswith("image 2 is not a data: URL.")
     assert seen == [], "the first image was not read either"
+
+
+@pytest.mark.parametrize("answer", [[], [{"role": "assistant", "content": "A cat."}]])
+def test_an_image_that_was_refused_does_not_block_the_rest_of_the_chat(
+    serve, answer: list[dict[str, Any]]
+) -> None:
+    """The editor sends the whole chat again, and the user can take nothing
+    back. Another model may have taken the image, too."""
+    seen: list[dict] = []
+    replies = in_turn(answer_step("Hello."), read_on_its_own(), answer_step("Milk."))
+    client = serve(lemonade(replies, seen))
+    link = {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+    refused = asked("What is this?", link)
+    hello = {"role": "user", "content": "Never mind. Say hello."}
+    response = ask(client, model=NPU, messages=[refused, *answer, hello])
+    assert reply(response, False) == "Hello."
+    assert seen[0]["messages"][0]["content"] == "What is this?\n[image: image 1]"
+    # The next image keeps its own number.
+    note = asked("And this?", image_part())
+    ask(client, model=NPU, messages=[refused, *answer, note])
+    assert seen[2]["messages"][-1]["content"] == (
+        f"And this?\n{seen_as('image 2', NPU_READING)}"
+    )
+
+
+def test_a_question_that_was_not_answered_is_read_for_again(serve) -> None:
+    """Its reading failed, or the user stopped it. What was read in the same
+    image for the question before may not hold what this one asks."""
+    seen: list[dict] = []
+    replies = [
+        httpx.Response(200, content=step("The button is blue.")),
+        httpx.Response(200, content=answer_step("Blue.")),
+        httpx.Response(500, json={"error": {"message": "no memory"}}),
+        httpx.Response(200, content=step("Error 0x80070005.")),
+        httpx.Response(200, content=answer_step("0x80070005.")),
+        httpx.Response(200, content=answer_step("You're welcome.")),
+    ]
+    client = serve(lemonade(lambda request: replies.pop(0), seen))
+    chat = [asked("What colour is the button?", image_part())]
+    ask(client, model=NPU, messages=chat)
+    chat += [
+        {"role": "assistant", "content": "Blue."},
+        asked("Which error does it show?", image_part()),
+    ]
+    assert ask(client, model=NPU, messages=chat).status_code == 502
+    # An editor may leave an empty reply where the user stopped one.
+    chat += [
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "Just the code."},
+    ]
+    ask(client, model=NPU, messages=chat)
+    assert len(seen) == 5
+    first, second = (seen[4]["messages"][at]["content"] for at in (0, 2))
+    assert first.endswith(seen_as("image 1", "The button is blue."))
+    assert second.endswith(seen_as("image 2", "Error 0x80070005."))
+    # Answered now, neither is read again.
+    chat += [
+        {"role": "assistant", "content": "0x80070005."},
+        {"role": "user", "content": "Thanks."},
+    ]
+    ask(client, model=NPU, messages=chat)
+    assert len(seen) == 6
 
 
 def test_an_image_for_another_model_goes_as_the_editor_sent_it(serve) -> None:
@@ -1832,6 +1900,44 @@ def test_a_reading_cut_off_by_the_token_limit_says_so(serve) -> None:
     # Asking again would get the same reply.
     ask(client, model=NPU, messages=[question])
     assert len(seen) == 3
+
+
+def test_a_reading_cut_off_is_made_again_where_it_can_differ(serve) -> None:
+    """At a temperature above 0, for the question asked again. A later message
+    does not wait for the image to be read once more."""
+    cut_off = sse(delta(content="The user wants"), delta(finish_reason="length"))
+    seen: list[dict] = []
+    replies = in_turn(
+        cut_off, answer_step("I can't say."),
+        cut_off, answer_step("Sorry."),
+        answer_step("Bye."),
+        read_on_its_own(), answer_step("Milk."), answer_step("Milk."),
+    )  # fmt: skip
+    settings = Settings(base_url="http://lemonade.test/v1", temperature=0.7)
+    client = serve(lemonade(replies, seen), settings=settings)
+    question = asked("What is this?", image_part())
+    ask(client, model=NPU, messages=[question])
+    ask(client, model=NPU, messages=[question])
+    assert len(seen) == 4
+    answered = [
+        question,
+        {"role": "assistant", "content": "Sorry."},
+        {"role": "user", "content": "Never mind."},
+    ]
+    ask(client, model=NPU, messages=answered)
+    assert len(seen) == 5
+    ask(client, model=NPU, messages=[question])
+    ask(client, model=NPU, messages=[question])
+    assert len(seen) == 8, "a whole reading is used again"
+
+
+def test_the_token_the_npu_repeats_is_left_out_of_a_reading(serve) -> None:
+    seen: list[dict] = []
+    client = serve(lemonade(in_turn(QWEN35_ANSWER_STREAM, answer_step("OK.")), seen))
+    ask(client, model=NPU, messages=[asked("What is this?", image_part())])
+    assert seen[1]["messages"][0]["content"].endswith(
+        seen_as("image 1", "It listens on 8417.")
+    )
 
 
 def test_a_reading_that_failed_is_not_kept(serve) -> None:
