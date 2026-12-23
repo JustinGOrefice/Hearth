@@ -1526,7 +1526,7 @@ def test_replace_in_files_errors_and_permission(ctx: ToolContext) -> None:
     assert not PermissionPolicy(mode="readonly").check(tool, args).allowed
     asked: list[str] = []
     policy = PermissionPolicy(
-        mode="ask", confirm=lambda t, a: asked.append(t.name) or "n"
+        mode="ask", confirm=lambda t, a, o: asked.append(t.name) or "n"
     )
     assert not policy.check(tool, args).allowed and asked == ["replace_in_files"]
 
@@ -2550,7 +2550,7 @@ def answers(*replies: str):
     queue = list(replies)
     asked: list[str] = []
 
-    def confirm(tool, args) -> str:
+    def confirm(tool, args, outside) -> str:
         asked.append(tool.name)
         return queue.pop(0)
 
@@ -2578,7 +2578,7 @@ def test_only_a_no_from_the_user_counts_as_declined() -> None:
     # A no ends the agent's turn (#230); a refusal Hearth makes without the
     # user, or with nobody there to answer, does not.
     write = (WriteFileTool(), {"path": "x", "content": ""})
-    nobody = PermissionPolicy("ask", lambda tool, args: None).check(*write)
+    nobody = PermissionPolicy("ask", lambda tool, args, outside: None).check(*write)
     assert (nobody.allowed, nobody.reason, nobody.declined) == (
         False,
         NO_WAY_TO_ASK,
@@ -2586,12 +2586,12 @@ def test_only_a_no_from_the_user_counts_as_declined() -> None:
     )
     assert not PermissionPolicy("ask").check(*write).declined
     assert not PermissionPolicy("readonly").check(*write).declined
-    blocked = PermissionPolicy("ask", lambda tool, args: "n").check(
+    blocked = PermissionPolicy("ask", lambda tool, args, outside: "n").check(
         BashTool(), {"command": "mkfs /dev/sda"}
     )
     assert not blocked.allowed and not blocked.declined
     for answer in ("n", "no", "", "maybe"):
-        policy = PermissionPolicy("ask", lambda tool, args, a=answer: a)
+        policy = PermissionPolicy("ask", lambda tool, args, outside, a=answer: a)
         assert policy.check(*write).declined
 
 

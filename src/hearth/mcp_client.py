@@ -36,12 +36,18 @@ from typing import Any, TextIO, TypeVar
 import httpx2
 import mcp_types
 from mcp import Client, StdioServerParameters
-from mcp.client.auth import OAuthRegistrationError
+from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from . import __version__
-from .mcp_auth import LoginListener, LoginNeeded, TokenStore, oauth_provider
+from .mcp_auth import (
+    LoginListener,
+    LoginNeeded,
+    LoginRefused,
+    TokenStore,
+    oauth_provider,
+)
 from .mcp_config import McpConfig, ServerConfig
 from .mcp_tools import (
     Form,
@@ -102,6 +108,21 @@ class ServerState:
     # Whether a notice already said it stopped, so it is said once.
     told: bool = False
 
+    @property
+    def not_renewed(self) -> str:
+        """Why its saved sign-in was not renewed, or "" if nothing failed. It
+        may run all the same: some servers want a sign-in only for a call."""
+        return self.tokens.not_renewed if self.tokens is not None else ""
+
+    @property
+    def error_for_model(self) -> str:
+        """`error`, as a result the model reads gives it. What to check for a
+        sign-in that was not renewed is the user's: a model with a shell might
+        look at the secret itself."""
+        if self.error and self.error == self.not_renewed:
+            return f"{self.error}. Only the user can act on this: tell them"
+        return self.error
+
 
 class McpBridge:
     def __init__(
@@ -110,14 +131,12 @@ class McpBridge:
         home: Path,
         *,
         debug_log: Path | None = None,
-        output_limit: int = 6000,
         login: LoginListener | None = None,
         say: Callable[[str], None] = print,
         ask: Callable[[Form], FormAnswer] | None = None,
     ) -> None:
         self.config = config
         self.home = home
-        self.output_limit = output_limit
         self.login = login
         self.say = say
         # Puts a server's question to the user, on the thread that made the
@@ -193,6 +212,7 @@ class McpBridge:
                 always_ask=tool.name in state.config.always_ask,
                 unless=state.config.ask_unless.get(tool.name),
                 from_others=tool.name in state.config.from_others,
+                draft=tool.name in state.config.drafts,
                 annotations=hints,
             )
         return tools
@@ -200,7 +220,7 @@ class McpBridge:
     def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
         state = self.servers.get(server)
         if state is None or state.status != "running" or state.client is None:
-            why = f": {state.error}" if state and state.error else ""
+            why = f": {state.error_for_model}" if state and state.error else ""
             raise ToolError(f"the MCP server {server} is not running{why}")
         timeout = state.config.timeout
         call = _Call(tool)
@@ -212,12 +232,21 @@ class McpBridge:
             ) from None
 
     def not_running(self, server: str) -> str | None:
-        """Why the server is not running ("" if not known), or None if it is:
-        "is not signed in: run `hearth mcp login calendar`"."""
+        """Why the server is not running ("" if not known), or None if it is,
+        for the model: "is not signed in: run `hearth mcp login calendar`"."""
         state = self.servers.get(server)
         if state is not None and state.status == "running":
             return None
-        return state.error if state is not None else ""
+        return state.error_for_model if state is not None else ""
+
+    def not_renewed(self) -> list[str]:
+        """One line for each server that runs, but whose saved sign-in was not
+        renewed: it lists its tools, and will refuse a call."""
+        return [
+            f"MCP server {name}: {why}."
+            for name, state in self.servers.items()
+            if state.status == "running" and (why := state.not_renewed)
+        ]
 
     def instructions(self) -> dict[str, str]:
         """By server, the `instructions` of its entry in mcp.json (#302)."""
@@ -318,12 +347,19 @@ class McpBridge:
                 await state.task
             state.status = "failed"
             state.error = f"it did not start within {limit:g} seconds"
+        except asyncio.CancelledError:
+            state.task.cancel()  # Ctrl-C: a login must not finish after it
+            raise
 
     async def _hold(self, state: ServerState, ready: asyncio.Event) -> None:
         """Open the server, list its tools, and keep it open until stopped."""
         try:
             async with self._open(state) as client:
                 state.tools = await self._fetch_tools(client)
+                if state.tokens is not None:
+                    # A login has worked now, and not before: the server took
+                    # the new tokens.
+                    state.tokens.replace_saved()
                 state.client = client
                 state.status = "running"
                 ready.set()
@@ -501,30 +537,50 @@ class McpBridge:
                     "answered in Hearth's own chat in the terminal."
                 ) from None
             if await self._died(client, exc):
-                # The server died: say so once, and drop its tools.
-                state.status = "failed"
-                state.error = "it stopped"
-                said = f"the MCP server {state.config.name} stopped during the call"
-                if state.tokens is not None and state.tokens.read_tokens() is None:
-                    # A server that lists its tools to anyone, and refuses a
-                    # call: the sign-in the call needed ended the connection.
-                    state.error = str(LoginNeeded(state.config.name))
-                    said = f"the MCP server {state.config.name} {state.error}"
-                if state.stop is not None:
-                    state.stop.set()
-                with self._lock:
-                    self.version += 1
+                # The server died: say so once, and drop its tools. Not before
+                # why is known: the agent of another request to `hearth serve`
+                # may take the notice first.
+                name = state.config.name
+                why = ""
+                try:
+                    why = await self._why_it_ended(state)
+                finally:  # also when Ctrl-C ends the wait
+                    state.status = "failed"
+                    state.error = why or "it stopped"
+                    with self._lock:
+                        self.version += 1
+                if state.error == str(LoginNeeded(name)):
+                    raise ToolError(f"the MCP server {name} {state.error}") from None
+                said = f"the MCP server {name} stopped during the call"
+                if state.error != "it stopped":
+                    said += f": {state.error_for_model}"
                 raise ToolError(said) from None
             raise ToolError(str(exc)) from None
         finally:
             state.calls.remove(call)
             _CALL.reset(token)
         return result_text(
-            result.content,
-            result.structured_content,
-            bool(result.is_error),
-            self.output_limit,
+            result.content, result.structured_content, bool(result.is_error)
         )
+
+    @staticmethod
+    async def _why_it_ended(state: ServerState) -> str:
+        """Why the connection to a server that died ended, or "" if nothing
+        says.
+
+        A server that lists its tools to anyone refuses the call, and the
+        sign-in the call then needs ends the connection. The call itself hears
+        only that it is gone: `_hold` gets the error, once it has closed.
+        """
+        if state.stop is not None:
+            state.stop.set()
+        if state.task is not None:
+            await asyncio.wait([state.task], timeout=5.0)
+        if state.not_renewed:
+            return state.not_renewed
+        if state.tokens is not None and state.tokens.read_tokens() is None:
+            return str(LoginNeeded(state.config.name))
+        return state.error
 
     @staticmethod
     async def _died(client: Client, exc: MCPError) -> bool:
@@ -618,13 +674,15 @@ _LISTS = {
     "tools": "nothing is offered for it",
     "read_only": "no tool runs without asking for it",
     "always_ask": "no tool is held back for it in auto mode",
+    "drafts": "nothing is let through as a draft for it once someone else's "
+    "text is in the conversation",
     "from_others": "no result is marked as someone else's text for it",
 }
 
 
 def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
     """One notice for each name in an entry's `tools`, `read_only`,
-    `always_ask` or `from_others` that is not a tool the server has.
+    `always_ask`, `drafts` or `from_others` that is not a tool the server has.
 
     The names are matched exactly, so one that is off by a prefix does
     nothing, and says nothing either: a tool the entry meant to hold back
@@ -636,6 +694,7 @@ def unknown_names(config: ServerConfig, offered: list[str]) -> list[str]:
         "tools": config.tools or [],
         "read_only": config.read_only,
         "always_ask": config.always_ask,
+        "drafts": config.drafts,
         "from_others": config.from_others,
     }
     for key, names in lists.items():
@@ -689,12 +748,17 @@ def _closest(name: str, offered: list[str]) -> str | None:
     return near[0] if near else None
 
 
+# The SDK's errors that go on to give what the browser came back with, which
+# anything that can reach the listener may have written.
+_REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+
+
 def describe(exc: BaseException) -> str:
     """One line for why a server failed, from inside the task groups that
     anyio wraps errors in. Never a header's or a token's value."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
-    if isinstance(exc, LoginNeeded):
+    if isinstance(exc, LoginNeeded | LoginRefused):
         return str(exc)
     if isinstance(exc, FileNotFoundError):
         return f"cannot run {exc.filename or 'its command'}: not found"
@@ -703,11 +767,13 @@ def describe(exc: BaseException) -> str:
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
     if isinstance(exc, OAuthRegistrationError):
-        # The SDK's words give the status, and never a token.
+        # The status, and the error code: see _Provider.
         return (
             f"it would not register Hearth as a client ({str(exc).strip()}). "
             "Where a server registers no clients, its entry needs a "
             '`client_id`: for Home Assistant, "http://127.0.0.1"'
         )
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    if isinstance(exc, OAuthFlowError) and text.startswith(_REDIRECT_ERRORS):
+        text = text.partition(":")[0]
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__

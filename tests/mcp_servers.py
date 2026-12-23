@@ -239,6 +239,20 @@ class HouseClient(OAuthClientInformationFull):
         return redirect_uri
 
 
+# Who a request without a token is, to a server that answers it all the same.
+ANYONE = "anyone"
+
+
+class DesktopClient(OAuthClientInformationFull):
+    """A client the user made in the sign-in service's own console, with a
+    secret: the browser is sent back to any port of this machine (RFC 8252)."""
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        if redirect_uri is None or redirect_uri.host != "127.0.0.1":
+            raise InvalidRedirectUriError("Invalid redirect URI")
+        return redirect_uri
+
+
 class OAuthServer:
     """Signs in anyone at once: authorize redirects straight back with a code.
 
@@ -256,6 +270,14 @@ class OAuthServer:
 
     With `offline`, the sign-in service lists `offline_access`, as services
     built on OpenID Connect do.
+
+    `desktop_client` adds a client with a secret, as a user makes one for
+    Google: a renewal under another secret is refused with 401
+    `invalid_client`. `end_sign_ins` has every renewal refused with 400
+    `invalid_grant`. While `renewal_answer` is set, a renewal gets that status
+    and body in place of an answer of the server's own. So does the last step of
+    a sign-in with `code_answer`, and a client's registration with
+    `registration_answer`.
     """
 
     def __init__(
@@ -278,6 +300,9 @@ class OAuthServer:
         self.refresh: dict[str, RefreshToken] = {}
         self.refreshed = 0
         self.denied = False
+        self.renewal_answer: tuple[int, bytes] | None = None
+        self.code_answer: tuple[int, bytes] | None = None
+        self.registration_answer: tuple[int, bytes] | None = None
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         if self.house:
@@ -357,8 +382,22 @@ class OAuthServer:
         pass
 
     def expire_all(self) -> None:
+        """Every sign-in's access token runs out. The one `_open_list` answers
+        anyone with is not a sign-in's."""
         for token in self.access.values():
-            token.expires_at = int(time.time()) - 10
+            if token.client_id != ANYONE:
+                token.expires_at = int(time.time()) - 10
+
+    def end_sign_ins(self) -> None:
+        self.refresh.clear()
+
+    def desktop_client(self, client_id: str, client_secret: str) -> None:
+        self.clients[client_id] = DesktopClient(
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uris=["http://127.0.0.1"],  # type: ignore[list-item]
+            token_endpoint_auth_method="client_secret_post",
+        )
 
     def _issue(
         self, client_id: str, scopes: list[str], resource: str | None
@@ -400,6 +439,8 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     app: Any = make_server(auth, base).streamable_http_app()
+    if auth is not None:
+        app = _answers(app, auth)
     if auth is not None and auth.house:
         app = _house_addresses(app, base)
     if auth is not None and auth.open_list:
@@ -423,23 +464,60 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
         thread.join(10)
 
 
+async def _read_body(receive: Any) -> tuple[bytes, Any]:
+    """A request's body, and a `receive` that gives it to the app again."""
+    received: list[Any] = []
+    body, more = b"", True
+    while more:
+        message = await receive()
+        received.append(message)
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
+
+    async def replay() -> Any:
+        return received.pop(0) if received else await receive()
+
+    return body, replay
+
+
+async def _answer(send: Any, status: int, body: bytes, kind: bytes) -> None:
+    headers = [(b"content-type", kind), (b"content-length", b"%d" % len(body))]
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+def _answers(app: Any, auth: OAuthServer) -> Any:
+    """`auth.renewal_answer`, `code_answer` and `registration_answer`, each while
+    it is set, in place of the server's own answer."""
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"] in {"/token", "/register"}:
+            body, receive = await _read_body(receive)
+            if scope["path"] == "/register":
+                answer = auth.registration_answer
+            elif b"grant_type=refresh_token" in body:
+                answer = auth.renewal_answer
+            else:
+                answer = auth.code_answer
+            if answer:
+                await _answer(send, *answer, b"application/json")
+                return
+        await app(scope, receive, send)
+
+    return wrapped
+
+
 def _open_list(app: Any, auth: OAuthServer, base: str) -> Any:
     """A request without a token, but for a tool call, let through as if it
     had one: the server answers it, and refuses only the call."""
-    anyone = auth._issue("anyone", [], f"{base}/mcp").access_token
+    anyone = auth._issue(ANYONE, [], f"{base}/mcp").access_token
 
     async def wrapped(scope: Any, receive: Any, send: Any) -> None:
         headers = scope.get("headers", [])
         if scope["type"] != "http" or any(k == b"authorization" for k, _ in headers):
             await app(scope, receive, send)
             return
-        received: list[Any] = []
-        body, more = b"", True
-        while more:
-            message = await receive()
-            received.append(message)
-            body += message.get("body", b"")
-            more = message.get("more_body", False)
+        body, replay = await _read_body(receive)
         try:
             method = json.loads(body).get("method") if body else None
         except (ValueError, AttributeError):
@@ -447,10 +525,6 @@ def _open_list(app: Any, auth: OAuthServer, base: str) -> Any:
         if method != "tools/call":
             token = (b"authorization", f"Bearer {anyone}".encode())
             scope = {**scope, "headers": [*headers, token]}
-
-        async def replay() -> Any:
-            return received.pop(0) if received else await receive()
-
         await app(scope, replay, send)
 
     return wrapped
@@ -525,21 +599,15 @@ def _house_addresses(app: Any, base: str) -> Any:
         "response_types_supported": ["code"],
     }
 
-    async def answer(send: Any, status: int, body: bytes, kind: bytes) -> None:
-        headers = [(b"content-type", kind), (b"content-length", b"%d" % len(body))]
-        await send({"type": "http.response.start", "status": status,
-                    "headers": headers})  # fmt: skip
-        await send({"type": "http.response.body", "body": body})
-
     async def wrapped(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             path = scope["path"]
             if path == "/.well-known/oauth-authorization-server":
                 body = json.dumps(about).encode()
-                await answer(send, 200, body, b"application/json")
+                await _answer(send, 200, body, b"application/json")
                 return
             if path in {"/authorize", "/token", "/register"}:
-                await answer(send, 404, b"404: Not Found", b"text/plain")
+                await _answer(send, 404, b"404: Not Found", b"text/plain")
                 return
             if path in {"/auth/authorize", "/auth/token"}:
                 path = path.removeprefix("/auth")

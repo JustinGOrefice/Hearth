@@ -93,7 +93,12 @@ How it differs from the editor's own agent:
 - **Permissions come from `--mode`.** Nobody can be asked from the editor, so
   `ask` acts as `readonly`. With `--mode auto` it writes straight to disk:
   there is no diff to accept in the editor, so commit first and review with
-  Git.
+  Git. An MCP server's tool that would ask in the terminal is refused, and
+  the chat says why: one in `always_ask`, and once an email is read, every
+  one that acts (see [After someone else's
+  text](MCP-Servers#after-someone-elses-text), #339). A run made again from
+  the chat's text, once the one before is no longer kept, holds them back
+  too: the step lines of the earlier replies show the email was read.
 - **A chat's next message carries on the same run.** The editor sends the
   conversation back as text, without the tool output. So after each reply
   Hearth keeps the run, with its tool results, and when the next request is
@@ -115,14 +120,18 @@ How it differs from the editor's own agent:
   says so, and the reading shows as thinking. In the terminal a question
   about a picture took 41 to 138 s that way on the NPU. An image must come
   in the request, as a `data:` URL: one at an `https://` address, or one
-  that isn't a PNG, JPEG, GIF, WebP or BMP, gets an error. Two of the
-  checks `/image` makes are not made here yet (#306): a WebP sent to one of
-  Lemonade's GGUF models gets Lemonade's own error, and the images of one
-  message have no limit of half the context budget. A chat that carries on
-  keeps an earlier image for the next message only, as the terminal does,
-  and on the NPU keeps what was read in it; a new run has only its name,
-  such as `[image: image 1]`. If `hearth serve` runs a model that reads no
-  images, set `"vision": false`: the agent doesn't check yet, and sends the
-  image all the same (#306).
+  that isn't a PNG, JPEG, GIF, WebP or BMP, gets an error. So does what
+  `/image` refuses in the terminal: a WebP for one of Lemonade's GGUF
+  models, and images that together take more than half of the
+  [context budget](Configuration) in one message. The error says why. The
+  model isn't asked, and the run is kept, so the message sent again with
+  other images carries on from there. A chat that carries on keeps an
+  earlier image for the next message only, as the terminal does, and on the
+  NPU keeps what was read in it; a new run has only its name, such as
+  `[image: image 1]`. If `hearth serve` runs a model that reads no images,
+  set `"vision": false`. With `true`, that model gets only an image's name,
+  and Hearth doesn't say so in the chat. It goes by the server's list of
+  models here: where the list doesn't say, or can't be read, the image is
+  sent.
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.

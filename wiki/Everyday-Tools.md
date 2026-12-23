@@ -1,8 +1,9 @@
-> **Partly a draft.** The Google part and the Outlook.com part have each been
-> followed with a personal account (#167), as far as signing in, reading mail
-> and reading the calendar. Drafts and changing events have not been tried on
-> either. The steps marked "not checked" below are guesses until someone has
-> followed them. Please correct the page when you do.
+> **Followed with personal accounts.** The Google part and the Outlook.com part
+> have each been followed in December 2026: signing in, reading mail and the
+> calendar (#167), writing a draft, and adding and moving an event (#251).
+> Sending has not been tried on either. The steps marked "not checked" below
+> are guesses until someone has followed them. Please correct the page when
+> you do.
 
 Calendar, email and notes are reached through [MCP servers](MCP-Servers), not
 built into Hearth: each service has its own login, and servers for them
@@ -11,9 +12,9 @@ already exist. This page has an `mcp.json` entry for each.
 | Job | With | State |
 |---|---|---|
 | Notes | a folder of Markdown files | works today |
-| Email | Google's Gmail MCP server | partly checked: reads mail. Writing drafts is in the entry, not yet tried. [Sending](#sending) is yours to turn on |
-| Calendar | Google's Calendar MCP server | partly checked: reads events. Creating and changing them is in the entry, not yet tried |
-| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | partly checked: reads mail and events. Writing drafts is in the entry, not yet tried. [Changing events](#creating-and-changing-events) is yours to turn on |
+| Email | Google's Gmail MCP server | works: reads mail and writes drafts. [Sending](#sending) is yours to turn on, not yet tried |
+| Calendar | Google's Calendar MCP server | works: reads, adds and moves events |
+| Email and calendar, Outlook.com | `ms-365-mcp-server`, a community server | works: reads mail and events, and writes drafts. [Adding and moving events](#creating-and-changing-events) works too, and is yours to turn on |
 | Email and calendar, Microsoft 365 at work | | not covered: see [Outlook.com](#outlookcom-mail-and-calendar) |
 
 ## Notes
@@ -124,6 +125,7 @@ once, in your own Google Cloud project:
       ],
       "tools": ["search_threads", "get_thread", "create_draft"],
       "read_only": ["search_threads", "get_thread"],
+      "drafts": ["create_draft"],
       "from_others": ["get_thread"]
     },
     "calendar": {
@@ -159,12 +161,15 @@ once, in your own Google Cloud project:
 - **`scopes`** are what the sign-in asks for. Leave them out and it asks
   for every scope the server lists: for Gmail that is twenty, full access
   to your mail, sending and filters among them. Google grants just the ones
-  given, and reading mail and the calendar works with them. These are the
-  least these tools need; whether drafts and changing events work with them
-  is not checked.
+  given. These are the least these tools need: reading, drafts, and adding
+  and moving events all work with them (#251).
 - **`from_others`.** `get_thread` brings back the emails themselves, which
-  anyone can write. Hearth marks each one as not your instructions (see
-  [Sending](#sending)). `search_threads` only lists them, so it is left out.
+  anyone can write. Hearth marks each one as not your instructions, and once
+  one is read, every call that acts asks first (see [Sending](#sending)).
+  `search_threads` only lists them, so it is left out.
+- **`drafts`.** `create_draft` writes a draft and sends nothing, so after
+  an email is read it still runs in `auto` mode, where a tool not listed
+  there would ask.
 - Leave `create_filter` out. A mail filter can forward your mail to someone
   else, and the model reads mail that anyone can send you.
 
@@ -193,14 +198,18 @@ again.
 Google's access token lasts an hour. After that, Hearth gets a new one
 itself, with the refresh token from the sign-in and without the browser. A
 sign-in made in personal mode on December 12, 2026 was still renewed on
-December 21. So the 7-day limit Google sets for apps whose status is
+December 22. So the 7-day limit Google sets for apps whose status is
 "Testing" does not apply to it (#250).
 
-If the client secret changes, because it was rotated in the console, every
-renewal fails, and Hearth says the server is not signed in. A new `login`
-won't help, as it sends the same secret. Put the new secret in
-`GOOGLE_CLIENT_SECRET` instead: the saved sign-in then works again, with no
-new `login`.
+If `GOOGLE_CLIENT_SECRET` is wrong, because the secret was rotated in the
+console or a character is missing, every renewal fails. Google's servers still
+list their tools, so they look connected. Hearth says what is wrong when it
+starts, in `--doctor` and at a call: `the sign-in service does not accept the
+client ID or secret it was sent (HTTP 401, invalid_client)`. A new `login`
+won't help, as it sends the same secret. Put the right secret in
+`GOOGLE_CLIENT_SECRET` instead: the saved sign-in then works again, with no new
+`login`. [When a sign-in is not
+renewed](MCP-Servers#when-a-sign-in-is-not-renewed) has the other reasons.
 
 ### What to ask
 
@@ -235,8 +244,10 @@ runs.
 On Google, in December 2026, `bonsai-2:27b` answered all four (one run
 each). It asked Calendar for the right days, and found the mail by searching
 and then reading the thread; its first two searches for one person's mail
-found nothing, and it tried another wording. Hearth asked before the draft,
-and the answer was no, so writing a draft is not checked.
+found nothing, and it tried another wording. Asked later to draft a reply to
+someone's latest email, it found the email, read its thread, and wrote a draft
+that is in that thread in Gmail, not sent (#251). For an address with no
+earlier mail it searched three times, then wrote a new draft.
 
 Check a yes or no about a clash against the events the reply lists. On the
 fake calendar `bonsai-2:27b` listed a call from 13:30 to 14:30 and said that
@@ -244,7 +255,9 @@ nothing clashed with a 2pm meeting, in every run. Asked about "a 14:00
 meeting" it got it right, and `ornith-1.5:9b` slipped the same way on another
 wording. Qwen3.5-4B-NPU said so in 2 of 10 runs, once answering whether a
 meeting was already set for 2pm. A line on what a clash is, in the entry's
-`instructions`, left it at 1 of 10, so the entries don't have one (#303).
+`instructions`, left it at 1 of 10, so the entries don't have one (#303). On a
+real calendar with a call from 1:30 to 2:30, `bonsai-2:27b` said that it
+overlaps, on Google and on Outlook.com (one run each, #251).
 
 Ask for someone's emails in the plural. Asked for "my unread email from
 Alice", Qwen3.5-4B-NPU took it as one email and read only the newest of her
@@ -264,6 +277,12 @@ model reads as someone else's text. That makes a small model try less often
 but not never (see [Trust](MCP-Servers#trust)). The question is what stops
 it.
 
+So once an email is read, every call to a server's tool that acts asks
+first, in `auto` mode too, and "always" does not cover it (#339). That goes
+for the calendar's tools as well, and lasts until `/reset`. Only the tools in
+`read_only` and `drafts` run as before. See [After someone else's
+text](MCP-Servers#after-someone-elses-text).
+
 With the entries above, Hearth cannot send at all: `tools` leaves the sending
 tools out, so it writes a draft, and you send it from Gmail. A draft is a
 safe place to stop. Nothing reaches anyone until you send it.
@@ -275,9 +294,13 @@ and put every one of them in `always_ask`:
 "tools": ["search_threads", "get_thread", "create_draft",
           "send_message", "reply", "forward"],
 "read_only": ["search_threads", "get_thread"],
+"drafts": ["create_draft"],
 "from_others": ["get_thread"],
 "always_ask": ["send_message", "reply", "forward"]
 ```
+
+After an email is read they would ask anyway. `always_ask` makes them ask
+before that too, and leaves "always" out of the question in `ask` mode.
 
 A send is then asked about twice, and both answers are yours:
 
@@ -296,7 +319,12 @@ them in both lists if you add them. They need a wider scope,
 `https://www.googleapis.com/auth/gmail.modify` (not checked).
 
 Calendar changes ask every time in the entry above: `create_event` with
-guests sends them an invitation.
+guests sends them an invitation. Check the day and the time in words at the
+top of the question, half hours above all, before you say yes. Asked to add a
+call from 1:30 to 2:30, `bonsai-2:27b` once sent 1:00 to 2:00 and then said it
+had added 1:30 to 2:30. It sent the right times in the two other tries, one on
+Google and one on Outlook.com (#251). See [Dates and
+times](MCP-Servers#dates-and-times).
 
 ## Outlook.com: mail and calendar
 
@@ -308,8 +336,7 @@ Microsoft's pages describe none for personal accounts, so this entry uses
 open-source (MIT) server by Softeria, not by Microsoft. It runs on your
 computer and reaches your mail and calendar through Microsoft Graph. This
 section was written from version 0.204.1 of its package, and followed with a
-personal account as far as signing in, listing mail and reading the
-calendar (#167).
+personal account (#167, #251), all but [sending](#sending-from-outlookcom).
 
 It reads the mailbox of the Microsoft account you sign in with. A Microsoft
 account made with another address, such as a Gmail one, has an Outlook.com
@@ -379,6 +406,7 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
         "list-mail-messages", "get-mail-message",
         "get-calendar-view", "get-calendar-event"
       ],
+      "drafts": ["create-draft-email"],
       "from_others": ["get-mail-message"]
     }
   }
@@ -402,7 +430,9 @@ MS365_MCP_TENANT_ID=consumers npx -y @softeria/ms-365-mcp-server@0.204.1 --login
 - **Drafts, not sends.** As with Gmail, the model writes a draft, and you
   send it from Outlook.
 - **`from_others`** marks each email `get-mail-message` brings back as not
-  your instructions, as with Gmail's `get_thread`.
+  your instructions, as with Gmail's `get_thread`. Once one is read, every
+  call that acts asks first (see [Sending](#sending)), but for
+  `create-draft-email`, which is in `drafts`.
 - **Leave out** `create-mail-rule`, which can forward your mail elsewhere,
   and `create-my-calendar-permission`, which shares your calendar. The model
   reads mail that anyone can send you.
@@ -415,7 +445,16 @@ the same kind of questions as under [What to ask](#what-to-ask).
 To let the model add and move events, add `create-calendar-event` and
 `update-calendar-event` to `--enabled-tools` and `tools`, put both in
 `always_ask`, and sign in again: they need `Calendars.ReadWrite`. An event
-with guests sends them an invitation.
+with guests sends them an invitation. `bonsai-2:27b` added an appointment and
+then moved it, on a personal account (#251).
+
+Check the day and the time in words at the top of the question before you say
+yes. The server tells the model that UTC is simplest, so the times may be in
+UTC: then the line under them has the time on this computer's clock, and that
+is the one to check. With no time zone after the times, the call names none,
+and the server may take them as UTC (not checked): say no, and ask for your
+time zone. `MS365_MCP_DEFAULT_TIMEZONE` is only for the times it gives back.
+See [Dates and times](MCP-Servers#dates-and-times).
 
 To see what the sign-in will ask for, then sign in with the seven tools:
 
@@ -452,6 +491,7 @@ seven:
         "get-calendar-view", "get-calendar-event"
       ],
       "always_ask": ["create-calendar-event", "update-calendar-event"],
+      "drafts": ["create-draft-email"],
       "from_others": ["get-mail-message"]
     }
   }
@@ -489,16 +529,15 @@ Not yet followed with a real account:
 - **"Use this client for an AI-powered agent".** A Desktop client made in
   personal mode signed in, and its calls worked. Whether that setting was
   needed for it is not checked.
-- **How long a Google sign-in lasts past nine days.** It renews itself, and
+- **How long a Google sign-in lasts past ten days.** It renews itself, and
   outlasted the 7-day limit for "Testing" apps (see [Sign in](#3-sign-in)).
   Whether it ends at some later point is not known.
-- **The scopes** that drafts and changing events need: reading works with
-  those in the entries.
 - **Google's form.** Hearth's side is tested against a server of the tests'
   own that asks the way Google's pages describe: the call comes back as a
   question with one choice, and is made again with the answer. Whether
   Google's server asks exactly so, and what its form looks like in the
-  terminal, is not checked: none of the calls tried so far asked.
+  terminal, is not checked: none of the calls tried so far asked, a draft and
+  adding and moving an event among them (#251).
 - **Whether the default models use the tools correctly.** The
   [benchmark](Choosing-a-Model) has four tasks on a fake calendar and a fake
   mailbox, with tools of its own, not Google's. They have been run on the
@@ -512,16 +551,22 @@ Not yet followed with a real account:
   (#252).
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
-- **Outlook.com, past listing mail and reading the calendar.** Checked in
+- **Outlook.com, sending and a few questions about the sign-in.** Checked in
   December 2026 with a personal account, on `bonsai-2:27b`: the sign-in
   with `consumers`, `--doctor` with all seven tools (the figures above), one
-  question on mail, and four on a test calendar. Asked for the latest email,
+  question on mail, and four on a test calendar. A draft, three new events, a
+  clash that overlaps and moving an event were right too (#251). The draft and
+  the move each failed at first, and work since Hearth was changed: see "A
+  field beside the object it belongs in" and "Long ids copied wrong" in
+  [Keeping steps short](Keeping-Steps-Short). Asked for the latest email,
   it asked for the newest five, and the server gave them newest first. On
   the calendar, with the prompt's time zone, it asked for the right days,
   and gave the right times once the server gave them in New York's zone
-  (see [What to ask](#what-to-ask)). Not checked: which permissions the
-  sign-in screen lists, how long the sign-in lasts, the models' answers
-  about a mailbox with recent mail in it, drafts, a clash that overlaps,
-  creating and changing events, and sending. `get-calendar-view` needs a
-  start and an end time, and `list-mail-messages` takes Graph's `$filter`
-  and `$search`.
+  (see [What to ask](#what-to-ask)). The sign-in still worked 11 days later,
+  without a new device code (#250). Asked again that day about a mailbox
+  whose newest email was years old, the model searched for that week's mail
+  over and over until Hearth stopped it. Not checked: which permissions the
+  sign-in screen lists, whether the sign-in ends at some later point, the
+  models' answers about a mailbox with recent mail in it, and sending.
+  `get-calendar-view` needs a start and an end time, and `list-mail-messages`
+  takes Graph's `$filter` and `$search`.

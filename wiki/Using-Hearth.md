@@ -62,9 +62,11 @@ conversation and keeps the old one saved.
   conversation. Only the newest 100 are kept.
 - **What they hold.** Everything the model saw: your requests, its replies,
   and the files, command output and web pages it read, which can include a
-  key from a file it opened. On Linux and macOS only you can read them
-  (0600, in a folder that is 0700). Delete a file, or the folder, to forget a
-  conversation; a file Hearth cannot read is named, not loaded.
+  key from a file it opened. Also the ids behind the short names in an MCP
+  server's results (see [Long ids](MCP-Servers#long-ids)). On Linux and macOS
+  only you can read them (0600, in a folder that is 0700). Delete a file, or
+  the folder, to forget a conversation; a file Hearth cannot read is named, not
+  loaded.
 - **Not saved.** A plain `hearth -p` without `-c`, so scripts do not push
   out real conversations, `hearth serve` (the editor keeps its own), and
   anything with `HEARTH_SAVE_SESSIONS=off`.
@@ -93,6 +95,20 @@ The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
   it is a terminal. Where a script or a scheduler leaves it open and sends
   nothing, add `< /dev/null`, or Hearth waits.
 
+**Requests that take many steps.** A step is one reply from the model, with
+the tool calls in it, and a request gets at most 25. If it needs more, Hearth
+stops there with a note:
+
+```
+(Stopped after 25 steps. Say 'continue' to let me keep going.)
+```
+
+What was done so far stays done. Send `continue`, and the model goes on from
+there with another 25 steps. No setting or flag changes the number. A plain
+`hearth -p` stops the same way, but its conversation is not saved, so there is
+nothing to go on with. With `hearth -c -p "request"` it is saved, and
+`hearth -c -p "continue"` goes on.
+
 **Permissions.** In `ask` mode (the default), reads run freely. That includes a
 `bash` command whose programs only read (such as `ls`, `grep`, `find` or
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
@@ -103,7 +119,9 @@ the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
 and you get the prompt back to say what to do instead. The prompt shows characters a terminal would not, such
 as a carriage return, an escape sequence or a newline, as escapes like `\r`,
 `\x1b` or `\n`, so a command cannot hide part of itself; a command that has any
-also shows each backslash doubled. For `bash`, `a` covers one program (or one subcommand,
+also shows each backslash doubled. A date or a time in a call's arguments is
+also shown in words above them, as `Friday, December 25, 2026, 1:00 PM to
+2:00 PM`: see [Dates and times](MCP-Servers#dates-and-times). For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`
 or `docker compose ps`, the word after it too; for a subcommand that runs a
 program, such as `uv run pytest`, that program too). It never covers a command that chains,
@@ -111,9 +129,12 @@ pipes, redirects or nests others, one with an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
-everything; `readonly` refuses all changes. Commands such as `rm -rf /`,
-`mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are always
-blocked, with the device quoted or not (a command that only reads, such as
+everything, but for the MCP servers' tools that ask every time (see [MCP
+servers](MCP-Servers#permissions)), among them every one that acts once an
+email is read (see "Text from outside" below); `readonly` refuses all
+changes. Commands such as `rm -rf /`, `mkfs`, `dd` onto a disk or output
+sent to one (`> /dev/sda`) are always blocked, with the device quoted or not
+(a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
 terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
 last-resort safety net, not a sandbox:
@@ -202,7 +223,16 @@ about 70 tokens a result. Search results get none, and nor does what `read_file`
 - **Your files.** A file in your project is yours, and "do what TODO.md
   says" asks for what it says.
 
-See [Trust](MCP-Servers#trust) for how much the notes stop.
+See [Trust](MCP-Servers#trust) for how much the notes stop: a small model
+still often does what an email tells it to. So once a result of a tool in
+`from_others` is in the conversation, every call to an MCP server's tool
+that acts asks first, in `auto` mode too, with no "always" to answer, until
+`/reset` (#339). The question says so: "Text someone else wrote is in the
+conversation, from mail_get_thread." Tools in the entry's `read_only` or
+`drafts` run as before, and so do Hearth's own: a web page holds nothing back,
+or coding in `auto` mode would ask after every page read. `hearth serve`
+has nobody to ask, and refuses such a call, saying why. See [After someone
+else's text](MCP-Servers#after-someone-elses-text).
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
@@ -345,11 +375,12 @@ photo of a whiteboard, a chart (#169).
 ## Reminders and timers
 
 Ask in plain words: "remind me at 3pm to call the dentist", "set a 20-minute
-timer". The model calls `remind` with the time in your words, and Hearth, not
-the model, works out when that is, by the computer's clock. The reply says
-the time it set, such as `Reminder 2 set for Thu 10 Dec, 15:00 (in 5 hours):
-call the dentist`, so a misreading shows at once. Setting or cancelling a
-reminder asks first in `ask` mode; listing them does not.
+timer", "remind me every weekday at 9 to join standup". The model calls
+`remind` with the time in your words, and Hearth, not the model, works out
+when that is, by the computer's clock. The reply says the time it set, such as
+`Reminder 2 set for Thu 10 Dec, 15:00 (in 5 hours): call the dentist`, so a
+misreading shows at once. Setting or cancelling a reminder asks first in `ask`
+mode; listing them does not.
 
 - **Times it reads.** `in 20 minutes`, `20m`, `in 1h30m`, `an hour and a
   half`; `at 15:00`, `at 3pm`, `noon`; `tomorrow 9am`, `tonight at 8`,
@@ -359,6 +390,18 @@ reminder asks first in `ask` mode; listing them does not.
   pm, 1 to 6 is afternoon (`tomorrow at 3` is 15:00). A day with no time is
   9:00. Before 4:00, `tomorrow` is the day that has just begun. Hours count
   real time and days keep the time of day, across a change of the clocks.
+- **Repeats.** `every day at 8am`, `daily at 9`, `every weekday at 9` (Monday
+  to Friday), `every weekend at 10` (Saturday and Sunday), `every monday and
+  thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
+  set for every weekday at 09:00, first on Fri 11 Dec, 09:00 (in 18 hours):
+  join standup`. A repeat needs a time of day, and has only one: `every
+  monday` is refused. As above, with no am or pm, 1 to 6 is afternoon: `every
+  weekday at 6` is 18:00. A part of the day is a time: `every morning` is
+  9:00, `every afternoon` 15:00, `every evening` 18:00 and `every night`
+  20:00. The time of day stays the same across a change of the clocks. The
+  list shows how a reminder repeats, and cancelling it ends the repeat. Hearth
+  does not do repeats by the hour, every other week, by the month or year, or
+  with an end date; it refuses them and says which it does.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
@@ -372,9 +415,19 @@ reminder asks first in `ask` mode; listing them does not.
   Windows PowerShell on Windows and from WSL). A reminder is shown once,
   either by the watcher or by a session. If the watcher was not running when
   one came due, the next session shows it, with the time it was due; so
-  does it when a notification fails. Where there is no way to show one
+  does it when a notification fails. With Do Not Disturb on, Windows puts the
+  notification in the notification centre (Win+N) and shows nothing on screen.
+  The reminder then counts as shown, so no session shows it again (tried from
+  WSL on Windows 11, #214). Where there is no way to show one
   (Linux without `notify-send`), the watcher does not start.
   `hearth --doctor` says whether the watcher is running.
+- **When a repeat is missed.** It shows once, late, with the last time it was
+  due, however many days it missed. Then it goes on from there. If a
+  notification fails, the next session shows it, or the watcher shows the
+  repeat's next time if that comes first.
+- **After an update.** Restart the watcher when you update Hearth: until then
+  it runs the old version. A version from before repeats shows a repeat once,
+  then removes it.
 
 ### Starting the watcher at login
 
@@ -434,13 +487,16 @@ Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "wsl.exe" `
-  -Argument "-e bash -lc 'cd ~/Hearth && exec uv run hearth reminders --watch'"
+  -Argument '-e bash -lc "cd ~/Hearth && exec uv run hearth reminders --watch"'
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
 Register-ScheduledTask -TaskName "Hearth reminders" -Action $action `
   -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
   -Settings $settings
 ```
+
+Keep the double quotes inside the single ones: `wsl.exe` does not treat single
+quotes as quotes, so with the two swapped `bash` gets only part of the command.
 
 `$settings` lets the watcher start and keep running on battery, with no time
 limit. Without it, Task Scheduler's defaults apply: on battery the watcher

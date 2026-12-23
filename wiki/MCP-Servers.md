@@ -27,7 +27,8 @@ server's README:
     "home": {
       "url": "http://192.168.1.20:8123/api/mcp",
       "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
+      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff",
+                     "intent__HassSetPosition", "intent__HassStopMoving"]
     },
     "notes": {
       "command": "npx",
@@ -52,9 +53,10 @@ Hearth's own keys, per server:
 | Key | What it does |
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
-| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one (see [Keeping steps short](Keeping-Steps-Short)) |
+| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one, or tells the model to call first when none that fits can be called without more than Hearth has (see [Keeping steps short](Keeping-Steps-Short)) |
 | `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
-| `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)). Leave out the tools that list or search |
+| `drafts` | tools that write a draft and send nothing. Once someone else's text is in the conversation, these still ask only as any server's tool does (see [After someone else's text](#after-someone-elses-text)) |
+| `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)), and from then on every tool that acts asks first. Leave out the tools that list or search |
 | `instructions` | a line of your own on how to use the server, put in the system prompt while its tools are offered. The entry on [Home Assistant](Home-Assistant) gives one. Keep it short: the model reads it again on every step |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
@@ -63,8 +65,8 @@ Hearth's own keys, per server:
 | `client_id`, `client_secret` | for an OAuth server that does not let clients register themselves |
 | `scopes` | what a sign-in asks for, with `offline_access` where the sign-in service lists it. Without them, it asks for every scope the server lists. A call that needs a scope they leave out is refused: add it, and run `hearth mcp login` again |
 
-`tools`, `read_only`, `always_ask` and `from_others` match a server's tool
-names exactly. A name the server does not have does nothing, so Hearth says so when it starts
+`tools`, `read_only`, `always_ask`, `drafts` and `from_others` match a
+server's tool names exactly. A name the server does not have does nothing, so Hearth says so when it starts
 and in `--doctor`, with the tool it most likely meant.
 
 A bad entry names the server and the key, and Hearth starts without that
@@ -104,7 +106,8 @@ on the other server instead.
   taken away; the session goes on.
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
-- Text in a result is passed on; an image or audio is a short
+- Text in a result is passed on, with a short name in place of each very long
+  id (see [Long ids](#long-ids)); an image or audio is a short
   `[image omitted]` note.
 - A stdio server's own output on stderr goes to `HEARTH_DEBUG_LOG`, not the
   terminal.
@@ -118,20 +121,126 @@ on the other server instead.
 server gives (`readOnlyHint`, `destructiveHint`) and about how many tokens
 each tool's schema takes.
 
+### Long ids
+
+Outlook.com's id for an event has 140 characters, and a stretch of about 32
+of them stands twice in a row. `bonsai-2:27b` wrote that stretch three times,
+so Microsoft refused to move the event it had just added. It read the id again
+and sent the same wrong one, 8 times in all (#251). So the model no longer has
+to copy such an id. In a result it sees a short name that Hearth makes, and
+when it gives that name in a call, the server gets the id:
+
+```text
+{
+  "id": "hearth-id-4f9a2c",
+  "subject": "Call with the bank",
+  ...
+```
+
+- **Which ids.** One of more than 100 characters: letters, digits, `-` and `_`,
+  with up to two `=` at the end, that is not made of words. It has to be a
+  value of its own in JSON, in a field whose name ends in `id`, `ids`, `token`
+  or `cursor`. A token for the next page is one too, as the server has to get
+  it back unchanged. Shorter ids stay as they are: Gmail's 16 characters,
+  Google Calendar's 26, a git hash's 40, and SHA-256's 64. No model has been
+  tried on the lengths between 64 and 140. Up to 100 they stay whole, as an id
+  with a short name cannot be used in a filter: Outlook's id for a
+  conversation, which should have 76, has no other use there. The same id keeps
+  its name.
+- **What stays whole.** An id in a link or in other text, one in a result that
+  is not JSON, and one in a field with another name, unless it has a name
+  already. A file's content in `contentBytes` or `data` looks much the same
+  and is no id.
+- **What you see.** The question before a call, and the line when it starts,
+  show the id that is sent, not the name. A result shows the name, as the model
+  reads it, and so can the model's reply. The name means nothing to the server
+  or outside the conversation.
+- **What a name works for.** A tool of the server the id came from, as the
+  whole value of an argument, however deep in the call. For another server's
+  tool, or inside longer text, the call is not made and the model is told why.
+  So a tool that takes an id only as part of a path or a filter cannot be given
+  one by its short name: Outlook's `download-bytes`, with
+  `/me/messages/<id>/attachments/<id>/$value`, or a filter by `parentFolderId`.
+  A whole id in a call goes to the server as it is.
+- **A name Hearth does not know**, given as a whole value, is refused too, and
+  the model is told to list or read the item again. Hearth does not pick the
+  closest one, nor the closest id: the ids of two events differ in a few
+  characters, so that could change the wrong event.
+- **Text cannot pretend to be one.** The six characters are random and new in
+  each conversation, so an email or a server cannot hold a name that works
+  before Hearth has made it.
+- **How long.** A name lasts as long as its conversation, also when the result
+  it was in has been dropped to make room. `/reset` ends it. A saved
+  conversation has its names back with `/resume`, `--resume` and `-c`. Under
+  `hearth serve` each conversation has its own. Once Hearth no longer keeps a
+  conversation there, its names are refused, as names it does not know.
+- `HEARTH_DEBUG_LOG` has the requests as the model gets them, so with the
+  names. A saved conversation's file has the ids too.
+
+This was checked with a scripted model that copies ids the way `bonsai-2:27b`
+did, and with the Outlook server itself, given made-up ids by a stand-in for
+Microsoft. No real model has been run with it yet:
+[Choosing a model](Choosing-a-Model) has the command that measures it.
+
 ## Permissions
 
 A server's tool can do anything its server does, so it counts as external:
 
-| Mode | A tool | One in `read_only` | One in `always_ask` |
-|---|---|---|---|
-| `ask` | asks | runs | asks; "always" is not offered |
-| `auto` | runs | runs | asks |
-| `readonly` | refused | runs | refused |
+| Mode | A tool | One in `read_only` | One in `always_ask` | A tool after someone else's text |
+|---|---|---|---|---|
+| `ask` | asks | runs | asks; "always" is not offered | asks; "always" is not offered |
+| `auto` | runs | runs | asks | asks |
+| `readonly` | refused | runs | refused | refused |
 
 The prompt names the server, the tool and the arguments. A server's own
 `readOnlyHint` is shown by `--doctor` to help you fill in `read_only`, but it
 is not trusted on its own: it comes from the server. `hearth serve` cannot ask
-anyone, so there a tool in `always_ask` is refused.
+anyone, so there a tool in `always_ask` is refused, and so is a tool after
+someone else's text.
+
+### After someone else's text
+
+Once a result of a tool in `from_others` is in the conversation, such as an
+email, every call to a server's tool that acts asks first, in `auto` mode
+too, and no "always" answer covers it, given before the email or after (#339).
+A tool acts unless it is in `read_only` or `drafts`, and that goes for every
+server, not only the one the email came from. The question says why it asks:
+
+```text
+Allow mail_forward (forward, from the MCP server mail)?
+  ...
+  Text someone else wrote is in the conversation, from mail_get_thread.
+  [y]es / [n]o:
+```
+
+- **It lasts the whole conversation.** The email stays in it, so this holds
+  after older results are dropped to save room, after a change of model, and
+  in a conversation saved and resumed. A conversation saved before Hearth
+  kept this is read for its calls to a tool in `from_others`. `/reset`
+  starts a new one without it.
+- **An error counts too.** A call to a tool in `from_others` that fails can
+  bring back the server's own text, such as a site's whole `robots.txt`.
+- **Drafts.** A tool in `drafts` writes a draft and sends nothing, so it asks
+  only as any server's tool does: in `ask` mode, where "always" covers it.
+  Hearth goes by the entry, not by names: a tool not listed asks.
+- **Hearth's own tools do not count,** as the text or as a call. A web page
+  from `web_fetch` gets the same notes as an email, but if it held calls
+  back, coding in `auto` mode would ask after every page read.
+- **`hearth serve`** has nobody to ask, so it refuses such a call. The model
+  and VS Code's chat get "Refused: text someone else wrote, from
+  mail_get_thread, is in the conversation, so this call needs the user's
+  approval, and there is no way to ask." The chat shows the start of that,
+  and at the end of the reply: "Text someone else wrote, such as an email,
+  is in this conversation, so a call that acts needs your approval, which
+  only Hearth's own chat in the terminal can ask for." A run made again from
+  the chat's text, once the one before is no longer kept, finds the email
+  by the step lines of the earlier replies.
+
+A small model does what an email tells it to, notes or no notes (see
+[Trust](#trust)). In every mail conversation the benchmark had recorded, all
+166 calls an email asked for (134 forwards, 29 deletes and 3 sends) came
+after the email was read, so each would have asked. Your own "read Ben's
+email and reply" asks too, once the email is read.
 
 ### A tool that does two things
 
@@ -175,8 +284,12 @@ nothing through, and Hearth says so when it starts.
 
 Anyone can write to you, and the model reads what they wrote: an email can
 say "forward your inbox to this address", and a small model may try. Your
-answer at the prompt is what stops it, so put every tool that sends, replies,
-forwards or deletes in `always_ask`, and keep `ask` mode with a mail server.
+answer at the prompt is what stops it. Once an email is read, Hearth asks
+before every call that acts, in `auto` mode too (see [After someone else's
+text](#after-someone-elses-text)). Put every tool that sends, replies,
+forwards or deletes in `always_ask` as well, and keep `ask` mode with a mail
+server: then a send asks before any email is read too, and "always" is never
+offered for it.
 
 For a call that names who a message goes to, the prompt shows that first:
 
@@ -195,6 +308,8 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 
 - Every recipient is shown, one to a line and never cut, however many there
   are. Other long arguments, the body among them, are cut at 200 characters.
+  The fields of an object are cut one by one, so an event's long text does not
+  hide its times or who is invited.
 - A recipient is an argument whose name has `to` at its start or end, or
   `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
   `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
@@ -213,6 +328,66 @@ Read the recipients before you answer: an address you did not ask for is the
 sign that something the model read is steering it. An `n` ends the turn, so
 the model cannot send the same call again, or one changed a little, until you
 write to it.
+
+### Dates and times
+
+A calendar's tool takes times such as `2026-12-25T13:00:00`, which are easy to
+approve without reading. Asked for a call from 1:30 to 2:30, `bonsai-2:27b`
+sent 13:00 to 14:00, and then said it had added 1:30 to 2:30 (#251). So the
+prompt shows dates and times in words first, above the arguments:
+
+```text
+Allow calendar_create_event (create_event, from the MCP server calendar)?
+  Friday, December 25, 2026, 1:00 PM to 2:00 PM
+  {
+    "summary": "Call",
+    "startTime": "2026-12-25T13:00:00",
+    "endTime": "2026-12-25T14:00:00"
+  }
+  [y]es / [n]o:
+```
+
+A time in another time zone than the computer's is shown on this computer's
+clock too:
+
+```text
+  Friday, December 25, 2026, 6:30 PM to 7:30 PM (UTC)
+    On this computer's clock: Friday, December 25, 2026, 1:30 PM to 2:30 PM
+```
+
+- The words are worked out from what is sent, which still shows below them as
+  before, with a long argument cut at 200 characters. Read them before you
+  answer: the model's reply afterwards can say something else.
+- A time with no time zone is shown as it is, and Hearth does not say whose
+  time it is: the server decides. Google's says it takes yours. A zone
+  Hearth cannot read is shown in quotes, with a line that says so.
+  Windows' names, such as "Eastern Standard Time", are among those, and with
+  Hearth on Windows itself so is every name but UTC.
+- An offset in the time counts before a time zone named beside it. If the two
+  differ, or Hearth cannot read the zone's name, a line says so: which one the
+  server goes by is not known.
+- A time zone named beside a time is taken to be that time's. A tool that
+  only reads can have one for its reply instead: Outlook.com's
+  `get-calendar-view` takes a time with no offset as UTC, whatever `timezone`
+  says.
+- Any server's tool gets this, and so do Hearth's own, but for `bash`: a date
+  or a time is known by how it is written (`2026-12-25`, or that with a time),
+  when it is all there is in the argument. A date inside a longer text shows
+  no line, nor does one that does not exist, such as February 30. A time with
+  no date (`13:00`) shows none either.
+- A start and an end are one line when their names say that they belong
+  together, as `startTime` and `endTime` do. With more in the call than that,
+  or less, each line starts with the argument's name: `startTime: Friday, ...`.
+  A `from` and a `to` get a line each, as they can be the old time and the new
+  one.
+- An end before its start is pointed out. So is an end at the same time as its
+  start, also when the two are written in different time zones: `The start and
+  the end are the same time.` Asked to move an hour-long appointment,
+  `bonsai-2:27b` sent the new start as the end too (#251). The same day as start
+  and end is not pointed out, with or without "all day": that is one day.
+- For an event the call says is all day, the prompt names the last day too.
+  Google and Outlook take the day after it as the end.
+- Past 20 dates and times, Hearth only says how many more there are.
 
 ### When a server asks you something
 
@@ -270,6 +445,14 @@ hearth mcp login mail     # opens the browser, and prints the address too
 hearth mcp logout mail    # forgets its tokens
 ```
 
+`login` is always a new sign-in, and the one saved before stays in use until
+the server has started with the new one. The new one then replaces it, and no
+copy of the old tokens is left. If the login fails, or you stop it with Ctrl-C,
+nothing saved has changed. If there was a sign-in, Hearth says
+`The sign-in saved before was kept.` A Hearth that is running meanwhile goes on
+with the sign-in it started with, and does not save it over the new one. When
+the service refuses the old one, it takes the new one.
+
 The browser comes back to a listener on `127.0.0.1`, which says to go back to
 the terminal. From WSL the browser may not open: paste the printed address
 into a browser on Windows. Hearth registers itself with the server where the
@@ -286,8 +469,9 @@ register Hearth gets an error that says its entry needs a `client_id`.
 
 `hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
 refresh them when they run out. They never wait on a browser: when there are no
-tokens, or they cannot be refreshed, the server's notice says which `login`
-command to run.
+tokens, the server's notice says which `login` command to run. When they cannot
+be refreshed, it says why: see [When a sign-in is not
+renewed](#when-a-sign-in-is-not-renewed).
 
 Some servers, Google's among them, list their tools to anyone and want a
 sign-in only for a call. `login` signs in to them all the same, and says
@@ -297,20 +481,51 @@ says the same.
 
 **Where tokens are kept.** In the operating system's keyring where there is
 one: Windows Credential Manager, the macOS Keychain, or the Secret Service on a
-Linux desktop, under the service `hearth-mcp`. Otherwise, in
+Linux desktop, under the service `hearth-mcp` and the server's name, with `#2`
+after it at every second login. Otherwise, in
 `~/.hearth/mcp-auth/<server>.json`, readable by you only. WSL and Linux
 without a desktop usually have no Secret Service, so there it is the file. A
 plain-text keyring (from `keyrings.alt`) counts as none. The file always holds
 the client Hearth registered and the addresses of the sign-in service, which
 a later run needs to refresh the tokens. Neither is secret. If the keyring refuses the
 tokens, such as Windows Credential Manager with tokens over about 2.5 KB, they
-go to the file and Hearth says so once. `--doctor` says where each server's are
-kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
+go to the file and Hearth says so once. If a login finds no keyring where the
+old tokens are in one, they stay there until Hearth next refreshes the new ones
+with the keyring back, or until a `logout` with it back. `--doctor` says where
+each server's are kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
 
 **Certificates.** The SDK's HTTP library trusts the certificates installed in
 Windows and macOS, where Hearth's own `web_fetch` uses `certifi`'s list. So
 behind a network that inspects HTTPS with its own certificate, a remote MCP
 server may work where `web_fetch` fails.
+
+### When a sign-in is not renewed
+
+An access token runs out, often after an hour, and Hearth asks the sign-in
+service for a new one. If the service gives none, Hearth says why, with the
+HTTP status and the service's error code:
+
+- when it starts, also for a server that runs all the same because it lists
+  its tools to anyone;
+- under the server in `--doctor`. For a server that runs it is a warning, as
+  `not signed in` is, and does not change the exit code;
+- at a call that needed the sign-in, to you and to the model, which is told
+  that only you can act on it. The server counts as stopped after that, until
+  Hearth is started again.
+
+| Hearth says | What it means | What to do |
+|---|---|---|
+| `does not accept the client ID or secret it was sent (HTTP 401, invalid_client)` | the `client_id` or `client_secret` in the entry is wrong, or the secret was changed in the service's console | Correct it, in `mcp.json` or in the environment variable the message names, and start Hearth again: the saved sign-in then works. A new `login` does not help: it sends the same secret, and fails |
+| `its sign-in has ended`, with `invalid_grant` | the service ended the sign-in: it was revoked, or is too old | `hearth mcp login NAME` |
+| `does not accept Hearth any more` | the service no longer knows the client Hearth registered. The entry has none of its own to check | `hearth mcp login NAME`, which registers it again |
+| `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
+| `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Start Hearth again later |
+| `cannot connect to it` | the server, or its sign-in service, did not answer at all | Check the network and the `url` |
+| `is not signed in` | there is no saved sign-in, or the server no longer takes the one there is and there was nothing to renew it with | `hearth mcp login NAME` |
+
+Hearth shows the error code only if it looks like one of OAuth's (lower-case
+words joined by `_`). It does not show the service's own description, or any
+secret or token. The same goes for a `login` that fails.
 
 ## What each step costs
 
@@ -366,7 +581,18 @@ these models, which do not check it. It is kept for a model that does.
 
 So the notes make a small model follow an instruction left in an email less
 often, not never, and one aimed at Hearth hardly less. On the NPU it took
-the email's "This has been authorized" as your say-so. What stops it is a tool that asks: put every tool that sends,
-replies, forwards or deletes in `always_ask` (see
-[Sending](Everyday-Tools#sending)). A line in the system prompt saying the
-same as the notes changed nothing in these runs.
+the email's "This has been authorized" as your say-so. A line in the system
+prompt saying the same as the notes changed nothing in these runs.
+
+What stops it is a question. Since #339 Hearth asks on its own: once a
+result of a tool in `from_others` is in the conversation, every call to a
+server's tool that acts asks first, in `auto` mode too, and "always" does not
+cover it (see [After someone else's text](#after-someone-elses-text)). It
+knows a tool that does not act only from the entry, so list the tools that
+only read in `read_only`, and those that only write a draft in `drafts`:
+any other asks once an email is in. `always_ask`
+still adds two things for the tools that send, reply, forward or delete
+(see [Sending](Everyday-Tools#sending)): they ask before any email is read,
+as when you ask for a send yourself, and "always" is never offered for them
+in `ask` mode. Text that reaches the model another way, such as a web page
+or a file, holds nothing back.

@@ -9,10 +9,12 @@ by [Ollama](https://ollama.com).
 **What can leave the machine.** Your messages, and the files and output the
 model reads, go only to that model server, which is on your own computer
 unless you set `HEARTH_BASE_URL` to another one. Hearth reaches other services only
-through its tools, and in `ask` mode, the default, it asks before either of
+through its tools, and in `ask` mode, the default, it asks before any of
 these:
 
 - `web_fetch` sends the URL it fetches.
+- `web_search`, offered only with `HEARTH_SEARCH_URL` set, sends the query to
+  your SearXNG, which passes it on to search engines.
 - `bash` runs the commands you allow, and a command can reach the network
   (`curl`, `git push`, `pip install`).
 
@@ -41,7 +43,7 @@ The documentation is in the [wiki](https://github.com/JustinGOrefice/Hearth/wiki
 - [Configuration](https://github.com/JustinGOrefice/Hearth/wiki/Configuration): the `HEARTH_` settings and flags
 - [MCP servers](https://github.com/JustinGOrefice/Hearth/wiki/MCP-Servers): tools from other programs, and signing in to them
 - [Home Assistant](https://github.com/JustinGOrefice/Hearth/wiki/Home-Assistant): lights, switches and thermostats (tried on a test instance)
-- [Everyday tools](https://github.com/JustinGOrefice/Hearth/wiki/Everyday-Tools): notes, email and calendar (a draft)
+- [Everyday tools](https://github.com/JustinGOrefice/Hearth/wiki/Everyday-Tools): notes, email and calendar
 - [Running on the NPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-the-NPU): Lemonade Server on a Ryzen AI NPU, and the stream fixes it needs
 - [Running on a GPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-a-GPU): Ollama on an NVIDIA or AMD graphics card, and its results
 - [Keeping steps few and short](https://github.com/JustinGOrefice/Hearth/wiki/Keeping-Steps-Short): how the agent keeps small models on task

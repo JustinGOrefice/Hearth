@@ -17,8 +17,15 @@ change is made under a lock and saved by replacing the whole file.
       {"id": 2, "text": "call the dentist", "due": "2026-12-10T15:00:00-05:00",
        "asked": "at 3pm", "set": "2026-12-10T09:12:31-05:00"}]}
 
-A reminder goes away once it is delivered. Repeats ("every weekday at 9") can
-come later as a "repeat" key: entries keep keys this version does not know.
+A reminder goes away once it is delivered. One that repeats ("every weekday at
+9") stays, with "due" moved on to the next time, and has one key more:
+
+    "repeat": {"days": ["mon", "tue", "wed", "thu", "fri"], "at": "09:00"}
+
+"at" is kept apart from "due" because a clock change can move one day's time:
+02:30 is 03:30 on the night the clocks go forward, and 02:30 again the day
+after. Entries keep keys this version does not know, and one whose "repeat" it
+cannot read is shown once and stays in the file, marked "shown".
 """
 
 from __future__ import annotations
@@ -29,7 +36,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -50,8 +57,12 @@ LOCK_WAIT = 10.0
 WINDOWS = os.name == "nt"
 
 EXAMPLES = (
-    "'in 20 minutes', 'at 15:00', 'at 3pm', 'tomorrow 9am', 'friday 14:30' or "
-    "'2026-12-24 18:00'"
+    "'in 20 minutes', 'at 15:00', 'at 3pm', 'tomorrow 9am', 'friday 14:30', "
+    "'2026-12-24 18:00' or 'every weekday at 9'"
+)
+REPEAT_EXAMPLES = (
+    "'every day at 8am', 'every weekday at 9', 'every weekend at 10' or "
+    "'every monday and thursday at 6pm'"
 )
 
 
@@ -360,6 +371,160 @@ def _in_zone(moment: datetime, zone: tzinfo | None) -> datetime:
     return moment.astimezone(zone) if zone else moment.astimezone()
 
 
+# -- repeats ---------------------------------------------------------------------
+
+_DAY_NAMES = (
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+)  # fmt: skip
+_EVERY_DAY = frozenset(range(7))
+_WORKING_DAYS = frozenset(range(5))
+_WEEKEND = frozenset({5, 6})
+# Words that ask for a repeat on their own, and the days they name.
+_REPEATING_DAYS = {
+    "everyday": _EVERY_DAY,
+    "daily": _EVERY_DAY,
+    "weekdays": _WORKING_DAYS,
+    "weekends": _WEEKEND,
+    **{f"{name.lower()}s": frozenset({n}) for n, name in enumerate(_DAY_NAMES)},
+}
+_REPEAT_DAYS = {
+    **_REPEATING_DAYS,
+    "day": _EVERY_DAY,
+    "weekday": _WORKING_DAYS,
+    "weekend": _WEEKEND,
+    **{name: frozenset({n}) for name, n in _WEEKDAYS.items()},
+}
+_REPEAT_PARTS = _PARTS_OF_DAY.keys() - {"tonight"}
+# Hours that _hours reads as noon or later in the afternoon, also at night.
+_NOT_AT_NIGHT = {"12", "1", "2", "3", "4"}
+_EVERY = {"every", "each"}
+# Repeats Hearth does not do. Here so that the answer says which it does.
+_OTHER_REPEATS = {
+    "hourly", "nightly", "weekly", "biweekly", "fortnightly", "monthly",
+    "quarterly", "yearly", "annually",
+}  # fmt: skip
+_ASKS_FOR_A_REPEAT = _EVERY | _REPEATING_DAYS.keys() | _OTHER_REPEATS
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """Days of the week, and the time of day on the local clock."""
+
+    days: frozenset[int]  # Monday is 0
+    hour: int
+    minute: int
+
+    def __str__(self) -> str:
+        """every weekday at 09:00, or every Monday and Thursday at 18:00."""
+        names = [_DAY_NAMES[day] for day in sorted(self.days)]
+        if self.days == _EVERY_DAY:
+            names = ["day"]
+        elif self.days == _WORKING_DAYS:
+            names = ["weekday"]
+        listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+        return f"every {listed} at {self.hour:02}:{self.minute:02}"
+
+    def after(self, moment: datetime, zone: tzinfo | None = None) -> datetime:
+        """The first time it is due later than moment."""
+        return next(t for t in self._times(moment, zone, 1) if _utc(t) > _utc(moment))
+
+    def latest(self, moment: datetime, zone: tzinfo | None = None) -> datetime:
+        """The last time it was due by moment."""
+        return next(t for t in self._times(moment, zone, -1) if _utc(t) <= _utc(moment))
+
+    def _times(
+        self, moment: datetime, zone: tzinfo | None, step: int
+    ) -> Iterator[datetime]:
+        """Its times from the day of moment to the same day a week on, or a
+        week back. Each is worked out from the clock, so that 9:00 stays 9:00
+        when the clocks change; a time that comes twice that night is the
+        first of the two."""
+        today = _in_zone(moment, zone).date()
+        for n in range(8):
+            day = today + timedelta(days=n * step)
+            if day.weekday() in self.days:
+                yield _localize(_on(day, self.hour, self.minute), zone)
+
+    def entry(self) -> dict[str, Any]:
+        """What the file holds under "repeat"."""
+        days = [_DAY_NAMES[day][:3].lower() for day in sorted(self.days)]
+        return {"days": days, "at": f"{self.hour:02}:{self.minute:02}"}
+
+    @classmethod
+    def read(cls, entry: Any) -> Repeat | None:
+        """The repeat the file holds; None for one this version cannot read.
+        A key it does not know, such as an end date, makes it one: going on
+        without it would remind on the wrong days."""
+        try:
+            if entry.keys() != {"days", "at"}:
+                return None
+            clock = datetime.strptime(entry["at"], "%H:%M")
+            days = frozenset(_WEEKDAYS[day] for day in entry["days"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        return cls(days, clock.hour, clock.minute) if days else None
+
+
+def parse_repeat(text: str) -> Repeat | None:
+    """The repeat that text asks for; None when it asks for none, and is for
+    parse_when to read.
+
+    Raises TimeError for a repeat it cannot read, and for one with no time of
+    day: "tomorrow" is 9:00, but a wrong guess here would come back every day.
+    A part of the day is a time, as it is there: "every morning" is 9:00.
+    """
+    words = _normal(text).split()
+    if not _ASKS_FOR_A_REPEAT.intersection(words):
+        return None
+    original = text.strip()
+    unreadable = TimeError(
+        f"Hearth could not read {original!r} as a repeat. A reminder can repeat "
+        f"on days of the week, at one time of day: {REPEAT_EXAMPLES}. Hourly, "
+        "every other week, monthly and yearly do not work. If none of these "
+        "fits, tell the user so."
+    )
+    named: list[frozenset[int]] = []
+    parts: list[str] = []
+    others: list[str] = []
+    for word, following in zip(words, [*words[1:], ""], strict=True):
+        if word in _EVERY:
+            # Not "every other friday", "every 2 hours" or "every month".
+            if following not in _REPEAT_DAYS and following not in _REPEAT_PARTS:
+                raise unreadable
+        elif word in _REPEAT_DAYS:
+            named.append(_REPEAT_DAYS[word])
+        elif word in _REPEAT_PARTS:
+            parts.append(word)
+        else:
+            others.append(word)
+    rest = " ".join(others)
+    clock = _CLOCK.search(rest)
+    if clock:
+        if rest[: clock.start()].endswith("in "):
+            raise unreadable  # "in 3 weekdays" is a day, not 15:00
+        rest = rest[: clock.start()] + " " + rest[clock.end() :]
+    # "every morning this weekend" is over on Sunday, so "this" is no filler here.
+    if any(word == "this" or word not in {*_FILLER, "and"} for word in rest.split()):
+        raise unreadable
+    if len(parts) > 1 or (_EVERY_DAY in named and len(named) > 1):
+        raise unreadable  # "daily on weekdays"
+    if not clock and not parts:
+        raise TimeError(
+            f"{original!r} gives no time of day. Ask the user for one, then give "
+            f"both, as in {REPEAT_EXAMPLES}."
+        )
+    part = parts[0] if parts else None
+    [(hour, minute)] = _hours(clock, part, True, original)
+    unsaid = clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT
+    if part in ("evening", "night") and unsaid:
+        # "every night at 12", or at 1. Hearth can do it once it knows which.
+        raise TimeError(
+            f"{original!r} is not clear. Ask the user if the time is am or pm, "
+            "then give it with the days alone, as in 'every day at 12am'."
+        )
+    return Repeat(frozenset().union(*named) or _EVERY_DAY, hour, minute)
+
+
 def describe(due: datetime) -> str:
     """Wed 9 Dec, 15:00, on the local clock; with the year when it is not
     this one."""
@@ -393,6 +558,9 @@ class Reminder:
     # The watcher took it but could not show it, and gave it back for the
     # next session to show.
     unshown: bool = False
+    repeat: Repeat | None = None
+    # It repeats in a way this version cannot read.
+    unread_repeat: bool = False
     # The entry as the file held it, with any keys this version does not know.
     entry: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
@@ -404,11 +572,42 @@ class Reminder:
             due = datetime.fromisoformat(entry["due"])
             if due.tzinfo is None:
                 due = due.astimezone()
+            repeat = Repeat.read(entry.get("repeat"))
             return cls(int(entry["id"]), str(entry["text"]), due,
                        str(entry.get("asked", "")),
-                       entry.get("unshown") is True, dict(entry))  # fmt: skip
+                       entry.get("unshown") is True, repeat,
+                       repeat is None and entry.get("repeat") is not None,
+                       dict(entry))  # fmt: skip
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
+
+    def next_show(self, watcher: bool = False) -> datetime | None:
+        """When a session, or the watcher, is to show it; None for never.
+
+        The watcher leaves one it has given back to a session, but only until
+        a repeat's next time: a notification that failed once does not end it.
+        """
+        if self.unread_repeat and self.entry.get("shown") == self.entry["due"]:
+            return None
+        if watcher and self.unshown:
+            return self.repeat.after(self.due, zone()) if self.repeat else None
+        return self.due
+
+    def left_by(self, at: datetime) -> dict[str, Any] | None:
+        """The entry that stays in the file once this is taken at the moment
+        at: a repeat's next time, counted from at, so that the times missed
+        before it are not made up for one by one."""
+        if self.repeat:
+            entry = {**self.entry, "due": _stamp(self.repeat.after(at, zone()))}
+            entry.pop("unshown", None)
+            return entry
+        if self.unread_repeat:
+            return {**self.entry, "shown": self.entry["due"]}
+        return None
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds")
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -459,8 +658,11 @@ def _write(path: Path, data: dict[str, Any]) -> None:
 
 
 @contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    """Hold reminders.lock while the file is read and written back."""
+def locked(
+    path: Path, error: Callable[[str], Exception] = ReminderFileError
+) -> Iterator[None]:
+    """Hold the file's lock, reminders.lock for reminders.json, while it is read
+    and written back. `error` is raised if another process does not let go."""
     lock = path.with_name(path.stem + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + LOCK_WAIT
@@ -483,7 +685,7 @@ def _locked(path: Path) -> Iterator[None]:
             except FileNotFoundError:
                 continue
             if time.monotonic() > deadline:
-                raise ReminderFileError(
+                raise error(
                     f"{lock} has been held for over {LOCK_WAIT:g} seconds. If no "
                     "other Hearth is running, delete it."
                 ) from None
@@ -502,7 +704,7 @@ def _locked(path: Path) -> Iterator[None]:
 
 def _change(path: Path, change: Callable[[dict[str, Any]], Any]) -> Any:
     try:
-        with _locked(path):
+        with locked(path):
             data = _read(path)
             result = change(data)
             data["version"] = max(VERSION, int(data.get("version", VERSION)))
@@ -520,16 +722,24 @@ def pending(path: Path) -> list[Reminder]:
     return sorted((r for r in found if r), key=lambda r: (_utc(r.due), r.id))
 
 
-def add(path: Path, text: str, due: datetime, asked: str, at: datetime) -> Reminder:
+def add(
+    path: Path,
+    text: str,
+    due: datetime,
+    asked: str,
+    at: datetime,
+    repeat: Repeat | None = None,
+) -> Reminder:
     def change(data: dict[str, Any]) -> Reminder:
         used = [r.id for r in map(Reminder.read, data["reminders"]) if r]
         number = max([int(data.get("next", 1)), *(n + 1 for n in used)])
         data["next"] = number + 1
         data["reminders"].append({
-            "id": number, "text": text, "due": due.isoformat(timespec="seconds"),
-            "asked": asked, "set": at.isoformat(timespec="seconds"),
+            "id": number, "text": text, "due": _stamp(due),
+            "asked": asked, "set": _stamp(at),
+            **({"repeat": repeat.entry()} if repeat else {}),
         })  # fmt: skip
-        return Reminder(number, text, due, asked)
+        return Reminder(number, text, due, asked, repeat=repeat)
 
     result: Reminder = _change(path, change)
     return result
@@ -556,10 +766,14 @@ def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
     A session and the watcher both call this, and what one takes the other
     no longer sees, so each reminder is delivered once. watcher: leave the
     reminders that the watcher has given back, for a session to show.
+
+    A repeat is taken once, however many of its times have passed, as the
+    last of them, and its next time is set in the same change to the file.
     """
 
     def wanted(r: Reminder | None) -> bool:
-        return bool(r and _utc(r.due) <= _utc(at) and not (watcher and r.unshown))
+        show = r.next_show(watcher) if r else None
+        return show is not None and _utc(show) <= _utc(at)
 
     if not path.exists() or not any(wanted(r) for r in pending(path)):
         return []  # nothing to take: leave the file and the lock alone
@@ -569,10 +783,15 @@ def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
         kept: list[Any] = []
         for entry in data["reminders"]:
             found = Reminder.read(entry)
-            if found and wanted(found):
-                due.append(found)
-            else:
+            if not found or not wanted(found):
                 kept.append(entry)
+                continue
+            if (left := found.left_by(at)) is not None:
+                kept.append(left)
+            if found.repeat:
+                last = found.repeat.latest(at, zone())
+                found = replace(found, due=max(found.due, last, key=_utc))
+            due.append(found)
         data["reminders"] = kept
         return sorted(due, key=lambda r: (_utc(r.due), r.id))
 
@@ -582,17 +801,29 @@ def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
 
 def give_back(path: Path, reminder: Reminder) -> None:
     """Put back a reminder the watcher took but could not show, so that the
-    next session shows it. The watcher does not take it again."""
+    next session shows it. The watcher does not take it again.
+
+    A repeat is still in the file, at its next time: that entry goes back to
+    the time not shown, so there is never a second one. When it is no longer
+    there, the user cancelled it meanwhile, and it stays cancelled."""
 
     # As the file held it, so that keys such as "set", and any this version
     # does not know, are kept.
     entry = reminder.entry or {
         "id": reminder.id, "text": reminder.text,
-        "due": reminder.due.isoformat(timespec="seconds"), "asked": reminder.asked,
+        "due": _stamp(reminder.due), "asked": reminder.asked,
     }  # fmt: skip
+    entry = {**entry, "unshown": True}
 
     def change(data: dict[str, Any]) -> None:
-        data["reminders"].append({**entry, "unshown": True})
+        if not (reminder.repeat or reminder.unread_repeat):
+            data["reminders"].append(entry)
+            return
+        for i, held in enumerate(data["reminders"]):
+            found = Reminder.read(held)
+            if found and found.id == reminder.id:
+                data["reminders"][i] = {**entry, "due": _stamp(reminder.due)}
+                return
 
     _change(path, change)
 
@@ -600,9 +831,18 @@ def give_back(path: Path, reminder: Reminder) -> None:
 def announcement(reminder: Reminder, at: datetime) -> str:
     """What a delivered reminder says: its text, and when it was due if that
     was a while ago."""
+    text = reminder.text
     if _utc(at) - _utc(reminder.due) > timedelta(minutes=2):
-        return f"{reminder.text} (due {describe(reminder.due)})"
-    return reminder.text
+        text += f" (due {describe(reminder.due)})"
+    if reminder.unread_repeat:
+        text += " (this version of Hearth cannot read its repeat, so it shows once)"
+    return text
+
+
+def next_for_watcher(path: Path) -> datetime | None:
+    """When the watcher has a reminder to show next."""
+    shows = [r.next_show(watcher=True) for r in pending(path)]
+    return min((show for show in shows if show), key=_utc, default=None)
 
 
 # -- the watcher's heartbeat -------------------------------------------------------

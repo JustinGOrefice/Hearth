@@ -19,9 +19,9 @@ from typing import Any
 _STDIO_KEYS = {"command", "args", "env", "cwd"}
 _HTTP_KEYS = {"url", "headers"}
 _HEARTH_KEYS = {
-    "type", "tools", "read_only", "always_ask", "from_others", "instructions",
-    "enabled", "auth", "client_id", "client_secret", "scopes", "timeout",
-    "start_timeout",
+    "type", "tools", "read_only", "always_ask", "drafts", "from_others",
+    "instructions", "enabled", "auth", "client_id", "client_secret", "scopes",
+    "timeout", "start_timeout",
 }  # fmt: skip
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
@@ -58,6 +58,9 @@ class ServerConfig:
     # For some of those, the calls that need not: by tool, the values an
     # argument may have, as {tool: {argument: values}}. See `McpTool.spared`.
     ask_unless: dict[str, dict[str, frozenset[str]]] = field(default_factory=dict)
+    # Tools that write a draft and send nothing: once text someone else wrote
+    # is in the conversation, they still ask only as other tools do (#339).
+    drafts: frozenset[str] = frozenset()
     # Tools whose results hold text someone else wrote, such as an email:
     # the agent marks each as not the user's instructions (#258).
     from_others: frozenset[str] = frozenset()
@@ -69,6 +72,9 @@ class ServerConfig:
     auth: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
+    # The environment variables those two are read from, by name, to say which
+    # to check when the sign-in service refuses them.
+    client_variables: list[str] = field(default_factory=list)
     scopes: list[str] = field(default_factory=list)
     timeout: float = CALL_TIMEOUT
     start_timeout: float = START_TIMEOUT
@@ -179,11 +185,17 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         server.tools = _strings(entry, "tools")
     server.read_only = frozenset(_strings(entry, "read_only"))
     server.always_ask, server.ask_unless = _always_ask(entry)
+    server.drafts = frozenset(_strings(entry, "drafts"))
     server.from_others = frozenset(_strings(entry, "from_others"))
     if "instructions" in entry:
         server.instructions = _str(entry, "instructions").strip()
-    if both := server.read_only & server.always_ask:
-        raise ConfigError(f"{sorted(both)[0]!r} is in both read_only and always_ask")
+    for first, second in (
+        ("read_only", "always_ask"),
+        ("read_only", "drafts"),
+        ("always_ask", "drafts"),
+    ):
+        if both := getattr(server, first) & getattr(server, second):
+            raise ConfigError(f"{sorted(both)[0]!r} is in both {first} and {second}")
     auth = entry.get("auth")
     if auth is not None:
         if auth != "oauth":
@@ -195,7 +207,13 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         if key in entry:
             if server.auth is None:
                 raise ConfigError(f'{key} needs "auth": "oauth"')
-            setattr(server, key, _expand(_str(entry, key), key, env))
+            given = _str(entry, key)
+            setattr(server, key, _expand(given, key, env))
+            server.client_variables += [
+                name
+                for name in dict.fromkeys(_VARIABLE.findall(given))
+                if name not in server.client_variables
+            ]
     if "scopes" in entry:
         if server.auth is None:
             raise ConfigError('scopes needs "auth": "oauth"')

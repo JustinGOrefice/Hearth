@@ -13,6 +13,13 @@ not cover it: unlocking a door is the case in mind (#159, #160). Where the
 user also said which calls of such a tool need not ask every time (`unless`),
 those are treated as any other external tool's, and "always" covers that
 much only: the tool with those values.
+
+Once text someone else wrote is in the conversation, such as an email a tool
+in its entry's from_others read, every MCP call that acts is held as one in
+always_ask is: it asks in every mode but readonly, and "always" does not cover
+it. A small model does what an email tells it to, notes or no notes (#339).
+The caller says which tool brought that text, if any one has. Drafts send
+nothing and are not held (Tool.asks_after_outside_text).
 """
 
 from __future__ import annotations
@@ -28,8 +35,19 @@ from .tools import Tool
 
 # Asks the user about a call and returns their answer, or None when nobody is
 # there to answer, such as standard input piped from a file that has run out.
-Confirm = Callable[[Tool, dict[str, Any]], str | None]
+# The third argument is the tool that brought text someone else wrote into the
+# conversation, when that is why the call asks, or None.
+Confirm = Callable[[Tool, dict[str, Any], str | None], str | None]
 NO_WAY_TO_ASK = "Refused: no way to ask the user for permission."
+READ_ONLY_REFUSAL = "Refused: the assistant is in read-only mode."
+# The refusal of a call held for text someone else wrote, with nobody to ask,
+# as in `hearth serve` (#339). The why comes first: the terminal and VS Code
+# show only the start of a refusal, and VS Code says the rest in a note at
+# the end of the reply (serve.OUTSIDE_NOTE).
+OUTSIDE_NO_WAY_TO_ASK = (
+    "Refused: text someone else wrote, from {tool}, is in the conversation, so "
+    "this call needs the user's approval, and there is no way to ask."
+)
 
 # Programs whose first argument picks what they do (`git push` vs `git log`),
 # so "always" covers the program and that subcommand only.
@@ -143,17 +161,23 @@ class PermissionPolicy:
     def set_mode(self, mode: str) -> None:
         self.mode = validate_mode(mode)
 
-    def check(self, tool: Tool, args: dict[str, Any]) -> Decision:
+    def check(
+        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+    ) -> Decision:
+        """outside: the tool that brought text someone else wrote into the
+        conversation, or None while none has."""
         if reason := tool.blocked_reason(args):
             return Decision(False, f"Blocked: {reason}.")
         kind = tool.kind(args)
-        always = tool.asks_always(args)
+        if outside is not None and not tool.asks_after_outside_text(args):
+            outside = None  # not held for it
+        always = tool.asks_always(args) or outside is not None
         if kind == "read" and not always:
             return Decision(True)
         if self.mode == "readonly":
-            return Decision(False, "Refused: the assistant is in read-only mode.")
+            return Decision(False, READ_ONLY_REFUSAL)
         if always:
-            return self._ask(tool, args, None)
+            return self._ask(tool, args, None, outside)
         if self.mode == "auto":
             return Decision(True)
         key = self._key(tool, args)
@@ -161,12 +185,20 @@ class PermissionPolicy:
             return Decision(True)
         return self._ask(tool, args, key)
 
-    def _ask(self, tool: Tool, args: dict[str, Any], key: str | None) -> Decision:
-        """Ask the user. key: what an "always" answer covers, None for nothing."""
-        if self.confirm is None:
-            return Decision(False, NO_WAY_TO_ASK)
-        reply = self.confirm(tool, args)
+    def _ask(
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        key: str | None,
+        outside: str | None = None,
+    ) -> Decision:
+        """Ask the user. key: what an "always" answer covers, None for
+        nothing. outside: the tool whose text from someone else is why the
+        call asks, if that is why."""
+        reply = None if self.confirm is None else self.confirm(tool, args, outside)
         if reply is None:
+            if outside is not None:
+                return Decision(False, OUTSIDE_NO_WAY_TO_ASK.format(tool=outside))
             return Decision(False, NO_WAY_TO_ASK)
         answer = reply.strip().lower()
         if answer in {"a", "always"}:

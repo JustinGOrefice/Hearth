@@ -41,6 +41,7 @@ from .documents import (
     is_document,
 )
 from .llm import LINE_RANGES, alias_note, rename_aliases
+from .short_ids import ShortIds
 
 # external: a tool from an MCP server, which can do anything its server does.
 Kind = Literal["read", "write", "exec", "network", "memory", "external"]
@@ -172,6 +173,8 @@ class ToolContext:
     # The calls in the model's reply being run, by name and arguments, so that
     # remember does not point at a fact a forget beside it takes out (#219).
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    # The names the model has for long ids in MCP servers' results (#251).
+    short_ids: ShortIds = field(default_factory=ShortIds)
 
     @property
     def reminders_file(self) -> Path:
@@ -299,6 +302,12 @@ class Tool(ABC):
         """Whether this call asks in every mode, with no "always" to answer."""
         return self.always_ask
 
+    def asks_after_outside_text(self, args: dict[str, Any]) -> bool:
+        """Whether this call asks as asks_always does once text someone else
+        wrote is in the conversation (#339). None of Hearth's own tools do:
+        a web page would make coding in auto mode ask after every fetch."""
+        return False
+
     def always_covers(self, args: dict[str, Any]) -> str | None:
         """What an "always" answer to this call covers when that is less than
         the whole tool, in words for the prompt. None for the whole tool."""
@@ -320,7 +329,8 @@ class Tool(ABC):
         """A line for the permission prompt: what this call sends, and where."""
         return ""
 
-    def check_args(self, args: dict[str, Any]) -> None:
+    def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
+        """Raise ToolError for a call that cannot be run as it is."""
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
@@ -2699,8 +2709,9 @@ class RemindTool(Tool):
     description = (
         "Set a reminder or a timer. Hearth shows it when it is due, in a session "
         "or as a desktop notification. Give `when` in the user's own words, "
-        "such as 'in 20 minutes', 'at 15:00', 'tomorrow 9am' or 'friday 14:30': "
-        "Hearth works out the time. Do not work out a time yourself."
+        "such as 'in 20 minutes', 'at 15:00', 'tomorrow 9am', 'friday 14:30' or "
+        "'every weekday at 9': Hearth works out the time. Do not work out a time "
+        "yourself."
     )
     parameters = _obj(
         ["when", "text"],
@@ -2719,16 +2730,20 @@ class RemindTool(Tool):
             raise ToolError("text is empty: say what to remind the user of")
         at = reminders.now()
         try:
-            due = reminders.parse_when(when, at, reminders.zone())
-            made = reminders.add(ctx.reminders_file, text, due, when, at)
+            repeat = reminders.parse_repeat(when)
+            if repeat:
+                due = repeat.after(at, reminders.zone())
+            else:
+                due = reminders.parse_when(when, at, reminders.zone())
+            made = reminders.add(ctx.reminders_file, text, due, when, at, repeat)
         except reminders.TimeError as exc:
             raise ToolError(str(exc)) from exc
         except reminders.ReminderFileError as exc:
             raise ToolError(str(exc)) from exc
-        return (
-            f"Reminder {made.id} set for {reminders.describe(due)} "
-            f"({reminders.until(due, at)}): {text}"
-        )
+        first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
+        if repeat:
+            first = f"{repeat}, first on {first}"
+        return f"Reminder {made.id} set for {first}: {text}"
 
 
 class RemindersTool(Tool):
@@ -2767,16 +2782,27 @@ class RemindersTool(Tool):
                 )
         except reminders.ReminderFileError as exc:
             raise ToolError(str(exc)) from exc
-        return f"Cancelled reminder {gone.id}: {gone.text}"
+        return f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}"
+
+
+def repeats(reminder: reminders.Reminder) -> str:
+    """, every weekday at 09:00, after a reminder's number or time; empty for
+    one that comes once."""
+    if reminder.unread_repeat:
+        return ", with a repeat this version of Hearth cannot read"
+    return f", {reminder.repeat}" if reminder.repeat else ""
 
 
 def list_reminders(found: list[reminders.Reminder], at: datetime) -> str:
     if not found:
         return "No reminders are set."
-    return "Reminders:\n" + "\n".join(
-        f"{r.id}. {reminders.describe(r.due)} ({reminders.until(r.due, at)}): {r.text}"
-        for r in found
-    )
+    lines = ["Reminders:"]
+    for r in found:
+        wait = reminders.until(r.due, at) if r.next_show() else "shown"
+        lines.append(
+            f"{r.id}. {reminders.describe(r.due)} ({wait}){repeats(r)}: {r.text}"
+        )
+    return "\n".join(lines)
 
 
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (

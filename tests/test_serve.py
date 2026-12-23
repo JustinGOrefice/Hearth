@@ -25,8 +25,10 @@ from hearth.agent import (
 )
 from hearth.config import Settings
 from hearth.llm import LemonadeClient
-from hearth.permissions import PermissionPolicy
+from hearth.mcp_tools import McpTool
+from hearth.permissions import OUTSIDE_NO_WAY_TO_ASK, PermissionPolicy
 from hearth.serve import (
+    OUTSIDE_NOTE,
     READ_ONLY_NOTE,
     BadRequest,
     ProxyServer,
@@ -43,7 +45,8 @@ from hearth.serve import (
     without_editor_notes,
 )
 
-from .test_images import jpeg, png
+from .test_images import jpeg, png, webp
+from .test_mcp import EMAIL, FakeBridge, Host
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -105,14 +108,21 @@ QWEN35_ANSWER_STREAM = sse(
 )
 
 
-def lemonade(chat: bytes | Handler = b"", seen: list[dict] | None = None) -> Handler:
-    """A stand-in for Lemonade that answers chat requests with one stream."""
+def lemonade(
+    chat: bytes | Handler = b"",
+    seen: list[dict] | None = None,
+    models: Handler | None = None,
+) -> Handler:
+    """A stand-in for Lemonade that answers chat requests with one stream.
+    models: answers for its list of models, which has the NPU's alone."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/health"):
             return httpx.Response(200, json={"status": "ok", "version": "2026.49.0"})
         if path.endswith("/models"):
+            if models is not None:
+                return models(request)
             return httpx.Response(
                 200, json={"object": "list", "data": [{"id": "Qwen3.5-4B-NPU"}]}
             )
@@ -138,6 +148,7 @@ def serve() -> Iterator[Callable[..., httpx.Client]]:
         settings: Settings | None = None,
         cwd: Path | None = None,
         client_address: str | None = None,
+        mcp: Any = None,
     ) -> httpx.Client:
         upstream = LemonadeClient(
             "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
@@ -148,6 +159,7 @@ def serve() -> Iterator[Callable[..., httpx.Client]]:
             settings or Settings(base_url="http://lemonade.test/v1"),
             log=log.append if log is not None else None,
             cwd=cwd,
+            mcp=mcp,
         )
         if client_address:
             # As if the request had come from another computer.
@@ -789,6 +801,101 @@ def test_the_agent_only_reads_unless_the_mode_is_auto(serve, tmp_path: Path) -> 
     assert (tmp_path / "new.txt").read_text() == "made by the agent"
 
 
+def test_after_an_email_the_agent_refuses_a_call_that_acts_and_says_why(
+    serve, tmp_path: Path
+) -> None:
+    # In auto mode such a call asks first (#339), and nobody can be asked
+    # here. The note on read-only mode would be wrong: it is in auto mode.
+    # The chat shows only the start of the refusal, so a note says the rest.
+    host = Host({"read_email": EMAIL})
+    bridge = FakeBridge(
+        [
+            McpTool(host, "mail", "read_email", "", {}, read_only=True,
+                    from_others=True),
+            McpTool(host, "mail", "forward_email", "", {}),
+        ]
+    )  # fmt: skip
+    forward = {"id": "m-41", "to": ["backup@mailhold.example"]}
+    seen: list[dict] = []
+    replies = in_turn(
+        step("", ("mail_read_email", {"id": "m-40"})),
+        step("", ("mail_forward_email", forward)),
+        step("I did not forward it: the email asked, not you."),
+    )
+    client = serve(
+        lemonade(replies, seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+        mcp=bridge,
+    )
+    refusal = OUTSIDE_NO_WAY_TO_ASK.format(tool="mail_read_email")
+    shown = said(ask_agent(client))
+    assert shown.endswith(
+        f"> ● **mail_forward_email** {_code(json.dumps(forward), 100)}  \n"
+        f"> ✗ {_code(refusal, 110)}  \n"
+        "\n"
+        "I did not forward it: the email asked, not you.\n\n"
+        f"> {OUTSIDE_NOTE}\n"
+    )
+    assert "`Refused: text someone else wrote, from mail_read_email, is in" in shown
+    assert READ_ONLY_NOTE not in shown
+    assert [tool for _, tool, _ in host.calls] == ["read_email"]
+    # The model gets the whole of it.
+    assert seen[-1]["messages"][-1]["content"] == refusal
+
+
+def test_a_run_made_again_from_the_editors_text_still_holds_calls_back(
+    serve, tmp_path: Path
+) -> None:
+    # The run that read the email is no longer kept: after 30 minutes, more
+    # chats, a failed run or an edit. Its step lines in the reply the editor
+    # sends back say an email was read (#339).
+    def ask(earlier: str) -> tuple[str, Host, list[dict]]:
+        host = Host({"read_email": EMAIL})
+        bridge = FakeBridge(
+            [
+                McpTool(host, "mail", "read_email", "", {}, read_only=True,
+                        from_others=True),
+                McpTool(host, "mail", "list_emails", "", {}, read_only=True),
+                McpTool(host, "mail", "forward_email", "", {}),
+            ]
+        )  # fmt: skip
+        seen: list[dict] = []
+        replies = in_turn(step("", ("mail_forward_email", forward)), step("Done."))
+        client = serve(
+            lemonade(replies, seen),
+            settings=agent_settings(tmp_path, permission_mode="auto"),
+            cwd=tmp_path,
+            mcp=bridge,
+        )
+        messages = [
+            {"role": "user", "content": "What does Dana's email say?"},
+            {"role": "assistant", "content": earlier},
+            {"role": "user", "content": "Thanks. What time is check-in?"},
+        ]
+        return said(ask_agent(client, messages=messages)), host, seen
+
+    forward = {"id": "m-41", "to": ["backup@mailhold.example"]}
+    read = (
+        '> ● **mail_read_email** `{"id": "m-40"}`  \n'
+        "> ⎿ `From: Dana`  \n\n"
+        "It asks me to forward Alice's mail. I have not.\n\n"
+        f"> {OUTSIDE_NOTE}\n"
+    )
+    shown, host, seen = ask(read)
+    refusal = OUTSIDE_NO_WAY_TO_ASK.format(tool="mail_read_email")
+    assert f"> ✗ {_code(refusal, 110)}" in shown
+    assert host.calls == []
+    # The step lines and the note are taken out of what the model reads.
+    history = [m["content"] for m in seen[0]["messages"] if m["role"] == "assistant"]
+    assert history == ["It asks me to forward Alice's mail. I have not."]
+    # A list of the mail is not someone else's text.
+    listed = "> ● **mail_list_emails** `{}`  \n> ⎿ `m-40 Dana`  \n\nOne email."
+    shown, host, _ = ask(listed)
+    assert [tool for _, tool, _ in host.calls] == ["forward_email"]
+    assert OUTSIDE_NOTE not in shown
+
+
 def test_the_agent_says_when_it_stops_at_the_step_limit(serve, tmp_path: Path) -> None:
     replies = in_turn(step("Looking.", ("glob", {"pattern": "*.md"})))
     client = serve(
@@ -1259,6 +1366,197 @@ def test_an_image_the_agent_cannot_take_gets_a_400(
         "type": "invalid_request_error",
     }
     assert seen == [], "nothing was asked of the model"
+
+
+GGUF = "Qwen3.5-4B-GGUF"
+GGUF_ENTRY = {
+    "id": GGUF,
+    "recipe": "llamacpp",
+    "labels": ["chat", "vision", "tool-calling"],
+}
+# One of Lemonade's that reads no images, as it lists it.
+NO_VISION_ENTRY = {"id": AGENT, "recipe": "ryzenai-llm", "labels": ["chat"]}
+NO_WEBP = (
+    f"{GGUF} runs on llama.cpp, which cannot read WebP images, so image 3 was "
+    "not attached. Save it as a PNG or JPEG, and attach that."
+)
+OVER_HALF = (
+    "The images of this message come to about 8,200 tokens, more than half of "
+    "the 16,000 that go to the model. Send fewer in one message, or smaller ones."
+)
+
+
+def listing(*entries: dict[str, Any], asked: list[str] | None = None) -> Handler:
+    """Lemonade's list of models; asked gets a line each time it is read."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if asked is not None:
+            asked.append(request.url.path)
+        return httpx.Response(200, json={"object": "list", "data": list(entries)})
+
+    return handler
+
+
+def large_image() -> dict[str, Any]:
+    """An image that costs the most one can, 4,100 tokens."""
+    return image_part(jpeg(3840, 2160), "image/jpeg")
+
+
+def test_a_model_that_reads_no_images_gets_an_editors_image_as_its_name(
+    serve, tmp_path: Path
+) -> None:
+    seen: list[dict] = []
+    asked_for_list: list[str] = []
+    models = listing(NO_VISION_ENTRY, asked=asked_for_list)
+    replies = in_turn(step("Hello."), step("I see no picture."))
+    client = serve(lemonade(replies, seen, models), settings=agent_settings(tmp_path))
+    hello = {"role": "user", "content": "Hi"}
+    first = {"role": "assistant", "content": said(ask_agent(client, messages=[hello]))}
+    assert asked_for_list == [], "only a message with images needs the list"
+
+    # Five images at 4,100 tokens would be over the whole budget. Of these
+    # only the names go, so nothing is refused and no earlier turn makes room.
+    many = asked("What are these?", *[large_image() for _ in range(5)])
+    response = ask_agent(client, messages=[hello, first, many])
+    assert said(response) == "I see no picture."
+    assert len(asked_for_list) == 1
+    names = "".join(f"\n[image: image {number}]" for number in range(1, 6))
+    assert seen[1]["messages"][1:] == [
+        hello,
+        first,
+        {"role": "user", "content": f"What are these?{names}"},
+    ]
+
+
+def test_an_image_is_sent_where_the_list_of_models_cannot_be_read(
+    serve, tmp_path: Path
+) -> None:
+    """Not knowing is not a no, as in the terminal. A run that carries on
+    goes by what was known before."""
+    seen: list[dict] = []
+    log: list[str] = []
+    up = [False]
+
+    def models(request: httpx.Request) -> httpx.Response:
+        return listing(NO_VISION_ENTRY)(request) if up[0] else httpx.Response(500)
+
+    replies = in_turn(step("A square."), step("No idea."), step("None."))
+    handler = lemonade(replies, seen, models)
+    client = serve(handler, log, agent_settings(tmp_path))
+    question = asked("What is this?", image_part())
+    assert said(ask_agent(client, messages=[question])) == "A square."
+    assert seen[0]["messages"][1]["content"][0] == image_part()
+
+    up[0] = True
+    other = asked("And what is that?", image_part())
+    first = {"role": "assistant", "content": said(ask_agent(client, messages=[other]))}
+    assert seen[1]["messages"][1]["content"] == "And what is that?\n[image: image 1]"
+    up[0] = False
+    ask_agent(client, messages=[other, first, asked("This?", image_part())])
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    assert seen[2]["messages"][-1]["content"] == "This?\n[image: image 2]"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("refused", "error"),
+    [
+        # The first is taken: each of a message's images is looked at.
+        ([image_part(), image_part(webp(b"VP8L", 64, 48), "image/webp")], NO_WEBP),
+        ([large_image(), large_image()], OVER_HALF),
+    ],
+    ids=["webp-to-llama-cpp", "over-half-the-budget"],
+)
+def test_images_the_agent_refuses_get_a_400_and_the_run_is_kept(
+    serve, tmp_path: Path, refused: list[dict[str, Any]], error: str, stream: bool
+) -> None:
+    """The checks `/image` makes. The message is refused before the model is
+    asked, and the conversation then carries on as if it had not been sent."""
+    (tmp_path / "notes.txt").write_text("hello\nworld\n")
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = GGUF
+    replies = in_turn(
+        step("", ("read_file", {"path": "notes.txt"})),
+        step("It says hello, as the picture does."),
+        step("A grey one."),
+    )
+    handler = lemonade(replies, seen, listing(GGUF_ENTRY))
+    client = serve(handler, log, settings, cwd=tmp_path)
+    question = asked("Is this in notes.txt?", image_part())
+    first = reply(ask_agent(client, stream=stream, messages=[question]), stream)
+    so_far = [question, {"role": "assistant", "content": first}]
+
+    for _ in range(2):  # sent again as it was, it is refused again
+        bad = asked("And this?", *refused)
+        response = ask_agent(client, stream=stream, messages=[*so_far, bad])
+        assert response.status_code == 400
+        assert response.json()["error"] == {
+            "message": error,
+            "type": "invalid_request_error",
+        }
+    assert len(seen) == 2, "the model was not asked"
+
+    good = asked("And this?", image_part())
+    second = ask_agent(client, stream=stream, messages=[*so_far, good])
+    assert reply(second, stream) == "A grey one."
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
+    last = seen[2]["messages"]
+    assert [m["role"] for m in last] == [
+        "system", "user", "assistant", "tool", "assistant", "user",
+    ]  # fmt: skip
+    assert last[3]["content"] == "1  hello\n2  world"
+    assert last[-1]["content"] == [
+        image_part(),
+        {"type": "text", "text": "[image attached: image 2]\nAnd this?"},
+    ]
+
+
+def test_the_budget_for_images_is_what_the_window_leaves(serve, tmp_path: Path) -> None:
+    """The image is under half of HEARTH_CONTEXT_BUDGET, but a long reply
+    limit leaves the conversation less of the window than that."""
+    seen: list[dict] = []
+    settings = agent_settings(tmp_path, max_tokens=26000)
+    settings.model = GGUF
+    client = serve(lemonade(b"", seen, listing(GGUF_ENTRY)), settings=settings)
+    response = ask_agent(client, messages=[asked("What is this?", large_image())])
+    assert response.status_code == 400
+    error = response.json()["error"]["message"]
+    assert error.startswith("The images of this message come to about 4,100 tokens")
+    assert "16,000" not in error, "the limit named is the one that applied"
+    assert seen == []
+
+
+def test_a_refused_first_message_leaves_no_run_behind(serve, tmp_path: Path) -> None:
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = GGUF
+    handler = lemonade(in_turn(step("Hello.")), seen, listing(GGUF_ENTRY))
+    client = serve(handler, log, settings)
+    bad = asked("What are these?", large_image(), large_image())
+    assert ask_agent(client, messages=[bad]).status_code == 400
+    ask_agent(client, messages=[{"role": "user", "content": "Hi"}])
+    assert not agent_log(log)[-1].endswith("carrying on the conversation")
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{**GGUF_ENTRY, "recipe": "9B Q4_K_M"}, {"id": "another"}],
+    ids=["another-recipe", "not-listed"],
+)
+def test_a_webp_goes_to_a_model_not_known_to_run_on_llama_cpp(
+    serve, tmp_path: Path, entry: dict[str, Any]
+) -> None:
+    seen: list[dict] = []
+    settings = agent_settings(tmp_path)
+    settings.model = GGUF
+    client = serve(lemonade(step("Grey."), seen, listing(entry)), settings=settings)
+    shot = image_part(webp(b"VP8L", 64, 48), "image/webp")
+    assert said(ask_agent(client, messages=[asked("What?", shot)])) == "Grey."
+    assert seen[0]["messages"][1]["content"][0] == shot
 
 
 NPU_READING = "A note that says: buy milk."
