@@ -1610,17 +1610,20 @@ def test_agent_goes_on_after_a_second_ask_that_kept_repeating_itself(
     assert (tmp_path / "long.py").read_text() == LONG[:200]
 
 
+@pytest.mark.parametrize("words", ["", WORDS])
 @pytest.mark.parametrize(
-    "aborted", [http_error(REPEAT_LIMIT), error_after(WORDS, REPEAT_LIMIT)]
+    ("error", "nudge"),
+    [(REPEAT_LIMIT, ABORTED_LOOP_NUDGE), (STOPPED_XML, STOPPED_CALL_NUDGE)],
 )
-def test_a_reply_that_kept_repeating_itself_is_not_asked_for_again(
-    aborted: bytes | httpx.Response, tmp_path: Path
+def test_a_reply_that_ended_in_an_error_naming_no_call_is_not_asked_for_again(
+    error: str, nudge: str, words: str, tmp_path: Path
 ) -> None:
-    # More room would only repeat it for longer.
+    # More room would repeat the one for longer, and the model closed the call
+    # in the other itself. So the advice comes at once, though there is room.
     requests: list[httpx.Request] = []
     agent = ollama_agent(
         tmp_path,
-        aborted,
+        error_after(words, error) if words else http_error(error),
         lines(end(tool_calls=[SHORT_WRITE])),
         lines(message(content="It is written."), end()),
         requests=requests,
@@ -1631,7 +1634,8 @@ def test_a_reply_that_kept_repeating_itself_is_not_asked_for_again(
 
     assert num_predict(requests) == [2048] * 3
     assert agent.last_stats.longer_replies == 0
-    assert asked_after(agent) == [ABORTED_LOOP_NUDGE]
+    assert asked_after(agent) == [nudge]
+    assert isinstance(agent.ui, Notices) and agent.ui.notices == []
 
 
 def test_agent_goes_on_after_a_second_ask_whose_call_stopped_in_the_middle(
@@ -1660,55 +1664,6 @@ def test_agent_goes_on_after_a_second_ask_whose_call_stopped_in_the_middle(
     assert (tmp_path / "long.py").read_text() == LONG[:200]
 
 
-@pytest.mark.parametrize(
-    "stopped", [http_error(STOPPED_XML), error_after(WORDS, STOPPED_XML)]
-)
-def test_a_call_that_stopped_in_the_middle_is_asked_for_again_with_room(
-    stopped: bytes | httpx.Response, tmp_path: Path
-) -> None:
-    requests: list[httpx.Request] = []
-    agent = ollama_agent(
-        tmp_path,
-        stopped,
-        lines(end(tool_calls=[LONG_WRITE])),
-        lines(message(content="It is written."), end()),
-        requests=requests,
-    )
-    agent.context_tokens = WINDOW
-
-    assert agent.run(WRITE_LONG) == "It is written."
-
-    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY, 2048]
-    assert agent.last_stats.longer_replies == 1
-    assert asked_after(agent) == []
-    assert (tmp_path / "long.py").read_text() == LONG
-    # The limit is not what stopped it, so the notice does not say so.
-    assert isinstance(agent.ui, Notices)
-    assert agent.ui.notices == [
-        "(Ollama could not read a tool call that stopped before it was complete: "
-        f"asking again with room for {OLLAMA_LONGER_REPLY}.)"
-    ]
-
-
-def test_a_call_that_stopped_in_the_middle_gets_the_advice_without_room(
-    tmp_path: Path,
-) -> None:
-    requests: list[httpx.Request] = []
-    agent = ollama_agent(
-        tmp_path,
-        http_error(STOPPED_XML),
-        lines(end(tool_calls=[SHORT_WRITE])),
-        lines(message(content="It is written."), end()),
-        requests=requests,
-    )
-    agent.context_tokens = 4_096
-
-    assert agent.run(WRITE_LONG) == "It is written."
-
-    assert num_predict(requests) == [2048] * 3
-    assert asked_after(agent) == [STOPPED_CALL_NUDGE]
-
-
 def test_a_request_ends_when_every_reply_keeps_repeating_itself(
     tmp_path: Path,
 ) -> None:
@@ -1733,14 +1688,14 @@ def test_a_request_ends_when_every_call_stops_in_the_middle(tmp_path: Path) -> N
     requests: list[httpx.Request] = []
     agent = ollama_agent(
         tmp_path,
-        *[http_error(STOPPED_XML) for _ in range(2 * steps)],
+        *[http_error(STOPPED_XML) for _ in range(steps)],
         requests=requests,
     )
     agent.context_tokens = WINDOW
 
     assert agent.run(WRITE_LONG) == STOPPED_CALL_NOTE
 
-    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY] * steps
+    assert num_predict(requests) == [2048] * steps
     assert asked_after(agent) == [STOPPED_CALL_NUDGE] * MAX_NUDGES
     assert agent.last_stats.steps == steps
     assert isinstance(agent.ui, Notices)

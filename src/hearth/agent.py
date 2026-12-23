@@ -1163,14 +1163,10 @@ class Agent:
                         if cut_call
                         else "before a tool call or an answer was complete"
                     )
-                    why = (
-                        "Ollama could not read a tool call that stopped before it "
-                        "was complete"
-                        if completion.aborted
-                        else "The reply reached its limit of "
-                        f"{self.settings.max_tokens} tokens {where}"
+                    self.ui.notice(
+                        f"(The reply reached its limit of {self.settings.max_tokens} "
+                        f"tokens {where}: asking again with room for {longer}.)"
                     )
-                    self.ui.notice(f"({why}: asking again with room for {longer}.)")
                     completion = self._complete(schemas, max_tokens=longer)
                     _count(completion, stats)
                     stats.longer_replies += 1
@@ -1409,10 +1405,9 @@ class Agent:
         worked out from that would run past the window. (On the GPU, Ollama
         0.40.19 counted the whole prompt either way.) When it ends the request
         with an error instead (unparsed_call), there is no count, and the
-        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate. So it
-        is for a call that Ollama could not read to its end (aborted_reply),
-        which is asked for again like a dropped one: the error does not say
-        whether the limit had a part in it.
+        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate. A
+        reply that ended in an error naming no call (aborted_reply) is not
+        asked again: it did not stop at the limit.
 
         On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
         reply arrives until its call is whole, so a call that runs on, as
@@ -1460,6 +1455,7 @@ class Agent:
             or completion.finish_reason != "length"
             or completion.tool_calls
             or completion.unread_call
+            or completion.aborted
         ):
             return False
         text, thinking = completion.content.strip(), completion.reasoning.strip()

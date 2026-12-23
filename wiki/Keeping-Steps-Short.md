@@ -182,9 +182,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   call that is not cut off starts the count again. A longer reply that is cut
   off too counts once.
   Ollama has one more error for a call that stopped in the middle, `XML syntax
-  error … unexpected EOF`, which does not name the tool. It is handled like a
-  dropped call: asked for once more with room, then answered with a message to
-  send less at once (see [Running on a GPU](Running-on-a-GPU)).
+  error … unexpected EOF`, which does not name the tool. The model ended that
+  call too early itself, so more room would not help: it is not asked for
+  again, and the model is told at once to send less (see
+  [Running on a GPU](Running-on-a-GPU)).
   An answer in plain text that reaches the limit is not asked for again:
   it is the answer as far as it got. It used to stop in the middle of a
   sentence with nothing to say why. Hearth now adds a note that it stopped

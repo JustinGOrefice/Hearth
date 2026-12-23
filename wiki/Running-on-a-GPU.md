@@ -107,9 +107,9 @@ example by writing the file in parts:
 - `XML syntax error on line 2167: unexpected EOF` (the line varies): the model
   ended a call before it was complete. Ollama reads such a call only once the
   model has closed it, so the token limit is not what stopped it: a call cut
-  off there is dropped, as above. It is answered like one all the same. The
-  reply is asked for once more with room, and if that fails too, the model is
-  told to send less at once.
+  off there is dropped, as above. So this one is not asked for again either:
+  with more room, the model would most likely close it at the same place. The
+  model is told to send less at once.
 
 After the second such message in a request, the next reply that fails this way
 ends it with a note. Messages about dropped calls and empty replies count

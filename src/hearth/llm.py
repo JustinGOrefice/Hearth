@@ -1947,6 +1947,9 @@ def aborted_reply(error: str) -> Completion | None:
       model closed it too early itself: at the token limit the call is dropped
       instead. The one in the runs came after 13,395 tokens of 16,384.
 
+    Neither is asked for again: more room would repeat the first for longer,
+    and bring the second again as it was.
+
     Neither says which tool was called, so there is no call to give back, as
     :func:`unparsed_call` does. ``hearth serve`` passes both errors on.
     """
