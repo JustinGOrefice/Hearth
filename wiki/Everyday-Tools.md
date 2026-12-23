@@ -81,8 +81,11 @@ scratch folder of notes, on `bonsai-2:27b` and `ornith-1.5:9b` (#167):
   ```
 
   With it, and with the full paths of #353, the right note was changed in
-  8 of 8 runs. With `--cwd` and no server it needs no such line: 8 of 9 runs
-  were right, and one put the new note in the folder above the notes.
+  8 of 8 runs. With `--cwd` and no server it needs no such line, but keep the
+  folder's name short and plain. With plain names 8 of 9 runs were right, and
+  one put the new note in the folder above the notes. Below a folder named like
+  `notes-write-20261223-035125` only 3 of 8 were: the model shortened that name
+  and put every new note in a folder it had made up.
 - A path outside the notes folder is refused by the server.
 
 ## Google: Gmail and Calendar
