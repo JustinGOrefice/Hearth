@@ -31,7 +31,9 @@ smooths over:
   unless asked. Its last chunk has llama-server's own ``timings`` instead, and
   the counts are taken from those (#261): ``cache_n`` + ``prompt_n`` prompt
   tokens, of which ``cache_n`` were kept from the request before, and
-  ``predicted_n`` written.
+  ``predicted_n`` written. It reads the arguments of every call in the
+  history as JSON and refuses the request at any it cannot read, such as a
+  cut-off call's, so those go as an object (``lemonade_messages``, #312).
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -1565,9 +1567,12 @@ class LemonadeClient(ChatClient):
             **options,
             "model": model,
             # The NPU server drops tool calls from earlier assistant messages,
-            # which gpt-oss's chat template rejects.
+            # which gpt-oss's chat template rejects. Flattened, the calls are
+            # text, which llama-server does not read as JSON (#312).
             "messages": (
-                flatten_tool_history(messages) if is_harmony_model(model) else messages
+                flatten_tool_history(messages)
+                if is_harmony_model(model)
+                else lemonade_messages(messages)
             ),
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -1898,6 +1903,42 @@ def unparsed_call(
 def _ends_early(reason: str) -> bool:
     """Whether Ollama's reason says the arguments stopped in the middle."""
     return any(reason.startswith(end) for end in _ENDS_EARLY)
+
+
+def lemonade_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with each tool call's arguments as a JSON object (#312).
+
+    llama-server, which runs Lemonade's GGUF models, reads the arguments of
+    every call in the conversation as JSON, for chat templates such as
+    Qwen3.5's that write them only when they are an object, and refuses the
+    whole request at arguments it cannot read. A cut-off call is kept in the
+    conversation as it was cut, so arguments that are not an object go as
+    the object :func:`parse_arguments` reads from them, as on Ollama: ``{}``
+    for a cut-off call, whose result already says it was not run. Arguments
+    that are an object go as they were written, so that llama.cpp's prompt
+    cache still matches. The messages given are not changed.
+    """
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if calls := message.get("tool_calls"):
+            converted = []
+            for call in calls:
+                function = call.get("function") or {}
+                arguments = function.get("arguments")
+                if isinstance(arguments, str) and not _is_json_object(arguments):
+                    object_text = json.dumps(parse_arguments(arguments)[0])
+                    call = {**call, "function": {**function, "arguments": object_text}}
+                converted.append(call)
+            message = {**message, "tool_calls": converted}
+        out.append(message)
+    return out
+
+
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except json.JSONDecodeError:
+        return False
 
 
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
