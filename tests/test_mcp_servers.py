@@ -918,6 +918,59 @@ def test_a_call_that_needs_a_new_sign_in_says_so_at_once(
         ]
 
 
+def test_a_server_that_stopped_is_not_told_of_before_its_reason_is_known(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The requests to `hearth serve` share the bridge. Another one's agent
+    could take the notice while the call waited, and say "it stopped"."""
+    auth, server, _ = signed_in
+    auth.end_sign_ins()
+    with bridge_for(server, home=settings.home) as bridge:
+        real, meanwhile = bridge._why_it_ended, []
+
+        async def why(state: Any) -> str:
+            meanwhile.append(bridge.take_notices())
+            return await real(state)
+
+        monkeypatch.setattr(bridge, "_why_it_ended", why)
+        with pytest.raises(ToolError):
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert meanwhile == [[]]
+        assert bridge.take_notices() == [
+            f"MCP server mail is not running: {ENDED}. Its tools are left out."
+        ]
+
+
+def test_a_call_after_its_tools_are_gone_is_the_users_to_act_on_too(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class Model:
+        replies = [
+            Completion("", tool_calls=[ToolCall("1", "mail_echo", {"text": "a"})]),
+            Completion("The mail server stopped."),
+            Completion("", tool_calls=[ToolCall("2", "mail_echo", {"text": "a"})]),
+            Completion("It is still stopped."),
+        ]
+
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return self.replies.pop(0)
+
+    _, server, _ = signed_in
+    wrong = parse_server("mail", desktop_entry(str(server.url)), {"MAIL_SECRET": WRONG})
+    with bridge_for(wrong, home=settings.home) as bridge:
+        agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)  # type: ignore[arg-type]
+        agent.run("say a")
+        agent.run("try again")
+    last = [m["content"] for m in agent.messages if m["role"] == "tool"][-1]
+    assert last.startswith("Error: there is no tool named 'mail_echo' now.")
+    assert f"{WRONG_SECRET}. Only the user can act on this: tell them. " in last
+
+
 def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
@@ -1006,6 +1059,9 @@ def test_a_login_in_another_terminal_clears_the_reason(
     auth.end_sign_ins()
     with bridge_for(server, home=settings.home) as bridge:
         assert bridge.not_renewed() == [f"MCP server mail: {ENDED}."]
+        # What it asks for after its tools has been answered: Windows does not
+        # delete the file while it is being read.
+        time.sleep(0.5)
         login_again(server, settings.home)
         assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
         assert bridge.not_renewed() == []

@@ -110,9 +110,9 @@ class ServerState:
 
     @property
     def error_for_model(self) -> str:
-        """`error`, as a call's result gives it. What to check for a sign-in
-        that was not renewed is the user's: a model with a shell might look at
-        the secret itself."""
+        """`error`, as a result the model reads gives it. What to check for a
+        sign-in that was not renewed is the user's: a model with a shell might
+        look at the secret itself."""
         if self.error and self.error == self.not_renewed:
             return f"{self.error}. Only the user can act on this: tell them"
         return self.error
@@ -227,12 +227,12 @@ class McpBridge:
             ) from None
 
     def not_running(self, server: str) -> str | None:
-        """Why the server is not running ("" if not known), or None if it is:
-        "is not signed in: run `hearth mcp login calendar`"."""
+        """Why the server is not running ("" if not known), or None if it is,
+        for the model: "is not signed in: run `hearth mcp login calendar`"."""
         state = self.servers.get(server)
         if state is not None and state.status == "running":
             return None
-        return state.error if state is not None else ""
+        return state.error_for_model if state is not None else ""
 
     def not_renewed(self) -> list[str]:
         """One line for each server that runs, but whose saved sign-in was not
@@ -525,13 +525,18 @@ class McpBridge:
                     "answered in Hearth's own chat in the terminal."
                 ) from None
             if await self._died(client, exc):
-                # The server died: say so once, and drop its tools.
+                # The server died: say so once, and drop its tools. Not before
+                # why is known: the agent of another request to `hearth serve`
+                # may take the notice first.
                 name = state.config.name
-                state.status = "failed"
-                state.error = "it stopped"
-                state.error = await self._why_it_ended(state)
-                with self._lock:
-                    self.version += 1
+                why = ""
+                try:
+                    why = await self._why_it_ended(state)
+                finally:  # also when Ctrl-C ends the wait
+                    state.status = "failed"
+                    state.error = why or "it stopped"
+                    with self._lock:
+                        self.version += 1
                 if state.error == str(LoginNeeded(name)):
                     raise ToolError(f"the MCP server {name} {state.error}") from None
                 said = f"the MCP server {name} stopped during the call"
@@ -551,7 +556,8 @@ class McpBridge:
 
     @staticmethod
     async def _why_it_ended(state: ServerState) -> str:
-        """Why the connection to a server that died ended.
+        """Why the connection to a server that died ended, or "" if nothing
+        says.
 
         A server that lists its tools to anyone refuses the call, and the
         sign-in the call then needs ends the connection. The call itself hears
