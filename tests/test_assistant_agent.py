@@ -1,6 +1,7 @@
 """Tests for the agent loop, system prompt and settings."""
 
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1864,6 +1865,9 @@ def test_one_failing_call_under_several_spellings_is_one_call(
         {"file_path": str(tmp_path / "nope.txt")},
         {"path": "nope.txt"},
     ]
+    if os.name == "nt":  # as bash prints it (#356)
+        drive, rest = tmp_path.drive[0].lower(), tmp_path.as_posix()[2:]
+        spellings[1] = {"path": f"/{drive}{rest}/nope.txt"}
     model = FakeModel(*(one_call("read_file", n, **a) for n, a in enumerate(spellings)))
     agent = make_agent(model, settings, tmp_path)
     assert "same read_file call" in agent.run("read nope.txt")

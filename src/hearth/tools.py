@@ -12,6 +12,7 @@ import functools
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -186,7 +187,7 @@ class ToolContext:
             candidate = self.cwd / candidate
         return candidate.resolve()
 
-    def from_bash(self, path: str) -> str:
+    def from_bash(self, path: str, new: bool = False) -> str:
         """A path as Windows names it, where bash printed it under its own name.
 
         C:/Users is /c/Users in Git Bash and /mnt/c/Users in WSL, and each has
@@ -194,27 +195,34 @@ class ToolContext:
         took a note's exact path for a made-up one and changed the project's
         file of that name, and write_file made the folders (#356). Any other
         path comes back as it was given, as every path does outside Windows.
+
+        A file that is only where Windows reads the path, such as a real
+        C:/tmp/x.py, is the one meant, unless the path is for a new file.
         """
         if os.name != "nt" or not path.startswith("/") or path.startswith("//"):
             return path
-        if drive := _BASH_DRIVE.match(path):
+        named = posixpath.normpath(path)  # /tmp//x.py is /tmp/x.py
+        if drive := _BASH_DRIVE.match(named):
             top = f"{drive[1].upper()}:/"
-            meant = Path(top + path[drive.end() :])
+            meant = Path(top + named[drive.end() :])
             known = os.path.isdir(top)
         else:
             own = bash_folder()
-            if own is None or not f"{path}/".startswith(own[0]):
+            if own is None or not f"{named}/".startswith(own[0]):
                 return path
             name, folder = own
-            inside = path[len(name) :]
+            inside = named[len(name) :]
             meant = Path(folder, inside)
             # In WSL's / the first folder has to be there: /testbed is made up.
+            # It may be a link, as /lib is, which Windows does not follow.
             first = inside.split("/")[0]
-            known = name != "/" or (first != "" and os.path.exists(Path(folder, first)))
+            known = name != "/" or (
+                first != "" and os.path.lexists(Path(folder, first))
+            )
         if not known:
             return path
-        if not os.path.exists(meant) and os.path.exists(self.resolve(path)):
-            return path  # a folder C:/tmp or C:/c is really there
+        if not (new or os.path.exists(meant)) and os.path.exists(self.resolve(path)):
+            return path
         return meant.as_posix()
 
     def in_another_folder(self, path: str | Path) -> bool:
@@ -1091,8 +1099,13 @@ class _Drain:
             self.keep = False
             data = b"".join(self.chunks)
             self.chunks.clear()
-        # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
-        return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
+        # UTF-8, which bash and most programs write, or else the locale's
+        # encoding: on Windows, a folder Café came out as CafÃ©, a path to
+        # nothing (#356). "\r\n" is read as "\n", as in subprocess's text mode.
+        try:
+            return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+        except UnicodeDecodeError:
+            return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
 
 
 # The environment variable that marks every process one bash call started.
@@ -1409,9 +1422,9 @@ class WriteFileTool(Tool):
         Nothing else is corrected: the file may be a new one.
         """
         given = args.get("path")
-        if isinstance(given, str) and (meant := ctx.from_bash(given)) != given:
-            return {**args, "path": meant}, ""
-        return args, ""
+        if not isinstance(given, str):
+            return args, ""
+        return {**args, "path": ctx.from_bash(given, new=True)}, ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))

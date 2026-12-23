@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import locale
 import os
 import re
 import signal
@@ -9,6 +10,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -1740,7 +1742,8 @@ def test_a_path_bash_printed_is_the_file_it_names(
     make_tree(ctx.cwd, "app/cli.py", f"{ctx.cwd.name}/app/cli.py")
     make_tree(notes, "lists/todo.md")
     monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/tmp/", str(outside)))
-    for name in [*bash_names(notes), "/tmp/notes"]:
+    twice = bash_names(notes)[0].replace("/", "//")[1:]  # as `ls /c//Users/*` prints
+    for name in [*bash_names(notes), "/tmp/notes", "/tmp//notes", twice]:
         make_tree(notes, "lists/todo.md")
         file = {"path": f"{name}/lists/todo.md"}
         edit, note = EditFileTool().repair(
@@ -1749,7 +1752,9 @@ def test_a_path_bash_printed_is_the_file_it_names(
         assert note == "" and "Edited" in EditFileTool().run(edit, ctx)
         assert (notes / "lists" / "todo.md").read_text() == "x = 2\n"
         write, note = WriteFileTool().repair({**file, "content": "new\n"}, ctx)
-        assert note == "" and "Replaced" in WriteFileTool().run(write, ctx)
+        # Checked before it is written: as Windows reads it, it is a real C:/c.
+        assert Path(write["path"]) == notes / "lists" / "todo.md" and note == ""
+        assert "Replaced" in WriteFileTool().run(write, ctx)
         assert (notes / "lists" / "todo.md").read_text() == "new\n"
         new = {"path": f"{name}/made/new.md", "content": "new\n"}
         assert Path(WriteFileTool().repair(new, ctx)[0]["path"]) == (
@@ -1809,6 +1814,38 @@ def test_the_paths_this_bash_prints_are_read_as_windows_paths(ctx: ToolContext) 
         BashTool().run({"command": f"rm -f {made}"}, ctx)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_file_only_where_windows_reads_the_path_is_the_one_meant(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, "todo.md")
+    there = f"{ctx.cwd.as_posix()[2:]}/todo.md"
+    top = f"/{there.split('/')[1]}/"  # this bash's own folder, such as /Users/
+    elsewhere = ctx.cwd / "elsewhere"
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: (top, str(elsewhere)))
+    assert ReadFileTool().repair({"path": there}, ctx)[0] == {"path": there}
+    # write_file made such files before #356: the new one goes where bash looks.
+    write, _ = WriteFileTool().repair({"path": there, "content": ""}, ctx)
+    assert Path(write["path"]).is_relative_to(elsewhere)
+    # Without a bash that says where its folder is, or without the drive.
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: None)
+    free = next(d for d in "zyxwvutsrq" if not os.path.isdir(f"{d}:/"))
+    for path in ("/tmp/x.py", f"/{free}/x.py"):
+        assert ctx.from_bash(path) == path
+
+
+def test_bash_output_is_read_as_utf_8_or_else_as_the_locale_has_it(
+    ctx: ToolContext,
+) -> None:
+    # Read as cp1252, a folder Café was CafÃ©: a path bash printed led nowhere,
+    # and a cd was not followed (#356).
+    (ctx.cwd / "Café").mkdir()
+    out = BashTool().run({"command": "cd Caf* && pwd"}, ctx)
+    assert out.endswith("/Café") and ctx.cwd.name == "Café"
+    out = BashTool().run({"command": r"printf 'caf\351 10%%\r20%%\r\n'"}, ctx)
+    assert out == b"caf\xe9 10%\n20%".decode(locale.getencoding(), "replace")
+
+
 def test_a_path_like_bashs_is_left_as_it_is(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1831,6 +1868,9 @@ def test_bash_folder_asks_bash(monkeypatch: pytest.MonkeyPatch) -> None:
     # WSL's bash.exe with no distribution installed says so and fails.
     monkeypatch.setattr("hearth.tools.run_shell", lambda *_: (1, "None installed", ""))
     assert ask() is None
+    for error in (FileNotFoundError(), ToolError("timed out")):
+        monkeypatch.setattr("hearth.tools.run_shell", Mock(side_effect=error))
+        assert ask() is None
     monkeypatch.setattr("hearth.tools.bash_launcher", lambda: BashLauncher(("bash",)))
     assert ask() is None
 
