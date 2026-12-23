@@ -56,8 +56,9 @@ from .images import (
     without_data,
 )
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
-from .permissions import PermissionPolicy
-from .tools import shown_lines
+from .mcp_tools import McpTool
+from .permissions import OUTSIDE_NO_WAY_TO_ASK, READ_ONLY_REFUSAL, PermissionPolicy
+from .tools import Tool, shown_lines
 
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 13315
@@ -66,6 +67,13 @@ AGENT_MODEL = "hearth-agent"
 READ_ONLY_NOTE = (
     "Hearth is read-only here. To let it change files and run commands, "
     "restart it with `hearth serve --mode auto`."
+)
+# After a call that acts was refused for someone else's text: its refusal
+# says so, but the chat shows only the start of it (#339).
+OUTSIDE_NOTE = (
+    "Text someone else wrote, such as an email, is in this conversation, so a "
+    "call that acts needs your approval, which only Hearth's own chat in the "
+    "terminal can ask for."
 )
 # Where VS Code's own windows say a request comes from. Nothing in a browser
 # can name these.
@@ -276,8 +284,13 @@ class ChunkStream:
 # The lines the agent's work leaves in a reply beside the model's own text,
 # which `agent_turns` takes out again.
 _STEP_LINE = re.compile(
-    rf"^> ([●⎿✗] .*|{re.escape(READ_ONLY_NOTE)})(\n|$)", re.MULTILINE
+    rf"^> ([●⎿✗] .*|{re.escape(READ_ONLY_NOTE)}|{re.escape(OUTSIDE_NOTE)})(\n|$)",
+    re.MULTILINE,
 )
+# The line a call starts with, which names its tool.
+_CALL_LINE = re.compile(r"^> ● \*\*(?P<tool>[^*\n]+)\*\*", re.MULTILINE)
+# How the refusal of a call held for someone else's text begins.
+_HELD = OUTSIDE_NO_WAY_TO_ASK.split("{tool}")[0]
 
 
 class Transcript(AgentUI):
@@ -306,7 +319,9 @@ class Transcript(AgentUI):
         self._noticed = False
         self._thinking = False  # the current message has shown thinking
         self._part_thinking = False  # an earlier message has
-        self.refused = False  # a call was refused for want of permission
+        self.refused = False  # a call was refused in read-only mode
+        # A call that acts was refused for someone else's text (#339).
+        self.held = False
 
     def text(self, chunk: str) -> None:
         if not self._in_message:
@@ -346,8 +361,13 @@ class Transcript(AgentUI):
             self._step(_code(line, 110))
 
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
-        if kind == "denied" and error.startswith("Refused"):
+        # Only read-only mode is what READ_ONLY_NOTE is about. In auto mode a
+        # call that has to ask is refused too, as there is no one to ask, and
+        # its refusal says why (#339): --mode auto would not change it.
+        if kind == "denied" and error.startswith(READ_ONLY_REFUSAL):
             self.refused = True
+        if kind == "denied" and error.startswith(_HELD):
+            self.held = True
 
     def notice(self, text: str) -> None:
         # Such as the agent's note that it stopped at the step limit.
@@ -368,6 +388,9 @@ class Transcript(AgentUI):
         if self.refused:
             self._begin("steps")
             self._say(f"> {READ_ONLY_NOTE}\n")
+        if self.held:
+            self._begin("steps")
+            self._say(f"> {OUTSIDE_NOTE}\n")
 
     def _paragraph(self, text: str) -> None:
         if text:
@@ -531,6 +554,33 @@ def images_for(
             "message, or smaller ones."
         )
     return images
+
+
+def outside_in_steps(
+    messages: list[dict[str, Any]], tools: dict[str, Tool]
+) -> str | None:
+    """The tool that brought text someone else wrote into the conversation,
+    by the step lines of the earlier replies the editor sends back, or None.
+
+    For an agent made again from them, whose run before is no longer kept:
+    after 30 minutes, more chats, a run that failed or an edit (#339). The
+    editor sends no tool results, so a call of a tool whose entry lists it in
+    from_others counts whatever came back, as in outside_source. A copy of
+    such a line in the model's own text could only make Hearth ask more.
+    """
+    for message in messages:
+        content = message.get("content")
+        if message.get("role") != "assistant":
+            continue
+        if isinstance(content, list):
+            content = "\n".join(p["text"] for p in content if _is_text_part(p))
+        if not isinstance(content, str):
+            continue
+        for line in _CALL_LINE.finditer(content):
+            tool = tools.get(line["tool"])
+            if isinstance(tool, McpTool) and tool.outside_text:
+                return tool.name
+    return None
 
 
 def turn_text(role: str, text: str) -> str:
@@ -844,6 +894,8 @@ class _Handler(BaseHTTPRequestHandler):
                 messages=list(history),  # a copy: the agent adds to it
                 mcp=server.mcp,
             )
+            agent.sync_mcp_tools()
+            agent.outside_from = outside_in_steps(messages, agent.tools)
         else:
             # Its history holds the earlier turns' tool calls and results.
             agent.client, agent.ui = model, transcript

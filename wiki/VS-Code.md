@@ -93,7 +93,12 @@ How it differs from the editor's own agent:
 - **Permissions come from `--mode`.** Nobody can be asked from the editor, so
   `ask` acts as `readonly`. With `--mode auto` it writes straight to disk:
   there is no diff to accept in the editor, so commit first and review with
-  Git.
+  Git. An MCP server's tool that would ask in the terminal is refused, and
+  the chat says why: one in `always_ask`, and once an email is read, every
+  one that acts (see [After someone else's
+  text](MCP-Servers#after-someone-elses-text), #339). A run made again from
+  the chat's text, once the one before is no longer kept, holds them back
+  too: the step lines of the earlier replies show the email was read.
 - **A chat's next message carries on the same run.** The editor sends the
   conversation back as text, without the tool output. So after each reply
   Hearth keeps the run, with its tool results, and when the next request is

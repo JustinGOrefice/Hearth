@@ -32,6 +32,7 @@ from .agent import (
     context_length,
     context_window,
     is_turn_start,
+    outside_source,
     schema_tokens,
     tool_tokens,
 )
@@ -198,7 +199,11 @@ class TerminalUI(AgentUI):
         for line in preview[1:]:
             self._write("    " + self.style.dim(line) + "\n")
 
-    def confirm(self, tool: Tool, args: dict[str, Any]) -> str | None:
+    def confirm(
+        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+    ) -> str | None:
+        """outside: the tool that brought text someone else wrote into the
+        conversation, when that is why the call asks (#339)."""
         # The user decides from this text whether the command runs, so it must
         # show every character of it: a raw carriage return or escape sequence
         # could overwrite or hide part of the line (#90). Other tools' arguments
@@ -217,7 +222,12 @@ class TerminalUI(AgentUI):
                 f"{_visible(tool.server)})"
             )
         self._write(self.style.yellow(f"\nAllow {what}?") + f"\n  {detail}\n")
-        if tool.asks_always(args):
+        if outside is not None:
+            self._write(
+                "  Text someone else wrote is in the conversation, from "
+                f"{_visible(outside)}.\n"
+            )
+        if outside is not None or tool.asks_always(args):
             choices = "  [y]es / [n]o: "
         elif covers := tool.always_covers(args):
             # Less than the whole tool: say how much, in the entry's words.
@@ -1288,6 +1298,7 @@ def show_mcp(agent: Agent, ui: TerminalUI) -> None:
                 for mark, on in (
                     ("read-only", tool.read_only),
                     (_always_asks(tool), tool.always_ask),
+                    ("drafts", tool.draft),
                     ("from others", tool.outside_text),
                 )
                 if on
@@ -1422,6 +1433,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                     if tool.read_only
                     else (_always_asks(tool) if tool.always_ask else "asks in ask mode")
                 )
+                if tool.draft:
+                    kind += ", drafts"
                 if tool.outside_text:
                     kind += ", from others"
                 ui.info(
@@ -1518,6 +1531,7 @@ class Recorder:
         session.working = agent.ctx.cwd
         session.model = agent.settings.model
         session.backend = agent.settings.backend or ""
+        session.outside_from, session.outside_saved = agent.outside_from, True
         folder = agent.settings.sessions_path
         try:
             sessions.save(session, folder)
@@ -1643,6 +1657,12 @@ def resume(
         )
     agent.reset()
     agent.messages.extend(session.messages)
+    # The servers have started, so a file saved before #339 can be read for
+    # calls to their tools that read someone else's text.
+    agent.sync_mcp_tools()
+    agent.outside_from = session.outside(
+        lambda messages: outside_source(messages, agent.tools)
+    )
     agent.ctx.todos = list(session.todos)
     agent.ctx.short_ids.load(session.short_ids)
     agent.ctx.cwd = agent.cwd = folder

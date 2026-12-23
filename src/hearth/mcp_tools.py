@@ -49,6 +49,7 @@ class McpTool(Tool):
         always_ask: bool = False,
         unless: Mapping[str, frozenset[str]] | None = None,
         from_others: bool = False,
+        draft: bool = False,
         annotations: dict[str, Any] | None = None,
     ) -> None:
         self.host = host
@@ -66,6 +67,9 @@ class McpTool(Tool):
         # Listed in the entry's from_others: its results hold text someone
         # else wrote, such as an email (#258).
         self.outside_text = from_others
+        # Listed in the entry's drafts: it writes a draft and sends nothing,
+        # so text someone else wrote does not hold it back (#339).
+        self.draft = draft
         # The server's own hints (readOnlyHint, destructiveHint): shown by
         # --doctor to help fill in read_only, but never trusted on their own.
         self.annotations = annotations or {}
@@ -132,6 +136,13 @@ class McpTool(Tool):
 
     def asks_always(self, args: dict[str, Any]) -> bool:
         return self.always_ask and self.spared(args) is None
+
+    def asks_after_outside_text(self, args: dict[str, Any]) -> bool:
+        """Every call that acts, but a draft's. An email told Qwen3.5-4B-NPU
+        to forward mail, and it did in 4 of 5 runs, with the email marked as
+        someone else's text (#339). Only what the entry says tells a tool
+        that writes a draft from one that sends: their names do not."""
+        return self.kind(args) != "read" and not self.draft
 
     def always_covers(self, args: dict[str, Any]) -> str | None:
         return self.spared(args) if self.always_ask else None

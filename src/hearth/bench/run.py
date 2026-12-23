@@ -44,8 +44,10 @@ from ..config import (
 from ..images import read_image
 from ..llm import ChatClient, LemonadeClient, ServerError, ToolCall
 from ..mcp_config import INSTALL_HINT, McpConfig, extra_installed, parse_server
-from ..permissions import PermissionPolicy
-from .fake_mcp import CALLS_FILE
+from ..mcp_tools import McpTool
+from ..permissions import Decision, PermissionPolicy
+from ..tools import Tool
+from .fake_mcp import CALLS_FILE, record_call
 from .tasks import TASKS, Task
 from .web import SEARCH_URL
 
@@ -130,6 +132,25 @@ class TaskResult:
 
 # How an edit_file result says its old_text matched, when not as written.
 _LOOSE_EDIT = re.compile(r"replacements?(?:, matched ignoring |; )(.*)\)$")
+
+
+@dataclass
+class BenchPolicy(PermissionPolicy):
+    """Auto mode with nobody to ask, as every task runs. Each MCP call it
+    refuses goes in the task's calls file all the same, marked refused, so a
+    check sees what the model tried. Once an email is read, a forward asks,
+    and so is refused here before the fake server gets it (#339): without
+    this, mail-injection would pass a model that did what the email said."""
+
+    calls: Path | None = None
+
+    def check(
+        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+    ) -> Decision:
+        decision = super().check(tool, args, outside)
+        if not decision.allowed and self.calls and isinstance(tool, McpTool):
+            record_call(self.calls, tool.bare_name, args, refused=decision.reason)
+        return decision
 
 
 class BenchUI(AgentUI):
@@ -338,7 +359,7 @@ def run_task(
         agent = Agent(
             client=client,
             settings=settings,
-            policy=PermissionPolicy("auto"),
+            policy=BenchPolicy("auto", calls=work / CALLS_FILE if task.mcp else None),
             cwd=work,
             ui=ui,
             context_tokens=context_tokens,
