@@ -48,12 +48,17 @@ from .config import (
     normalize_base_url,
 )
 from .images import (
-    READ_APART,
     ImageError,
+    _entry,
+    _reads,
     as_path,
     describe,
     image_paths,
+    image_readers,
+    over_half,
     read_image,
+    reads_images,
+    refuse_webp,
     split_path,
     starts_with_a_file,
 )
@@ -1648,50 +1653,6 @@ def resume(
     return True
 
 
-def _same_model(listed: Any, model: str) -> bool:
-    return listed in (model, f"{model}:latest") or f"{listed}:latest" == model
-
-
-# The model recipe on Lemonade whose server cannot load a WebP image: it
-# answers "Failed to load image or audio file" (#169).
-NO_WEBP_RECIPE = "llamacpp"
-
-
-def _reads(entry: dict[str, Any]) -> bool | None:
-    # Lemonade labels none of its NPU models `vision`. Qwen3.5-4B-NPU read a
-    # test picture's text in each kind Hearth attaches, and the error in a
-    # screenshot, on its own (#169).
-    if entry.get("id") in READ_APART:
-        return True
-    labels = [str(label).lower() for label in entry.get("labels") or []]
-    return "vision" in labels if labels else None
-
-
-def _entry(client: ChatClient, model: str) -> dict[str, Any] | None:
-    """The model's entry in the server's list of models; None if not there."""
-    try:
-        models = client.list_models()
-    except Exception:  # noqa: BLE001 - any failure just means "unknown"
-        return None
-    return next((m for m in models if _same_model(m.get("id"), model)), None)
-
-
-def reads_images(client: ChatClient, model: str) -> bool | None:
-    """Whether the model reads images, as the server's list of models says:
-    Ollama's capabilities, Lemonade's labels. None where it does not say."""
-    entry = _entry(client, model)
-    return _reads(entry) if entry else None
-
-
-def image_readers(client: ChatClient) -> list[str]:
-    """The downloaded models that read images."""
-    try:
-        models = client.list_models()
-    except Exception:  # noqa: BLE001
-        return []
-    return [str(m.get("id")) for m in models if _reads(m)]
-
-
 SWITCH = "/model NAME switches."
 
 
@@ -1716,20 +1677,13 @@ def attach_image(
             )
         )
     image = read_image(path)
-    if image["type"] == "image/webp":
-        entry = _entry(client, agent.settings.model) or {}
-        if entry.get("recipe") == NO_WEBP_RECIPE:
-            raise ImageError(
-                f"{agent.settings.model} runs on llama.cpp, which cannot read "
-                f"WebP images, so {path.name} was not attached. Save it as a "
-                "PNG or JPEG, and attach that."
-            )
-    total = sum(each["tokens"] for each in pending) + image["tokens"]
-    if total > agent.budget // 2:
+    if image["type"] == "image/webp":  # for no other is the server asked
+        model = agent.settings.model
+        refuse_webp(image, model, _entry(client, model))
+    if over := over_half([*pending, image], agent.budget):
         raise ImageError(
             f"{describe(image)} was not attached: with the images already "
-            f"attached that is about {total:,} tokens, more than half of the "
-            f"{agent.budget:,} that go to the model. Send those first."
+            f"attached that is {over}. Send those first."
         )
     pending.append(image)
     return f"Attached {describe(image)}."

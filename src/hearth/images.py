@@ -29,7 +29,7 @@ import math
 import re
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -80,6 +80,14 @@ _WINDOWS_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 
 class ImageError(ValueError):
     """An image that cannot be attached; the text says why, to the user."""
+
+
+class ModelServer(Protocol):
+    """A model server's client, as asked for its models here. llm.py has the
+    clients and imports this module, so their own class is not named."""
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """The downloaded models, each with an id and perhaps labels."""
 
 
 def image_type(head: bytes) -> str | None:
@@ -238,6 +246,78 @@ def _attached(name: str, data: bytes) -> dict[str, Any]:
         "tokens": image_tokens(pixels),
         "data": base64.b64encode(data).decode("ascii"),
     }
+
+
+def _same_model(listed: Any, model: str) -> bool:
+    return listed in (model, f"{model}:latest") or f"{listed}:latest" == model
+
+
+# The model recipe on Lemonade whose server cannot load a WebP image: it
+# answers "Failed to load image or audio file" (#169).
+NO_WEBP_RECIPE = "llamacpp"
+
+
+def _reads(entry: dict[str, Any]) -> bool | None:
+    # Lemonade labels none of its NPU models `vision`. Qwen3.5-4B-NPU read a
+    # test picture's text in each kind Hearth attaches, and the error in a
+    # screenshot, on its own (#169).
+    if entry.get("id") in READ_APART:
+        return True
+    labels = [str(label).lower() for label in entry.get("labels") or []]
+    return "vision" in labels if labels else None
+
+
+def _entry(client: ModelServer, model: str) -> dict[str, Any] | None:
+    """The model's entry in the server's list of models; None if not there."""
+    try:
+        models = client.list_models()
+    except Exception:  # noqa: BLE001 - any failure just means "unknown"
+        return None
+    return next((m for m in models if _same_model(m.get("id"), model)), None)
+
+
+def reads_images(client: ModelServer, model: str) -> bool | None:
+    """Whether the model reads images, as the server's list of models says:
+    Ollama's capabilities, Lemonade's labels. None where it does not say."""
+    entry = _entry(client, model)
+    return _reads(entry) if entry else None
+
+
+def image_readers(client: ModelServer) -> list[str]:
+    """The downloaded models that read images."""
+    try:
+        models = client.list_models()
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(m.get("id")) for m in models if _reads(m)]
+
+
+def refuse_webp(
+    image: dict[str, Any], model: str, entry: dict[str, Any] | None
+) -> None:
+    """ImageError for a WebP image where the model's server cannot load one.
+    entry: the model's in the server's list, or None where that is not known,
+    and then the image is taken."""
+    if image["type"] != "image/webp" or not entry:
+        return
+    if entry.get("recipe") == NO_WEBP_RECIPE:
+        raise ImageError(
+            f"{model} runs on llama.cpp, which cannot read WebP images, so "
+            f"{image['name']} was not attached. Save it as a PNG or JPEG, and "
+            "attach that."
+        )
+
+
+def over_half(images: list[dict[str, Any]], budget: int) -> str | None:
+    """What the images of one message cost, in words, where that is more than
+    half of the budget (Agent.budget), the most they may take. The latest
+    message's images are never dropped to fit, so the rest needs its room."""
+    total = sum(image["tokens"] for image in images)
+    if total <= budget // 2:
+        return None
+    return (
+        f"about {total:,} tokens, more than half of the {budget:,} that go to the model"
+    )
 
 
 def describe(image: dict[str, Any]) -> str:

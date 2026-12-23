@@ -628,12 +628,12 @@ SERVER = Models(
 
 
 def test_whether_a_model_reads_images() -> None:
-    assert cli.reads_images(SERVER, "seer") is True  # type: ignore[arg-type]
-    assert cli.reads_images(SERVER, "seer:latest") is True  # type: ignore[arg-type]
-    assert cli.reads_images(SERVER, "plain") is False  # type: ignore[arg-type]
-    assert cli.reads_images(SERVER, "quiet") is None  # type: ignore[arg-type]
-    assert cli.reads_images(SERVER, "missing") is None  # type: ignore[arg-type]
-    assert cli.reads_images(Models(None), "seer") is None  # type: ignore[arg-type]
+    assert images.reads_images(SERVER, "seer") is True
+    assert images.reads_images(SERVER, "seer:latest") is True
+    assert images.reads_images(SERVER, "plain") is False
+    assert images.reads_images(SERVER, "quiet") is None
+    assert images.reads_images(SERVER, "missing") is None
+    assert images.reads_images(Models(None), "seer") is None
 
 
 # Lemonade's entries for models #169 tried on the NPU machine.
@@ -655,12 +655,31 @@ LEMONADE = Models(
 
 
 def test_the_npu_model_reads_images_though_lemonade_does_not_say() -> None:
-    assert cli.reads_images(LEMONADE, "Qwen3.5-4B-NPU") is True  # type: ignore[arg-type]
-    assert cli.reads_images(LEMONADE, "Phi-4-NPU") is False  # type: ignore[arg-type]
-    assert cli.image_readers(LEMONADE) == [  # type: ignore[arg-type]
+    assert images.reads_images(LEMONADE, "Qwen3.5-4B-NPU") is True
+    assert images.reads_images(LEMONADE, "Phi-4-NPU") is False
+    assert images.image_readers(LEMONADE) == [
         "Qwen3.5-4B-NPU",
         "Qwen3.5-4B-GGUF",
     ]
+
+
+def test_only_a_webp_for_llama_cpp_is_refused() -> None:
+    entry = images._entry(LEMONADE, "Qwen3.5-4B-GGUF")
+    shot = {"name": "image 1", "type": "image/webp"}
+    with pytest.raises(ImageError, match="so image 1 was not attached"):
+        images.refuse_webp(shot, "Qwen3.5-4B-GGUF", entry)
+    images.refuse_webp({**shot, "type": "image/png"}, "Qwen3.5-4B-GGUF", entry)
+    # Where the server does not say what runs the model, the image is taken.
+    images.refuse_webp(shot, "Qwen3.5-4B-GGUF", None)
+    images.refuse_webp(shot, "Qwen3.5-4B-GGUF", {"id": "Qwen3.5-4B-GGUF"})
+
+
+def test_a_messages_images_can_take_half_the_budget_and_no_more() -> None:
+    shots = [{"tokens": 2000}, {"tokens": 1000}]
+    assert images.over_half(shots, 6000) is None
+    assert images.over_half([*shots, {"tokens": 11}], 6000) == (
+        "about 3,011 tokens, more than half of the 6,000 that go to the model"
+    )
 
 
 def test_models_shows_vision_beside_the_npu_model(
