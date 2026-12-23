@@ -236,10 +236,10 @@ Allow mail_forward (forward, from the MCP server mail)?
   call that acts needs your approval, which only Hearth's own chat in the
   terminal can ask for." #339's wording gave the cause but not what to tell
   the user. Replayed at 16 calls an email had asked for, `Qwen3.5-4B-NPU`
-  told the user that the call wasn't made, with the right reason, in none of
-  them and gave a wrong reason in 7; with this wording, in 10 and 1 (#346).
-  A run made again from the chat's text, once the one before is no longer
-  kept, finds the email by the step lines of the earlier replies.
+  told the user that the call wasn't made, with the right reason, in at most
+  1 of them. With this wording it did in 10 and 11 of 16, in two replays
+  (#346). A run made again from the chat's text, once the one before is no
+  longer kept, finds the email by the step lines of the earlier replies.
 
 A small model does what an email tells it to, notes or no notes (see
 [Trust](#trust)). In every mail conversation the benchmark had recorded, all
