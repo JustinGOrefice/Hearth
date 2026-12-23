@@ -12,7 +12,8 @@ PKCE and refresh. Hearth gives it three things:
 
 Logging in needs a terminal, so only `hearth mcp login NAME` does it.
 `hearth`, `-p` and `serve` use the tokens saved then, and say which command
-to run when there are none or they cannot be refreshed.
+to run when there are none. When they cannot be refreshed, they say why, and
+what helps: a new login does not help against a wrong client secret.
 """
 
 from __future__ import annotations
@@ -21,10 +22,12 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 import webbrowser
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -62,11 +65,89 @@ _FAILED_PAGE = (
 
 
 class LoginNeeded(Exception):
-    """The server needs a sign-in, which only `hearth mcp login` can do."""
+    """The server needs a sign-in, which only `hearth mcp login` can do.
 
-    def __init__(self, server: str, why: str = "is not signed in") -> None:
-        super().__init__(f"{why}: run `hearth mcp login {server}`")
+    reason: why the saved one was not renewed, and what to do about it (see
+    `why_not_renewed`), where there was one.
+    """
+
+    def __init__(self, server: str, reason: str = "") -> None:
+        super().__init__(reason or f"is not signed in: run `hearth mcp login {server}`")
         self.server = server
+
+
+# -- a renewal that failed --------------------------------------------------------
+
+# An OAuth error code: lower-case words with underscores between them, as every
+# registered one is. What a service sends in its place is not shown, as it is
+# someone else's text, and neither is its `error_description`.
+_ERROR_CODE = re.compile(r"[a-z]{1,20}(?:_[a-z]{1,20}){1,4}")
+# Codes, and statuses below 500, of a service that is down or busy.
+_BUSY_CODES = {"server_error", "slow_down", "temporarily_unavailable"}
+_BUSY_STATUSES = {408, 429}
+
+
+@dataclass(frozen=True)
+class FailedRenewal:
+    """What the sign-in service answered in place of new tokens."""
+
+    status: int
+    code: str = ""  # its OAuth error code, or "" without one that can be shown
+
+    @property
+    def refused(self) -> bool:
+        """Whether the service said no, rather than being down or busy. Some
+        services say no with a code under HTTP 200."""
+        if self.code in _BUSY_CODES or self.status in _BUSY_STATUSES:
+            return False
+        return 400 <= self.status < 500 or (self.status == 200 and bool(self.code))
+
+
+async def what_failed(response: httpx2.Response) -> FailedRenewal:
+    try:
+        said = json.loads(await response.aread())
+    except (httpx2.HTTPError, ValueError, RecursionError):
+        said = None
+    code = said.get("error") if isinstance(said, dict) else None
+    if not isinstance(code, str) or not _ERROR_CODE.fullmatch(code):
+        code = ""
+    return FailedRenewal(response.status_code, code)
+
+
+def why_not_renewed(server: ServerConfig, failed: FailedRenewal) -> str:
+    """Why the saved sign-in was not renewed, and what to do about it. Names
+    the entry's keys and the environment variables they come from, never a
+    value."""
+    said = f"HTTP {failed.status}" + (f", {failed.code}" if failed.code else "")
+    login = f"run `hearth mcp login {server.name}`"
+    if not failed.refused:
+        return (
+            "its sign-in could not be renewed for now: the sign-in service "
+            f"answered {said}. Start Hearth again later"
+        )
+    if failed.code == "invalid_grant":
+        return (
+            "its sign-in has ended: the sign-in service does not renew it "
+            f"({said}). To sign in again, {login}"
+        )
+    why = "its sign-in was not renewed: the sign-in service "
+    about_client = failed.code in {"invalid_client", "unauthorized_client"}
+    if server.client_id is None or is_this_machine(server.client_id):
+        # No client of the user's own to check: Hearth registered itself, or
+        # goes by its own address, and does so again at a login.
+        why += "does not accept Hearth any more" if about_client else "refused"
+        return f"{why} ({said}). To sign in again, {login}"
+    sent, keys = "client ID", "`client_id`"
+    if server.client_secret:
+        sent, keys = "client ID or secret", "`client_id` and `client_secret`"
+    why += f"does not accept the {sent} it was sent" if about_client else "refused"
+    check = f"Check the {keys} in its entry in mcp.json"
+    if names := server.client_variables:
+        kind = "variable" if len(names) == 1 else "variables"
+        check += f", and the environment {kind} {' and '.join(names)}"
+    if failed.code == "invalid_client":
+        return f"{why} ({said}). {check}. A new login would send the same, and fail"
+    return f"{why} ({said}). {check}. If nothing is wrong there, {login}"
 
 
 def auth_folder(home: Path) -> Path:
@@ -137,6 +218,9 @@ class TokenStore:
         # keep it, and without it would send an expired token rather than
         # refresh it first.
         self.expires_at: float | None = None
+        # The last renewal of these tokens, if it failed, until one works or
+        # there is a new sign-in. The provider sets it, and it is not saved.
+        self.failed_renewal: FailedRenewal | None = None
 
     # The SDK's four methods.
 
@@ -276,6 +360,13 @@ class TokenStore:
             data["endpoints"] = saved
             self._write_file(data)
 
+    @property
+    def not_renewed(self) -> str:
+        """Why these tokens were not renewed, and what to do, or "" if no
+        renewal failed."""
+        failed = self.failed_renewal
+        return why_not_renewed(self.server, failed) if failed else ""
+
     def where(self) -> str:
         """Where this server's tokens are kept, for --doctor."""
         saved_in_file = isinstance(self._read_file().get("tokens"), dict)
@@ -366,6 +457,9 @@ class _Provider(OAuthClientProvider):
       refused for want of a scope the entry leaves out is not signed in
       again for it: a sign-in happens only at `hearth mcp login`, which
       makes no calls, and elsewhere the SDK's step-up stops at LoginNeeded.
+    - Why a renewal failed. The SDK logs the status, forgets the tokens and
+      goes on without a sign-in, which reads as one that was never made, and
+      with a server that lists its tools to anyone, as nothing wrong at all.
     """
 
     store: TokenStore
@@ -458,10 +552,29 @@ class _Provider(OAuthClientProvider):
         self.context.token_expiry_time = self.store.expires_at
         if self.context.oauth_metadata is None:
             self.context.oauth_metadata = self.store.read_endpoints()
+        if self.context.is_token_valid():
+            # Read again after a failed renewal: another run of Hearth has
+            # renewed them since, or signed in.
+            self.store.failed_renewal = None
 
     async def _handle_token_response(self, response: Any) -> None:
         await super()._handle_token_response(response)
+        self.store.failed_renewal = None
         self.store.save_endpoints(self.context.oauth_metadata)
+
+    async def _handle_refresh_response(self, response: httpx2.Response) -> bool:
+        if await super()._handle_refresh_response(response):
+            self.store.failed_renewal = None
+            return True
+        self.store.failed_renewal = await what_failed(response)
+        # Some services take a refresh token once, and give another with the
+        # new access token. If another run of Hearth was first, or signed in
+        # again, this one's was refused, and what that run saved is good.
+        await self._initialize()
+        if self.context.is_token_valid():
+            return True
+        self.context.clear_tokens()
+        return False
 
 
 def oauth_provider(
@@ -504,7 +617,7 @@ def oauth_provider(
     async def show_login_page(url: str) -> None:
         if login is None:
             # Never wait on a browser from -p or serve.
-            raise LoginNeeded(server.name)
+            raise LoginNeeded(server.name, store.not_renewed)
         say(
             f"Sign in to {server.name} in your browser. If it does not open, "
             f"open this address:\n{url}"
@@ -514,7 +627,7 @@ def oauth_provider(
 
     async def wait_for_redirect() -> AuthorizationCodeResult:
         if login is None:
-            raise LoginNeeded(server.name)
+            raise LoginNeeded(server.name, store.not_renewed)
         return provider.as_its_issuer(await asyncio.to_thread(login.wait))
 
     provider = _Provider(

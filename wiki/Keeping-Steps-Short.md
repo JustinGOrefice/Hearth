@@ -129,7 +129,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   then sent less.
   When the window has no room for a longer reply, or the longer reply is
   cut off too, the model is told that its reply was cut off and to send less
-  at once. A call stuck repeating itself is not asked for again. When
+  at once. The call stays in the conversation as it was cut, but goes to
+  Lemonade with `{}` for its arguments. llama-server reads the arguments of
+  every call in the conversation as JSON, and refuses a request at any it
+  cannot read. In #175's runs of #308, which keeps a file's older pages,
+  the prompt of a long task on `Qwen3.5-9B-GGUF` came within
+  `HEARTH_MAX_TOKENS` of the window, and llama-server refused the request
+  after a call cut off there: that ended 2 of 3 runs (#312). A call stuck
+  repeating itself is not asked for again. When
   `hearth serve` passes a model's reply on to an editor, it leaves the call
   out, so the editor sees a reply that ended at its length limit.
   Ollama does not pass a cut-off call on at all: the reply comes back
