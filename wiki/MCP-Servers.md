@@ -250,7 +250,12 @@ clock too:
   Windows' names, such as "Eastern Standard Time", are among those, and with
   Hearth on Windows itself so is every name but UTC.
 - An offset in the time counts before a time zone named beside it. If the two
-  differ, a line says so: which one the server goes by is not known.
+  differ, or Hearth cannot read the zone's name, a line says so: which one the
+  server goes by is not known.
+- A time zone named beside a time is taken to be that time's. A tool that
+  only reads can have one for its reply instead: Outlook.com's
+  `get-calendar-view` takes a time with no offset as UTC, whatever `timezone`
+  says.
 - Any server's tool gets this, and so do Hearth's own, but for `bash`: a date
   or a time is known by how it is written (`2026-12-25`, or that with a time),
   when it is all there is in the argument. A date inside a longer text shows
@@ -259,6 +264,8 @@ clock too:
 - A start and an end are one line when their names say that they belong
   together, as `startTime` and `endTime` do. With more in the call than that,
   or less, each line starts with the argument's name: `startTime: Friday, ...`.
+  A `from` and a `to` get a line each, as they can be the old time and the new
+  one.
 - An end before its start is pointed out.
 - For an event the call says is all day, the prompt names the last day too.
   Google and Outlook take the day after it as the end.

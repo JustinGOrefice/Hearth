@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from datetime import time as clock_time
 from zoneinfo import ZoneInfo
@@ -40,6 +40,8 @@ _UTC_NAMES = {"utc", "etc/utc", "gmt", "etc/gmt", "z"}
 # How much of a zone's name is shown when Hearth cannot read it.
 _ZONE_NAME_LIMIT = 60
 _MIDNIGHT = clock_time()
+_ALSO_DIFFERS = "The call also names a time zone that differs:"
+_ALSO_UNREAD = "The call also names a time zone Hearth cannot read:"
 
 
 @dataclass(frozen=True)
@@ -54,8 +56,9 @@ class Time:
     zone: tzinfo | None = None
     # The zone in words, also for one that cannot be read. Empty for none.
     zone_name: str = ""
-    # The zone named beside a time whose own offset is not that zone's.
-    other_zone: str = ""
+    # What to say of a zone named beside a time that has an offset of its own,
+    # when the two differ or Hearth cannot tell.
+    beside: str = ""
 
 
 def read_time(text: str, zone: str = "") -> Time | None:
@@ -79,12 +82,17 @@ def read_time(text: str, zone: str = "") -> Time | None:
         return Time(wall, whole_day=True)
     named, name = _named_zone(zone)
     if own is None:
-        return Time(wall, zone=named, zone_name=name)
+        shown = f"time zone {name}" if name and not named else name
+        return Time(wall, zone=named, zone_name=shown)
     given = Time(wall, zone=own, zone_name=_offset_name(own))
-    there = _at(given, named) if named else None
+    if not name:
+        return given
+    if named is None:
+        return replace(given, beside=f"{_ALSO_UNREAD} {name}.")
+    there = _at(given, named)
     if there is None or there.replace(tzinfo=None) == wall:
         return given
-    return Time(wall, zone=own, zone_name=given.zone_name, other_zone=name)
+    return replace(given, beside=f"{_ALSO_DIFFERS} {name}.")
 
 
 def _offset(text: str) -> timezone:
@@ -120,7 +128,7 @@ def _named_zone(name: str) -> tuple[tzinfo | None, str]:
     except (KeyError, ValueError, OSError):  # not found, not a name, a folder
         if len(name) > _ZONE_NAME_LIMIT:
             name = name[:_ZONE_NAME_LIMIT] + "..."
-        return None, f"time zone {json.dumps(name)}"
+        return None, json.dumps(name)
 
 
 def _at(given: Time, zone: tzinfo | None) -> datetime | None:
@@ -171,8 +179,7 @@ def in_words(
             lines.append(f"On this computer's clock: {_span(clocks)}")
     elif start.zone_name:
         lines.append(_UNREAD_ZONE)
-    if other := next((one.other_zone for one in given if one.other_zone), ""):
-        lines.append(f"The call also names a time zone that differs: {other}.")
+    lines += dict.fromkeys(one.beside for one in given if one.beside)
     if all_day:
         lines.append("The call also says that this is all day.")
     if end is not None and _is_before(end, start):

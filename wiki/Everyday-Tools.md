@@ -424,7 +424,10 @@ with guests sends them an invitation.
 Check the day and the time in words at the top of the question before you say
 yes. The server tells the model that UTC is simplest, so the times may be in
 UTC: then the line under them has the time on this computer's clock, and that
-is the one to check. See [Dates and times](MCP-Servers#dates-and-times).
+is the one to check. With no time zone after the times, the call names none,
+and the server may take them as UTC (not checked): say no, and ask for your
+time zone. `MS365_MCP_DEFAULT_TIMEZONE` is only for the times it gives back.
+See [Dates and times](MCP-Servers#dates-and-times).
 
 To see what the sign-in will ask for, then sign in with the seven tools:
 

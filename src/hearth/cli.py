@@ -642,13 +642,17 @@ def _each(value: Any) -> list[Any]:
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-# A start's word in an argument's name, and its end's: startTime and endTime,
-# from_date and to_date.
-_START_AND_END = (("start", "end"), ("begin", "end"), ("from", "to"),
+# A start's word in an argument's name, and its end's: startTime and endTime.
+# Not from and to: a call that moves an event can name its old time and its
+# new one that way.
+_START_AND_END = (("start", "end"), ("begin", "end"),
                   ("from", "until"), ("since", "until"))  # fmt: skip
 # Names of an argument, as `_squashed` writes them, that says an event is a
 # whole day: Google's allDay, Microsoft's isAllDay.
 _ALL_DAY = {"allday", "isallday", "alldayevent", "isalldayevent"}
+# What may follow the word that a time's name shares with its zone's:
+# startDateTime and startTimeZone.
+_TIME_WORD = re.compile(r"(?:datetime|date|time|at)$")
 # How far into the arguments a time is looked for: Microsoft's findMeetingTimes
 # has body.timeConstraint.timeSlots[0].start.dateTime.
 _TIME_DEPTH = 6
@@ -669,11 +673,9 @@ def _describe_times(tool: Tool, args: dict[str, Any]) -> list[str]:
     opened: dict[str, Any] = {}
     for key, value in args.items():
         schema = takes.get(key) if isinstance(takes, dict) else None
-        kind = schema.get("type") if isinstance(schema, dict) else None
         # An object sent as JSON text is looked into, as `_send_fields` does,
         # but not a file or a note that the tool takes as text.
-        is_text = "string" in (kind if isinstance(kind, list) else [kind])
-        opened[key] = value if is_text else _as_object(value)
+        opened[key] = value if _takes_text(schema) else _as_object(value)
     found = _time_fields(opened, "", "", 0)
     lines: list[str] = []
     for field in found[:_TIME_LIMIT]:
@@ -684,6 +686,22 @@ def _describe_times(tool: Tool, args: dict[str, Any]) -> list[str]:
     if len(found) > _TIME_LIMIT:
         lines.append(f"(and {len(found) - _TIME_LIMIT} more dates or times)")
     return lines
+
+
+def _takes_text(schema: Any) -> bool:
+    """Whether an argument's schema lets it be text: "type": "string", or
+    that as one of several, as a Python server writes `str | None`."""
+    if not isinstance(schema, dict):
+        return False
+    kinds: list[Any] = [schema]
+    for word in ("anyOf", "oneOf"):
+        if isinstance(choices := schema.get(word), list):
+            kinds += [choice for choice in choices if isinstance(choice, dict)]
+    return any(
+        kind.get("type") == "string"
+        or (isinstance(kind.get("type"), list) and "string" in kind["type"])
+        for kind in kinds
+    )
 
 
 class _TimeField(NamedTuple):
@@ -718,15 +736,24 @@ def _time_fields(value: Any, path: str, zone: str, depth: int) -> list[_TimeFiel
         if (given := _time_at(item, _zone_for(name, zones, zone))) is not None:
             found[name] = given
     ends = _ends(found)
+    told_with_start = set(ends.values())
     fields: list[_TimeField] = []
     for name, item in members.items():
-        if name in found and name not in ends.values():
+        if name in found and name not in told_with_start:
             other = ends.get(name)
             names = _label(path + name)
+            end = None
+            whole_days = all_day
             if other is not None:
                 names += f" and {_label(path + other)}"
-            end = None if other is None else found[other]
-            lines = times.in_words(found[name], end, reminders.zone(), all_day)
+                end = found[other]
+                # Google's API has {"date": ...} for each in an all-day event,
+                # in place of {"dateTime": ...}.
+                whole_days = whole_days or all(
+                    isinstance(members[one], dict) and found[one].whole_day
+                    for one in (name, other)
+                )
+            lines = times.in_words(found[name], end, reminders.zone(), whole_days)
             fields.append(_TimeField(names, other is not None, lines))
         elif name not in found:
             fields += _time_fields(
@@ -745,15 +772,15 @@ def _time_at(value: Any, zone: str) -> times.Time | None:
     if any(isinstance(item, (dict, list)) for item in value.values()):
         return None
     zones = _zones(value)
-    found = {
-        _squashed(name): given
+    found = [
+        (_squashed(name), given)
         for name, item in value.items()
         if isinstance(item, str)
         and (given := times.read_time(item, _zone_for(name, zones, zone)))
-    }
-    if len(found) > 1:
+    ]
+    if len(found) != 1 or found[0][0] not in {"datetime", "date"}:
         return None
-    return found.get("datetime") or found.get("date")
+    return found[0][1]
 
 
 def _ends(found: dict[str, times.Time]) -> dict[str, str]:
@@ -793,15 +820,14 @@ def _zone_for(name: str, zones: dict[str, str], outer: str) -> str:
     """The time zone of the time under a name: the one for it (startTimeZone
     for startDateTime), or else the object's, or else that of what it is in."""
     squashed = _squashed(name)
-    for prefix, zone in zones.items():
-        if prefix and squashed.startswith(prefix):
-            return zone
-    return zones.get("") or outer
+    own = zones.get(squashed) or zones.get(_TIME_WORD.sub("", squashed))
+    return own or zones.get("") or outer
 
 
 def _squashed(name: str) -> str:
-    """A name's letters, in lower case: start_time and startTime are one."""
-    return "".join(c for c in name.lower() if "a" <= c <= "z")
+    """A name's letters and digits, in lower case: start_time and startTime
+    are one, and start_1 and start_2 are two."""
+    return "".join(c for c in name.lower() if c.isascii() and c.isalnum())
 
 
 def _cut(value: Any) -> Any:

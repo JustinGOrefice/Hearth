@@ -14,8 +14,8 @@ src/hearth/
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
 ├── sessions.py      # saved conversations, for hearth --continue and --resume
 ├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
-├── times.py         # the dates and times in a call, in words, for the question before it
 ├── notify.py        # desktop notifications for hearth reminders --watch
+├── times.py         # the dates and times in a call, in words, for the question before it
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form

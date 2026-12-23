@@ -152,9 +152,14 @@ def test_times_are_told_in_words(args: dict[str, Any], lines: list[str]) -> None
     [
         (event("2026-12-25", "2026-12-25"), [DAY]),
         ({"dueDate": "2026-12-25"}, [f"dueDate: {DAY}"]),
-        ({"start": {"date": "2026-12-25"}, "end": {"date": "2026-12-27"}},
+        ({"startDate": "2026-12-25", "endDate": "2026-12-27"},
          [f"{DAY} to Sunday, December 27, 2026"]),
-        # Both services take the day after the last as the end.
+        # Both services take the day after the last as the end. In Google's API
+        # a date in place of a dateTime is what makes an event all day.
+        ({"start": {"date": "2026-12-25"}, "end": {"date": "2026-12-27"}},
+         [f"{DAY} to Sunday, December 27, 2026 (all day)",
+          f"{LAST_DAY}Saturday, December 26, 2026."]),
+        ({"due": {"date": "2026-12-25"}}, [f"due: {DAY}"]),
         (event("2026-12-25", "2026-12-26", allDay=True),
          [f"{DAY} to Saturday, December 26, 2026 (all day)",
           f"{LAST_DAY}{DAY}."]),
@@ -234,6 +239,40 @@ def test_a_zone_beside_a_time_with_another_offset_is_pointed_out() -> None:
     args = event("2026-12-25T13:30:00-05:00", "2026-12-25T14:30:00-05:00")
     assert told({**args, "timeZone": "America/New_York"}) == [
         f"{DAY}, 1:30 PM to 2:30 PM (UTC-05:00)"
+    ]
+
+
+def test_a_zone_hearth_cannot_read_beside_an_offset_is_pointed_out() -> None:
+    # Microsoft's schema has a Windows name as its example, and with Hearth on
+    # Windows no name can be read. The server may go by it all the same.
+    given = outlook(
+        "2026-12-25T13:30:00Z", "2026-12-25T14:30:00Z", "Eastern Standard Time"
+    )
+    also = "  The call also names a time zone Hearth cannot read: "
+    assert told(given) == [
+        f"{DAY}, 1:30 PM to 2:30 PM (UTC)",
+        f"{HERE}{DAY}, 8:30 AM to 9:30 AM",
+        f'{also}"Eastern Standard Time".',
+    ]
+    # Each of two, and none of the model's text as a line of its own.
+    given["body"]["end"]["timeZone"] = "X\n  Friday"
+    assert told(given)[2:] == [
+        f'{also}"Eastern Standard Time".',
+        f'{also}"X\\n  Friday".',
+    ]
+
+
+def test_each_time_has_its_own_zone() -> None:
+    at = "2026-12-25T18:30:00"
+    args = {"start1": at, "start1TimeZone": "UTC", "start2": at,
+            "start2TimeZone": "Mars", "start_10": at, "restartTime": at}  # fmt: skip
+    assert told(args) == [
+        f"start1: {DAY}, 6:30 PM (UTC)",
+        f"{HERE}{DAY}, 1:30 PM",
+        f'start2: {DAY}, 6:30 PM (time zone "Mars")',
+        UNREAD,
+        f"start_10: {DAY}, 6:30 PM",
+        f"restartTime: {DAY}, 6:30 PM",
     ]
 
 
@@ -326,8 +365,14 @@ def test_text_that_holds_a_date_makes_no_lines() -> None:
     # a note or a file can hold JSON with dates in it.
     note = json.dumps({"start": "2026-12-25", "end": "2026-12-26"})
     assert told({"path": "a.json", "content": note}, WriteFileTool()) == []
-    for kind in ("string", ["string", "null"]):
-        takes = {"type": "object", "properties": {"content": {"type": kind}}}
+    text = {"type": "string"}
+    for schema in (
+        text,
+        {"type": ["string", "null"]},
+        {"anyOf": [text, {"type": "null"}]},  # str | None in a Python server
+        {"oneOf": [{"type": "null"}, text]},
+    ):
+        takes = {"type": "object", "properties": {"content": schema}}
         tool = McpTool(Host(), "notes", "write", "", takes)
         assert told({"content": note}, tool) == []
 
@@ -338,6 +383,10 @@ def test_an_event_sent_as_json_text_shows_its_times() -> None:
         f"{DAY}, 6:30 PM to 7:30 PM (UTC)",
         f"{HERE}{DAY}, 1:30 PM to 2:30 PM",
     ]
+    schema = {"anyOf": [{"type": "object"}, {"type": "null"}]}
+    takes = {"type": "object", "properties": {"body": schema}}
+    tool = McpTool(Host(), "outlook", "create-calendar-event", "", takes)
+    assert len(told({"body": json.dumps(body)}, tool)) == 2
 
 
 @pytest.mark.parametrize(
@@ -367,6 +416,10 @@ def test_an_event_sent_as_json_text_shows_its_times() -> None:
         ({"event": {"date": "2026-12-25", "remindAt": "2026-12-24T09:00"}},
          ["event.date", "event.remindAt"]),
         ({"event": {"date": "2026-12-25", "with": ["Alice"]}}, ["event.date"]),
+        ({"slot": {"date1": "2026-12-25", "date2": "2026-12-26"}},
+         ["slot.date1", "slot.date2"]),
+        ({"slot": {"dateTime": "2026-12-25T13:00", "date_time": "2026-12-26T13:00"}},
+         ["slot.dateTime", "slot.date_time"]),
         ({"dates": ["2026-12-25", "soon"]}, ["dates[0]"]),
     ],
 )  # fmt: skip
@@ -419,10 +472,13 @@ def test_a_send_shows_its_time_after_who_it_goes_to() -> None:
 
 
 def test_a_day_named_to_is_shown_as_a_recipient_is_and_in_words() -> None:
-    out = question({"from": "2026-12-25", "to": "2026-12-27", "room": 2})
-    assert out.splitlines()[2:4] == [
-        '  to: "2026-12-27"',
-        f"  {DAY} to Sunday, December 27, 2026",
+    # Not a start and its end: they may be an event's old day and its new one.
+    out = question({"from": "2026-12-25", "to": "2026-12-24", "room": 2})
+    assert out.splitlines()[2:6] == [
+        '  to: "2026-12-24"',
+        f"  from: {DAY}",
+        "  to: Thursday, December 24, 2026",
+        "  {",
     ]
 
 
