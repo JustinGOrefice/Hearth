@@ -291,16 +291,19 @@ LOOK_FIRST = (
     "change things wait until you have looked. Call {readers} to see what is "
     "there and what state it is in, then act on what it shows."
 )
-# A look cannot help a call that the server refused for how it was written:
-# Microsoft Graph's codes for a request it could not read, or with a field of
-# the wrong shape. Refused so, bonsai-2:27b sent the same Outlook draft again,
-# was told to look, listed the mail and sent it once more, over and over: each
-# look that worked began the count of failed calls again, so nothing stopped it
-# (#251). After such a refusal the next call is run, and the word after
-# FAILURES_BEFORE_NUDGE of them names no tool to look with. Not every 400 is
-# one: Graph's ErrorInvalidIdMalformed is a guessed id, which a look puts right.
+# A look cannot help a call that was refused for how it was written: Microsoft
+# Graph's codes for a request it could not read, or with a field of the wrong
+# shape, and what a server made with MCP's TypeScript SDK, as the Outlook one
+# is, says of a call that does not fit the tool's schema, which it never runs.
+# Refused so, bonsai-2:27b sent the same Outlook draft again, was told to look,
+# listed the mail and sent it once more, over and over: each look that worked
+# began the count of failed calls again, so nothing stopped it (#251). After
+# such a refusal the next call is run, and the word after FAILURES_BEFORE_NUDGE
+# of them names no tool to look with. Not every 400 is one: Graph's
+# ErrorInvalidIdMalformed is a guessed id, which a look puts right.
 _MISBUILT = re.compile(
-    r"\b(?:BadRequest|RequestBodyRead|UnableToDeserializePostBody)\b"
+    r"\b(?:BadRequest|RequestBodyRead|UnableToDeserializePostBody"
+    r"|Invalid arguments for tool)\b"
 )
 # A "no" to a permission question ends the turn. Told only that the user had
 # declined and to ask them how to proceed, a model sent the same bash command
@@ -1536,9 +1539,13 @@ class Agent:
         """
         if not self._sent_note:
             return False
+        fields = list(args.items())
+        for value in args.values():
+            if isinstance(value, dict):  # where McpTool.coerce may have put it
+                fields += value.items()
         texts = [
             value
-            for key, value in args.items()
+            for key, value in fields
             if key != "old_text"
             and isinstance(value, str)
             and ARGUMENT_REMOVED in value
@@ -1660,7 +1667,8 @@ class Agent:
         tool = self.tools.get(name)
         if tool is None:
             return None
-        adapted = tool.adapt(arguments)[0]
+        # coerce: an MCP tool's argument that belongs inside another is known.
+        adapted = tool.coerce(tool.adapt(arguments)[0])[0]
         known = tool.parameters.get("properties") or {}
         unknown = [key for key in adapted if known and key not in known]
         if not tool.fits({k: v for k, v in adapted.items() if k not in unknown}):
