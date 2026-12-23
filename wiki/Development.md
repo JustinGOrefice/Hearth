@@ -7,17 +7,28 @@ src/hearth/
 ├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
 ├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory, reminders
+├── documents.py     # the text of PDF, Word, Excel and PowerPoint files, for read_file
+├── images.py        # images attached to a message, for models that read them
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
-├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
+├── sessions.py      # saved conversations, for hearth --continue and --resume
+├── reminders.py     # reminders.json, and reading "tomorrow 9am" or "every weekday at 9"
 ├── notify.py        # desktop notifications for hearth reminders --watch
+├── times.py         # the dates and times in a call, in words, for the question before it
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form
 ├── mcp_client.py    # the bridge: one event loop thread holding every server (mcp extra)
 ├── mcp_auth.py      # OAuth: token storage, the login page and redirect (mcp extra)
-└── bench/           # hearth-bench: tasks, the newsdesk project, a made-up web, the runner
+└── bench/           # hearth-bench
+    ├── run.py       # the runner and its comparison table
+    ├── tasks.py     # the tasks, each with its checker
+    ├── project.py   # newsdesk, the project the project-* tasks work in
+    ├── longer.py    # a larger newsdesk, for tasks that fill the conversation budget
+    ├── web.py       # a made-up web, for tasks that search
+    ├── fake_mcp.py  # a fake MCP server, for the notes, calendar, email and house tasks (mcp extra)
+    └── pdf.py       # makes small PDFs, for the tasks and the tests
 ```
 
 ## Tests and checks
@@ -99,11 +110,6 @@ uv run pytest --cov=hearth --cov-report=term-missing --cov-fail-under=80
 Run specific test file:
 ```bash
 uv run pytest tests/test_assistant_agent.py
-```
-
-Run tests excluding slow tests:
-```bash
-uv run pytest -m "not slow"
 ```
 
 ## Security checks

@@ -27,7 +27,8 @@ server's README:
     "home": {
       "url": "http://192.168.1.20:8123/api/mcp",
       "headers": {"Authorization": "Bearer ${HA_TOKEN}"},
-      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff"]
+      "always_ask": ["intent__HassTurnOn", "intent__HassTurnOff",
+                     "intent__HassSetPosition", "intent__HassStopMoving"]
     },
     "notes": {
       "command": "npx",
@@ -52,7 +53,7 @@ Hearth's own keys, per server:
 | Key | What it does |
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
-| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one (see [Keeping steps short](Keeping-Steps-Short)) |
+| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one, or tells the model to call first when none that fits can be called without more than Hearth has (see [Keeping steps short](Keeping-Steps-Short)) |
 | `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
 | `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)). Leave out the tools that list or search |
 | `instructions` | a line of your own on how to use the server, put in the system prompt while its tools are offered. The entry on [Home Assistant](Home-Assistant) gives one. Keep it short: the model reads it again on every step |
@@ -195,6 +196,8 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 
 - Every recipient is shown, one to a line and never cut, however many there
   are. Other long arguments, the body among them, are cut at 200 characters.
+  The fields of an object are cut one by one, so an event's long text does not
+  hide its times or who is invited.
 - A recipient is an argument whose name has `to` at its start or end, or
   `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
   `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
@@ -213,6 +216,66 @@ Read the recipients before you answer: an address you did not ask for is the
 sign that something the model read is steering it. An `n` ends the turn, so
 the model cannot send the same call again, or one changed a little, until you
 write to it.
+
+### Dates and times
+
+A calendar's tool takes times such as `2026-12-25T13:00:00`, which are easy to
+approve without reading. Asked for a call from 1:30 to 2:30, `bonsai-2:27b`
+sent 13:00 to 14:00, and then said it had added 1:30 to 2:30 (#251). So the
+prompt shows dates and times in words first, above the arguments:
+
+```text
+Allow calendar_create_event (create_event, from the MCP server calendar)?
+  Friday, December 25, 2026, 1:00 PM to 2:00 PM
+  {
+    "summary": "Call",
+    "startTime": "2026-12-25T13:00:00",
+    "endTime": "2026-12-25T14:00:00"
+  }
+  [y]es / [n]o:
+```
+
+A time in another time zone than the computer's is shown on this computer's
+clock too:
+
+```text
+  Friday, December 25, 2026, 6:30 PM to 7:30 PM (UTC)
+    On this computer's clock: Friday, December 25, 2026, 1:30 PM to 2:30 PM
+```
+
+- The words are worked out from what is sent, which still shows below them as
+  before, with a long argument cut at 200 characters. Read them before you
+  answer: the model's reply afterwards can say something else.
+- A time with no time zone is shown as it is, and Hearth does not say whose
+  time it is: the server decides. Google's says it takes yours. A zone
+  Hearth cannot read is shown in quotes, with a line that says so.
+  Windows' names, such as "Eastern Standard Time", are among those, and with
+  Hearth on Windows itself so is every name but UTC.
+- An offset in the time counts before a time zone named beside it. If the two
+  differ, or Hearth cannot read the zone's name, a line says so: which one the
+  server goes by is not known.
+- A time zone named beside a time is taken to be that time's. A tool that
+  only reads can have one for its reply instead: Outlook.com's
+  `get-calendar-view` takes a time with no offset as UTC, whatever `timezone`
+  says.
+- Any server's tool gets this, and so do Hearth's own, but for `bash`: a date
+  or a time is known by how it is written (`2026-12-25`, or that with a time),
+  when it is all there is in the argument. A date inside a longer text shows
+  no line, nor does one that does not exist, such as February 30. A time with
+  no date (`13:00`) shows none either.
+- A start and an end are one line when their names say that they belong
+  together, as `startTime` and `endTime` do. With more in the call than that,
+  or less, each line starts with the argument's name: `startTime: Friday, ...`.
+  A `from` and a `to` get a line each, as they can be the old time and the new
+  one.
+- An end before its start is pointed out. So is an end at the same time as its
+  start, also when the two are written in different time zones: `The start and
+  the end are the same time.` Asked to move an hour-long appointment,
+  `bonsai-2:27b` sent the new start as the end too (#251). The same day as start
+  and end is not pointed out, with or without "all day": that is one day.
+- For an event the call says is all day, the prompt names the last day too.
+  Google and Outlook take the day after it as the end.
+- Past 20 dates and times, Hearth only says how many more there are.
 
 ### When a server asks you something
 
@@ -286,8 +349,9 @@ register Hearth gets an error that says its entry needs a `client_id`.
 
 `hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
 refresh them when they run out. They never wait on a browser: when there are no
-tokens, or they cannot be refreshed, the server's notice says which `login`
-command to run.
+tokens, the server's notice says which `login` command to run. When they cannot
+be refreshed, it says why: see [When a sign-in is not
+renewed](#when-a-sign-in-is-not-renewed).
 
 Some servers, Google's among them, list their tools to anyone and want a
 sign-in only for a call. `login` signs in to them all the same, and says
@@ -311,6 +375,34 @@ kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
 Windows and macOS, where Hearth's own `web_fetch` uses `certifi`'s list. So
 behind a network that inspects HTTPS with its own certificate, a remote MCP
 server may work where `web_fetch` fails.
+
+### When a sign-in is not renewed
+
+An access token runs out, often after an hour, and Hearth asks the sign-in
+service for a new one. If the service gives none, Hearth says why, with the
+HTTP status and the service's error code:
+
+- when it starts, also for a server that runs all the same because it lists
+  its tools to anyone;
+- under the server in `--doctor`. For a server that runs it is a warning, as
+  `not signed in` is, and does not change the exit code;
+- at a call that needed the sign-in, to you and to the model, which is told
+  that only you can act on it. The server counts as stopped after that, until
+  Hearth is started again.
+
+| Hearth says | What it means | What to do |
+|---|---|---|
+| `does not accept the client ID or secret it was sent (HTTP 401, invalid_client)` | the `client_id` or `client_secret` in the entry is wrong, or the secret was changed in the service's console | Correct it, in `mcp.json` or in the environment variable the message names, and start Hearth again: the saved sign-in then works. Don't run `login` first. It forgets the saved sign-in, then fails, as it sends the same secret |
+| `its sign-in has ended`, with `invalid_grant` | the service ended the sign-in: it was revoked, or is too old | `hearth mcp login NAME` |
+| `does not accept Hearth any more` | the service no longer knows the client Hearth registered. The entry has none of its own to check | `hearth mcp login NAME`, which registers it again |
+| `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
+| `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Start Hearth again later |
+| `cannot connect to it` | the server, or its sign-in service, did not answer at all | Check the network and the `url` |
+| `is not signed in` | there is no saved sign-in, or the server no longer takes the one there is and there was nothing to renew it with | `hearth mcp login NAME` |
+
+Hearth shows the error code only if it looks like one of OAuth's (lower-case
+words joined by `_`). It does not show the service's own description, or any
+secret or token.
 
 ## What each step costs
 

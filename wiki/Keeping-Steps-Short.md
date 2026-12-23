@@ -77,6 +77,19 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **A field beside the object it belongs in.** Outlook's tools take a whole
+  email or event in one `body`. `bonsai-2:27b` gave `subject` and
+  `toRecipients` beside the `body`, where the tool lists no such argument, so
+  the list of recipients went out as text and Microsoft refused the draft.
+  An argument that an MCP server's tool does not take, but that exactly one of
+  its object arguments has a field for, is moved into that object and read as
+  that field's type, before you are asked about the call. The model is told
+  when the call works. One the object has already stays where it is, and so
+  does a null, which can stand for no change. Checked with version 0.204.1
+  of the Outlook server and a stand-in for Microsoft: the draft's recipients
+  went out as a list. With the new times given beside `body`, a change to an
+  event went out without them before, and the server said it had worked; now
+  they are in it (#251).
 - **Arguments that are almost JSON.** gpt-oss writes a trailing comma
   (`{"path": "notes.txt",}`) or a stray quote after a number
   (`"limit": 50"}`), and asking again for valid JSON costs a step. Outside
@@ -116,7 +129,14 @@ Small models waste steps in a few regular ways, and the agent handles each:
   then sent less.
   When the window has no room for a longer reply, or the longer reply is
   cut off too, the model is told that its reply was cut off and to send less
-  at once. A call stuck repeating itself is not asked for again. When
+  at once. The call stays in the conversation as it was cut, but goes to
+  Lemonade with `{}` for its arguments. llama-server reads the arguments of
+  every call in the conversation as JSON, and refuses a request at any it
+  cannot read. In #175's runs of #308, which keeps a file's older pages,
+  the prompt of a long task on `Qwen3.5-9B-GGUF` came within
+  `HEARTH_MAX_TOKENS` of the window, and llama-server refused the request
+  after a call cut off there: that ended 2 of 3 runs (#312). A call stuck
+  repeating itself is not asked for again. When
   `hearth serve` passes a model's reply on to an editor, it leaves the call
   out, so the editor sees a reply that ended at its length limit.
   Ollama does not pass a cut-off call on at all: the reply comes back
@@ -170,6 +190,27 @@ Small models waste steps in a few regular ways, and the agent handles each:
   steps. A path spelled another way (`api.py`, `./api.py`, the full path),
   or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
   it gets no remark.
+- **A call that keeps failing.** Asked for a reminder every weekday, on a
+  version that had none that repeat, `bonsai-2:27b` used all 25 steps and
+  about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
+  25 were one call, though from its second time on the result said that this
+  exact call had failed and not to repeat it. Now, when the same call has
+  failed three times in a row, the model gets a message like one from you: to
+  read what the error says is wrong, and to make another call or say what it
+  tried. If the same call comes yet again, the request ends with a note that
+  names the tool and quotes the last error. No model has been run with that
+  message yet. "The same call" is told as above, and it has to fail in the
+  same way (refused, say, or an error from the tool). The error's words may
+  change, since some hold the time left until a reminder.
+  Failed calls that differ are not counted, so a model can correct an edit
+  step by step, and any other call in between starts the count again. A
+  command that ends with an exit code other than 0 is a result, not a failed
+  call: with the same output each time, and nothing in between, it is a
+  repeated call. Calls to MCP servers' tools and calls cut off by the token
+  limit have counts of their own. A call to a server's tool that was not
+  valid JSON never reached the tool, so it counts here. A call that Hearth
+  could not read, and of whose arguments nothing came, is not counted, since
+  it may not be the same.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
   (`stripe|Stripe`, then `stripe` with `ignore_case`), which
@@ -186,9 +227,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the house's state (GPU runs for #212). After three calls in a row to MCP
   servers' tools that fail, whatever their arguments, it gets a message like
   one from you that lists them and says that guessing again will not work.
-  Refused by the server, by you at the prompt, or for a missing argument all
-  count; a call that works, to any tool, starts the count again. If the
-  server's entry in `mcp.json` lists tools as `read_only`, the message names
+  Refused by the server, by the permission mode, or for a missing argument all
+  count; a call that works, to any tool, starts the count again. The same call
+  over and over has this count too, not the one for a call that keeps failing.
+  If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
   third run of failed calls ends the request with a note. The message was
@@ -222,6 +264,30 @@ Small models waste steps in a few regular ways, and the agent handles each:
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
   a run of failed calls, and a server with no `read_only` tool gets none.
+  With several `read_only` tools, Hearth looks with one that fits the refused
+  call: its name shares a word with the refused tool's, not counting the first
+  word (`update-calendar-event` and `get-calendar-view`). Where that does not
+  tell them apart, one fits that takes an optional argument the refused tool
+  takes too, if not all of them take it. Where nothing does, all of them fit
+  if their own names share a word, as Gmail's `search_threads` and `get_thread`
+  do. The look must also require nothing beyond the area the call gave. If
+  there is no such tool, Hearth makes no look. The model is told that its call
+  did not run, and which tool to call first and what it requires: "Call
+  outlook_get-calendar-view (it needs startDateTime and endDateTime) or …".
+  Where none can be told to fit, it is told of the first three. Before, where
+  no tool took the call's area, Hearth looked with the first one listed. With
+  the [Outlook.com](Everyday-Tools#outlookcom-mail-and-calendar) entry that is
+  `get-calendar-view`, which requires two dates, so the look could not work.
+  The list of the mail requires nothing, but shows nothing about an event. No
+  model has been run with this part.
+  Nor is there a look after a call that was refused for how it was written,
+  by Microsoft (`BadRequest` and the like) or by the server's own check of the
+  arguments (`Invalid arguments for tool`, as the Outlook server says): what
+  is in the mailbox says nothing about that. The next call is run, and counts
+  as failed if it fails too.
+  Before, `bonsai-2:27b` sent an Outlook draft that could not work, looked at
+  the mail, and sent it again until it was interrupted, since each look began
+  the count of failed calls again (#251).
 
   On the GPU, without the look, `ornith-1.5:9b` passed 23 of 25 (five runs
   of each of the five home tasks), with 64 failed calls and 15 messages

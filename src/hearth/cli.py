@@ -20,11 +20,11 @@ import traceback
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, NamedTuple, TextIO
 
 import httpx
 
-from . import __version__, memory, notify, reminders, sessions
+from . import __version__, memory, notify, reminders, sessions, times
 from .agent import (
     Agent,
     AgentUI,
@@ -72,6 +72,7 @@ from .tools import (
     default_tools,
     format_todos,
     list_reminders,
+    repeats,
     shown_lines,
     truncate,
 )
@@ -204,10 +205,8 @@ class TerminalUI(AgentUI):
         # go through json.dumps, which escapes them already.
         if tool.name == "bash":
             detail = _visible(str(args.get("command")))
-        elif isinstance(tool, McpTool):
-            detail = _describe_send(args) or _describe_args(args)
         else:
-            detail = _describe_args(args)
+            detail = _describe_call(tool, args)
         if note := tool.confirm_note(args):
             detail += f"\n  {note}"
         what = tool.name
@@ -457,8 +456,25 @@ def _always_asks(tool: Tool) -> str:
     return f"always asks, unless {spared}"
 
 
+def _describe_call(tool: Tool, args: dict[str, Any]) -> str:
+    """The arguments of a call, after what is worth checking first: who a
+    message goes to, and dates and times in words."""
+    when = _describe_times(tool, args)
+    if isinstance(tool, McpTool) and (send := _describe_send(args, when)):
+        return send
+    return "\n  ".join([*when, _describe_args(args)])
+
+
 def _describe_args(args: dict[str, Any]) -> str:
-    shown = {k: _cut(v) for k, v in args.items()}
+    """The arguments as JSON, with each long value cut. An object's fields are
+    cut one by one: Outlook takes an event's times and guests in one `body`,
+    where a long text would hide them (#251)."""
+    shown = {
+        k: {name: _cut(field) for name, field in v.items()}
+        if isinstance(v, dict)
+        else _cut(v)
+        for k, v in args.items()
+    }
     return json.dumps(shown, indent=2).replace("\n", "\n  ")
 
 
@@ -479,10 +495,11 @@ _UNREAD = object()
 _JSON_NAME = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:')
 
 
-def _describe_send(args: dict[str, Any]) -> str | None:
+def _describe_send(args: dict[str, Any], when: Sequence[str] = ()) -> str | None:
     """The arguments of a call that sends a message, with who it goes to
     first and in full, then JSON text that could not be read, in full, then
-    the subject, then the rest. None for a call that has neither.
+    the subject, then its times (`when`), then the rest. None for a call that
+    has neither of the first two.
 
     The user decides from this whether a message goes out. An email the model
     read can tell it to forward the user's mail elsewhere, and that shows in
@@ -498,18 +515,26 @@ def _describe_send(args: dict[str, Any]) -> str | None:
     lines: list[str] = []
     for _, name, value in recipients:
         shown = [json.dumps(who) for who in _each(value)] or ["(none)"]
-        label = f"{_visible(name)}: "
+        label = f"{_label(name)}: "
         lines.append(label + shown[0])
         lines += [" " * len(label) + who for who in shown[1:]]
     for name, value in unread:
         lines.append(
-            f"{_visible(name)} (JSON Hearth could not read, shown in full): "
+            f"{_label(name)} (JSON Hearth could not read, shown in full): "
             + json.dumps(value)
         )
     for name, value in subjects:
-        lines.append(f"{_visible(name)}: {json.dumps(_cut(value))}")
-    text = "\n  ".join(lines)
+        lines.append(f"{_label(name)}: {json.dumps(_cut(value))}")
+    text = "\n  ".join([*lines, *when])
     return f"{text}\n  {_describe_args(rest)}" if rest else text
+
+
+def _label(name: str) -> str:
+    """An argument's name at the start of a line. The model can make one up,
+    so one with a space in it, or a letter that may look like one, is quoted:
+    it cannot pass for words of Hearth's own."""
+    shown = _visible(name)
+    return shown if shown.isascii() and " " not in shown else json.dumps(name)
 
 
 def _send_fields(
@@ -629,6 +654,194 @@ def _each(value: Any) -> list[Any]:
     if value is None or value == "" or value == []:
         return []
     return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+# A start's word in an argument's name, and its end's: startTime and endTime.
+# Not from and to: a call that moves an event can name its old time and its
+# new one that way.
+_START_AND_END = (("start", "end"), ("begin", "end"),
+                  ("from", "until"), ("since", "until"))  # fmt: skip
+# Names of an argument, as `_squashed` writes them, that says an event is a
+# whole day: Google's allDay, Microsoft's isAllDay.
+_ALL_DAY = {"allday", "isallday", "alldayevent", "isalldayevent"}
+# What may follow the word that a time's name shares with its zone's:
+# startDateTime and startTimeZone.
+_TIME_WORD = re.compile(r"(?:datetime|date|time|at)$")
+# How far into the arguments a time is looked for: Microsoft's findMeetingTimes
+# has body.timeConstraint.timeSlots[0].start.dateTime.
+_TIME_DEPTH = 6
+# How many are told in words. A calendar's call has one or two, and a table of
+# dates would push the question off the screen.
+_TIME_LIMIT = 20
+
+
+def _describe_times(tool: Tool, args: dict[str, Any]) -> list[str]:
+    """The dates and times in a call in words, as lines to go above its
+    arguments: "Friday, December 25, 2026, 1:00 PM to 2:00 PM" (#251).
+
+    They are known by their shape, not by the tool, so any server's calendar
+    gets this. A start and its end alone need no name; anything else is
+    told by the name of its argument.
+    """
+    takes = tool.parameters.get("properties")
+    opened: dict[str, Any] = {}
+    for key, value in args.items():
+        schema = takes.get(key) if isinstance(takes, dict) else None
+        # An object sent as JSON text is looked into, as `_send_fields` does,
+        # but not a file or a note that the tool takes as text.
+        opened[key] = value if _takes_text(schema) else _as_object(value)
+    found = _time_fields(opened, "", "", 0)
+    lines: list[str] = []
+    for field in found[:_TIME_LIMIT]:
+        first, *rest = field.lines
+        alone = field.is_pair and len(found) == 1
+        lines.append(first if alone else f"{field.names}: {first}")
+        lines += [f"  {line}" for line in rest]
+    if len(found) > _TIME_LIMIT:
+        lines.append(f"(and {len(found) - _TIME_LIMIT} more dates or times)")
+    return lines
+
+
+def _takes_text(schema: Any) -> bool:
+    """Whether an argument's schema lets it be text: "type": "string", or
+    that as one of several, as a Python server writes `str | None`."""
+    if not isinstance(schema, dict):
+        return False
+    kinds: list[Any] = [schema]
+    for word in ("anyOf", "oneOf"):
+        if isinstance(choices := schema.get(word), list):
+            kinds += [choice for choice in choices if isinstance(choice, dict)]
+    return any(
+        kind.get("type") == "string"
+        or (isinstance(kind.get("type"), list) and "string" in kind["type"])
+        for kind in kinds
+    )
+
+
+class _TimeField(NamedTuple):
+    """A time in a call's arguments, or a start and its end."""
+
+    names: str
+    is_pair: bool
+    lines: list[str]
+
+
+def _time_fields(value: Any, path: str, zone: str, depth: int) -> list[_TimeField]:
+    """The times in an object or a list among the arguments, in its order.
+
+    path: where it is, as body.events[0]. zone: the time zone named in what it
+    is in, for the times that have none beside them.
+    """
+    members: dict[str, Any] = {}
+    if isinstance(value, dict):
+        dot = "." if path else ""
+        members = {f"{dot}{key}": item for key, item in value.items()}
+    elif isinstance(value, list):
+        members = {f"[{number}]": item for number, item in enumerate(value)}
+    if depth > _TIME_DEPTH:
+        return []
+    zones = _zones(members)
+    all_day = any(
+        _squashed(name) in _ALL_DAY and str(item).lower() == "true"
+        for name, item in members.items()
+    )
+    found: dict[str, times.Time] = {}
+    for name, item in members.items():
+        if (given := _time_at(item, _zone_for(name, zones, zone))) is not None:
+            found[name] = given
+    ends = _ends(found)
+    told_with_start = set(ends.values())
+    fields: list[_TimeField] = []
+    for name, item in members.items():
+        if name in found and name not in told_with_start:
+            other = ends.get(name)
+            names = _label(path + name)
+            end = None
+            whole_days = all_day
+            if other is not None:
+                names += f" and {_label(path + other)}"
+                end = found[other]
+                # Google's API has {"date": ...} for each in an all-day event,
+                # in place of {"dateTime": ...}.
+                whole_days = whole_days or all(
+                    isinstance(members[one], dict) and found[one].whole_day
+                    for one in (name, other)
+                )
+            lines = times.in_words(found[name], end, reminders.zone(), whole_days)
+            fields.append(_TimeField(names, other is not None, lines))
+        elif name not in found:
+            fields += _time_fields(
+                item, path + name, _zone_for(name, zones, zone), depth + 1
+            )
+    return fields
+
+
+def _time_at(value: Any, zone: str) -> times.Time | None:
+    """The time a value is: ISO text, or an object that only holds one, as
+    Microsoft's {"dateTime": ..., "timeZone": ...} and Google's {"date": ...}."""
+    if isinstance(value, str):
+        return times.read_time(value, zone)
+    if not isinstance(value, dict):
+        return None
+    if any(isinstance(item, (dict, list)) for item in value.values()):
+        return None
+    zones = _zones(value)
+    found = [
+        (_squashed(name), given)
+        for name, item in value.items()
+        if isinstance(item, str)
+        and (given := times.read_time(item, _zone_for(name, zones, zone)))
+    ]
+    if len(found) != 1 or found[0][0] not in {"datetime", "date"}:
+        return None
+    return found[0][1]
+
+
+def _ends(found: dict[str, times.Time]) -> dict[str, str]:
+    """The name of the end that belongs to each start, where that is certain:
+    the names, side by side, differ in nothing but the word for it."""
+    by_name: dict[str, list[str]] = {}
+    for name in found:
+        by_name.setdefault(name.lower(), []).append(name)
+    ends: dict[str, str] = {}
+    paired: set[str] = set()  # in one pair at most
+    for lowered, names in by_name.items():
+        for start, end in _START_AND_END:
+            others = by_name.get(lowered.replace(start, end), [])
+            if start not in lowered or len(names) > 1 or len(others) != 1:
+                continue
+            pair = {names[0], others[0]}
+            if not pair & paired and times.can_pair(found[names[0]], found[others[0]]):
+                ends[names[0]] = others[0]
+                paired |= pair
+    return ends
+
+
+def _zones(members: dict[str, Any]) -> dict[str, str]:
+    """The time zones named in an object, by what comes before "time zone" in
+    the name: "" for timeZone and "start" for startTimeZone."""
+    zones: dict[str, str] = {}
+    for name, item in members.items():
+        squashed = _squashed(name)
+        for word in ("timezone", "tz"):
+            if isinstance(item, str) and squashed.endswith(word):
+                zones[squashed.removesuffix(word)] = item
+                break
+    return zones
+
+
+def _zone_for(name: str, zones: dict[str, str], outer: str) -> str:
+    """The time zone of the time under a name: the one for it (startTimeZone
+    for startDateTime), or else the object's, or else that of what it is in."""
+    squashed = _squashed(name)
+    own = zones.get(squashed) or zones.get(_TIME_WORD.sub("", squashed))
+    return own or zones.get("") or outer
+
+
+def _squashed(name: str) -> str:
+    """A name's letters and digits, in lower case: start_time and startTime
+    are one, and start_1 and start_2 are two."""
+    return "".join(c for c in name.lower() if c.isascii() and c.isalnum())
 
 
 def _cut(value: Any) -> Any:
@@ -998,6 +1211,7 @@ def start_servers(
         ask=ask,
     )
     bridge.start()
+    notices += bridge.not_renewed()
     return bridge, notices
 
 
@@ -1194,6 +1408,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                 ui.warn(f"  not signed in: run `hearth mcp login {name}`")
             elif state.tokens is not None:
                 ui.info(f"  tokens kept in {state.tokens.where()}")
+                if why := state.not_renewed:  # it runs, but will refuse a call
+                    ui.warn(f"  {why}")
             for tool in mine:
                 hints = ", ".join(
                     f"{key}={value}"
@@ -1619,7 +1835,7 @@ def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
                     f"There is no reminder {number.strip()}. /reminders lists them."
                 )
             else:
-                ui.info(f"Cancelled reminder {gone.id}: {gone.text}")
+                ui.info(f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}")
         else:
             ui.error("Type /reminders to list them, or /reminders cancel N.")
     except reminders.ReminderFileError as exc:
@@ -1691,7 +1907,9 @@ def give_back(path: Path, taken: list[reminders.Reminder], ui: TerminalUI) -> No
         try:
             reminders.give_back(path, reminder)
         except reminders.ReminderFileError as exc:
-            ui.error(f"Reminder {reminder.id} ({reminder.text}) is lost: {exc}")
+            # A repeat's next time is in the file already.
+            lost = "was not shown this time" if reminder.repeat else "is lost"
+            ui.error(f"Reminder {reminder.id} ({reminder.text}) {lost}: {exc}")
 
 
 def watch_reminders(
@@ -1716,9 +1934,8 @@ def watch_reminders(
                 reminders.beat(home, at)
                 deliver(path, reminders.take_due(path, at, watcher=True), at,
                         show, ui)  # fmt: skip
-                waiting = [r for r in reminders.pending(path) if not r.unshown]
-                if upcoming := waiting:
-                    ahead = (upcoming[0].due - reminders.now()).total_seconds()
+                if upcoming := reminders.next_for_watcher(path):
+                    ahead = (upcoming - reminders.now()).total_seconds()
                     wait = min(wait, max(ahead, 0.5))
             except (reminders.ReminderFileError, OSError) as exc:
                 ui.error(str(exc))

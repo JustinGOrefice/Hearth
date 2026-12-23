@@ -43,6 +43,7 @@ from .llm import (
 from .mcp_tools import (
     McpTool,
     bare_match,
+    readers_for,
     servers_meant,
     suggest_grouped_tool,
     tools_meant,
@@ -191,6 +192,24 @@ REPEAT_NOTE = (
     "Try asking again in other words.)"
 )
 REPEATS_BEFORE_NUDGE = 2
+# Sent instead when the call failed each of those three times, which leaves no
+# result to use. Asked for a reminder every weekday, on a version that had none
+# that repeat, bonsai-2:27b made 25 remind calls, until the step limit, and all
+# were refused. 24 were the same call, answered with REPEATED_FAILURE from its
+# second time on. No model has been run with these words yet.
+FAILED_REPEAT_NUDGE = (
+    "You have made the same call three times in a row and it failed each time. "
+    "Do not make it again: it will not work. Read what the error says is wrong. "
+    "If another call can do what was asked, make that one. If not, say what you "
+    "tried and what the error said."
+)
+FAILED_REPEAT_NOTE = (
+    "(Stopped: the model kept making the same {tool} call, and it failed each "
+    "time. Try asking again in other words. The last error: {error})"
+)
+# The most characters of the error that FAILED_REPEAT_NOTE quotes: enough for all
+# of remind's longest, which ends with what cannot be repeated.
+ERROR_QUOTED = 400
 # Sent after this many searches in a row have found nothing, whatever their
 # arguments. Asked about something that was not in the project, Qwen3.5 went
 # round four spellings of one search (x|X, x with ignore_case, ...) 16 times:
@@ -263,6 +282,16 @@ FAILING_NOTE = (
 # passed 48 of 50 home runs and opened no garage door; bonsai-2:27b passed 25
 # of 25 every time. LOOK_FIRST is said only when no look works.
 #
+# A look has to be one that can work and that shows what the refused call was
+# about. The Outlook server lists get-calendar-view first, which requires two
+# dates, so Hearth's look, which gave none, could not work. The one tool there
+# that can be called with nothing lists the mail: after a refused change to an
+# event that shows nothing of use, and as a look it would let the next change
+# run. So of several tools only those that fit the refused call are looked with
+# (readers_for), and only with every argument they require. If there is none,
+# LOOK_FIRST names those that fit, or the first few when none can be told to,
+# each with what it requires. No model has been run with this part.
+#
 # The call was held back after one with guessed arguments was refused, so
 # its arguments are guesses too, and a look narrowed by a guess hides what
 # does not fit it:
@@ -290,6 +319,20 @@ LOOK_FIRST = (
     "Not run: {server} refused a call that changes things, so its tools that "
     "change things wait until you have looked. Call {readers} to see what is "
     "there and what state it is in, then act on what it shows."
+)
+# A look cannot help a call that was refused for how it was written: Microsoft
+# Graph's codes for a request it could not read, or with a field of the wrong
+# shape, and what a server made with MCP's TypeScript SDK, as the Outlook one
+# is, says of a call that does not fit the tool's schema, which it never runs.
+# Refused so, bonsai-2:27b sent the same Outlook draft again, was told to look,
+# listed the mail and sent it once more, over and over: each look that worked
+# began the count of failed calls again, so nothing stopped it (#251). After
+# such a refusal the next call is run, and the word after FAILURES_BEFORE_NUDGE
+# of them names no tool to look with. Not every 400 is one: Graph's
+# ErrorInvalidIdMalformed is a guessed id, which a look puts right.
+_MISBUILT = re.compile(
+    r"\b(?:BadRequest|RequestBodyRead|UnableToDeserializePostBody"
+    r"|Invalid arguments for tool)\b"
 )
 # A "no" to a permission question ends the turn. Told only that the user had
 # declined and to ask them how to proceed, a model sent the same bash command
@@ -395,7 +438,7 @@ _MENTIONS_JSON = re.compile(
 )
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
-    UNREAD_CALL_NUDGE, THINKING_NUDGE,
+    UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -805,26 +848,33 @@ class Agent:
     # Whether a request has gone out with ARGUMENT_REMOVED in an earlier
     # call. Before that the model cannot have copied the note from one.
     _sent_note: bool = field(default=False, init=False, repr=False)
-    # The last call that succeeded this turn with nothing failing since, and
-    # how many times in a row it has now repeated its result.
+    # The last call this turn, with the kind of failure in front if it failed,
+    # and how many times in a row it has now repeated its result or failed so.
+    # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
+    # That call's tool and error, if it failed.
+    _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
-    # with its tool. A call that works, to any tool, starts the count again;
-    # a failed call to one of Hearth's own tools neither ends it nor counts.
-    _failing: list[tuple[McpTool, str]] = field(
+    # with its tool, and whether the server refused it for how it was written
+    # (_MISBUILT). A call that works, to any tool, starts the count again; a
+    # failed call to one of Hearth's own tools neither ends it nor counts.
+    _failing: list[tuple[McpTool, str, bool]] = field(
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
     # that only reads, until the reply after one of those has worked: their
-    # tools that act wait until then (LOOKED_INSTEAD). And the servers
+    # tools that act wait until then (LOOKED_INSTEAD). Each with those of its
+    # tools that fit the refused call (readers_for). And the servers
     # looked at in the reply whose calls are running, by Hearth or by the
     # model: a server leaves _look_first only when that reply's calls are
     # done (LOOK_ABOVE).
-    _look_first: set[str] = field(default_factory=set, init=False, repr=False)
+    _look_first: dict[str, list[McpTool]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _looked: set[str] = field(default_factory=set, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
@@ -924,14 +974,16 @@ class Agent:
         a server that stopped has its tools taken away."""
         if self.mcp is None:
             return
-        for notice in self.mcp.take_notices():
-            self.ui.notice(notice)
+        self._pass_on_notices()
         if self.mcp.version == self._mcp_version:
             return
         self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
         self.tools = {**own, **self.mcp.list_tools(own)}
-        for notice in self.mcp.take_notices():
+        self._pass_on_notices()
+
+    def _pass_on_notices(self) -> None:
+        for notice in self.mcp.take_notices() if self.mcp is not None else []:
             self.ui.notice(notice)
 
     @property
@@ -992,6 +1044,7 @@ class Agent:
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
+        told: str | None = None  # _last_call when the model was last told so
         try:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
@@ -1150,7 +1203,8 @@ class Agent:
                             message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
                 # The next reply is the first to see this one's looks.
-                self._look_first -= self._looked
+                for server in self._looked:
+                    self._look_first.pop(server, None)
                 self._looked.clear()
                 if self._declined:
                     note = DECLINED_NOTE.format(tool=self._declined)
@@ -1167,11 +1221,14 @@ class Agent:
                 if stuck or lost or failing:
                     # Going round in circles. Say so; if the same call comes
                     # again all the same, more steps would only repeat it.
-                    if (stuck and self._in_a_row > REPEATS_BEFORE_NUDGE) or (
-                        circles >= MAX_NUDGES
-                    ):
+                    # One reply can hold the call four times: then it is told
+                    # first all the same.
+                    again = self._in_a_row > REPEATS_BEFORE_NUDGE
+                    if (again and told == self._last_call) or circles >= MAX_NUDGES:
                         note = (
-                            REPEAT_NOTE
+                            failed_repeat_note(*self._last_error)
+                            if stuck and self._last_error
+                            else REPEAT_NOTE
                             if stuck
                             else UNFOUND_NOTE
                             if lost
@@ -1182,15 +1239,21 @@ class Agent:
                         return note
                     circles += 1
                     stats.nudges += 1
-                    nudge = (
-                        REPEAT_NUDGE
-                        if stuck
-                        else unfound_nudge(self._unfound)
-                        if lost
-                        else self._failing_nudge()
-                    )
-                    self._unfound.clear()
-                    self._failing.clear()
+                    told = self._last_call
+                    if stuck and self._last_error:
+                        # Says nothing of the searches and the calls to servers
+                        # counted so far, which such a call does not end.
+                        nudge = FAILED_REPEAT_NUDGE
+                    else:
+                        nudge = (
+                            REPEAT_NUDGE
+                            if stuck
+                            else unfound_nudge(self._unfound)
+                            if lost
+                            else self._failing_nudge()
+                        )
+                        self._unfound.clear()
+                        self._failing.clear()
                     self.messages.append({"role": "user", "content": nudge})
         except BaseException:
             self._repair_history()
@@ -1428,9 +1491,18 @@ class Agent:
                 return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
-            if isinstance(tool, McpTool) and not tool.read_only:
-                self._hold_acts(tool.server)
-            return self._fail(call, "tool-error", f"Error: {exc}", tool)
+            if (
+                isinstance(tool, McpTool)
+                and not tool.read_only
+                and not _MISBUILT.search(str(exc))
+            ):
+                self._hold_acts(tool)
+            failed = self._fail(call, "tool-error", f"Error: {exc}", tool)
+            if isinstance(tool, McpTool):
+                # If its server stopped, why, in full: only the start of the
+                # error is shown, and `-p` has no next message to say it at.
+                self._pass_on_notices()
+            return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(
                 call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
@@ -1520,9 +1592,13 @@ class Agent:
         """
         if not self._sent_note:
             return False
+        fields = list(args.items())
+        for value in args.values():
+            if isinstance(value, dict):  # where McpTool.coerce may have put it
+                fields += value.items()
         texts = [
             value
-            for key, value in args.items()
+            for key, value in fields
             if key != "old_text"
             and isinstance(value, str)
             and ARGUMENT_REMOVED in value
@@ -1644,7 +1720,8 @@ class Agent:
         tool = self.tools.get(name)
         if tool is None:
             return None
-        adapted = tool.adapt(arguments)[0]
+        # coerce: an MCP tool's argument that belongs inside another is known.
+        adapted = tool.coerce(tool.adapt(arguments)[0])[0]
         known = tool.parameters.get("properties") or {}
         unknown = [key for key in adapted if known and key not in known]
         if not tool.fits({k: v for k, v in adapted.items() if k not in unknown}):
@@ -1693,6 +1770,7 @@ class Agent:
         repeats = self._repeats.get(key, -1) + 1 if same else 0
         in_a_row = self._in_a_row + 1 if same and key == self._last_call else 0
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
+        self._last_error = None
         if earlier is not None and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
@@ -1722,9 +1800,11 @@ class Agent:
 
     def _failing_nudge(self) -> str:
         """The message for the failed calls in `_failing`, with the tools of
-        their servers that only read, other than the ones that failed."""
-        failed = [tool for tool, _ in self._failing]
+        their servers that only read, other than the ones that failed. None,
+        if every call was refused for how it was written (_MISBUILT)."""
+        failed = [tool for tool, _, _ in self._failing]
         servers = list(dict.fromkeys(tool.server for tool in failed))
+        look = not all(misbuilt for _, _, misbuilt in self._failing)
         readers = [
             tool.name
             for tool in self.tools.values()
@@ -1732,8 +1812,9 @@ class Agent:
             and tool.read_only
             and tool.server in servers
             and tool not in failed
+            and look
         ]
-        return failing_nudge([text for _, text in self._failing], servers, readers)
+        return failing_nudge([text for _, text, _ in self._failing], servers, readers)
 
     def _readers(self, server: str) -> list[McpTool]:
         """The server's tools that its entry in mcp.json lists as read_only."""
@@ -1743,22 +1824,23 @@ class Agent:
             if isinstance(tool, McpTool) and tool.read_only and tool.server == server
         ]
 
-    def _hold_acts(self, server: str) -> None:
-        """Hold back the server's tools that act, if it has tools that only
-        read, until the reply after one of those has worked (LOOKED_INSTEAD,
-        LOOK_ABOVE)."""
-        if self._readers(server):
-            self._look_first.add(server)
+    def _hold_acts(self, tool: McpTool) -> None:
+        """Hold back the tools that act of the server that refused a call to
+        this one, if it has tools that only read, until the reply after one of
+        those has worked (LOOKED_INSTEAD, LOOK_ABOVE)."""
+        if readers := self._readers(tool.server):
+            self._look_first[tool.server] = readers_for(tool, readers)
 
     def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
         """Answer a call held back until the model has looked with a look:
-        the server's tool that only reads and takes the most of the call's
-        arguments it may be given (LOOKED_IN), given those, or nothing if a
-        look with them is refused. LOOK_FIRST, as a failed call, if no look
-        works.
+        of the server's tools that only read and fit the refused call, the one
+        that takes the most of this call's arguments it may be given
+        (LOOKED_IN), given those, or nothing if a look with them is refused.
+        One that requires more than that is not called. LOOK_FIRST, as a
+        failed call, if no look works.
 
         The look runs without asking, as a tool listed as read_only does."""
-        readers = self._readers(tool.server)
+        fit = self._look_first[tool.server]
 
         def taken(reader: McpTool) -> dict[str, Any]:
             takes = reader.parameters.get("properties")
@@ -1770,9 +1852,15 @@ class Agent:
                 if key in takes and key in LOOKED_IN and value not in ("", [], None)
             }
 
-        reader = max(readers, key=lambda r: len(taken(r)))
-        tries = [taken(reader), {}] if taken(reader) else [{}]
-        for given in tries:
+        able = [r for r in fit if not r.lacks(taken(r))]
+        able.sort(key=lambda r: len(taken(r)), reverse=True)
+        looks = [
+            (reader, given)
+            for reader in able[:1]
+            for given in ([taken(reader), {}] if taken(reader) else [{}])
+            if not reader.lacks(given)
+        ]
+        for reader, given in looks:
             try:
                 result = reader.run(given, self.ctx)
             # Any error, as a call the model makes is caught: a look Hearth
@@ -1799,7 +1887,12 @@ class Agent:
             return text
         look = LOOK_FIRST.format(
             server=tool.server,
-            readers=" or ".join(r.name for r in readers[:READERS_NAMED]),
+            readers=" or ".join(
+                f"{r.name} (it needs {' and '.join(needs)})"
+                if (needs := r.lacks({}))
+                else r.name
+                for r in (fit or self._readers(tool.server))[:READERS_NAMED]
+            ),
         )
         return self._fail(call, "look-first", look, tool)
 
@@ -1819,8 +1912,13 @@ class Agent:
     ) -> str:
         """tool: the tool the call was for, when the call got as far as its
         arguments being checked, asked about or run."""
+        error = result
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
+        # Read as the tool reads it, as for one that works. Not one that lacks an
+        # argument: with its path missing it would be the call for the folder.
+        if tool is not None and kind != "bad-args":
+            key = self._call_key(tool, tool.coerce(tool.adapt(call.arguments)[0])[0])
         # A cut-off call that came with none of its text (Ollama's error names
         # only the tool) cannot be told from the one before it.
         unseen = call.cut_off and not (call.raw_arguments or call.arguments)
@@ -1828,9 +1926,27 @@ class Agent:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
         if isinstance(tool, McpTool):
-            self._failing.append((tool, f"{tool.name} {tool.summary(call.arguments)}"))
-        # Something else happened: the next call is not one in a row.
-        self._last_call, self._in_a_row = None, 0
+            text = f"{tool.name} {tool.summary(call.arguments)}"
+            self._failing.append((tool, text, bool(_MISBUILT.search(result))))
+        # Is it the last call again, failing in the same way? That is told by
+        # the kind of failure, not the error's words: the error for a reminder
+        # there is none of lists the others with the minutes left, so it changes
+        # by itself. Left out, and not one in a row with any other, are the
+        # calls another count stops (_failing, and CUT_OFF_CALLS_BEFORE_STOP,
+        # which passes over a call cut in a loop), and those that came with no
+        # arguments to tell one from the next by.
+        failed = f"{kind} {key}"
+        unread = call.parse_error and not call.arguments
+        if (
+            isinstance(tool, McpTool)
+            or (call.cut_off and call.parse_error != LOOPED_CALL)
+            or (unread and call.raw_arguments in ("", "{}"))
+        ):
+            self._last_call, self._in_a_row = None, 0
+        else:
+            self._in_a_row = self._in_a_row + 1 if failed == self._last_call else 0
+            self._last_call = failed
+            self._last_error = (tool.name if tool else call.name, error)
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
@@ -2045,6 +2161,15 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
         f"Your last {len(calls)} calls to {' and '.join(servers)} tools failed:\n"
         f"{listing}\n{FAILING_NUDGE_GUESS}{look}"
     )
+
+
+def failed_repeat_note(tool: str, error: str) -> str:
+    """The note that ends a request whose same call kept failing: which tool's,
+    and the start of what the last error said."""
+    said = " ".join(error.removeprefix("Error: ").split())
+    if len(said) > ERROR_QUOTED:
+        said = said[: ERROR_QUOTED - 1].rstrip() + "…"
+    return FAILED_REPEAT_NOTE.format(tool=tool, error=said)
 
 
 def run_tests_nudge(tests: list[str]) -> str:

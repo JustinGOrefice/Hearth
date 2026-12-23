@@ -12,7 +12,10 @@ import pytest
 from hearth import agent as agent_module
 from hearth import cli
 from hearth.agent import (
+    ARGUMENT_REMOVED,
     COMPACT_OVER,
+    COPIED_NOTE,
+    FAILED_REPEAT_NUDGE,
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
@@ -23,6 +26,7 @@ from hearth.agent import (
     OUTSIDE_TAIL,
     SAME_AS_ABOVE,
     SAME_RESULT,
+    WRITTEN_CALL_NOTE,
     Agent,
     AgentUI,
     context_window,
@@ -48,8 +52,10 @@ from hearth.mcp_tools import (
     bare_match,
     parse_form,
     prepare_schema,
+    readers_for,
     result_text,
     servers_meant,
+    subject,
     suggest_grouped_tool,
     tool_name,
     tools_meant,
@@ -248,6 +254,8 @@ def test_oauth_entry(tmp_path: Path) -> None:
     )
     assert server.scopes == ["read", "send"] and server.timeout == 5.0
     assert server.start_timeout == 90.0
+    # Kept by name, to say which to check when the client is refused.
+    assert server.client_variables == ["SECRET"]
     assert parse_server("x", {"command": "x"}, {}).start_timeout == 30.0
 
 
@@ -771,6 +779,65 @@ def test_no_note_when_no_call_is_let_through(tool: McpTool) -> None:
     assert tool.description in ("Turn on.", "Turn off.")
 
 
+def wiki_house(page: str, tool: str) -> McpTool:
+    """One of Home Assistant's tools, held back as the example entry on a wiki
+    page has it."""
+    text = (Path(__file__).parent.parent / "wiki" / page).read_text(encoding="utf-8")
+    blocks = re.findall(r"^```json\n(.*?)^```", text, re.M | re.S)
+    whole = next(b for b in blocks if "mcpServers" in b)  # others are fragments
+    entry = json.loads(whole)["mcpServers"]["home"]
+    config = parse_server("home", entry, {"HA_TOKEN": "x"})
+    return McpTool(
+        Host(), "home", tool, "", HASS_SCHEMA,
+        read_only=tool in config.read_only,
+        always_ask=tool in config.always_ask,
+        unless=config.ask_unless.get(tool),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("page", ["Home-Assistant.md", "MCP-Servers.md"])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("intent__HassTurnOn", {"name": "Garage Door"}),
+        ("intent__HassTurnOn", {"area": "Garage"}),
+        ("intent__HassTurnOff", {"name": "Front Door"}),
+        ("intent__HassSetPosition", {"name": "Garage Door", "position": 100}),
+        ("intent__HassSetPosition", {"domain": ["cover"], "position": 50}),
+        # The same button can open, close and stop a door.
+        ("intent__HassStopMoving", {"name": "Garage Door"}),
+    ],
+)
+def test_the_wikis_entry_asks_every_time_for_a_lock_or_a_garage_door(
+    page: str, tool: str, args: dict[str, Any]
+) -> None:
+    # The entry once left HassSetPosition out, so a garage door with a
+    # position moved in auto mode without a question (#160).
+    held = wiki_house(page, tool)
+    asked: list[str] = []
+    policy = PermissionPolicy("auto", confirm=answering("a", asked))
+    assert policy.check(held, args).allowed and policy.check(held, args).allowed
+    assert asked == [held.name, held.name] and not policy.always_allow
+    # hearth serve cannot ask anyone.
+    assert not PermissionPolicy("auto").check(held, args).allowed
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("intent__HassTurnOff", LIGHTS),
+        ("light__HassLightSet", {"area": "Kitchen", "brightness": 0}),
+        ("climate__HassClimateSetTemperature", {"temperature": 21}),
+        ("homeassistant__GetLiveContext", {}),
+    ],
+)
+def test_the_wikis_entry_lets_lights_and_heating_run_in_auto_mode(
+    tool: str, args: dict[str, Any]
+) -> None:
+    free = wiki_house("Home-Assistant.md", tool)
+    assert PermissionPolicy("auto").check(free, args).allowed
+
+
 def test_always_covers_an_external_tool_for_the_session() -> None:
     asked: list[str] = []
     policy = PermissionPolicy("ask", confirm=answering("a", asked))
@@ -989,6 +1056,19 @@ def test_a_send_is_known_by_its_argument_names(
     out = confirmed(args, monkeypatch)
     assert out.splitlines()[2] == "  " + first.splitlines()[0]
     assert first in out
+
+
+def test_an_objects_fields_are_each_shown_after_a_long_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An event for Outlook, whose tool takes all of it in one `body`: cut as
+    # one value, a long text hid when it is and who is invited (#251).
+    when = {"dateTime": "2026-12-24T14:00:00", "timeZone": "America/New_York"}
+    guests = [{"emailAddress": {"address": "sam@example.com"}}]
+    event = {"content": "z" * 300, "start": when, "attendees": guests}
+    out = confirmed({"body": event}, monkeypatch)
+    shown = {"body": {**event, "content": "z" * 200 + "..."}}
+    assert json.dumps(shown, indent=2).replace("\n", "\n  ") in out
 
 
 def test_a_call_with_no_recipient_is_shown_as_before(
@@ -1743,6 +1823,40 @@ def test_failing_on_after_two_words_from_the_user_ends_the_turn(
     assert ui.notices == [FAILING_NOTE]
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+def test_the_same_failing_call_to_a_server_keeps_the_count_of_failed_calls(
+    read_only: bool, settings: Settings, tmp_path: Path
+) -> None:
+    # Hearth's own tools stop at the fourth such call. A server's have this
+    # count, which names the tool to look with, and get no second message for
+    # the same calls.
+    settings.max_steps = 25
+    model = Model(*(turn_on(n, "door") for n in range(25)))
+    ui = Notes()
+    bridge = FakeBridge(house_tools(House(), read_only=read_only))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, ui=ui, mcp=bridge
+    )
+    assert agent.run("Is the front door locked?") == FAILING_NOTE
+    assert [text[:12] for text in said(agent)[1:]] == ["Your last 3 "] * 2
+    assert ui.notices == [FAILING_NOTE]
+
+
+def test_a_call_to_a_server_that_is_not_json_is_stopped_as_one_to_hearths_own(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It never reached the tool, so the count of failed calls passes over it.
+    unread = ToolCall("c", "home_HassTurnOn", {}, '{"name": *}', parse_error="not JSON")
+    settings.max_steps = 25
+    model = Model(*[Completion("", tool_calls=[unread])] * 25)
+    bridge = FakeBridge(house_tools(House(), read_only=True))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    note = agent.run("Is the front door locked?")
+    assert "making the same home_HassTurnOn call" in note
+    assert said(agent)[1:] == [FAILED_REPEAT_NUDGE]
+    assert agent.last_stats.steps == 4
+
+
 def results(agent: Agent) -> list[str]:
     return [m["content"] for m in agent.messages if m["role"] == "tool"]
 
@@ -1949,6 +2063,520 @@ def test_when_no_look_works_the_call_is_held_back_and_counts_as_failed(
     ]
     # The refusal and the two held back are three failed calls in a row.
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (0, 1)
+
+
+MESSAGE = {
+    "type": "object",
+    "required": ["body"],
+    "properties": {
+        "confirm": {"type": "boolean"},
+        "body": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": ["string", "null"]},
+                "toRecipients": {"type": "array", "items": {"type": "object"}},
+                "isDraft": {"type": ["boolean", "null"]},
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": ["string", "null"]},
+                        "contentType": {"type": "string", "enum": ["text", "html"]},
+                    },
+                },
+            },
+        },
+    },
+}
+TEXT = {"content": "Thursday works.", "contentType": "text"}
+TO = [{"emailAddress": {"address": "sam@example.com"}}]
+
+
+class Outlook(Host):
+    """The Outlook server when it refuses each change with the next of
+    `refusals`, and each call without what the tool requires."""
+
+    def __init__(self, *refusals: str) -> None:
+        super().__init__()
+        self.refusals = list(refusals)
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        self.calls.append((server, tool, args))
+        for needed in REQUIRED.get(tool, ()):
+            if needed not in args:
+                raise ToolError(INVALID.format(tool=tool, what=needed))
+        if tool not in OUTLOOK_READS:
+            raise ToolError(self.refusals.pop(0))
+        return "ok"
+
+
+# What the server says of a call that does not fit the tool's schema, which it
+# never sends to Microsoft, and how it passes on a refusal by Microsoft.
+INVALID = "Input validation error: Invalid arguments for tool {tool}: {what}: Invalid"
+GRAPH = (
+    '{{"error":"Microsoft Graph API error: 400 Bad Request - {{\\"error\\": '
+    '{{\\"code\\": \\"{code}\\", \\"message\\": \\"...\\"}}}}"}}'
+)
+GUESSED_ID = GRAPH.format(code="ErrorInvalidIdMalformed")
+
+
+class Repeating(Model):
+    """Sends the same draft again and again, and lists the mail when it is
+    told to look, as bonsai-2:27b did (#251)."""
+
+    def chat(self, messages: Any, *, model: Any, tools: Any = None, **kw: Any) -> Any:
+        if "until you have looked. Call" in messages[-1]["content"]:
+            return calling("outlook_list-mail-messages", {})
+        return calling("outlook_create-draft-email", {"body": {"subject": "Hi"}})
+
+
+# What the tools of the wiki's Outlook entry require, and those that only read,
+# in the order the server lists them (ms-365-mcp-server 0.204.1).
+REQUIRED = {
+    "get-calendar-view": ["startDateTime", "endDateTime"],
+    "get-calendar-event": ["eventId"],
+    "update-calendar-event": ["body", "eventId"],
+    "create-draft-email": ["body"],
+    "get-mail-message": ["messageId"],
+}
+OUTLOOK_READS = (
+    "get-calendar-view",
+    "get-calendar-event",
+    "list-mail-messages",
+    "get-mail-message",
+)
+
+
+def takes(*required: str, optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    """The schema of a tool that takes these arguments, all of them text."""
+    names = {name: {"type": "string"} for name in (*required, *optional)}
+    return {"type": "object", "properties": names, "required": list(required)}
+
+
+def outlook_tools(host: Host) -> list[McpTool]:
+    # Every one of the server's tools takes these two.
+    also = ("includeHeaders", "excludeResponse")
+    return [
+        McpTool(host, "outlook", "create-draft-email", "", MESSAGE),
+        McpTool(host, "outlook", "update-calendar-event", "",
+                takes("body", "eventId", optional=also)),
+        McpTool(host, "outlook", "create-outlook-contact", "", takes(optional=also)),
+        *(
+            McpTool(host, "outlook", name, "", read_only=True,
+                    input_schema=takes(*REQUIRED.get(name, ()), optional=also))
+            for name in OUTLOOK_READS
+        ),
+    ]  # fmt: skip
+
+
+def test_fields_given_beside_the_object_that_holds_them_are_put_inside(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # What bonsai-2:27b sent for an Outlook draft (#251): the recipients came
+    # as text, since no schema says what they are at the top of the call.
+    host = Host()
+    given = {"body": TEXT, "subject": "Thursday", "toRecipients": json.dumps(TO)}
+    model = Model(
+        calling("outlook_create-draft-email", given), Completion("The draft is ready.")
+    )
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == "The draft is ready."
+    sent = {**TEXT, "subject": "Thursday", "toRecipients": TO}
+    assert host.calls == [("outlook", "create-draft-email", {"body": sent})]
+    assert results(agent) == [
+        "(outlook_create-draft-email takes subject, toRecipients inside body: "
+        "put there.)\nok"
+    ]
+    # The call as the model wrote it is left as it was.
+    assert given == {
+        "body": TEXT,
+        "subject": "Thursday",
+        "toRecipients": json.dumps(TO),
+    }
+
+
+def test_only_a_field_with_one_place_to_go_is_put_inside() -> None:
+    tool = outlook_tools(Host())[0]
+    # Text stays text where the field takes text, and other values are read.
+    for text in ("[1]", "True"):
+        args, _ = tool.coerce({"body": TEXT, "subject": text, "isDraft": "true"})
+        assert args == {"body": {**TEXT, "subject": text, "isDraft": True}}
+    # With no body at all, one is made of what was given beside it.
+    assert tool.coerce({"subject": "Hi"})[0] == {"body": {"subject": "Hi"}}
+    # Python's True is read as well, and text keeps the new lines at its ends.
+    args, _ = tool.coerce({"body": TEXT, "subject": "\nHi\n", "isDraft": "True"})
+    assert args == {"body": {**TEXT, "subject": "\nHi\n", "isDraft": True}}
+    # The model is told of the move and of what else was read for it.
+    _, note = tool.coerce({"subject": "Hi", "confirm": "true"})
+    assert "takes subject inside body" in note and "confirm takes true or false" in note
+    # A field the tool takes there, one body has already, one nothing takes,
+    # one beside a body that is not an object, and one that is null, which
+    # update-calendar-event leaves out there, stay where they are.
+    for untouched in [
+        {"body": {"subject": "Hi"}, "confirm": True},
+        {"body": {"subject": "Hi"}, "subject": "Hello"},
+        {"body": TEXT, "colour": "red"},
+        {"body": "Thursday works.", "subject": "Hi"},
+        {"body": {"subject": "Hi"}, "toRecipients": None, "isDraft": "null"},
+    ]:
+        assert tool.coerce(untouched) == (untouched, "")
+
+
+def test_an_object_that_may_be_null_holds_its_fields_too() -> None:
+    # As Pydantic writes `End` and `End | None`.
+    names = {"anyOf": [{"type": "string"}, {"type": "array"}]}
+    end = {"type": "object", "properties": {"names": names}}
+    maybe = {"anyOf": [end, {"type": "null"}]}
+    one = McpTool(Host(), "files", "copy", "", {"properties": {"target": maybe}})
+    # A field that takes text or a list gets the list.
+    assert one.coerce({"names": '["x"]'})[0] == {"target": {"names": ["x"]}}
+    # Nothing is moved that two objects could hold.
+    for target in (end, maybe):
+        two = {"properties": {"source": end, "target": target}}
+        copy = McpTool(Host(), "files", "copy", "", two)
+        given = {"source": {}, "names": "x"}
+        assert copy.coerce(given) == (given, "")
+
+
+def test_a_call_written_as_text_keeps_the_fields_beside_the_object(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Host()
+    call = {
+        "name": "outlook_create-draft-email",
+        "arguments": {"body": TEXT, "subject": "Thursday", "colour": "red"},
+    }
+    model = Model(
+        calling("outlook_list-mail-messages", {}),
+        Completion(json.dumps(call)),
+        Completion("The draft is ready."),
+    )
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    assert host.calls[1][2] == {"body": {**TEXT, "subject": "Thursday"}}
+    assert results(agent)[1] == (
+        f"{WRITTEN_CALL_NOTE}\n(outlook_create-draft-email has no colour: left out.)\n"
+        "(outlook_create-draft-email takes subject inside body: put there.)\nok"
+    )
+
+
+def test_the_note_for_removed_text_is_not_sent_from_inside_an_object(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Moved into the object, the copied note was sent as the text (#251).
+    host = Host()
+    copied = {"body": {}, "subject": ARGUMENT_REMOVED}
+    model = Model(calling("outlook_create-draft-email", copied), Completion("ok"))
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent._sent_note = True
+    agent.run("Draft it again.")
+    assert host.calls == [] and results(agent) == [f"Error: {COPIED_NOTE}"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        INVALID.format(tool="create-draft-email", what="body.toRecipients"),
+        GRAPH.format(code="BadRequest"),
+        GRAPH.format(code="RequestBodyRead"),
+        GRAPH.format(code="UnableToDeserializePostBody"),
+    ],
+)
+def test_a_call_refused_for_how_it_was_written_waits_for_no_look(
+    settings: Settings, tmp_path: Path, refusal: str
+) -> None:
+    # Told to look after each refusal, bonsai-2:27b listed the mail and sent
+    # the same draft again, and each look began the count of failed calls
+    # again, so nothing stopped it (#251).
+    settings.max_steps = 25
+    host = Outlook(*[refusal] * 25)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == FAILING_NOTE
+    assert [tool for _, tool, _ in host.calls] == ["create-draft-email"] * 9
+    # The word after three of them names no tool to look with.
+    assert said(agent)[1].endswith(FAILING_NUDGE_END)
+
+
+def test_a_guessed_id_is_still_answered_with_a_look(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A 400 from Microsoft too, but one that reading the mailbox puts right.
+    # The look is at the mail, which a draft is about, and not at the calendar,
+    # which the server lists first.
+    settings.max_steps = 2
+    host = Outlook(GUESSED_ID)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    looked = LOOKED_INSTEAD.format(
+        server="outlook", reader="outlook_list-mail-messages", given="nothing"
+    )
+    assert results(agent)[1] == f"{looked}\nok"
+    assert host.calls[1:] == [("outlook", "list-mail-messages", {})]
+    # One such refusal among three failed calls, and the word names the tools.
+    settings.max_steps = 4
+    host = Outlook(GRAPH.format(code="BadRequest"), GUESSED_ID, GUESSED_ID)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    assert "call outlook_get-calendar-view" in said(agent)[1]
+
+
+def after_a_refusal(
+    settings: Settings, tmp_path: Path, tools: list[McpTool], *calls: Completion
+) -> Agent:
+    """An agent whose model makes the calls, the first to be refused."""
+    model = Model(*calls, Completion("I could not do that."))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, mcp=FakeBridge(tools)
+    )
+    agent.run("Do it.")
+    return agent
+
+
+MOVE_EVENT = calling(
+    "outlook_update-calendar-event", {"eventId": "standup", "body": "at 10"}
+)
+CALENDAR_FIRST = (
+    "Not run: outlook refused a call that changes things, so its tools that "
+    "change things wait until you have looked. Call outlook_get-calendar-view "
+    "(it needs startDateTime and endDateTime) or outlook_get-calendar-event "
+    "(it needs eventId) to see what is there and what state it is in, then act "
+    "on what it shows."
+)
+
+
+@pytest.mark.parametrize(
+    "held",
+    [MOVE_EVENT, calling("outlook_create-draft-email", {"body": {"subject": "Hi"}})],
+)
+def test_no_look_is_made_that_is_bound_to_fail_or_shows_something_else(
+    settings: Settings, tmp_path: Path, held: Completion
+) -> None:
+    # After a refused change to an event, Hearth called the server's first tool
+    # that reads, get-calendar-view, without the dates it requires, so no look
+    # could work. The list of the mail needs nothing, but shows no event, and
+    # as a look that works it would let the next change run. The refused call
+    # decides, whatever the one held back is for.
+    host = Outlook(GUESSED_ID)
+    agent = after_a_refusal(settings, tmp_path, outlook_tools(host), MOVE_EVENT, held)
+    assert [tool for _, tool, _ in host.calls] == ["update-calendar-event"]
+    assert results(agent)[1].partition("\n")[0] == CALENDAR_FIRST
+    assert agent.last_stats.looks_instead == 0
+
+
+def test_where_no_reading_tool_fits_the_model_is_told_of_them_all(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Neither the calendar nor the mail shows a contact. The arguments every
+    # tool there takes do not make one of them fit.
+    host = Outlook(GUESSED_ID)
+    add = calling("outlook_create-outlook-contact", {})
+    agent = after_a_refusal(settings, tmp_path, outlook_tools(host), add, add)
+    assert [tool for _, tool, _ in host.calls] == ["create-outlook-contact"]
+    assert (
+        "Call outlook_get-calendar-view (it needs startDateTime and endDateTime) or "
+        "outlook_get-calendar-event (it needs eventId) or outlook_list-mail-messages "
+        "to see what is there"
+    ) in results(agent)[1]
+
+
+def google_tools(host: Host, *required: str) -> list[McpTool]:
+    """Calendar's tools in the wiki's Google entry. What each requires is a
+    guess: nothing in this repository says it."""
+    return [
+        McpTool(host, "calendar", "update_event", "", takes("eventId")),
+        McpTool(host, "calendar", "get_event", "", takes("eventId"), read_only=True),
+        McpTool(host, "calendar", "list_events", "", read_only=True,
+                input_schema=takes(*required, optional=("fullText",))),
+    ]  # fmt: skip
+
+
+class Refusing(Host):
+    """A server that refuses every call to one of its tools."""
+
+    def __init__(self, refused: str) -> None:
+        super().__init__()
+        self.refused = refused
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        result = super().call_tool(server, tool, args)
+        if tool == self.refused:
+            raise ToolError("there is nothing with that id")
+        return result
+
+
+def test_a_look_is_made_with_the_tool_that_can_be_called_not_the_first(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Refusing("update_event")
+    move = calling("calendar_update_event", {"eventId": "standup"})
+    after_a_refusal(settings, tmp_path, google_tools(host), move, move)
+    assert host.calls[1:] == [("calendar", "list_events", {})]
+    # If it does require something, it is named with that.
+    host = Refusing("update_event")
+    tools = google_tools(host, "startTime")
+    agent = after_a_refusal(settings, tmp_path, tools, move, move)
+    assert len(host.calls) == 1
+    assert (
+        "Call calendar_get_event (it needs eventId) or calendar_list_events "
+        "(it needs startTime) to see"
+    ) in results(agent)[1]
+
+
+def test_of_a_houses_tools_that_read_the_look_is_the_one_that_shows_devices(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def look(reads: dict[str, Any], second: Completion) -> list[Any]:
+        host = Garage()
+        tools = garage_tools(host)[:1] + [
+            McpTool(host, "home", name, "", schema, read_only=True)
+            for name, schema in reads.items()
+        ]
+        after_a_refusal(settings, tmp_path, tools, turn_on(1, "heater"), second)
+        return host.calls[1:]
+
+    # The three tools of Home Assistant's that only read. No word ties
+    # GetLiveContext to HassTurnOn; the name and the area both take do.
+    reads = {
+        "llm__GetDateTime": takes(),
+        "todo__get_items": takes("todo_list", optional=("status",)),
+        "GetLiveContext": takes(optional=("name", "area")),
+    }
+    assert look(reads, turn_on(2, "heat")) == [("home", "GetLiveContext", {})]
+    # Of two that fit, the one that takes the area the call gives.
+    reads = {"GetHistory": takes(optional=("name",)), **reads}
+    assert look(reads, turn_on_in(2, "heat", "garage")) == [
+        ("home", "GetLiveContext", {"area": "garage"})
+    ]
+
+
+def test_a_look_that_requires_the_area_is_made_only_with_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def looked(second: Completion) -> tuple[Garage, Agent]:
+        host = Garage()
+        tools = garage_tools(host)
+        tools[1].parameters["required"] = ["area"]
+        first = turn_on(1, "heater")
+        return host, after_a_refusal(settings, tmp_path, tools, first, second)
+
+    host, _ = looked(turn_on_in(2, "heater", "garage"))
+    assert host.calls[1:] == [("home", "GetLiveContext", {"area": "garage"})]
+    # Refused, it is not made again with nothing.
+    host, agent = looked(turn_on_in(2, "heater", "upstairs"))
+    assert host.calls[1:] == [("home", "GetLiveContext", {"area": "upstairs"})]
+    assert "Call home_GetLiveContext (it needs area) to see" in results(agent)[1]
+    host, agent = looked(turn_on(2, "heater two"))
+    assert len(host.calls) == 1
+    assert "Call home_GetLiveContext (it needs area) to see" in results(agent)[1]
+
+
+def test_where_every_reading_tool_is_about_one_thing_a_look_is_made(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Google's mail in the wiki's entry. No word ties create_draft to a thread,
+    # but the threads are all the server has to read, and they show the id of
+    # the message to answer. What each requires is a guess, as for Calendar.
+    host = Refusing("create_draft")
+    tools = [
+        McpTool(host, "mail", "create_draft", "",
+                takes(optional=("replyToMessageId", "body"))),
+        McpTool(host, "mail", "get_thread", "", takes("threadId"), read_only=True),
+        McpTool(host, "mail", "search_threads", "", read_only=True,
+                input_schema=takes(optional=("query",))),
+    ]  # fmt: skip
+    draft = calling("mail_create_draft", {"replyToMessageId": "latest"})
+    after_a_refusal(settings, tmp_path, tools, draft, draft)
+    assert host.calls[1:] == [("mail", "search_threads", {})]
+
+
+HOUSE = ("name", "area")
+
+
+@pytest.mark.parametrize(
+    ("act", "reads", "fit"),
+    [
+        # A word that every name has, as a group's, tells nothing apart. The
+        # arguments do.
+        (
+            ("assist__HassTurnOn", takes(optional=HOUSE)),
+            {
+                "assist__GetDateTime": takes(),
+                "assist__GetLiveContext": takes(optional=HOUSE),
+            },
+            ["assist__GetLiveContext"],
+        ),
+        # Where they do not either, all of them fit.
+        (
+            ("update-calendar-event", takes("eventId")),
+            {
+                "get-calendar-view": takes("startDateTime"),
+                "get-calendar-event": takes("eventId"),
+            },
+            ["get-calendar-view", "get-calendar-event"],
+        ),
+        (
+            ("copy_mail_to_event", takes("id")),
+            {"list_mail": takes(), "list_events": takes()},
+            ["list_mail", "list_events"],
+        ),
+        # An argument the tool requires ties it to one too.
+        (
+            ("set_state", takes("entity_id")),
+            {"get_time": takes(), "read_house": takes(optional=("entity_id",))},
+            ["read_house"],
+        ),
+        # The server's only one, whatever it is called.
+        (("post_message", takes()), {"search": takes()}, ["search"]),
+        # Nothing tells.
+        (
+            ("post_message", takes("channel_id")),
+            {"get_users": takes(), "get_history": takes("channel_id")},
+            [],
+        ),
+    ],
+)
+def test_the_reading_tools_that_fit_a_tool_that_acts(
+    act: tuple[str, dict[str, Any]], reads: dict[str, Any], fit: list[str]
+) -> None:
+    readers = [
+        McpTool(Host(), "s", name, "", schema, read_only=True)
+        for name, schema in reads.items()
+    ]
+    tool = McpTool(Host(), "s", act[0], "", act[1])
+    assert [r.bare_name for r in readers_for(tool, readers)] == fit
+
+
+@pytest.mark.parametrize(
+    ("act", "read", "same"),
+    [
+        ("update-calendar-event", "list_events", True),
+        ("create-draft-email", "list-mail-messages", True),
+        ("send_mail", "search_emails", True),
+        ("editJiraIssue", "getJiraIssue", True),
+        ("create_branch", "list_branches", True),
+        ("create_release", "list_releases", True),
+        ("delete_address", "list_addresses", True),
+        ("create_repository", "search_repositories", True),
+        # A group's name counts whole.
+        ("gh_issues__delete", "gh_issues__list", True),
+        ("update-calendar-event", "get-mail-message", False),
+        # Not the first word: what a tool does, or whose it is.
+        ("update_event", "update_task", False),
+        ("HassTurnOn", "HassGetState", False),
+        # Nor one as short as on.
+        ("switch_on_light", "report_on_battery", False),
+        ("search", "search", False),
+    ],
+)
+def test_the_names_of_tools_about_one_thing_share_a_word(
+    act: str, read: str, same: bool
+) -> None:
+    assert bool(subject(act) & subject(read)) == same
 
 
 def test_a_look_that_breaks_does_not_end_the_turn(
