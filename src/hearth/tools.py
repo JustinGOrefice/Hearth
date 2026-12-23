@@ -229,14 +229,15 @@ class ToolContext:
     def names_in(self, searched: Path) -> Callable[[Path], str]:
         """What a search of a folder calls the files in it, for the model to open.
 
-        That is the path from the working directory, or the whole path outside
-        it, so that each name opens as it is given. The path inside the folder
-        searched reads as one in the working directory: shown todo.md from a
-        folder of notes elsewhere, Qwen3.5-4B-NPU opened todo.md in the working
-        directory until it was stopped (#353). Below the working directory
-        repair mostly found the file meant, but not one whose name the working
-        directory has too, nor among more than _SEARCH_LIMIT files, nor in a
-        folder it skips, such as .venv (#355).
+        That is the path from the working directory for a search of it or below
+        it, and the whole path for a search elsewhere, so that a name opens as
+        it is given. The path inside the folder searched reads as one in the
+        working directory: shown todo.md from a folder of notes elsewhere,
+        Qwen3.5-4B-NPU opened todo.md in the working directory until it was
+        stopped (#353). Below the working directory repair mostly found the
+        file meant, but not one whose name the working directory has too, nor
+        among more than _SEARCH_LIMIT files, nor in a folder it skips, such as
+        .venv (#355).
         """
         # Resolved, as searched is: `cd` through a link leaves cwd as it was given.
         cwd = self.cwd.resolve()
@@ -2171,15 +2172,21 @@ class GlobTool(Tool):
         if not root.is_dir():
             raise ctx.missing("folder", root)
         patterns = _expand_braces(str(args["pattern"]))
-        matches = [
-            p
-            for p in _walk_files(root)
-            if any(_glob_match(p.relative_to(root).as_posix(), q) for q in patterns)
-        ]
+        files = list(_walk_files(root))
+
+        def matching(name_of: Callable[[Path], str]) -> list[Path]:
+            return [
+                p for p in files if any(_glob_match(name_of(p), q) for q in patterns)
+            ]
+
+        name_of = ctx.names_in(root)
+        # Inside the folder searched, or else by the names given below, for a
+        # pattern taken from those: src/app/*.py, with src as the folder.
+        matches = matching(lambda p: p.relative_to(root).as_posix())
+        matches = matches or matching(name_of)
         if not matches:
             return NO_FILES
         matches.sort(key=_mtime, reverse=True)
-        name_of = ctx.names_in(root)
         lines: list[str] = []
         size = 0
         for match in matches[: self.limit]:

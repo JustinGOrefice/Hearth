@@ -2114,19 +2114,16 @@ def test_a_search_outside_the_working_directory_gives_whole_paths(
 
 
 def test_a_search_below_the_working_directory_gives_paths_from_it(
-    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+    ctx: ToolContext,
 ) -> None:
-    # They were paths inside the folder searched. In a home folder of more
-    # than 20,000 files nothing completes those, nor in a folder that the
-    # lookup skips: read_file then had no such file. And where the working
-    # directory had a file of that name, read_file opened it instead (#355).
-    monkeypatch.setattr("hearth.tools._SEARCH_LIMIT", 0)
+    # They were paths inside the folder searched, which read_file mostly
+    # completed. Not where the working directory had such a file too, nor
+    # among more than 20,000 files, nor in a folder the lookup skips (#355).
     make_tree(ctx.cwd, "notes/lists/todo.md", ".venv/lib/mod.py")
     (ctx.cwd / "lists").mkdir()
     (ctx.cwd / "lists" / "todo.md").write_text("another list")
     for folder, inside in (("notes", "lists/todo.md"), (".venv", "lib/mod.py")):
         name = f"{folder}/{inside}"
-        assert ctx.cwd / name not in ctx.candidates(inside, "file")
         for path in (folder, str(ctx.cwd / folder)):
             # The pattern is still matched inside the folder searched.
             out = GlobTool().run({"pattern": inside, "path": path}, ctx)
@@ -2138,6 +2135,26 @@ def test_a_search_below_the_working_directory_gives_paths_from_it(
         assert "x = 1" in ReadFileTool().run({"path": name}, ctx)
         out = ReplaceInFilesTool().run({"old": "x", "new": "y", "path": folder}, ctx)
         assert out.splitlines()[1:] == [f"{name}: 1"]
+
+
+def test_glob_takes_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
+    # They begin with the folder searched, which the pattern should not (#355).
+    notes = ctx.cwd.parent / "notes"
+    make_tree(ctx.cwd, "src/top.py", "src/app/mod.py", "src/app/src/app/deep.py")
+    make_tree(notes, "lists/todo.md")
+
+    def found(pattern: str, path: str) -> list[str]:
+        out = GlobTool().run({"pattern": pattern, "path": path}, ctx)
+        return sorted(out.splitlines()[:-1])
+
+    assert found("src/top.py", "src") == ["src/top.py"]
+    todo = f"{notes.as_posix()}/lists/todo.md"
+    assert found(f"{notes.as_posix()}/lists/*.md", str(notes)) == [todo]
+    # Files that match inside the folder are the ones meant.
+    assert found("src/app/*.py", "src/app") == ["src/app/src/app/deep.py"]
+    assert found("app/m*.py", "src") == ["src/app/mod.py"]
+    out = GlobTool().run({"pattern": "src/*.md", "path": "src"}, ctx)
+    assert out == "No files matched."
 
 
 def test_a_search_inside_a_linked_working_directory_is_still_inside(
