@@ -275,7 +275,9 @@ class OAuthServer:
     Google: a renewal under another secret is refused with 401
     `invalid_client`. `end_sign_ins` has every renewal refused with 400
     `invalid_grant`. While `renewal_answer` is set, a renewal gets that status
-    and body in place of an answer of the server's own.
+    and body in place of an answer of the server's own. So does the last step of
+    a sign-in with `code_answer`, and a client's registration with
+    `registration_answer`.
     """
 
     def __init__(
@@ -299,6 +301,8 @@ class OAuthServer:
         self.refreshed = 0
         self.denied = False
         self.renewal_answer: tuple[int, bytes] | None = None
+        self.code_answer: tuple[int, bytes] | None = None
+        self.registration_answer: tuple[int, bytes] | None = None
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         if self.house:
@@ -436,7 +440,7 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     base = f"http://127.0.0.1:{port}"
     app: Any = make_server(auth, base).streamable_http_app()
     if auth is not None:
-        app = _renewals(app, auth)
+        app = _answers(app, auth)
     if auth is not None and auth.house:
         app = _house_addresses(app, base)
     if auth is not None and auth.open_list:
@@ -482,16 +486,21 @@ async def _answer(send: Any, status: int, body: bytes, kind: bytes) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
-def _renewals(app: Any, auth: OAuthServer) -> Any:
-    """`auth.renewal_answer`, while it is set, for each request to renew a
-    sign-in. A sign-in itself goes through."""
+def _answers(app: Any, auth: OAuthServer) -> Any:
+    """`auth.renewal_answer`, `code_answer` and `registration_answer`, each while
+    it is set, in place of the server's own answer."""
 
     async def wrapped(scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and scope["path"] == "/token":
+        if scope["type"] == "http" and scope["path"] in {"/token", "/register"}:
             body, receive = await _read_body(receive)
-            if auth.renewal_answer and b"grant_type=refresh_token" in body:
-                status, said = auth.renewal_answer
-                await _answer(send, status, said, b"application/json")
+            if scope["path"] == "/register":
+                answer = auth.registration_answer
+            elif b"grant_type=refresh_token" in body:
+                answer = auth.renewal_answer
+            else:
+                answer = auth.code_answer
+            if answer:
+                await _answer(send, *answer, b"application/json")
                 return
         await app(scope, receive, send)
 

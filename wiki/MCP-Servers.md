@@ -333,6 +333,14 @@ hearth mcp login mail     # opens the browser, and prints the address too
 hearth mcp logout mail    # forgets its tokens
 ```
 
+`login` is always a new sign-in, and the one saved before stays in use until
+the server has started with the new one. The new one then replaces it, and no
+copy of the old tokens is left. If the login fails, or you stop it with Ctrl-C,
+nothing saved has changed. If there was a sign-in, Hearth says
+`The sign-in saved before was kept.` A Hearth that is running meanwhile goes on
+with the sign-in it started with, and does not save it over the new one. When
+the service refuses the old one, it takes the new one.
+
 The browser comes back to a listener on `127.0.0.1`, which says to go back to
 the terminal. From WSL the browser may not open: paste the printed address
 into a browser on Windows. Hearth registers itself with the server where the
@@ -361,15 +369,18 @@ says the same.
 
 **Where tokens are kept.** In the operating system's keyring where there is
 one: Windows Credential Manager, the macOS Keychain, or the Secret Service on a
-Linux desktop, under the service `hearth-mcp`. Otherwise, in
+Linux desktop, under the service `hearth-mcp` and the server's name, with `#2`
+after it at every second login. Otherwise, in
 `~/.hearth/mcp-auth/<server>.json`, readable by you only. WSL and Linux
 without a desktop usually have no Secret Service, so there it is the file. A
 plain-text keyring (from `keyrings.alt`) counts as none. The file always holds
 the client Hearth registered and the addresses of the sign-in service, which
 a later run needs to refresh the tokens. Neither is secret. If the keyring refuses the
 tokens, such as Windows Credential Manager with tokens over about 2.5 KB, they
-go to the file and Hearth says so once. `--doctor` says where each server's are
-kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
+go to the file and Hearth says so once. If a login finds no keyring where the
+old tokens are in one, they stay there until Hearth next refreshes the new ones
+with the keyring back, or until a `logout` with it back. `--doctor` says where
+each server's are kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
 
 **Certificates.** The SDK's HTTP library trusts the certificates installed in
 Windows and macOS, where Hearth's own `web_fetch` uses `certifi`'s list. So
@@ -392,7 +403,7 @@ HTTP status and the service's error code:
 
 | Hearth says | What it means | What to do |
 |---|---|---|
-| `does not accept the client ID or secret it was sent (HTTP 401, invalid_client)` | the `client_id` or `client_secret` in the entry is wrong, or the secret was changed in the service's console | Correct it, in `mcp.json` or in the environment variable the message names, and start Hearth again: the saved sign-in then works. Don't run `login` first. It forgets the saved sign-in, then fails, as it sends the same secret |
+| `does not accept the client ID or secret it was sent (HTTP 401, invalid_client)` | the `client_id` or `client_secret` in the entry is wrong, or the secret was changed in the service's console | Correct it, in `mcp.json` or in the environment variable the message names, and start Hearth again: the saved sign-in then works. A new `login` does not help: it sends the same secret, and fails |
 | `its sign-in has ended`, with `invalid_grant` | the service ended the sign-in: it was revoked, or is too old | `hearth mcp login NAME` |
 | `does not accept Hearth any more` | the service no longer knows the client Hearth registered. The entry has none of its own to check | `hearth mcp login NAME`, which registers it again |
 | `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
@@ -402,7 +413,7 @@ HTTP status and the service's error code:
 
 Hearth shows the error code only if it looks like one of OAuth's (lower-case
 words joined by `_`). It does not show the service's own description, or any
-secret or token.
+secret or token. The same goes for a `login` that fails.
 
 ## What each step costs
 

@@ -36,12 +36,18 @@ from typing import Any, TextIO, TypeVar
 import httpx2
 import mcp_types
 from mcp import Client, StdioServerParameters
-from mcp.client.auth import OAuthRegistrationError
+from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from . import __version__
-from .mcp_auth import LoginListener, LoginNeeded, TokenStore, oauth_provider
+from .mcp_auth import (
+    LoginListener,
+    LoginNeeded,
+    LoginRefused,
+    TokenStore,
+    oauth_provider,
+)
 from .mcp_config import McpConfig, ServerConfig
 from .mcp_tools import (
     Form,
@@ -342,12 +348,19 @@ class McpBridge:
                 await state.task
             state.status = "failed"
             state.error = f"it did not start within {limit:g} seconds"
+        except asyncio.CancelledError:
+            state.task.cancel()  # Ctrl-C: a login must not finish after it
+            raise
 
     async def _hold(self, state: ServerState, ready: asyncio.Event) -> None:
         """Open the server, list its tools, and keep it open until stopped."""
         try:
             async with self._open(state) as client:
                 state.tools = await self._fetch_tools(client)
+                if state.tokens is not None:
+                    # A login has worked now, and not before: the server took
+                    # the new tokens.
+                    state.tokens.replace_saved()
                 state.client = client
                 state.status = "running"
                 ready.set()
@@ -736,12 +749,17 @@ def _closest(name: str, offered: list[str]) -> str | None:
     return near[0] if near else None
 
 
+# The SDK's errors that go on to give what the browser came back with, which
+# anything that can reach the listener may have written.
+_REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+
+
 def describe(exc: BaseException) -> str:
     """One line for why a server failed, from inside the task groups that
     anyio wraps errors in. Never a header's or a token's value."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
-    if isinstance(exc, LoginNeeded):
+    if isinstance(exc, LoginNeeded | LoginRefused):
         return str(exc)
     if isinstance(exc, FileNotFoundError):
         return f"cannot run {exc.filename or 'its command'}: not found"
@@ -750,11 +768,13 @@ def describe(exc: BaseException) -> str:
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
     if isinstance(exc, OAuthRegistrationError):
-        # The SDK's words give the status, and never a token.
+        # The status, and the error code: see _Provider.
         return (
             f"it would not register Hearth as a client ({str(exc).strip()}). "
             "Where a server registers no clients, its entry needs a "
             '`client_id`: for Home Assistant, "http://127.0.0.1"'
         )
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    if isinstance(exc, OAuthFlowError) and text.startswith(_REDIRECT_ERRORS):
+        text = text.partition(":")[0]
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
