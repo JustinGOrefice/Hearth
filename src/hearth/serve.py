@@ -465,6 +465,40 @@ def without_editor_notes(text: str) -> str:
     return text
 
 
+def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages, with each image back in the user's message it came in.
+
+    VS Code's Custom Endpoint sends a message that has an image as several
+    user messages: the text before the image, the image alone, and the text
+    after it, which holds the question (its code, 1.151.1). So a user message
+    that is only images belongs to the user messages beside it (#306). Two
+    messages that both have text stay apart: each may be a question.
+    """
+    out: list[dict[str, Any]] = []
+    after_images = False  # the message before this one is only images
+    for message in messages:
+        images = message["role"] == "user" and _only_images(message["content"])
+        beside = bool(out) and out[-1]["role"] == message["role"] == "user"
+        if beside and (images or after_images):
+            before = out.pop()
+            parts = [*_parts(before["content"]), *_parts(message["content"])]
+            message = {**before, "content": parts}
+        out.append(message)
+        after_images = images
+    return out
+
+
+def _parts(content: Any) -> list[Any]:
+    return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
+def _only_images(content: Any) -> bool:
+    return isinstance(content, list) and all(
+        _is_image_part(part) or (_is_text_part(part) and not part["text"].strip())
+        for part in content
+    )
+
+
 def agent_turns(
     messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
@@ -485,7 +519,7 @@ def agent_turns(
     """
     turns: list[dict[str, Any]] = []
     pictures: list[list[Any]] = []  # each turn's image parts
-    for message in messages:
+    for message in rejoined(messages):
         role, content = message["role"], message.get("content")
         if role not in ("user", "assistant"):
             continue
@@ -540,17 +574,22 @@ def answered_messages(messages: list[dict[str, Any]]) -> int:
     return max(replies, default=0)
 
 
-def editor_images(
-    messages: list[dict[str, Any]], answered: int
-) -> list[dict[int, dict[str, Any]]]:
+def new_question(messages: list[dict[str, Any]]) -> int | None:
+    """Which message is the user's latest, or None if it has been answered."""
+    asked = (at for at, m in enumerate(messages) if m["role"] == "user")
+    latest = max(asked, default=-1)
+    return latest if latest >= answered_messages(messages) else None
+
+
+def editor_images(messages: list[dict[str, Any]]) -> list[dict[int, dict[str, Any]]]:
     """Each message's images, by their place among its parts, and named by
     their place in the conversation, as agent_turns names them.
 
-    BadRequest says why an image of the user's new message cannot be read. In
+    BadRequest says why an image of the user's new question cannot be read. In
     any other message such an image has only its name: the user cannot take it
     back, and the rest of the chat would be refused with it.
     """
-    asking = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+    question = new_question(messages)
     names = (f"image {number}" for number in itertools.count(1))
     out: list[dict[int, dict[str, Any]]] = []
     for at, message in enumerate(messages):
@@ -562,7 +601,7 @@ def editor_images(
             try:
                 images[place] = _editor_image(part, name)
             except BadRequest:
-                if at == asking and at >= answered:
+                if at == question:
                     raise
                 images[place] = {"name": name}
         out.append(images)
@@ -658,13 +697,15 @@ def conversation_key(turns: list[dict[str, Any]]) -> Conversation:
 
     Spacing is left out: an editor may tidy the spaces and line breaks of a
     reply before it sends it back. So are images, and with them a message
-    that was only an image: an editor may not send its images back.
+    that was only an image: an editor may not send its images back. And so is
+    where one of the user's messages ends and the next begins, as VS Code
+    sends the text around an image apart (`rejoined`).
     """
-    return tuple(
-        (turn["role"], text)
-        for turn in turns
-        if (text := " ".join(turn["content"].split()))
+    said = (
+        (role, " ".join(word for turn in run for word in turn["content"].split()))
+        for role, run in itertools.groupby(turns, key=lambda turn: turn["role"])
     )
+    return tuple((role, text) for role, text in said if text)
 
 
 class Sessions:
@@ -969,11 +1010,13 @@ class _Handler(BaseHTTPRequestHandler):
 
         The readings go to think as they stream, as in the terminal. One made
         for an earlier request is used again. BadRequest says which image of
-        the new message cannot be read, before any is.
+        the new question cannot be read, before any is.
         """
+        messages = rejoined(messages)
         answered = answered_messages(messages)
+        question = new_question(messages)
         out: list[dict[str, Any]] = []
-        for at, images in enumerate(editor_images(messages, answered)):
+        for at, images in enumerate(editor_images(messages)):
             message = messages[at]
             if not images:
                 out.append(message)
@@ -985,7 +1028,8 @@ class _Handler(BaseHTTPRequestHandler):
             for place, image in images.items():
                 name = image["name"]  # one that cannot be read has only this
                 if "data" in image:
-                    read = self._reading(model, image, text, at >= answered, think)
+                    new, asked = at >= answered, at == question
+                    read = self._reading(model, image, text, new, asked, think)
                     image = {**read, "name": name}
                 parts[place] = {"type": "text", "text": name_note(image)}
             out.append(plain_message({**message, "content": parts}))
@@ -997,14 +1041,18 @@ class _Handler(BaseHTTPRequestHandler):
         image: dict[str, Any],
         text: str,
         new: bool,
+        asked: bool,
         think: Callable[[str], None],
     ) -> dict[str, Any]:
-        """What the model read in the image for a message, now or before."""
+        """What the model read in the image for a message, now or before.
+
+        new: the message has no answer yet; asked: it is the one to answer now.
+        """
         settings, readings = self.server.settings, self.server.readings
         read = readings.find(model, image, text, new)
         # Asked again, a reading that was cut off may come out whole, but not
         # at a temperature of 0.
-        again = new and settings.temperature > 0
+        again = asked and settings.temperature > 0
         if read is not None and not (again and read.get("cut_off")):
             return read
         think(apart_notice(image, model) + "\n\n")

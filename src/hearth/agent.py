@@ -2538,10 +2538,11 @@ def read_apart(
     read = what_was_read(completion.content)
     if completion.finish_reason not in ("length", REPETITION):
         return {**without_data(image), "read": read}
-    # Cut off. With thinking off the server's thinking comes in the text, so
-    # with no </think> yet the text is all thinking, and not a reading. At a
-    # temperature of 0, asking again would get the same reply.
-    if not settings.thinking and "</think>" not in completion.content:
+    # Cut off. The server's thinking comes in the text, so with no </think> yet
+    # the text is all thinking, and not a reading, unless the client has set
+    # the thinking apart. At a temperature of 0, asking again would get the
+    # same reply.
+    if "</think>" not in completion.content and not completion.reasoning:
         read = ""
     cut_off = LOOPED if completion.finish_reason == REPETITION else True
     return {**without_data(image), "read": read, "cut_off": cut_off}

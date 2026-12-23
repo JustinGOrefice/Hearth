@@ -489,28 +489,39 @@ def test_a_reading_that_fails_leaves_no_message(
 
 
 @pytest.mark.parametrize(
-    ("thinking", "said", "kept", "note"),
+    ("thinking", "thought", "said", "kept", "note"),
     [
         # Thinking off: the server's thinking comes in the text, and with no
         # </think> yet, none of it is a reading.
         (
             False,
+            "",
             "The user wants the chart read. Maybe the bars are",
             "",
             "(nothing: the reading stopped at the token limit before it began)",
         ),
         (
             False,
+            "",
             "Thinking.</think>\n\nA bar chart: sales",
             "A bar chart: sales",
             "A bar chart: sales\n(The reading stopped there, at the token limit.)",
         ),
-        # Thinking on: the thinking went apart, so the text is the reading.
+        # Thinking on: the client sets the thinking apart once it has ended,
+        # and what is left is the reading. Until then it is in the text.
         (
             True,
+            "Thinking.",
             "A bar chart: sales",
             "A bar chart: sales",
             "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+        (
+            True,
+            "",
+            "The user wants the chart read. Maybe the bars are",
+            "",
+            "(nothing: the reading stopped at the token limit before it began)",
         ),
     ],
 )
@@ -518,6 +529,7 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
     settings: Settings,
     tmp_path: Path,
     thinking: bool,
+    thought: str,
     said: str,
     kept: str,
     note: str,
@@ -526,7 +538,7 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
     would stand for the picture for the rest of the conversation."""
     settings.model = "Qwen3.5-4B-NPU"
     settings.thinking = thinking
-    cut = Completion(content=said, tool_calls=[], finish_reason="length")
+    cut = Completion(content=said, reasoning=thought, finish_reason="length")
     model = FakeModel(cut, reply("I could not read it."))
     agent = agent_for(model, settings, tmp_path)
     agent.run("what does it show?", [picture()])

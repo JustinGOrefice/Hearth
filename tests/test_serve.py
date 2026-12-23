@@ -48,6 +48,7 @@ from hearth.serve import (
     is_local_name,
     numbered_after,
     plain_message,
+    rejoined,
     without_editor_notes,
 )
 
@@ -1666,6 +1667,23 @@ def seen_as(name: str, reading: str) -> str:
     return f"[image: {name}. You read it on its own first, and saw:\n{reading}\n]"
 
 
+# A step of the editor's own agent loop, after the user's question.
+MADE_CALL: list[dict[str, Any]] = [
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "a",
+                "type": "function",
+                "function": {"name": "create_file", "arguments": "{}"},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "a", "content": "done"},
+]
+
+
 def answer_step(text: str) -> bytes:
     return step(f"I have the reading.\n</think>\n\n{text}")
 
@@ -1781,22 +1799,144 @@ def test_each_image_is_read_for_the_message_it_came_with(serve) -> None:
     assert len(seen) == 5
     assert seen[4]["messages"][0]["content"].endswith(seen_as("image 1", "Grey fur."))
 
-    made_call = {
-        "id": "a",
-        "type": "function",
-        "function": {"name": "create_file", "arguments": "{}"},
-    }
     # In the editor's own agent loop the newest message is a tool's result.
     # The question before it has been read for, though its text may come back
     # changed, as a time or a list of files in it would be.
     looping = [
         asked("At 9:42: what colour is it?", cat),
-        {"role": "assistant", "content": None, "tool_calls": [made_call]},
-        {"role": "tool", "tool_call_id": "a", "content": "done"},
+        *MADE_CALL,
     ]
     ask(client, model=NPU, messages=looping)
     assert len(seen) == 6
     assert seen[5]["messages"][0]["content"].endswith(seen_as("image 1", "Grey fur."))
+
+
+def in_pieces(question: str, *images: dict[str, Any]) -> list[dict[str, Any]]:
+    """The user's message as VS Code 1.151.1 sends one with images: its
+    Custom Endpoint makes a user message of each part, and its own prompt
+    puts what is attached first and the question last."""
+    return [
+        {"role": "user", "content": "<attachments>"},
+        *({"role": "user", "content": [image]} for image in images),
+        {
+            "role": "user",
+            "content": f"</attachments>\n<userRequest>\n{question}\n</userRequest>",
+        },
+    ]
+
+
+def test_a_message_sent_in_pieces_is_put_back_together() -> None:
+    cat, dog = image_part(), image_part(jpeg(32, 32), "image/jpeg")
+    before, after = (
+        {"type": "text", "text": message["content"]} for message in in_pieces("What?")
+    )
+    system = {"role": "system", "content": "You help."}
+    answer = {"role": "assistant", "content": "Pets."}
+    later = {"role": "user", "content": "And now?"}
+    assert rejoined([system, *in_pieces("What?", cat, dog), later]) == [
+        system,
+        {"role": "user", "content": [before, cat, dog, after]},
+        later,  # a question of its own, asked after a reply was stopped
+    ]
+    # With the image last, and with an answer between two messages.
+    text = {"role": "user", "content": "What?"}
+    alone = {"role": "user", "content": [cat]}
+    assert rejoined([text, alone, answer, alone]) == [
+        {"role": "user", "content": [{"type": "text", "text": "What?"}, cat]},
+        answer,
+        alone,
+    ]
+    # Whole messages stay as they are.
+    whole = [asked("What?", cat), asked("And?", dog), later, answer, later]
+    assert rejoined(whole) == whole
+    shown = {"role": "tool", "tool_call_id": "a", "content": [cat]}
+    assert rejoined([later, answer, shown, alone]) == [later, answer, shown, alone]
+
+
+def test_an_image_sent_in_pieces_is_read_for_its_question(serve) -> None:
+    seen: list[dict] = []
+    replies = [
+        httpx.Response(200, content=step("The button is blue.")),
+        httpx.Response(200, content=answer_step("Blue.")),
+        httpx.Response(200, content=step("Error 0x80070005.")),
+        httpx.Response(500, json={"error": {"message": "no memory"}}),
+        httpx.Response(200, content=answer_step("0x80070005.")),
+    ]
+    client = serve(lemonade(lambda request: replies.pop(0), seen))
+    chat = in_pieces("What colour is the button?", image_part())
+    ask(client, model=NPU, messages=chat)
+    reading = seen[0]["messages"]
+    assert reading[0]["content"] == images.READ_APART_PROMPT
+    assert "What colour is the button?" in reading[1]["content"][1]["text"]
+    seen_first = seen_as("image 1", "The button is blue.")
+    assert seen[1]["messages"] == [
+        {
+            "role": "user",
+            "content": f"<attachments>\n{seen_first}\n</attachments>\n<userRequest>\n"
+            "What colour is the button?\n</userRequest>",
+        }
+    ]
+
+    # Another question about the same image is read for, too.
+    chat += [
+        {"role": "assistant", "content": "Blue."},
+        *in_pieces("Which error does it show?", image_part()),
+    ]
+    assert ask(client, model=NPU, messages=chat).status_code == 502
+    assert len(seen) == 4
+    assert "Which error does it show?" in seen[2]["messages"][1]["content"][1]["text"]
+    # The answer to that one failed. What was read for it is still good.
+    chat += [{"role": "user", "content": "Just the code."}]
+    ask(client, model=NPU, messages=chat)
+    assert len(seen) == 5
+    first, _, second, last = seen[4]["messages"]
+    assert seen_first in first["content"]
+    assert seen_as("image 2", "Error 0x80070005.") in second["content"]
+    assert last == {"role": "user", "content": "Just the code."}
+
+
+@pytest.mark.parametrize("model", ["Qwen3.5-4B-NPU", "hearth-agent"])
+def test_an_image_in_pieces_that_cannot_be_read_gets_a_400(
+    serve, tmp_path: Path, model: str
+) -> None:
+    seen: list[dict] = []
+    client = serve(lemonade(step("No."), seen), settings=agent_settings(tmp_path))
+    link = {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+    response = ask(client, model=model, messages=in_pieces("What is this?", link))
+    assert response.status_code == 400
+    assert response.json()["error"]["message"].startswith("image 1 is not a data: URL")
+    assert seen == []
+
+
+@pytest.mark.parametrize("sent_back", [True, False], ids=["image", "no-image"])
+def test_the_agent_gets_an_image_sent_in_pieces(
+    serve, tmp_path: Path, sent_back: bool
+) -> None:
+    """The image was in no message that the agent took for the request, so it
+    answered without it, and nobody was told (#306)."""
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = NPU
+    replies = in_turn(read_on_its_own(), answer_step("Milk."), answer_step("No."))
+    client = serve(lemonade(replies, seen), log, settings)
+    question = in_pieces("What does the note say?", image_part())
+    first = said(ask_agent(client, messages=question))
+    assert first == f"{READING_NOTICE}\n\nMilk."
+    assert "What does the note say?" in seen[0]["messages"][1]["content"][1]["text"]
+    user = seen[1]["messages"][1]
+    assert user["content"].endswith(seen_as("image 1", NPU_READING))
+    assert "What does the note say?" in user["content"]
+
+    # The next message carries on the same run, and nothing is read again.
+    follow_up = [
+        *(question if sent_back else [question[0], question[-1]]),
+        {"role": "assistant", "content": first},
+        {"role": "user", "content": "Anything else?"},
+    ]
+    assert said(ask_agent(client, messages=follow_up)) == "No."
+    assert len(seen) == 3
+    assert agent_log(log)[-1].endswith("carrying on the conversation")
 
 
 def test_an_image_the_npu_model_cannot_take_gets_a_400(serve) -> None:
@@ -1910,7 +2050,7 @@ def test_a_reading_cut_off_is_made_again_where_it_can_differ(serve) -> None:
     replies = in_turn(
         cut_off, answer_step("I can't say."),
         cut_off, answer_step("Sorry."),
-        answer_step("Bye."),
+        answer_step("Bye."), answer_step("Hello."), answer_step("Done."),
         read_on_its_own(), answer_step("Milk."), answer_step("Milk."),
     )  # fmt: skip
     settings = Settings(base_url="http://lemonade.test/v1", temperature=0.7)
@@ -1919,16 +2059,15 @@ def test_a_reading_cut_off_is_made_again_where_it_can_differ(serve) -> None:
     ask(client, model=NPU, messages=[question])
     ask(client, model=NPU, messages=[question])
     assert len(seen) == 4
-    answered = [
-        question,
-        {"role": "assistant", "content": "Sorry."},
-        {"role": "user", "content": "Never mind."},
-    ]
+    never_mind = {"role": "user", "content": "Never mind."}
+    answered = [question, {"role": "assistant", "content": "Sorry."}, never_mind]
     ask(client, model=NPU, messages=answered)
-    assert len(seen) == 5
+    ask(client, model=NPU, messages=[question, never_mind])  # its answer failed
+    ask(client, model=NPU, messages=[question, *MADE_CALL])
+    assert len(seen) == 7
     ask(client, model=NPU, messages=[question])
     ask(client, model=NPU, messages=[question])
-    assert len(seen) == 8, "a whole reading is used again"
+    assert len(seen) == 10, "a whole reading is used again"
 
 
 def test_the_token_the_npu_repeats_is_left_out_of_a_reading(serve) -> None:
