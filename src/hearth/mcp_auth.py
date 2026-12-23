@@ -553,8 +553,8 @@ class _Provider(OAuthClientProvider):
         if self.context.oauth_metadata is None:
             self.context.oauth_metadata = self.store.read_endpoints()
         if self.context.is_token_valid():
-            # The SDK reads the tokens again after a failed renewal: another
-            # run of Hearth has renewed them since, or signed in.
+            # Read again after a failed renewal: another run of Hearth has
+            # renewed them since, or signed in.
             self.store.failed_renewal = None
 
     async def _handle_token_response(self, response: Any) -> None:
@@ -563,9 +563,18 @@ class _Provider(OAuthClientProvider):
         self.store.save_endpoints(self.context.oauth_metadata)
 
     async def _handle_refresh_response(self, response: httpx2.Response) -> bool:
-        renewed = await super()._handle_refresh_response(response)
-        self.store.failed_renewal = None if renewed else await what_failed(response)
-        return renewed
+        if await super()._handle_refresh_response(response):
+            self.store.failed_renewal = None
+            return True
+        self.store.failed_renewal = await what_failed(response)
+        # Some services take a refresh token once, and give another with the
+        # new access token. If another run of Hearth was first, or signed in
+        # again, this one's was refused, and what that run saved is good.
+        await self._initialize()
+        if self.context.is_token_valid():
+            return True
+        self.context.clear_tokens()
+        return False
 
 
 def oauth_provider(

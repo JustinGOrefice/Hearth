@@ -324,8 +324,9 @@ HTTP status and the service's error code:
   its tools to anyone;
 - under the server in `--doctor`. For a server that runs it is a warning, as
   `not signed in` is, and does not change the exit code;
-- at a call that needed the sign-in, to you and to the model. The server
-  counts as stopped after that, until Hearth is started again.
+- at a call that needed the sign-in, to you and to the model, which is told
+  that only you can act on it. The server counts as stopped after that, until
+  Hearth is started again.
 
 | Hearth says | What it means | What to do |
 |---|---|---|
@@ -335,6 +336,7 @@ HTTP status and the service's error code:
 | `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
 | `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Start Hearth again later |
 | `cannot connect to it` | the server, or its sign-in service, did not answer at all | Check the network and the `url` |
+| `is not signed in` | there is no saved sign-in, or the server no longer takes the one there is and there was nothing to renew it with | `hearth mcp login NAME` |
 
 Hearth shows the error code only if it looks like one of OAuth's (lower-case
 words joined by `_`). It does not show the service's own description, or any

@@ -874,16 +874,102 @@ def test_a_call_without_a_renewed_sign_in_says_why(
         agent.run("say a, then b")
     finally:
         cli.close_mcp(bridge)
-    first, second = [m["content"] for m in agent.messages if m["role"] == "tool"]
-    assert first == (
-        f"Error: the MCP server mail stopped during the call: {why}. Only the user "
-        "can do that: tell them"
-    )
-    assert second == f"Error: the MCP server mail is not running: {why}"
+    # Each result the model reads says whose it is to act on, or a model with a
+    # shell might look at the secret itself.
+    assert [m["content"] for m in agent.messages if m["role"] == "tool"] == [
+        f"Error: the MCP server mail {what}: {why}. Only the user can act on this: "
+        "tell them"
+        for what in ("stopped during the call", "is not running")
+    ]
     text = ui.out.getvalue()  # type: ignore[attr-defined]
     notice = f"MCP server mail is not running: {why}. Its tools are left out.\n"
     assert text.count(notice) == 1
     assert text.index(notice) < text.index('mail_echo {"text": "b"}')
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("why", ["no refresh token", "revoked"])
+def test_a_call_that_needs_a_new_sign_in_says_so_at_once(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    why: str,
+) -> None:
+    """With tokens saved but no renewal refused, the call and its notice said
+    only that the server stopped: the error comes as the connection closes."""
+    auth, server, _ = signed_in
+    if why == "no refresh token":
+        path = settings.home / "mcp-auth" / "mail.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        del saved["tokens"]["tokens"]["refresh_token"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    said = "is not signed in: run `hearth mcp login mail`"
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(0.5)  # what it asks for after its tools has been answered
+        auth.expire_all()  # to Hearth, a token it has just renewed is still good
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert str(failed.value) == f"the MCP server mail {said}"
+        assert bridge.take_notices() == [
+            f"MCP server mail is not running: {said}. Its tools are left out."
+        ]
+
+
+def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .mcp_servers import free_port
+
+    made: list[Any] = []
+    real = mcp_client.oauth_provider
+
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(mcp_client, "oauth_provider", kept)
+    _, server, _ = signed_in
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(0.5)  # what it asks for after its tools has been answered
+        context = made[0][0].context
+        nobody = f"http://127.0.0.1:{free_port()}/token"
+        context.oauth_metadata = context.oauth_metadata.model_copy(
+            update={"token_endpoint": nobody}
+        )
+        context.token_expiry_time = time.time() - 5
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert str(failed.value) == (
+            "the MCP server mail stopped during the call: cannot connect to it"
+        )
+        assert bridge.take_notices() == [
+            "MCP server mail is not running: cannot connect to it. Its tools are "
+            "left out."
+        ]
+
+
+def test_a_sign_in_another_run_has_renewed_is_not_said_to_have_ended(
+    settings: Settings, signed_in: tuple[OAuthServer, ServerConfig, list[str]]
+) -> None:
+    """Some services take a refresh token once. Two runs of Hearth share one:
+    the second to use it is refused, and the first has saved the next."""
+    auth, server, opened = signed_in
+    auth.token_lifetime = 1
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(1.5)
+        # What another run does: it renews, and saves what it got.
+        auth.end_sign_ins()
+        auth.token_lifetime = 3600
+        renewed = auth._issue("hearth-desktop", [], server.url)
+        TokenStore(server, settings.home).save_tokens(renewed)
+        assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+    assert len(opened) == 1
 
 
 def test_a_sign_in_that_ends_during_a_session_is_said_at_the_next_call(

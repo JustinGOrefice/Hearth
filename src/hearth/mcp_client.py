@@ -108,6 +108,15 @@ class ServerState:
         may run all the same: some servers want a sign-in only for a call."""
         return self.tokens.not_renewed if self.tokens is not None else ""
 
+    @property
+    def error_for_model(self) -> str:
+        """`error`, as a call's result gives it. What to check for a sign-in
+        that was not renewed is the user's: a model with a shell might look at
+        the secret itself."""
+        if self.error and self.error == self.not_renewed:
+            return f"{self.error}. Only the user can act on this: tell them"
+        return self.error
+
 
 class McpBridge:
     def __init__(
@@ -206,7 +215,7 @@ class McpBridge:
     def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
         state = self.servers.get(server)
         if state is None or state.status != "running" or state.client is None:
-            why = f": {state.error}" if state and state.error else ""
+            why = f": {state.error_for_model}" if state and state.error else ""
             raise ToolError(f"the MCP server {server} is not running{why}")
         timeout = state.config.timeout
         call = _Call(tool)
@@ -229,9 +238,9 @@ class McpBridge:
         """One line for each server that runs, but whose saved sign-in was not
         renewed: it lists its tools, and will refuse a call."""
         return [
-            f"MCP server {name}: {state.not_renewed}."
+            f"MCP server {name}: {why}."
             for name, state in self.servers.items()
-            if state.status == "running" and state.not_renewed
+            if state.status == "running" and (why := state.not_renewed)
         ]
 
     def instructions(self) -> dict[str, str]:
@@ -517,22 +526,17 @@ class McpBridge:
                 ) from None
             if await self._died(client, exc):
                 # The server died: say so once, and drop its tools.
+                name = state.config.name
                 state.status = "failed"
                 state.error = "it stopped"
-                said = f"the MCP server {state.config.name} stopped during the call"
-                # A server that lists its tools to anyone, and refuses a call:
-                # the sign-in the call needed ended the connection.
-                if state.not_renewed:
-                    state.error = state.not_renewed
-                    # Or a model with a shell might look at the secret itself.
-                    said += f": {state.error}. Only the user can do that: tell them"
-                elif state.tokens is not None and state.tokens.read_tokens() is None:
-                    state.error = str(LoginNeeded(state.config.name))
-                    said = f"the MCP server {state.config.name} {state.error}"
-                if state.stop is not None:
-                    state.stop.set()
+                state.error = await self._why_it_ended(state)
                 with self._lock:
                     self.version += 1
+                if state.error == str(LoginNeeded(name)):
+                    raise ToolError(f"the MCP server {name} {state.error}") from None
+                said = f"the MCP server {name} stopped during the call"
+                if state.error != "it stopped":
+                    said += f": {state.error_for_model}"
                 raise ToolError(said) from None
             raise ToolError(str(exc)) from None
         finally:
@@ -544,6 +548,24 @@ class McpBridge:
             bool(result.is_error),
             self.output_limit,
         )
+
+    @staticmethod
+    async def _why_it_ended(state: ServerState) -> str:
+        """Why the connection to a server that died ended.
+
+        A server that lists its tools to anyone refuses the call, and the
+        sign-in the call then needs ends the connection. The call itself hears
+        only that it is gone: `_hold` gets the error, once it has closed.
+        """
+        if state.stop is not None:
+            state.stop.set()
+        if state.task is not None:
+            await asyncio.wait([state.task], timeout=5.0)
+        if state.not_renewed:
+            return state.not_renewed
+        if state.tokens is not None and state.tokens.read_tokens() is None:
+            return str(LoginNeeded(state.config.name))
+        return state.error
 
     @staticmethod
     async def _died(client: Client, exc: MCPError) -> bool:
