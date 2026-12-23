@@ -56,7 +56,8 @@ scratch folder of notes, on `bonsai-2:27b` and `ornith-1.5:9b` (#167):
   inside files.
 - **The models used it to list the folder, then read and searched mostly
   with Hearth's own tools.** The list gives each note's full path, and
-  Hearth's `read_file` and `grep` reach any folder. `bonsai-2:27b` answered
+  Hearth's `read_file` and `grep` reach any folder. (Hearth's own `glob` and
+  `grep` give full paths there too, since #353.) `bonsai-2:27b` answered
   the same three questions right that way. `ornith-1.5:9b` listed with `*`,
   did not see the note in a subfolder, and said there was no such note.
 - **`write_file` replaces the whole file** and says nothing of what was

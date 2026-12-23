@@ -1572,21 +1572,6 @@ def test_missing_absolute_path_points_back_to_the_working_directory(
     assert "working directory" not in str(inside.value)  # a plain miss
 
 
-def test_a_miss_in_another_real_folder_is_not_sent_back_to_the_working_directory(
-    ctx: ToolContext,
-) -> None:
-    # Asked for notes/todo.txt, where todo.md is, read_file told Qwen3.5 to
-    # give paths relative to the working directory, which has no notes (#353).
-    notes = ctx.cwd.parent / "notes"
-    make_tree(notes, "todo.md")
-    with pytest.raises(ToolError) as error:
-        ReadFileTool().run({"path": str(notes / "todo.txt")}, ctx)
-    assert str(error.value) == f"no such file: {notes / 'todo.txt'}"
-    # A path that only drops the working directory's own folder still is.
-    with pytest.raises(ToolError, match="give paths relative to it$"):
-        ReadFileTool().run({"path": str(ctx.cwd.parent / "nope.py")}, ctx)
-
-
 def make_tree(root: Path, *names: str) -> None:
     for name in names:
         (root / name).parent.mkdir(parents=True, exist_ok=True)

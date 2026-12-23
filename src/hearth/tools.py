@@ -189,11 +189,11 @@ class ToolContext:
     def names_in(self, searched: Path) -> Callable[[Path], str]:
         """What a search of a folder calls the files in it, for the model to open.
 
-        That is the path inside the folder searched. Outside the working
-        directory it is the whole path: there nothing finds a file by its name
-        (repair looks only inside), and a bare name reads as one in the working
-        directory. Shown todo.md from a folder of notes, Qwen3.5-4B-NPU opened
-        todo.md in the working directory until it was stopped (#353).
+        That is the path inside the folder searched, which repair can find in
+        the working directory. Outside, it is the whole path: nothing looks for
+        a file there, and a bare name reads as one in the working directory.
+        Shown todo.md from a folder of notes, Qwen3.5-4B-NPU opened todo.md in
+        the working directory until it was stopped (#353).
         """
         # Resolved, as searched is: `cd` through a link leaves cwd as it was given.
         if searched.is_relative_to(self.cwd.resolve()):
@@ -206,14 +206,10 @@ class ToolContext:
         Small models often make up an absolute path from the working directory
         (dropping a folder, or inventing one), so a missing path outside it
         gets a pointer back, and to a file of the same name if there is one.
-        Not when it is in a folder that exists and does not hold the working
-        directory: that folder is meant, and only the name is wrong (#353).
         When several files in the project have that name, they are listed.
         """
         message = f"no such {what}: {path}"
         if not path.is_relative_to(self.cwd):
-            if path.parent.is_dir() and not self.cwd.is_relative_to(path.parent):
-                return ToolError(message)
             message += (
                 f". The working directory is {self.cwd}; give paths relative to it"
             )

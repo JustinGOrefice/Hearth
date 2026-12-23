@@ -72,6 +72,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   inside a quoted message, as in `git commit -m "Update the README. Fix
   typos"`, is left as written, and so is one in a heredoc's text or after a
   `#` that starts a comment.
+- **Files in another folder.** `glob`, `grep` and `replace_in_files` used to
+  name a file by its path inside the folder searched, wherever that was. In
+  the working folder such a path is mostly corrected, as above. Outside it
+  nothing corrects it: shown `todo.md` from a folder of notes,
+  `Qwen3.5-4B-NPU` opened `todo.md` in the working folder until Hearth stopped
+  it (#353). A search outside the working folder now gives each file's whole
+  path.
 - **True or false as a string.** The model sends `"ignore_case": "False"`,
   which as text used to count as true: `grep` ignored case, and `edit_file`
   with `"replace_all": "false"` replaced every match. A boolean argument given
