@@ -56,7 +56,8 @@ scratch folder of notes, on `bonsai-2:27b` and `ornith-1.5:9b` (#167):
   inside files.
 - **The models used it to list the folder, then read and searched mostly
   with Hearth's own tools.** The list gives each note's full path, and
-  Hearth's `read_file` and `grep` reach any folder. `bonsai-2:27b` answered
+  Hearth's `read_file` and `grep` reach any folder. (Hearth's own `glob` and
+  `grep` give full paths there too, since #353.) `bonsai-2:27b` answered
   the same three questions right that way. `ornith-1.5:9b` listed with `*`,
   did not see the note in a subfolder, and said there was no such note.
 - **`write_file` replaces the whole file** and says nothing of what was
@@ -70,6 +71,18 @@ scratch folder of notes, on `bonsai-2:27b` and `ornith-1.5:9b` (#167):
 - **A new note may have no `.md`.** Asked to make "a new note called
   groceries", both models named the file `groceries` every time. Obsidian
   and most note apps list only `.md` files, so ask for `groceries.md`.
+- **On the NPU, say where the notes are.** `Qwen3.5-4B-NPU` made a new note
+  right every time, but changed an existing one in none of 8 runs: it mostly
+  looked in the folder Hearth was started in (#252). Give the entry a line of
+  its own:
+
+  ```json
+  "instructions": "My notes are in /home/me/notes."
+  ```
+
+  With it, and with the full paths of #353, the right note was changed in
+  8 of 8 runs. With `--cwd` and no server it needs no such line: 8 of 9 runs
+  were right, and one put the new note in the folder above the notes.
 - A path outside the notes folder is refused by the server.
 
 ## Google: Gmail and Calendar
@@ -544,11 +557,6 @@ Not yet followed with a real account:
   two GPU models and on Qwen3.5-4B-NPU (#167), and on Qwen3.5-9B-GGUF (see
   [Choosing a model](Choosing-a-Model)). On Google's and Outlook.com's own
   servers, only `bonsai-2:27b` has been tried, once per question.
-- **Writing a note through the filesystem server on the NPU.** Both GPU
-  models wrote notes right in all 18 runs (see [Notes](#notes)).
-  Qwen3.5-4B-NPU has written notes only to the benchmark's fake notes
-  server, 5 of 5 runs twice (#167), not through the filesystem server
-  (#252).
 - **A work account.** An organisation's administrator can block making a
   project, or the app.
 - **Outlook.com, sending and a few questions about the sign-in.** Checked in
