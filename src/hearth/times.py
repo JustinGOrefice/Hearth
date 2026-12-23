@@ -184,6 +184,8 @@ def in_words(
         lines.append("The call also says that this is all day.")
     if end is not None and _is_before(end, start):
         lines.append(_END_FIRST)
+    elif end is not None and not all_day and _is_same_time(end, start):
+        lines.append(_NO_LENGTH)
     return lines
 
 
@@ -191,11 +193,13 @@ _UNREAD_ZONE = (
     "Hearth cannot read that time zone, so it cannot say what time this is here."
 )
 _END_FIRST = "The end is before the start."
+_NO_LENGTH = "The start and the end are the same time."
 
 
 def _all_day(start: datetime, end: datetime | None = None) -> list[str]:
     """Whole days. Google's and Microsoft's calendars take the day after the
-    last one as the end, which reads as a day too many."""
+    last one as the end, which reads as a day too many. The same day for both
+    is not pointed out: it can only be meant as that one day."""
     days = [Time(day, whole_day=True) for day in (start, end) if day]
     lines = [_span(days) + " (all day)"]
     if end and end < start:
@@ -214,6 +218,17 @@ def _is_before(end: Time, start: Time) -> bool:
     # In UTC: Python compares two times of one zone by their clock alone.
     first, last = _at(start, timezone.utc), _at(end, timezone.utc)
     return first is not None and last is not None and last < first
+
+
+def _is_same_time(end: Time, start: Time) -> bool:
+    """Whether both are one moment, also when written in two time zones. Not
+    for days: from a day to the same day is that day."""
+    if end.whole_day or start.whole_day:
+        return False
+    if start.zone is None:
+        return end.wall == start.wall
+    first = _at(start, timezone.utc)
+    return first is not None and first == _at(end, timezone.utc)
 
 
 def _span(given: list[Time]) -> str:
