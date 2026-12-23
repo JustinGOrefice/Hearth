@@ -295,7 +295,21 @@ another one was changed, and how many calls were refused for an id the mailbox
 does not have, or for a wrong short name. Each run has other ids than the one
 before it. `--length 80` asks for ids of another length, to see from where on a
 model needs the names: up to 100 characters Hearth leaves them whole both ways.
-`--out` names a file for the results. There are no results yet.
+`--out` names a file for the results.
+
+`bonsai-2:27b` on an RTX 4080 SUPER, with ids of 140 characters (#340):
+
+| | Moved | Moved without a refused call |
+|---|---|---|
+| Short names | 10 of 10 | 10 of 10 |
+| Whole ids | 8 of 10 | 6 of 10 |
+
+No run changed another event. With whole ids, one run ended with the event not
+moved. In another, the model wrote the stretch that stands twice in the id over
+and over, until the reply's token limit cut it off. The script has no time
+limit, and such a run takes about 5 minutes a step, so this one was stopped
+after a minute. The other runs took under a minute each. No other model has
+been tried.
 
 A model that searches well can need far less than the budget for either
 `long-report-doc` or `long-compare`, the two tasks these pages call `long-*`
