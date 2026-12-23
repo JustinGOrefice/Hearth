@@ -1354,7 +1354,7 @@ def test_replace_in_files_leaves_longer_words_and_hidden_folders_alone(
     assert (ctx.cwd / ".runs" / "log.txt").read_text() == "load(1)\n"
     assert (ctx.cwd / "node_modules" / "log.txt").read_text() == "load(1)\n"
     # A hidden folder is changed when it is the one asked for.
-    assert replace(ctx, "load", "fetch", ".runs")[1:] == ["log.txt: 1"]
+    assert replace(ctx, "load", "fetch", ".runs")[1:] == [".runs/log.txt: 1"]
 
 
 def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
@@ -2113,18 +2113,31 @@ def test_a_search_outside_the_working_directory_gives_whole_paths(
     assert sorted(out.splitlines()[1:]) == [f"{boiler}: 1", f"{todo}: 1"]
 
 
-def test_a_search_inside_the_working_directory_gives_paths_in_the_folder_searched(
-    ctx: ToolContext,
+def test_a_search_below_the_working_directory_gives_paths_from_it(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    make_tree(ctx.cwd, "pkg/app/mod.py")
-    for path in ("pkg", str(ctx.cwd / "pkg")):
-        out = GlobTool().run({"pattern": "*.py", "path": path}, ctx)
-        assert out == "app/mod.py\n(1 file)"
-        out = GrepTool().run({"pattern": "x", "path": path}, ctx)
-        assert out == "app/mod.py:1: x = 1"
-    # read_file finds such a name by itself.
-    args, note = ReadFileTool().repair({"path": "app/mod.py"}, ctx)
-    assert args == {"path": "pkg/app/mod.py"} and "used pkg/app/mod.py" in note
+    # They were paths inside the folder searched. In a home folder of more
+    # than 20,000 files nothing completes those, nor in a folder that the
+    # lookup skips: read_file then had no such file. And where the working
+    # directory had a file of that name, read_file opened it instead (#355).
+    monkeypatch.setattr("hearth.tools._SEARCH_LIMIT", 0)
+    make_tree(ctx.cwd, "notes/lists/todo.md", ".venv/lib/mod.py")
+    (ctx.cwd / "lists").mkdir()
+    (ctx.cwd / "lists" / "todo.md").write_text("another list")
+    for folder, inside in (("notes", "lists/todo.md"), (".venv", "lib/mod.py")):
+        name = f"{folder}/{inside}"
+        assert ctx.cwd / name not in ctx.candidates(inside, "file")
+        for path in (folder, str(ctx.cwd / folder)):
+            # The pattern is still matched inside the folder searched.
+            out = GlobTool().run({"pattern": inside, "path": path}, ctx)
+            assert out == f"{name}\n(1 file)"
+            out = GrepTool().run({"pattern": "x", "path": path}, ctx)
+            assert out == f"{name}:1: x = 1"
+        out = GrepTool().run({"pattern": "x", "path": name}, ctx)
+        assert out == f"{name}:1: x = 1"
+        assert "x = 1" in ReadFileTool().run({"path": name}, ctx)
+        out = ReplaceInFilesTool().run({"old": "x", "new": "y", "path": folder}, ctx)
+        assert out.splitlines()[1:] == [f"{name}: 1"]
 
 
 def test_a_search_inside_a_linked_working_directory_is_still_inside(
@@ -2166,7 +2179,7 @@ def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> 
     # Hidden folders are still found, by grep and by name.
     assert (
         GrepTool().run({"pattern": "x = 1", "path": ".github"}, ctx)
-        == "ci.yml:1: x = 1"
+        == ".github/ci.yml:1: x = 1"
     )
     assert GlobTool().run({"pattern": "**/*.yml"}, ctx) == ".github/ci.yml\n(1 file)"
     assert ctx.candidates("ci.yml", "file") == [ctx.cwd / ".github" / "ci.yml"]

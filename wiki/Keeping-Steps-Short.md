@@ -81,8 +81,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the working folder such a path is mostly corrected, as above. Outside it
   nothing corrects it: shown `todo.md` from a folder of notes,
   `Qwen3.5-4B-NPU` opened `todo.md` in the working folder until Hearth stopped
-  it (#353). A search outside the working folder now gives each file's whole
-  path.
+  it (#353). Nor is it corrected when the working folder has a file of that
+  name too, or holds more than 20,000 files, as a home folder can, or when the
+  lookup skips the folder, as it does `.venv` (#355). A search now names each
+  file by its path from the working folder, and outside that by its whole
+  path, so every name opens as it is.
 - **True or false as a string.** The model sends `"ignore_case": "False"`,
   which as text used to count as true: `grep` ignored case, and `edit_file`
   with `"replace_all": "false"` replaced every match. A boolean argument given

@@ -229,15 +229,19 @@ class ToolContext:
     def names_in(self, searched: Path) -> Callable[[Path], str]:
         """What a search of a folder calls the files in it, for the model to open.
 
-        That is the path inside the folder searched, which repair can find in
-        the working directory. Outside, it is the whole path: nothing looks for
-        a file there, and a bare name reads as one in the working directory.
-        Shown todo.md from a folder of notes, Qwen3.5-4B-NPU opened todo.md in
-        the working directory until it was stopped (#353).
+        That is the path from the working directory, or the whole path outside
+        it, so that each name opens as it is given. The path inside the folder
+        searched reads as one in the working directory: shown todo.md from a
+        folder of notes elsewhere, Qwen3.5-4B-NPU opened todo.md in the working
+        directory until it was stopped (#353). Below the working directory
+        repair mostly found the file meant, but not one whose name the working
+        directory has too, nor among more than _SEARCH_LIMIT files, nor in a
+        folder it skips, such as .venv (#355).
         """
         # Resolved, as searched is: `cd` through a link leaves cwd as it was given.
-        if searched.is_relative_to(self.cwd.resolve()):
-            return lambda file: file.relative_to(searched).as_posix()
+        cwd = self.cwd.resolve()
+        if searched.is_relative_to(cwd):
+            return lambda file: file.relative_to(cwd).as_posix()
         return lambda file: file.as_posix()
 
     def in_another_folder(self, path: str | Path) -> bool:
