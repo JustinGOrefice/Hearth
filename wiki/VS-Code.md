@@ -115,14 +115,18 @@ How it differs from the editor's own agent:
   says so, and the reading shows as thinking. In the terminal a question
   about a picture took 41 to 138 s that way on the NPU. An image must come
   in the request, as a `data:` URL: one at an `https://` address, or one
-  that isn't a PNG, JPEG, GIF, WebP or BMP, gets an error. Two of the
-  checks `/image` makes are not made here yet (#306): a WebP sent to one of
-  Lemonade's GGUF models gets Lemonade's own error, and the images of one
-  message have no limit of half the context budget. A chat that carries on
-  keeps an earlier image for the next message only, as the terminal does,
-  and on the NPU keeps what was read in it; a new run has only its name,
-  such as `[image: image 1]`. If `hearth serve` runs a model that reads no
-  images, set `"vision": false`: the agent doesn't check yet, and sends the
-  image all the same (#306).
+  that isn't a PNG, JPEG, GIF, WebP or BMP, gets an error. So does what
+  `/image` refuses in the terminal: a WebP for one of Lemonade's GGUF
+  models, and images that together take more than half of the
+  [context budget](Configuration) in one message. The error says why. The
+  model isn't asked, and the run is kept, so the message sent again with
+  other images carries on from there. A chat that carries on keeps an
+  earlier image for the next message only, as the terminal does, and on the
+  NPU keeps what was read in it; a new run has only its name, such as
+  `[image: image 1]`. If `hearth serve` runs a model that reads no images,
+  set `"vision": false`. With `true`, that model gets only an image's name,
+  and Hearth doesn't say so in the chat. It goes by the server's list of
+  models here: where the list doesn't say, or can't be read, the image is
+  sent.
 - **It only answers requests made on the same computer**, even when `--host`
   makes the server listen on the network.
