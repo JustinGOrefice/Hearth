@@ -156,6 +156,17 @@ the working folder, it gives each file's whole path, as
 the working folder. Hearth's file tools and Git Bash open such a path. In
 WSL's bash the same file is `/mnt/c/Users/me/notes/todo.md`.
 
+Hearth's file tools also open the paths that bash prints there: `/c/Users/me`
+from Git Bash, `/mnt/c/Users/me` and `/home/me` from WSL, and the `/tmp` of
+either. They used to read `/c/Users/me/notes/todo.md` as a file under `C:\c`:
+`edit_file` then changed the project's `todo.md` instead, and `write_file` made
+a new file in a new folder `C:\c` (#356). You are asked about the path as
+Windows names it. The tools of MCP servers get a path as the model wrote it.
+What a command prints is read as UTF-8, or in Windows' own encoding when it is
+not UTF-8, so bash's own commands show a folder `Café` under its name. `cmd`
+and PowerShell write in another encoding, and their accents can still come out
+wrong.
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has

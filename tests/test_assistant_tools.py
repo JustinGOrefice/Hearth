@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import locale
 import os
 import re
 import signal
@@ -9,6 +10,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -34,6 +36,7 @@ from hearth.tools import (
     WriteFileTool,
     _expand_braces,
     _walk_files,
+    bash_folder,
     bash_launcher,
     bash_pythons,
     cd_hint,
@@ -215,6 +218,7 @@ def test_find_bash(
     converter = {"wslpath": wsl, "cygpath": windows and bash and not wsl}
     for program, used in converter.items():
         assert (program in launcher.pwd) == bool(used)
+        assert (program in str(launcher.own_folder)) == bool(used)
 
 
 def test_bash_asks_wsl_for_a_windows_path(
@@ -1718,6 +1722,170 @@ def test_repair_leaves_a_path_in_another_real_folder_alone(ctx: ToolContext) -> 
     ]:
         args, note = EditFileTool().repair({**edit, "path": str(made_up)}, ctx)
         assert args["path"] == "todo.md" and "used todo.md instead" in note
+
+
+def bash_names(path: Path) -> list[str]:
+    """What Git Bash and WSL's bash call a path on a Windows drive."""
+    drive, rest = path.drive[0].lower(), path.as_posix()[2:]
+    return [f"/{drive}{rest}", f"/mnt/{drive}{rest}"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_path_bash_printed_is_the_file_it_names(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a note's exact path as bash printed it, edit_file changed the
+    # project's file of that name, and write_file made C:/c/Users/... (#356).
+    outside = ctx.cwd.parent
+    notes = outside / "notes"
+    make_tree(ctx.cwd, "todo.md", "c/mod.py", "d/mod.py")
+    make_tree(ctx.cwd, "app/cli.py", f"{ctx.cwd.name}/app/cli.py")
+    make_tree(notes, "lists/todo.md")
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/tmp/", str(outside)))
+    twice = bash_names(notes)[0].replace("/", "//")[1:]  # as `ls /c//Users/*` prints
+    for name in [*bash_names(notes), "/tmp/notes", "/tmp//notes", twice]:
+        make_tree(notes, "lists/todo.md")
+        file = {"path": f"{name}/lists/todo.md"}
+        edit, note = EditFileTool().repair(
+            {**file, "old_text": "x = 1", "new_text": "x = 2"}, ctx
+        )
+        assert note == "" and "Edited" in EditFileTool().run(edit, ctx)
+        assert (notes / "lists" / "todo.md").read_text() == "x = 2\n"
+        write, note = WriteFileTool().repair({**file, "content": "new\n"}, ctx)
+        # Checked before it is written: as Windows reads it, it is a real C:/c.
+        assert Path(write["path"]) == notes / "lists" / "todo.md" and note == ""
+        assert "Replaced" in WriteFileTool().run(write, ctx)
+        assert (notes / "lists" / "todo.md").read_text() == "new\n"
+        new = {"path": f"{name}/made/new.md", "content": "new\n"}
+        assert Path(WriteFileTool().repair(new, ctx)[0]["path"]) == (
+            notes / "made" / "new.md"
+        )
+        folder, _ = GlobTool().repair({"pattern": "*", "path": name}, ctx)
+        assert "todo.md" in GlobTool().run(folder, ctx)
+        # A wrong one is as wrong as it is under its Windows name (#354).
+        wrong, note = ReadFileTool().repair({"path": f"{name}/todo.md"}, ctx)
+        assert Path(wrong["path"]) == notes / "todo.md" and note == ""
+    assert (ctx.cwd / "todo.md").read_text() == "x = 1\n"
+    assert Path(ctx.from_bash("/tmp")) == outside
+
+    # The project's own file, where another one ends the same way.
+    for name in bash_names(ctx.cwd / "app" / "cli.py"):
+        args, note = ReadFileTool().repair({"path": name}, ctx)
+        assert Path(args["path"]) == ctx.cwd / "app" / "cli.py" and note == ""
+    # One letter can be a folder of the project, after a slash too many.
+    args, note = ReadFileTool().repair({"path": "/c/mod.py"}, ctx)
+    assert args == {"path": "c/mod.py"} and "used c/mod.py" in note
+    args, note = GlobTool().repair({"pattern": "*", "path": "/c"}, ctx)
+    assert args == {"pattern": "*", "path": "c"} and "used c instead" in note
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_path_in_wsl_is_read_there_when_its_folder_exists(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linux = ctx.cwd.parent / "linux"
+    make_tree(ctx.cwd, "todo.md", "lib/helpers.js")
+    make_tree(linux, "home/me/notes/todo.md", "lib/other.js")
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/", str(linux)))
+    for name in ("todo.md", "new.md"):
+        write = {"path": f"/home/me/notes/{name}", "content": "new"}
+        args, _ = WriteFileTool().repair(write, ctx)
+        assert Path(args["path"]) == linux / "home" / "me" / "notes" / name
+    for made_up in ("/testbed/todo.md", "/"):
+        assert ctx.from_bash(made_up) == made_up
+    # /lib exists there, and lib/helpers.js is still the project's.
+    args, note = ReadFileTool().repair({"path": "/lib/helpers.js"}, ctx)
+    assert args == {"path": "lib/helpers.js"} and "used lib/helpers.js" in note
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_first_folder_in_wsl_may_be_a_link_windows_does_not_follow(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linux = ctx.cwd.parent / "linux"
+    linux.mkdir()
+    make_symlink(linux / "lib", linux / "not-seen", target_is_directory=True)
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/", str(linux)))
+    assert Path(ctx.from_bash("/lib/x.js")) == linux / "lib" / "x.js"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_the_paths_this_bash_prints_are_read_as_windows_paths(ctx: ToolContext) -> None:
+    make_tree(ctx.cwd, "todo.md")
+    if bash_folder() is None:
+        pytest.skip("no bash that runs")
+    here = BashTool().run({"command": "pwd"}, ctx)
+    assert here.startswith("/")
+    assert Path(ctx.from_bash(f"{here}/todo.md")).samefile(ctx.cwd / "todo.md")
+    # /tmp is another folder in each bash.
+    made = BashTool().run({"command": "mktemp"}, ctx)
+    read, _ = ReadFileTool().repair({"path": made}, ctx)
+    try:
+        assert made.startswith("/tmp/") and Path(read["path"]).is_file()
+    finally:
+        BashTool().run({"command": f"rm -f {made}"}, ctx)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_file_only_where_windows_reads_the_path_is_the_one_meant(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, "todo.md")
+    there = f"{ctx.cwd.as_posix()[2:]}/todo.md"
+    top = f"/{there.split('/')[1]}/"  # this bash's own folder, such as /Users/
+    elsewhere = ctx.cwd / "elsewhere"
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: (top, str(elsewhere)))
+    assert ReadFileTool().repair({"path": there}, ctx)[0] == {"path": there}
+    # write_file made such files before #356: the new one goes where bash looks.
+    write, _ = WriteFileTool().repair({"path": there, "content": ""}, ctx)
+    assert Path(write["path"]).is_relative_to(elsewhere)
+    # Without a bash that says where its folder is, or without the drive.
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: None)
+    free = next(d for d in "zyxwvutsrq" if not os.path.isdir(f"{d}:/"))
+    for path in ("/tmp/x.py", f"/{free}/x.py"):
+        assert ctx.from_bash(path) == path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="read in the locale's encoding elsewhere")
+def test_bash_output_on_windows_is_read_as_utf_8_or_else_as_windows_has_it(
+    ctx: ToolContext,
+) -> None:
+    # Read as cp1252, a folder Café was CafÃ©: a path bash printed led nowhere,
+    # and a cd was not followed (#356).
+    (ctx.cwd / "Café").mkdir()
+    out = BashTool().run({"command": "cd Caf* && pwd"}, ctx)
+    assert out.endswith("/Café") and ctx.cwd.name == "Café"
+    out = BashTool().run({"command": r"printf 'caf\351 10%%\r20%%\r\n'"}, ctx)
+    assert out == b"caf\xe9 10%\n20%".decode(locale.getencoding(), "replace")
+
+
+def test_a_path_like_bashs_is_left_as_it_is(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/tmp/", str(ctx.cwd)))
+    paths = ["c/x.py", "/c", "/c/", "//tmp/share/x.py", "C:/tmp/x.py", "/tmpx/x.py", ""]
+    if os.name != "nt":  # /c/x.py is a file like any other
+        paths += ["/c/x.py", "/mnt/c/x.py", "/tmp/x.py"]
+    for path in paths:
+        assert ctx.from_bash(path) == path
+
+
+def test_bash_folder_asks_bash(monkeypatch: pytest.MonkeyPatch) -> None:
+    ask = bash_folder.__wrapped__  # without the cache
+    top = "\\\\wsl.localhost\\Ubuntu\\"
+    wsl = {"bash": r"C:\Windows\System32\bash.exe", "wsl": "wsl.exe"}
+    launcher = find_bash(which=wsl.get, windows=True)
+    monkeypatch.setattr("hearth.tools.bash_launcher", lambda: launcher)
+    monkeypatch.setattr("hearth.tools.run_shell", lambda *_: (0, f"{top}\n", ""))
+    assert ask() == ("/", top)
+    # WSL's bash.exe with no distribution installed says so and fails.
+    monkeypatch.setattr("hearth.tools.run_shell", lambda *_: (1, "None installed", ""))
+    assert ask() is None
+    for error in (FileNotFoundError(), ToolError("timed out")):
+        monkeypatch.setattr("hearth.tools.run_shell", Mock(side_effect=error))
+        assert ask() is None
+    monkeypatch.setattr("hearth.tools.bash_launcher", lambda: BashLauncher(("bash",)))
+    assert ask() is None
 
 
 def test_repair_leaves_a_link_to_a_missing_file_alone(ctx: ToolContext) -> None:

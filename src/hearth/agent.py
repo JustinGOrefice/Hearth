@@ -1937,7 +1937,8 @@ class Agent:
         """
         if tool.path_kind is not None:
             try:
-                where = self.ctx.resolve(str(args.get("path") or "."))
+                path = self.ctx.from_bash(str(args.get("path") or "."))
+                where = self.ctx.resolve(path)
             except (OSError, ValueError):
                 pass
             else:
