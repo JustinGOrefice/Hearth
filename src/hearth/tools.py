@@ -200,20 +200,46 @@ class ToolContext:
             return lambda file: file.relative_to(searched).as_posix()
         return lambda file: file.as_posix()
 
+    def in_another_folder(self, path: str | Path) -> bool:
+        """Whether a path that does not exist leads into another real folder.
+
+        The folder is the path itself, where a file was wanted, or the nearest
+        one above it that exists: with notes/list/todo.md for
+        notes/lists/todo.md, notes is meant all the same. One that holds the
+        working directory does not count, as the path has more likely lost a
+        folder on the way. Nor does one at the root, such as /home, unless the
+        path is directly in it: made-up paths begin with those.
+        """
+        named = self.cwd / os.path.expanduser(path)
+        if ".." in named.parts:
+            # Outside Windows, made-up/../notes is no folder, though notes is.
+            named = self.resolve(str(named.parent)) / named.name
+        above = (named, *named.parents)
+        folder = next((p for p in above if os.path.isdir(p)), None)
+        if folder is None or (folder not in above[:2] and len(folder.parts) <= 2):
+            return False
+        folder = folder.resolve()
+        # Both forms: `cd` through a link leaves cwd as it was given.
+        return not any(
+            folder.is_relative_to(cwd) or cwd.is_relative_to(folder)
+            for cwd in (self.cwd, self.cwd.resolve())
+        )
+
     def missing(self, what: str, path: Path) -> ToolError:
         """The error for a path that does not exist.
 
         Small models often make up an absolute path from the working directory
         (dropping a folder, or inventing one), so a missing path outside it
-        gets a pointer back, and to a file of the same name if there is one.
-        When several files in the project have that name, they are listed.
+        gets a pointer back, and to a file of the same name if there is one,
+        unless the path leads into another folder that exists (#354). When
+        several files in the project have that name, they are listed.
         """
         message = f"no such {what}: {path}"
         if not path.is_relative_to(self.cwd):
             message += (
                 f". The working directory is {self.cwd}; give paths relative to it"
             )
-            if (self.cwd / path.name).exists():
+            if (self.cwd / path.name).exists() and not self.in_another_folder(path):
                 message += f", such as {path.name}"
         elif what != "folder":
             found = self.candidates(str(path.relative_to(self.cwd)), "file")
@@ -397,6 +423,12 @@ class Tool(ABC):
         Returns the arguments to use and a note for the model, empty when
         nothing was changed. This runs before the permission check, so the
         user is asked about the file that will really be touched.
+
+        A path into another folder that exists is left alone: asked to change
+        notes/todo.md, which was in notes/lists, edit_file changed the
+        project's todo.md (#354). Unless all its folders are the file's own,
+        with a slash too many: on Linux /lib/x.js can mean lib/x.js or
+        web/lib/x.js, though /lib exists.
         """
         given = args.get("path")
         if self.path_kind is None or not isinstance(given, str) or not given:
@@ -406,7 +438,17 @@ class Tool(ABC):
         found = ctx.candidates(given, self.path_kind)
         if len(found) != 1:
             return args, ""
-        relative = found[0].relative_to(ctx.cwd).as_posix() or "."
+        inside = found[0].relative_to(ctx.cwd)
+        path = Path(given)
+        folders = path.parts[1:-1]
+        extra_slash = (
+            path.root
+            and not path.drive
+            and _shared_tail(inside.parts[:-1], folders) == len(folders)
+        )
+        if not extra_slash and ctx.in_another_folder(given):
+            return args, ""
+        relative = inside.as_posix() or "."
         note = f"(There is no {self.path_kind} at {given}; used {relative} instead.)"
         return {**args, "path": relative}, note
 

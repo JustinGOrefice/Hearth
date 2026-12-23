@@ -67,11 +67,15 @@ Small models waste steps in a few regular ways, and the agent handles each:
   slash, a pieced-together absolute path, a bare file name, a name cut short
   as in `calc.` for `calc.py`) is corrected when exactly one file in the
   project can be meant. The correction is made before you are asked for
-  permission, and the model is told. A name cut short in a `bash` command
-  (`sed ... inventory.`) gets the rest of the one file it can be. A word
-  inside a quoted message, as in `git commit -m "Update the README. Fix
-  typos"`, is left as written, and so is one in a heredoc's text or after a
-  `#` that starts a comment.
+  permission, and the model is told. A path into another folder that exists is
+  left alone, also when a folder further down is misspelt: a wrong path to a
+  note used to change the project's file of that name instead (#354). A folder
+  at the root of the disk counts only for a file directly in it, since made-up
+  paths such as `/home/user/project/calc.py` begin with one. A name cut short
+  in a `bash` command (`sed ... inventory.`) gets the rest of the one file it
+  can be. A word inside a quoted message, as in `git commit -m "Update the
+  README. Fix typos"`, is left as written, and so is one in a heredoc's text or
+  after a `#` that starts a comment.
 - **Files in another folder.** `glob`, `grep` and `replace_in_files` used to
   name a file by its path inside the folder searched, wherever that was. In
   the working folder such a path is mostly corrected, as above. Outside it

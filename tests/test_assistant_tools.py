@@ -1669,6 +1669,81 @@ def test_repair_corrects_only_a_missing_path_with_one_match(ctx: ToolContext) ->
     assert WriteFileTool().repair(write, ctx) == (write, "")
 
 
+def test_repair_leaves_a_path_in_another_real_folder_alone(ctx: ToolContext) -> None:
+    # notes/todo.md was asked for, and notes/lists/todo.md was meant: edit_file
+    # changed the project's todo.md, and in auto mode nobody was asked (#354).
+    system = "Windows" if os.name == "nt" else "usr"  # a folder at the root
+    make_tree(ctx.cwd, "todo.md", "home/boiler.md", f"{system}/helpers.js")
+    make_tree(ctx.cwd, f"web/{system}/pages.js")
+    outside = ctx.cwd.parent
+    make_tree(outside, "notes/lists/todo.md", "notes/home/heating.md")
+    wrong = str(outside / "notes" / "todo.md")
+    edit = {"path": wrong, "old_text": "x = 1", "new_text": "x = 2"}
+    assert EditFileTool().repair(edit, ctx) == (edit, "")
+    with pytest.raises(ToolError) as error:
+        EditFileTool().run(edit, ctx)
+    # Nor does the error offer the project's file.
+    assert str(error.value).endswith("give paths relative to it")
+    assert (ctx.cwd / "todo.md").read_text() == "x = 1\n"
+    for untouched in [
+        {"path": "../notes/todo.md"},
+        {"path": str(outside / "notes" / "todo.")},  # for todo.md, cut short
+        {"path": str(outside / "notes" / "list" / "todo.md")},  # for lists
+        {"path": "../notes/list/deeper/todo.md"},
+        {"path": "../made-up/../notes/todo.md"},
+        {"path": str(outside / "notes" / "home" / "boiler.md")},
+    ]:
+        assert ReadFileTool().repair(untouched, ctx) == (untouched, "")
+    # A folder is left alone in the same way, and so is one given for a file.
+    make_tree(ctx.cwd, "archive/a.md", "notes")
+    folder = {"path": str(outside / "notes")}
+    assert ReadFileTool().repair(folder, ctx) == (folder, "")
+    replace = {"path": str(outside / "notes" / "archive"), "old": "x", "new": "y"}
+    assert ReplaceInFilesTool().repair(replace, ctx) == (replace, "")
+
+    # /usr exists, and /usr/helpers.js is still the project's usr/helpers.js.
+    for name in ("helpers.js", "helpers."):
+        slash = {"path": f"/{system}/{name}"}
+        expected = {"path": f"{system}/helpers.js"}
+        assert ReadFileTool().repair(slash, ctx)[0] == expected
+    lost_a_folder = {"path": f"/{system}/pages.js"}
+    expected = {"path": f"web/{system}/pages.js"}
+    assert ReadFileTool().repair(lost_a_folder, ctx)[0] == expected
+    # So is a path whose folder was made up, or that lost the project's folder.
+    # A folder at the root is no sign of one that is meant.
+    for made_up in [
+        outside / "made-up" / "todo.md",
+        outside / "todo.md",
+        Path(f"/{system}/made-up/todo.md"),
+    ]:
+        args, note = EditFileTool().repair({**edit, "path": str(made_up)}, ctx)
+        assert args["path"] == "todo.md" and "used todo.md instead" in note
+
+
+def test_repair_leaves_a_link_to_a_missing_file_alone(ctx: ToolContext) -> None:
+    # A note on a drive that is not there: the folder named is what counts, not
+    # the one the link leads to.
+    outside = ctx.cwd.parent
+    make_tree(ctx.cwd, "todo.md")
+    (outside / "notes").mkdir()
+    make_symlink(outside / "notes" / "todo.md", outside / "gone" / "todo.md")
+    link = {"path": str(outside / "notes" / "todo.md")}
+    assert ReadFileTool().repair(link, ctx) == (link, "")
+
+
+def test_repair_in_a_linked_working_directory(ctx: ToolContext) -> None:
+    # After `cd` through a link, bash gives the link's path as the folder. A
+    # path that lost the project's folder is corrected from either side.
+    outside = ctx.cwd.parent
+    make_tree(ctx.cwd, "todo.md")
+    (outside / "links").mkdir()
+    make_symlink(outside / "links" / "work", ctx.cwd, target_is_directory=True)
+    ctx.cwd = outside / "links" / "work"
+    for folder in (outside, outside / "links"):
+        args, _ = ReadFileTool().repair({"path": str(folder / "todo.md")}, ctx)
+        assert args == {"path": "todo.md"}
+
+
 def test_coerce_reads_a_boolean_given_as_a_string() -> None:
     # Qwen3.5 sends "ignore_case": "False", which as a string counted as true.
     grep = GrepTool()
