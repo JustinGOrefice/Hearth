@@ -186,6 +186,9 @@ class Completion:
     # read from the reply (#224). content no longer shows it, so a reply of
     # only such a block looks empty, and is not.
     unread_call: str = ""
+    # Ollama ended the reply with an error that names no call, so nothing of
+    # it is here (see aborted_reply). finish_reason says how it is answered.
+    aborted: bool = False
 
 
 def new_call_id() -> str:
@@ -1645,7 +1648,8 @@ class OllamaClient(ChatClient):
     drops it, and the reply ends with ``done_reason: "length"`` and no call,
     or ends the request with an error (see :func:`unparsed_call`). The agent
     asks for both again with room for the whole call, and answers the reply as
-    a cut-off call if that does not bring it.
+    a cut-off call if that does not bring it. Two more errors end a reply
+    without naming the call it held (see :func:`aborted_reply`).
     """
 
     name = "Ollama"
@@ -1917,6 +1921,43 @@ def unparsed_call(
 def _ends_early(reason: str) -> bool:
     """Whether Ollama's reason says the arguments stopped in the middle."""
     return any(reason.startswith(end) for end in _ENDS_EARLY)
+
+
+# As Ollama 0.40.19 sent them for bonsai-2:27b's long write_file calls, in GPU
+# runs for #125. The whole message has to match: other text around these words
+# is another error, such as one that quotes a call's text.
+_ABORTED = re.compile(
+    r"Ollama (?:returned HTTP \d+|error): (?:"
+    r"(?P<looped>prediction aborted, token repeat limit reached)"
+    r"|XML syntax error on line \d+: unexpected EOF)"
+)
+
+
+def aborted_reply(error: str) -> Completion | None:
+    """The reply behind an error of Ollama's that names no call, or None.
+
+    error is a :class:`ServerError`'s text. Ollama ends a reply this way
+
+    - when one token, or blank ones, came more than 100 times in a row, in a
+      call or in text. The reply ends as :data:`REPETITION`, as one that
+      Hearth finds looping does.
+    - when a call written as XML-style tags, as Qwen3.5's models write them,
+      stops in the middle. The reply ends as ``length``, as a cut-off call
+      does. Ollama's parser reads such a call at its ``</tool_call>``, so the
+      model closed it too early itself: at the token limit the call is dropped
+      instead. The one in the runs came after 13,395 tokens of 16,384.
+
+    Neither is asked for again: more room would repeat the first for longer,
+    and bring the second again as it was.
+
+    Neither says which tool was called, so there is no call to give back, as
+    :func:`unparsed_call` does. ``hearth serve`` passes both errors on.
+    """
+    match = _ABORTED.fullmatch(error)
+    if not match:
+        return None
+    reason = REPETITION if match["looped"] else "length"
+    return Completion(content="", finish_reason=reason, aborted=True)
 
 
 def lemonade_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

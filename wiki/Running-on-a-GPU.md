@@ -95,6 +95,28 @@ back as a `write_file` call that was not run, with the same advice; so is an
 `error parsing tool call` whose reason is `unexpected end of JSON input`. Five
 such calls in a row end the request with the same note.
 
+Two more of Ollama's errors end a reply that held a call, and do not say which
+tool it was for. Hearth has no call to give back then, so it tells the model
+what happened in a message like one from you, and the model can go on, for
+example by writing the file in parts:
+
+- `prediction aborted, token repeat limit reached`: one token came more than
+  100 times in a row, and Ollama stopped the reply. It is not asked for again,
+  since more room would only repeat it for longer. The model is told to leave
+  the repeated part out, or to write a long file a part at a time.
+- `XML syntax error on line 2167: unexpected EOF` (the line varies): the model
+  ended a call before it was complete. Ollama reads such a call only once the
+  model has closed it, so the token limit is not what stopped it: a call cut
+  off there is dropped, as above. So this one is not asked for again either:
+  with more room, the model would most likely close it at the same place. The
+  model is told to send less at once.
+
+After the second such message in a request, the next reply that fails this way
+ends it with a note. Messages about dropped calls and empty replies count
+towards the two. Any other error of Ollama's still ends the request. As with
+the errors above, `hearth serve` passes both on to the editor for its own
+model, and `hearth-agent` goes on like the terminal.
+
 A model may say a few words before the call that is cut off. With the error,
 that changes nothing. When Ollama drops the call, the reply holds only those
 words: `bonsai-2:27b` wrote "I'll write the file in parts. First, the header
@@ -126,10 +148,10 @@ Two came back with the whole file at once. One ran out of room twice, and then
 wrote the file in parts. One ended after three such replies, 16 minutes later,
 with the note and no file.
 
-Its other two runs that night ended with an error of Ollama's that Hearth does
-not take back as a call, both in a second ask: `prediction aborted, token
-repeat limit reached`, and `XML syntax error on line 2167: unexpected EOF`.
-The request ends there, with no file.
+Its other two runs that night, `bank.py` and `guide.md`, ended with no file, at
+the two errors that name no tool, both in a second ask. The call in `guide.md`
+had stopped after 13,395 tokens. Hearth ended the request at these errors then.
+No model has been run with the messages it sends now.
 
 Run on 2026-12-22 on an RTX 4080 SUPER with Ollama 0.40.19, with the prompts
 of 2026-12-11 at the default 2,048 tokens (#125), `ornith-1.5:9b` never got

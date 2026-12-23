@@ -181,6 +181,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   place, and one that came in Ollama's error has no text to compare (#211). A
   call that is not cut off starts the count again. A longer reply that is cut
   off too counts once.
+  Ollama has one more error for a call that stopped in the middle, `XML syntax
+  error … unexpected EOF`, which does not name the tool. The model ended that
+  call too early itself, so more room would not help: it is not asked for
+  again, and the model is told at once to send less (see
+  [Running on a GPU](Running-on-a-GPU)).
   An answer in plain text that reaches the limit is not asked for again:
   it is the answer as far as it got. It used to stop in the middle of a
   sentence with nothing to say why. Hearth now adds a note that it stopped
@@ -203,7 +208,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   reply's worth, since a file can repeat a line: a CSV of identical rows
   was cut as a loop and its `write_file` call lost (#87). A call cut in a
   loop is not run, as one cut off by the token limit is not, and the model
-  is told to send it without the repeated part.
+  is told to send it without the repeated part. Ollama stops a reply itself
+  when one token comes more than 100 times in a row, and ends the request with
+  an error. Hearth tells the model the same then, and does not ask for that
+  reply again (#125).
 - **Repeated calls.** The model often makes a call twice in a row and then
   moves on, so the second call is answered like the first. After a third time
   in a row with the same result it is told to do something else, in a message
