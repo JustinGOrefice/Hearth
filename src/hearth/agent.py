@@ -37,6 +37,7 @@ from .llm import (
     Completion,
     ServerError,
     ToolCall,
+    aborted_reply,
     new_call_id,
     unparsed_call,
 )
@@ -160,6 +161,35 @@ CUT_OFF_NOTE = (
     "(The model's replies kept reaching the length limit before a tool call "
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
+)
+# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
+# same place.
+CUT_OFF_ADVICE = (
+    "The same call again would be cut off again. Send less at once: change "
+    "only the lines that need it with edit_file, or write a long new file a "
+    "part at a time."
+)
+# Said after llm.LOOPED_CALL.
+LOOPED_CALL_ADVICE = (
+    "Make the call again without the repeated part, or write a long file a "
+    "part at a time."
+)
+# Sent when Ollama ended the reply with an error that does not name the call it
+# held (llm.aborted_reply), so that there is no call to answer with the advice.
+# Both errors ended the whole request, with no file: bonsai-2:27b's bank.py and
+# guide.md, in GPU runs for #125. A repeated token can also be in an answer.
+ABORTED_LOOP_NUDGE = (
+    "Your reply got stuck repeating itself and was cut off, so no tool call in "
+    f"it was run. {LOOPED_CALL_ADVICE} If it was the answer, give it without "
+    "the repeated part."
+)
+STOPPED_CALL_NUDGE = (
+    "Your tool call stopped before it was complete, so it was not run. "
+    f"{CUT_OFF_ADVICE}"
+)
+STOPPED_CALL_NOTE = (
+    "(The model's tool calls kept stopping before they were complete. Ask for "
+    "less at once.)"
 )
 # After an answer that the token limit cut short, which otherwise stops in the
 # middle of a sentence with nothing to say why.
@@ -439,7 +469,8 @@ _MENTIONS_JSON = re.compile(
 )
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
-    UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE,
+    UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE, ABORTED_LOOP_NUDGE,
+    STOPPED_CALL_NUDGE,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -779,13 +810,6 @@ COPIED_NOTE = (
     "that is a note left in place of text that was removed from an earlier "
     "call, not the text. Send the text itself."
 )
-# Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
-# same place.
-CUT_OFF_ADVICE = (
-    "The same call again would be cut off again. Send less at once: change "
-    "only the lines that need it with edit_file, or write a long new file a "
-    "part at a time."
-)
 # Kept free in the window besides the prompt the server counted, when a
 # request is sent again with all the room left for its reply (#125).
 LONGER_REPLY_MARGIN = 256
@@ -818,10 +842,6 @@ OLLAMA_LONGER_REPLY = 16_384
 # saved from runs on Ollama, none had less than 2.2. An answer of nothing but
 # digits, a token each, has 1.
 DROPPED_CALL_BYTES = 0.8
-LOOPED_CALL_ADVICE = (
-    "Make the call again without the repeated part, or write a long file a "
-    "part at a time."
-)
 # Said after the error of a call that could not be read, by how it was
 # written (ToolCall.form, #224).
 CALL_AGAIN = {
@@ -1143,10 +1163,14 @@ class Agent:
                         if cut_call
                         else "before a tool call or an answer was complete"
                     )
-                    self.ui.notice(
-                        f"(The reply reached its limit of {self.settings.max_tokens} "
-                        f"tokens {where}: asking again with room for {longer}.)"
+                    why = (
+                        "Ollama could not read a tool call that stopped before it "
+                        "was complete"
+                        if completion.aborted
+                        else "The reply reached its limit of "
+                        f"{self.settings.max_tokens} tokens {where}"
                     )
+                    self.ui.notice(f"({why}: asking again with room for {longer}.)")
                     completion = self._complete(schemas, max_tokens=longer)
                     _count(completion, stats)
                     stats.longer_replies += 1
@@ -1180,7 +1204,8 @@ class Agent:
                     if looped and nudges < MAX_NUDGES:
                         nudges += 1
                         stats.nudges += 1
-                        self.messages.append({"role": "user", "content": LOOP_NUDGE})
+                        nudge = ABORTED_LOOP_NUDGE if completion.aborted else LOOP_NUDGE
+                        self.messages.append({"role": "user", "content": nudge})
                         continue
                     if looped:
                         self.ui.notice(LOOP_NOTE)
@@ -1191,6 +1216,7 @@ class Agent:
                     # Empty because the token limit cut it short: "try again"
                     # would bring the same reply. So is one of a few words
                     # and a call that Ollama dropped: the words are no answer.
+                    # And so is a call that Ollama could not read to its end.
                     cut_off = self._dropped_call(completion) or (
                         empty and completion.finish_reason == "length"
                     )
@@ -1215,7 +1241,9 @@ class Agent:
                         stats.nudges += 1
                         stats.unread_call_nudges += unread
                         nudge = (
-                            CUT_OFF_NUDGE
+                            STOPPED_CALL_NUDGE
+                            if completion.aborted
+                            else CUT_OFF_NUDGE
                             if cut_off
                             else UNREAD_CALL_NUDGE
                             if unread
@@ -1237,7 +1265,9 @@ class Agent:
                         return reply
                     if empty or cut_off:
                         note = (
-                            CUT_OFF_NOTE
+                            STOPPED_CALL_NOTE
+                            if completion.aborted
+                            else CUT_OFF_NOTE
                             if cut_off
                             else UNREAD_CALL_NOTE
                             if unread
@@ -1379,7 +1409,10 @@ class Agent:
         worked out from that would run past the window. (On the GPU, Ollama
         0.40.19 counted the whole prompt either way.) When it ends the request
         with an error instead (unparsed_call), there is no count, and the
-        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate.
+        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate. So it
+        is for a call that Ollama could not read to its end (aborted_reply),
+        which is asked for again like a dropped one: the error does not say
+        whether the limit had a part in it.
 
         On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
         reply arrives until its call is whole, so a call that runs on, as
@@ -1484,6 +1517,9 @@ class Agent:
                     tool_calls=[call],
                     finish_reason="length" if call.cut_off else "stop",
                 )
+            # Or it ended with an error that does not name the call it held.
+            if reply := aborted_reply(str(exc)):
+                return reply
             raise
         finally:
             self.ui.end_message()

@@ -12,6 +12,7 @@ import pytest
 
 from hearth import cli
 from hearth.agent import (
+    ABORTED_LOOP_NUDGE,
     CUT_OFF_ADVICE,
     CUT_OFF_ANSWER_NOTE,
     CUT_OFF_CALLS_BEFORE_STOP,
@@ -19,15 +20,19 @@ from hearth.agent import (
     CUT_OFF_NUDGE,
     EMPTY_NUDGE,
     LONGER_REPLY_MARGIN,
+    LOOP_NOTE,
     LOOPED_CALL_ADVICE,
     MAX_NUDGES,
     OLLAMA_LONGER_REPLY,
     REPEATED_FAILURE,
+    STOPPED_CALL_NOTE,
+    STOPPED_CALL_NUDGE,
     UNCOUNTED_PROMPT,
     Agent,
     AgentUI,
     context_window,
     estimate_tokens,
+    is_turn_start,
     schema_tokens,
 )
 from hearth.bench.run import pick_models, warm_up
@@ -35,9 +40,11 @@ from hearth.config import Settings, parse_keep_alive
 from hearth.llm import (
     CUT_OFF,
     LOOPED_CALL,
+    REPETITION,
     LemonadeClient,
     OllamaClient,
     ServerError,
+    aborted_reply,
     ollama_format,
     ollama_messages,
     unparsed_call,
@@ -728,10 +735,10 @@ def test_unparsed_call_in_an_http_error() -> None:
 
 
 def replies(
-    *chats: bytes, requests: list[httpx.Request] | None = None
+    *chats: bytes | httpx.Response, requests: list[httpx.Request] | None = None
 ) -> httpx.MockTransport:
-    """An Ollama that answers each chat with the next of chats, adding each
-    chat request to requests."""
+    """An Ollama that answers each chat with the next of chats, a stream or a
+    whole response, adding each chat request to requests."""
     queue = list(chats)
     rest = fake_ollama()
 
@@ -739,7 +746,10 @@ def replies(
         if request.url.path == "/api/chat":
             if requests is not None:
                 requests.append(request)
-            return httpx.Response(200, content=queue.pop(0))
+            chat = queue.pop(0)
+            if isinstance(chat, httpx.Response):
+                return chat
+            return httpx.Response(200, content=chat)
         return rest.handle_request(request)
 
     return httpx.MockTransport(handler)
@@ -902,7 +912,9 @@ class Notices(AgentUI):
 
 
 def ollama_agent(
-    tmp_path: Path, *chats: bytes, requests: list[httpx.Request] | None = None
+    tmp_path: Path,
+    *chats: bytes | httpx.Response,
+    requests: list[httpx.Request] | None = None,
 ) -> Agent:
     return Agent(
         client=client_for(replies(*chats, requests=requests)),
@@ -1494,6 +1506,326 @@ def test_agent_stops_with_a_note_when_every_call_is_cut_off_in_an_error(
     assert not (tmp_path / "long.py").exists()
     assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY] * stop
     assert agent.last_stats.steps == agent.last_stats.longer_replies == stop
+
+
+# -- errors that name no call (#125) ---------------------------------------------
+
+# As Ollama 0.40.19 sent them for bonsai-2:27b's bank.py and guide.md, in the GPU
+# runs for #125: HTTP 500 in a second ask, since nothing came before the error.
+REPEAT_LIMIT = "prediction aborted, token repeat limit reached"
+STOPPED_XML = "XML syntax error on line 2167: unexpected EOF"
+PARTS_WRITE = {
+    "function": {
+        "name": "write_file",
+        "arguments": {"path": "long.py", "content": LONG[:200]},
+    }
+}
+
+
+def http_error(error: str) -> httpx.Response:
+    return httpx.Response(500, json={"error": error})
+
+
+def error_after(text: str, error: str) -> bytes:
+    """The error in a stream that has begun: the text came first."""
+    said = [message(content=word) for word in words_of(text)]
+    return lines(*said, {"error": error})
+
+
+def asked_after(agent: Agent) -> list[str]:
+    """What the model was told after the request, as if by the user."""
+    return [m["content"] for m in agent.messages if m["role"] == "user"][1:]
+
+
+@pytest.mark.parametrize("start", ["Ollama returned HTTP 500: ", "Ollama error: "])
+def test_an_error_that_names_no_call_is_an_aborted_reply(start: str) -> None:
+    looped = aborted_reply(start + REPEAT_LIMIT)
+    stopped = aborted_reply(start + STOPPED_XML)
+    assert looped is not None and looped.finish_reason == REPETITION
+    assert stopped is not None and stopped.finish_reason == "length"
+    for reply in (looped, stopped):
+        assert reply.aborted
+        # No tool is named, so none is made up.
+        assert reply.tool_calls == [] and reply.content == ""
+
+
+# Joined here: CodeQL flags strings joined across lines inside a list.
+QUOTES_THE_ERROR = (
+    "error parsing tool call: raw='no keys, only XML syntax error on line 2: "
+    "unexpected EOF"
+)
+WRONG_TAG = "XML syntax error on line 9: element <parameter> closed by </function>"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "model runner has crashed",
+        "unexpected EOF",
+        "prediction aborted",
+        f"{REPEAT_LIMIT} for another reason",
+        WRONG_TAG,
+        QUOTES_THE_ERROR,
+    ],
+)
+def test_other_errors_still_end_the_request(error: str, tmp_path: Path) -> None:
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(tmp_path, http_error(error), requests=requests)
+    with pytest.raises(ServerError, match="Ollama returned HTTP 500"):
+        agent.run(WRITE_LONG)
+    assert len(requests) == 1
+
+
+def test_only_ollamas_errors_are_aborted_replies() -> None:
+    assert aborted_reply(f"Lemonade error: {REPEAT_LIMIT}") is None
+    assert aborted_reply(f"Lemonade returned HTTP 500: {STOPPED_XML}") is None
+    assert aborted_reply(REPEAT_LIMIT) is None
+
+
+def test_agent_goes_on_after_a_second_ask_that_kept_repeating_itself(
+    tmp_path: Path,
+) -> None:
+    # bonsai-2:27b's bank.py: the request ended at this error, with no file.
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        dropped(),
+        http_error(REPEAT_LIMIT),
+        lines(end(tool_calls=[PARTS_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == "It is written."
+
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY, 2048, 2048]
+    assert asked_after(agent) == [ABORTED_LOOP_NUDGE]
+    assert LOOPED_CALL_ADVICE in ABORTED_LOOP_NUDGE
+    # Told by Hearth, so not where a new request starts.
+    assert not is_turn_start({"role": "user", "content": ABORTED_LOOP_NUDGE})
+    # The call has no name, so the history holds no call that failed.
+    roles = [m["role"] for m in agent.messages]
+    assert roles == ["user", "assistant", "user", "assistant", "tool", "assistant"]
+    assert (tmp_path / "long.py").read_text() == LONG[:200]
+
+
+@pytest.mark.parametrize(
+    "aborted", [http_error(REPEAT_LIMIT), error_after(WORDS, REPEAT_LIMIT)]
+)
+def test_a_reply_that_kept_repeating_itself_is_not_asked_for_again(
+    aborted: bytes | httpx.Response, tmp_path: Path
+) -> None:
+    # More room would only repeat it for longer.
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        aborted,
+        lines(end(tool_calls=[SHORT_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == "It is written."
+
+    assert num_predict(requests) == [2048] * 3
+    assert agent.last_stats.longer_replies == 0
+    assert asked_after(agent) == [ABORTED_LOOP_NUDGE]
+
+
+def test_agent_goes_on_after_a_second_ask_whose_call_stopped_in_the_middle(
+    tmp_path: Path,
+) -> None:
+    # bonsai-2:27b's guide.md: the request ended at this error, with no file.
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        dropped(),
+        http_error(STOPPED_XML),
+        lines(end(tool_calls=[PARTS_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == "It is written."
+
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY, 2048, 2048]
+    assert asked_after(agent) == [STOPPED_CALL_NUDGE]
+    assert CUT_OFF_ADVICE in STOPPED_CALL_NUDGE
+    assert not is_turn_start({"role": "user", "content": STOPPED_CALL_NUDGE})
+    roles = [m["role"] for m in agent.messages]
+    assert roles == ["user", "assistant", "user", "assistant", "tool", "assistant"]
+    assert (tmp_path / "long.py").read_text() == LONG[:200]
+
+
+@pytest.mark.parametrize(
+    "stopped", [http_error(STOPPED_XML), error_after(WORDS, STOPPED_XML)]
+)
+def test_a_call_that_stopped_in_the_middle_is_asked_for_again_with_room(
+    stopped: bytes | httpx.Response, tmp_path: Path
+) -> None:
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        stopped,
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == "It is written."
+
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY, 2048]
+    assert agent.last_stats.longer_replies == 1
+    assert asked_after(agent) == []
+    assert (tmp_path / "long.py").read_text() == LONG
+    # The limit is not what stopped it, so the notice does not say so.
+    assert isinstance(agent.ui, Notices)
+    assert agent.ui.notices == [
+        "(Ollama could not read a tool call that stopped before it was complete: "
+        f"asking again with room for {OLLAMA_LONGER_REPLY}.)"
+    ]
+
+
+def test_a_call_that_stopped_in_the_middle_gets_the_advice_without_room(
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        http_error(STOPPED_XML),
+        lines(end(tool_calls=[SHORT_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = 4_096
+
+    assert agent.run(WRITE_LONG) == "It is written."
+
+    assert num_predict(requests) == [2048] * 3
+    assert asked_after(agent) == [STOPPED_CALL_NUDGE]
+
+
+def test_a_request_ends_when_every_reply_keeps_repeating_itself(
+    tmp_path: Path,
+) -> None:
+    steps = MAX_NUDGES + 1
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        *[http_error(REPEAT_LIMIT) for _ in range(steps)],
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == LOOP_NOTE
+
+    assert num_predict(requests) == [2048] * steps
+    assert asked_after(agent) == [ABORTED_LOOP_NUDGE] * MAX_NUDGES
+    assert agent.last_stats.steps == steps
+
+
+def test_a_request_ends_when_every_call_stops_in_the_middle(tmp_path: Path) -> None:
+    steps = MAX_NUDGES + 1
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        *[http_error(STOPPED_XML) for _ in range(2 * steps)],
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == STOPPED_CALL_NOTE
+
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY] * steps
+    assert asked_after(agent) == [STOPPED_CALL_NUDGE] * MAX_NUDGES
+    assert agent.last_stats.steps == steps
+    assert isinstance(agent.ui, Notices)
+    assert agent.ui.notices[-1] == STOPPED_CALL_NOTE
+
+
+def test_the_two_errors_and_dropped_calls_share_one_limit(tmp_path: Path) -> None:
+    # Taking turns, they would otherwise go on until the step limit.
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        *[dropped(), http_error(REPEAT_LIMIT)],
+        *[dropped(), http_error(STOPPED_XML)],
+        *[dropped(), dropped()],
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    assert agent.run(WRITE_LONG) == CUT_OFF_NOTE
+
+    assert asked_after(agent) == [ABORTED_LOOP_NUDGE, STOPPED_CALL_NUDGE]
+    assert num_predict(requests) == [2048, OLLAMA_LONGER_REPLY] * 3
+
+
+def ask_serve(
+    tmp_path: Path, chats: list[bytes | httpx.Response], **body: Any
+) -> httpx.Response:
+    """What `hearth serve` answers one request, with an Ollama that sends chats."""
+    upstream = client_for(replies(*chats))
+    settings = Settings(
+        home=tmp_path / "home", model="bonsai-2:27b", permission_mode="auto"
+    )
+    server = ProxyServer(
+        ("127.0.0.1", 0), upstream, settings, cwd=tmp_path, context_tokens=WINDOW
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    request = {"messages": [{"role": "user", "content": WRITE_LONG}], **body}
+    try:
+        with httpx.Client(base_url=server.url, trust_env=False, timeout=10) as http:
+            return http.post("/chat/completions", json=request)
+    finally:
+        server.shutdown()
+        server.server_close()
+        upstream.close()
+
+
+@pytest.mark.parametrize("error", [REPEAT_LIMIT, STOPPED_XML])
+def test_serve_passes_an_error_that_names_no_call_on(
+    error: str, tmp_path: Path
+) -> None:
+    # An editor has a loop of its own, and is told what Ollama said.
+    model = {"model": "bonsai-2:27b", "tools": [WRITE]}
+    response = ask_serve(tmp_path, [http_error(error)], **model)
+    assert response.status_code == 502
+    assert response.json()["error"] == {
+        "message": f"Ollama returned HTTP 500: {error}",
+        "type": "upstream_error",
+    }
+
+    # Once the reply has begun, the error ends the stream, with no [DONE].
+    response = ask_serve(tmp_path, [error_after(WORDS, error)], **model, stream=True)
+    assert response.status_code == 200
+    events = [e.removeprefix("data: ") for e in response.text.split("\n\n") if e]
+    assert json.loads(events[-1])["error"]["message"] == f"Ollama error: {error}"
+    assert "[DONE]" not in events
+
+
+@pytest.mark.parametrize("error", [REPEAT_LIMIT, STOPPED_XML])
+def test_hearth_agent_goes_on_after_an_error_that_names_no_call(
+    error: str, tmp_path: Path
+) -> None:
+    chats = [
+        dropped(),
+        http_error(error),
+        lines(end(tool_calls=[SHORT_WRITE])),
+        lines(message(content="It is written."), end()),
+    ]
+    response = ask_serve(tmp_path, chats, model="hearth-agent")
+    assert response.status_code == 200
+    reply = response.json()["choices"][0]["message"]["content"]
+    assert reply.endswith("It is written.")
+    assert (tmp_path / "long.py").exists()
 
 
 # -- keeping the model loaded (#110) -------------------------------------------
