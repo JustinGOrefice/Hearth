@@ -150,7 +150,11 @@ Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
-take `/`.
+take `/`. When `glob`, `grep` or `replace_in_files` looks in a folder outside
+the working folder, it gives each file's whole path, as
+`C:/Users/me/notes/todo.md`, so that the model opens that file and not one in
+the working folder. Hearth's file tools and Git Bash open such a path. In
+WSL's bash the same file is `/mnt/c/Users/me/notes/todo.md`.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps

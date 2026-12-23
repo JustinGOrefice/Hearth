@@ -186,6 +186,20 @@ class ToolContext:
             candidate = self.cwd / candidate
         return candidate.resolve()
 
+    def names_in(self, searched: Path) -> Callable[[Path], str]:
+        """What a search of a folder calls the files in it, for the model to open.
+
+        That is the path inside the folder searched, which repair can find in
+        the working directory. Outside, it is the whole path: nothing looks for
+        a file there, and a bare name reads as one in the working directory.
+        Shown todo.md from a folder of notes, Qwen3.5-4B-NPU opened todo.md in
+        the working directory until it was stopped (#353).
+        """
+        # Resolved, as searched is: `cd` through a link leaves cwd as it was given.
+        if searched.is_relative_to(self.cwd.resolve()):
+            return lambda file: file.relative_to(searched).as_posix()
+        return lambda file: file.as_posix()
+
     def in_another_folder(self, path: str | Path) -> bool:
         """Whether a path that does not exist leads into another real folder.
 
@@ -1463,6 +1477,7 @@ class ReplaceInFilesTool(Tool):
         if not root.exists():
             raise ctx.missing("file or folder", root)
         base = root.parent if root.is_file() else root
+        name_of = ctx.names_in(base)
         word = _whole_word(old)
         changed: list[str] = []
         places = searched = in_longer = in_hidden = 0
@@ -1481,7 +1496,7 @@ class ReplaceInFilesTool(Tool):
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
                 continue
-            hits.append((file, relative.as_posix(), text, found))
+            hits.append((file, name_of(file), text, found))
         # Nothing is written before every file is read: a value in several
         # places is refused whole, not after the first file has changed.
         if sum(found for *_, found in hits) > 1 and not _holds_a_name(old):
@@ -2061,10 +2076,11 @@ class GlobTool(Tool):
         if not matches:
             return NO_FILES
         matches.sort(key=_mtime, reverse=True)
+        name_of = ctx.names_in(root)
         lines: list[str] = []
         size = 0
         for match in matches[: self.limit]:
-            line = match.relative_to(root).as_posix()
+            line = name_of(match)
             if lines and size + len(line) > ctx.output_limit:
                 break
             lines.append(line)
@@ -2162,7 +2178,7 @@ class GrepTool(Tool):
         includes = _expand_braces(str(include)) if include else []
         files = [root] if root.is_file() else _walk_files(root)
         searched = 0
-        base = root.parent if root.is_file() else root
+        name_of = ctx.names_in(root.parent if root.is_file() else root)
         more = "... (more matches not shown; narrow the search)"
         # In a folder search no file gets more than a quarter of the output:
         # one data file full of long matching lines would otherwise leave no
@@ -2173,7 +2189,7 @@ class GrepTool(Tool):
         for file in files:
             if includes and not any(fnmatch.fnmatch(file.name, q) for q in includes):
                 continue
-            name = file.relative_to(base).as_posix()
+            name = name_of(file)
             searched += 1
             used = left_out = 0
             for number, line in _text_lines(file):
