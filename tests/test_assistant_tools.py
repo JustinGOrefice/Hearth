@@ -1766,6 +1766,7 @@ def test_a_path_bash_printed_is_the_file_it_names(
         wrong, note = ReadFileTool().repair({"path": f"{name}/todo.md"}, ctx)
         assert Path(wrong["path"]) == notes / "todo.md" and note == ""
     assert (ctx.cwd / "todo.md").read_text() == "x = 1\n"
+    assert Path(ctx.from_bash("/tmp")) == outside
 
     # The project's own file, where another one ends the same way.
     for name in bash_names(ctx.cwd / "app" / "cli.py"):
@@ -1795,6 +1796,17 @@ def test_a_path_in_wsl_is_read_there_when_its_folder_exists(
     # /lib exists there, and lib/helpers.js is still the project's.
     args, note = ReadFileTool().repair({"path": "/lib/helpers.js"}, ctx)
     assert args == {"path": "lib/helpers.js"} and "used lib/helpers.js" in note
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_first_folder_in_wsl_may_be_a_link_windows_does_not_follow(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linux = ctx.cwd.parent / "linux"
+    linux.mkdir()
+    make_symlink(linux / "lib", linux / "not-seen", target_is_directory=True)
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: ("/", str(linux)))
+    assert Path(ctx.from_bash("/lib/x.js")) == linux / "lib" / "x.js"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
@@ -1834,7 +1846,8 @@ def test_a_file_only_where_windows_reads_the_path_is_the_one_meant(
         assert ctx.from_bash(path) == path
 
 
-def test_bash_output_is_read_as_utf_8_or_else_as_the_locale_has_it(
+@pytest.mark.skipif(os.name != "nt", reason="read in the locale's encoding elsewhere")
+def test_bash_output_on_windows_is_read_as_utf_8_or_else_as_windows_has_it(
     ctx: ToolContext,
 ) -> None:
     # Read as cp1252, a folder Café was CafÃ©: a path bash printed led nowhere,

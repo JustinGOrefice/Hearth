@@ -11,6 +11,7 @@ import fnmatch
 import functools
 import io
 import json
+import locale
 import os
 import posixpath
 import re
@@ -1113,13 +1114,16 @@ class _Drain:
             self.keep = False
             data = b"".join(self.chunks)
             self.chunks.clear()
-        # UTF-8, which bash and most programs write, or else the locale's
-        # encoding: on Windows, a folder Café came out as CafÃ©, a path to
-        # nothing (#356). "\r\n" is read as "\n", as in subprocess's text mode.
-        try:
-            return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
-        except UnicodeDecodeError:
-            return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
+        # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
+        encoding = None
+        if os.name == "nt":
+            # bash writes UTF-8 there too: read as cp1252, a folder Café came
+            # out as CafÃ©, a path to nothing (#356). Other programs may not.
+            try:
+                data.decode(encoding := "utf-8")
+            except UnicodeDecodeError:
+                encoding = locale.getencoding()
+        return io.TextIOWrapper(io.BytesIO(data), encoding, errors="replace").read()
 
 
 # The environment variable that marks every process one bash call started.

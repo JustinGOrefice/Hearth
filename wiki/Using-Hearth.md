@@ -163,7 +163,9 @@ either. They used to read `/c/Users/me/notes/todo.md` as a file under `C:\c`:
 a new file in a new folder `C:\c` (#356). You are asked about the path as
 Windows names it. The tools of MCP servers get a path as the model wrote it.
 What a command prints is read as UTF-8, or in Windows' own encoding when it is
-not UTF-8, so a folder `Café` keeps its name.
+not UTF-8, so bash's own commands show a folder `Café` under its name. `cmd`
+and PowerShell write in another encoding, and their accents can still come out
+wrong.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
