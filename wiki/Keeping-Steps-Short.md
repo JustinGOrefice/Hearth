@@ -77,6 +77,18 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **A field beside the object it belongs in.** Outlook's tools take a whole
+  email or event in one `body`. `bonsai-2:27b` gave `subject` and
+  `toRecipients` beside the `body`, where the tool lists no such argument, so
+  the list of recipients went out as text and Microsoft refused the draft.
+  An argument that an MCP server's tool does not take, but that exactly one of
+  its object arguments has a field for, is moved into that object and read as
+  that field's type, before you are asked about the call. The model is told.
+  One the object has already stays where it is. Checked with version 0.204.1
+  of the Outlook server and a stand-in for Microsoft: the draft's recipients
+  went out as a list. With the new times given beside `body`, a change to an
+  event went out without them before, and the server said it had worked; now
+  they are in it (#251).
 - **Arguments that are almost JSON.** gpt-oss writes a trailing comma
   (`{"path": "notes.txt",}`) or a stray quote after a number
   (`"limit": 50"}`), and asking again for valid JSON costs a step. Outside
@@ -222,6 +234,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
   a run of failed calls, and a server with no `read_only` tool gets none.
+  Nor is there a look after a call that Microsoft refused for how it was
+  written (`BadRequest` and the like): what is in the mailbox says nothing
+  about that. The next call is run, and counts as failed if it fails too.
+  Before, `bonsai-2:27b` sent an Outlook draft that could not work, looked at
+  the mail, and sent it again until it was interrupted, since each look began
+  the count of failed calls again (#251).
 
   On the GPU, without the look, `ornith-1.5:9b` passed 23 of 25 (five runs
   of each of the five home tasks), with 64 failed calls and 15 messages

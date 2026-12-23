@@ -291,6 +291,17 @@ LOOK_FIRST = (
     "change things wait until you have looked. Call {readers} to see what is "
     "there and what state it is in, then act on what it shows."
 )
+# A look cannot help a call that the server refused for how it was written:
+# Microsoft Graph's codes for a request it could not read, or with a field of
+# the wrong shape. Refused so, bonsai-2:27b sent the same Outlook draft again,
+# was told to look, listed the mail and sent it once more, over and over: each
+# look that worked began the count of failed calls again, so nothing stopped it
+# (#251). After such a refusal the next call is run, and the word after
+# FAILURES_BEFORE_NUDGE of them names no tool to look with. Not every 400 is
+# one: Graph's ErrorInvalidIdMalformed is a guessed id, which a look puts right.
+_MISBUILT = re.compile(
+    r"\b(?:BadRequest|RequestBodyRead|UnableToDeserializePostBody)\b"
+)
 # A "no" to a permission question ends the turn. Told only that the user had
 # declined and to ask them how to proceed, a model sent the same bash command
 # three more times, to be asked about each, until the user stopped it (#230).
@@ -813,9 +824,10 @@ class Agent:
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
-    # with its tool. A call that works, to any tool, starts the count again;
-    # a failed call to one of Hearth's own tools neither ends it nor counts.
-    _failing: list[tuple[McpTool, str]] = field(
+    # with its tool, and whether the server refused it for how it was written
+    # (_MISBUILT). A call that works, to any tool, starts the count again; a
+    # failed call to one of Hearth's own tools neither ends it nor counts.
+    _failing: list[tuple[McpTool, str, bool]] = field(
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
@@ -1428,7 +1440,11 @@ class Agent:
                 return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
-            if isinstance(tool, McpTool) and not tool.read_only:
+            if (
+                isinstance(tool, McpTool)
+                and not tool.read_only
+                and not _MISBUILT.search(str(exc))
+            ):
                 self._hold_acts(tool.server)
             return self._fail(call, "tool-error", f"Error: {exc}", tool)
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
@@ -1722,9 +1738,11 @@ class Agent:
 
     def _failing_nudge(self) -> str:
         """The message for the failed calls in `_failing`, with the tools of
-        their servers that only read, other than the ones that failed."""
-        failed = [tool for tool, _ in self._failing]
+        their servers that only read, other than the ones that failed. None,
+        if every call was refused for how it was written (_MISBUILT)."""
+        failed = [tool for tool, _, _ in self._failing]
         servers = list(dict.fromkeys(tool.server for tool in failed))
+        look = not all(misbuilt for _, _, misbuilt in self._failing)
         readers = [
             tool.name
             for tool in self.tools.values()
@@ -1732,8 +1750,9 @@ class Agent:
             and tool.read_only
             and tool.server in servers
             and tool not in failed
+            and look
         ]
-        return failing_nudge([text for _, text in self._failing], servers, readers)
+        return failing_nudge([text for _, text, _ in self._failing], servers, readers)
 
     def _readers(self, server: str) -> list[McpTool]:
         """The server's tools that its entry in mcp.json lists as read_only."""
@@ -1828,7 +1847,8 @@ class Agent:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
         if isinstance(tool, McpTool):
-            self._failing.append((tool, f"{tool.name} {tool.summary(call.arguments)}"))
+            text = f"{tool.name} {tool.summary(call.arguments)}"
+            self._failing.append((tool, text, bool(_MISBUILT.search(result))))
         # Something else happened: the next call is not one in a row.
         self._last_call, self._in_a_row = None, 0
         self.ui.tool_end(call.name, result, ok=False)

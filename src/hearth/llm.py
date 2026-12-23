@@ -914,6 +914,15 @@ def _xml_value(
     return value if isinstance(decoded, str) else decoded
 
 
+def read_text_value(text: str, spec: Any) -> Any:
+    """A value that came as text, read as an XML-style call's is for a
+    parameter with the schema spec: `[{"a": 1}]` as a list where it takes one,
+    and as it is where it takes only text."""
+    takes = _takes_containers(spec)
+    containers = tuple(kind for kind in (list, dict) if kind in takes)
+    return _xml_value(text, _takes_text(spec), quoted=True, containers=containers)
+
+
 def _is_text_parameter(
     tools: Sequence[dict[str, Any]] | None, tool: str, key: str
 ) -> bool:

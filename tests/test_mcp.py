@@ -2010,6 +2010,123 @@ def test_when_no_look_works_the_call_is_held_back_and_counts_as_failed(
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (0, 1)
 
 
+MESSAGE = {
+    "type": "object",
+    "required": ["body"],
+    "properties": {
+        "confirm": {"type": "boolean"},
+        "body": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": ["string", "null"]},
+                "toRecipients": {"type": "array", "items": {"type": "object"}},
+                "isDraft": {"type": ["boolean", "null"]},
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": ["string", "null"]},
+                        "contentType": {"type": "string", "enum": ["text", "html"]},
+                    },
+                },
+            },
+        },
+    },
+}
+TEXT = {"content": "Thursday works.", "contentType": "text"}
+TO = [{"emailAddress": {"address": "sam@example.com"}}]
+
+
+class Outlook(Host):
+    """Microsoft's answer to a draft whose recipients are not a list."""
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        self.calls.append((server, tool, args))
+        if tool == "create-draft-email" and not isinstance(
+            args["body"].get("toRecipients"), list
+        ):
+            raise ToolError(
+                '{"error":"Microsoft Graph API error: 400  - {\\"error\\":{\\"code\\":'
+                '\\"BadRequest\\",\\"message\\":\\"Property toRecipients in payload has '
+                'a value that does not match schema.\\"}}"}'
+            )
+        return "ok"
+
+
+def outlook_tools(host: Host) -> list[McpTool]:
+    look = McpTool(host, "outlook", "list-mail-messages", "", {}, read_only=True)
+    return [McpTool(host, "outlook", "create-draft-email", "", MESSAGE), look]
+
+
+def test_fields_given_beside_the_object_that_holds_them_are_put_inside(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # What bonsai-2:27b sent for an Outlook draft (#251): the recipients came
+    # as text, since no schema says what they are at the top of the call.
+    host = Outlook()
+    given = {"body": TEXT, "subject": "Thursday", "toRecipients": json.dumps(TO)}
+    model = Model(
+        calling("outlook_create-draft-email", given), Completion("The draft is ready.")
+    )
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == "The draft is ready."
+    sent = {**TEXT, "subject": "Thursday", "toRecipients": TO}
+    assert host.calls == [("outlook", "create-draft-email", {"body": sent})]
+    assert results(agent) == [
+        "(outlook_create-draft-email takes subject, toRecipients inside body: "
+        "put there.)\nok"
+    ]
+    # The call as the model wrote it is left as it was.
+    assert given == {
+        "body": TEXT,
+        "subject": "Thursday",
+        "toRecipients": json.dumps(TO),
+    }
+
+
+def test_only_a_field_with_one_place_to_go_is_put_inside() -> None:
+    tool = outlook_tools(Host())[0]
+    # Text stays text where the field takes text, and other values are read.
+    args, _ = tool.coerce({"body": TEXT, "subject": "[1]", "isDraft": "true"})
+    assert args == {"body": {**TEXT, "subject": "[1]", "isDraft": True}}
+    # With no body at all, one is made of what was given beside it.
+    assert tool.coerce({"subject": "Hi"})[0] == {"body": {"subject": "Hi"}}
+    # A field the tool takes there, one body has already, one nothing takes,
+    # and one beside a body that is not an object stay where they are.
+    for untouched in [
+        {"body": {"subject": "Hi"}, "confirm": True},
+        {"body": {"subject": "Hi"}, "subject": "Hello"},
+        {"body": TEXT, "colour": "red"},
+        {"body": "Thursday works.", "subject": "Hi"},
+    ]:
+        assert tool.coerce(untouched) == (untouched, "")
+    # Nor is one moved that two objects could hold.
+    inside = {"type": "object", "properties": {"name": {"type": "string"}}}
+    two = {"properties": {"source": inside, "target": inside}}
+    copy = McpTool(Host(), "files", "copy", "", two)
+    assert copy.coerce({"name": "x"}) == ({"name": "x"}, "")
+
+
+def test_a_call_refused_for_how_it_was_written_waits_for_no_look(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Told to look after each refusal, bonsai-2:27b listed the mail and sent
+    # the same draft again, and each look began the count of failed calls
+    # again, so nothing stopped it (#251).
+    settings.max_steps = 25
+    host = Outlook()
+    draft = {"body": {"subject": "Thursday", "toRecipients": "sam@example.com"}}
+    model = Model(*(calling("outlook_create-draft-email", draft) for _ in range(25)))
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == FAILING_NOTE
+    assert not any(text.startswith("Not run") for text in results(agent))
+    assert {tool for _, tool, _ in host.calls} == {"create-draft-email"}
+    assert len(host.calls) == 3 * FAILURES_BEFORE_NUDGE
+    # The word after three of them names no tool to look with.
+    assert said(agent)[1].endswith(FAILING_NUDGE_END)
+
+
 def test_a_look_that_breaks_does_not_end_the_turn(
     settings: Settings, tmp_path: Path
 ) -> None:
