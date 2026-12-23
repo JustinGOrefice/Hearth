@@ -448,10 +448,11 @@ Vulkan, Hearth's window, 2026-12-12). Memory was measured with main at
   in none of its three runs, with thinking off or on, and the changes to
   Hearth tried for it did not fix that (#174). `Qwen3.5-9B-GGUF` with thinking
   on passed all three. Asked for one line on each of the 42 functions in a
-  file of 1,504 lines (`long-report-doc`), it reads a few of its pages at
-  most. With thinking on it read the first and wrote 3 or 4 of the 42; with
-  thinking off it read four or five and answered without writing the file.
-  It passed none of 66 runs, and `gpt-oss-20b-NPU` none of 30 (#175).
+  file of 1,504 lines (`long-report-doc`), `Qwen3.5-4B-NPU` reads a few of
+  the file's pages at most. With thinking on it read the first and wrote 3
+  or 4 of the 42; with thinking off it read four or five and answered without
+  writing the file. It passed none of 66 runs, and `gpt-oss-20b-NPU` none of
+  30 (#175).
   `Qwen3.5-9B-GGUF` with thinking on searches the file with `grep` and wrote
   all 42 in 2 of 3 runs on 2026-12-22; the third was cut short when the laptop
   slept. On 2026-12-12 it had stopped at 6 in all three.
