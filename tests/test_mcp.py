@@ -1820,6 +1820,25 @@ def test_failing_on_after_two_words_from_the_user_ends_the_turn(
     assert ui.notices == [FAILING_NOTE]
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+def test_the_same_failing_call_to_a_server_keeps_the_count_of_failed_calls(
+    read_only: bool, settings: Settings, tmp_path: Path
+) -> None:
+    # Hearth's own tools stop at the fourth such call. A server's have this
+    # count, which names the tool to look with, and get no second message for
+    # the same calls.
+    settings.max_steps = 25
+    model = Model(*(turn_on(n, "door") for n in range(25)))
+    ui = Notes()
+    bridge = FakeBridge(house_tools(House(), read_only=read_only))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, ui=ui, mcp=bridge
+    )
+    assert agent.run("Is the front door locked?") == FAILING_NOTE
+    assert [text[:12] for text in said(agent)[1:]] == ["Your last 3 "] * 2
+    assert ui.notices == [FAILING_NOTE]
+
+
 def results(agent: Agent) -> list[str]:
     return [m["content"] for m in agent.messages if m["role"] == "tool"]
 

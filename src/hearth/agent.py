@@ -191,6 +191,24 @@ REPEAT_NOTE = (
     "Try asking again in other words.)"
 )
 REPEATS_BEFORE_NUDGE = 2
+# Sent instead when the call failed each of those three times, which leaves no
+# result to use. Asked for a reminder every weekday, on a version that had none
+# that repeat, bonsai-2:27b made 25 remind calls, until the step limit, and all
+# were refused. 24 were the same call, answered with REPEATED_FAILURE from its
+# second time on. No model has been run with these words yet.
+FAILED_REPEAT_NUDGE = (
+    "You have made the same call three times in a row and it failed each time. "
+    "Do not make it again: it will not work. Read what the error says is wrong. "
+    "If another call can do what was asked, make that one. If not, say what you "
+    "tried and what the error said."
+)
+FAILED_REPEAT_NOTE = (
+    "(Stopped: the model kept making the same {tool} call, and it failed each "
+    "time. Try asking again in other words. The last error: {error})"
+)
+# The most characters of the error that FAILED_REPEAT_NOTE quotes: enough for all
+# of remind's longest, which ends with what cannot be repeated.
+ERROR_QUOTED = 400
 # Sent after this many searches in a row have found nothing, whatever their
 # arguments. Asked about something that was not in the project, Qwen3.5 went
 # round four spellings of one search (x|X, x with ignore_case, ...) 16 times:
@@ -409,7 +427,7 @@ _MENTIONS_JSON = re.compile(
 )
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
-    UNREAD_CALL_NUDGE, THINKING_NUDGE,
+    UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -819,10 +837,13 @@ class Agent:
     # Whether a request has gone out with ARGUMENT_REMOVED in an earlier
     # call. Before that the model cannot have copied the note from one.
     _sent_note: bool = field(default=False, init=False, repr=False)
-    # The last call that succeeded this turn with nothing failing since, and
-    # how many times in a row it has now repeated its result.
+    # The last call this turn, with the kind of failure in front if it failed,
+    # and how many times in a row it has now repeated its result or failed so.
+    # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
+    # That call's tool and error, if it failed.
+    _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
@@ -1009,6 +1030,7 @@ class Agent:
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
+        told: str | None = None  # _last_call when the model was last told so
         try:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
@@ -1184,11 +1206,14 @@ class Agent:
                 if stuck or lost or failing:
                     # Going round in circles. Say so; if the same call comes
                     # again all the same, more steps would only repeat it.
-                    if (stuck and self._in_a_row > REPEATS_BEFORE_NUDGE) or (
-                        circles >= MAX_NUDGES
-                    ):
+                    # One reply can hold the call four times: then it is told
+                    # first all the same.
+                    again = self._in_a_row > REPEATS_BEFORE_NUDGE
+                    if (again and told == self._last_call) or circles >= MAX_NUDGES:
                         note = (
-                            REPEAT_NOTE
+                            failed_repeat_note(*self._last_error)
+                            if stuck and self._last_error
+                            else REPEAT_NOTE
                             if stuck
                             else UNFOUND_NOTE
                             if lost
@@ -1199,15 +1224,21 @@ class Agent:
                         return note
                     circles += 1
                     stats.nudges += 1
-                    nudge = (
-                        REPEAT_NUDGE
-                        if stuck
-                        else unfound_nudge(self._unfound)
-                        if lost
-                        else self._failing_nudge()
-                    )
-                    self._unfound.clear()
-                    self._failing.clear()
+                    told = self._last_call
+                    if stuck and self._last_error:
+                        # Says nothing of the searches and the calls to servers
+                        # counted so far, which such a call does not end.
+                        nudge = FAILED_REPEAT_NUDGE
+                    else:
+                        nudge = (
+                            REPEAT_NUDGE
+                            if stuck
+                            else unfound_nudge(self._unfound)
+                            if lost
+                            else self._failing_nudge()
+                        )
+                        self._unfound.clear()
+                        self._failing.clear()
                     self.messages.append({"role": "user", "content": nudge})
         except BaseException:
             self._repair_history()
@@ -1724,6 +1755,7 @@ class Agent:
         repeats = self._repeats.get(key, -1) + 1 if same else 0
         in_a_row = self._in_a_row + 1 if same and key == self._last_call else 0
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
+        self._last_error = None
         if earlier is not None and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
@@ -1853,8 +1885,11 @@ class Agent:
     ) -> str:
         """tool: the tool the call was for, when the call got as far as its
         arguments being checked, asked about or run."""
+        error = result
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
+        if tool is not None:  # read as the tool reads it, as for one that works
+            key = self._call_key(tool, tool.coerce(tool.adapt(call.arguments)[0])[0])
         # A cut-off call that came with none of its text (Ollama's error names
         # only the tool) cannot be told from the one before it.
         unseen = call.cut_off and not (call.raw_arguments or call.arguments)
@@ -1865,7 +1900,24 @@ class Agent:
             text = f"{tool.name} {tool.summary(call.arguments)}"
             self._failing.append((tool, text, bool(_MISBUILT.search(result))))
         # Something else happened: the next call is not one in a row.
-        self._last_call, self._in_a_row = None, 0
+        # ...unless it is this call again and fails in the same way, which is
+        # told by the kind of failure: the error for a reminder there is none of
+        # lists the others with the minutes left, so it changes by itself. Left
+        # out are the calls another count stops (_failing, and
+        # CUT_OFF_CALLS_BEFORE_STOP, which passes over a call cut in a loop), and
+        # those that came with no arguments to tell one from the next by.
+        failed = f"{kind} {key}"
+        unread = call.parse_error and not call.arguments
+        if (
+            isinstance(tool, McpTool)
+            or (call.cut_off and call.parse_error != LOOPED_CALL)
+            or (unread and call.raw_arguments in ("", "{}"))
+        ):
+            self._last_call, self._in_a_row = None, 0
+        else:
+            self._in_a_row = self._in_a_row + 1 if failed == self._last_call else 0
+            self._last_call = failed
+            self._last_error = (tool.name if tool else call.name, error)
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
@@ -2080,6 +2132,15 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
         f"Your last {len(calls)} calls to {' and '.join(servers)} tools failed:\n"
         f"{listing}\n{FAILING_NUDGE_GUESS}{look}"
     )
+
+
+def failed_repeat_note(tool: str, error: str) -> str:
+    """The note that ends a request whose same call kept failing: which tool's,
+    and the start of what the last error said."""
+    said = " ".join(error.removeprefix("Error: ").split())
+    if len(said) > ERROR_QUOTED:
+        said = said[: ERROR_QUOTED - 1].rstrip() + "…"
+    return FAILED_REPEAT_NOTE.format(tool=tool, error=said)
 
 
 def run_tests_nudge(tests: list[str]) -> str:

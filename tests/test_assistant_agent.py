@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
+from hearth import reminders
 from hearth.agent import (
     ARGUMENT_REMOVED,
     COMPACT_OVER,
@@ -23,6 +24,7 @@ from hearth.agent import (
     EDIT_AS_TEXT_NUDGE,
     EMPTY_NOTE,
     EMPTY_NUDGE,
+    FAILED_REPEAT_NUDGE,
     KEEP_RECENT_TOOL_RESULTS,
     LOOP_NOTE,
     LOOP_NUDGE,
@@ -92,6 +94,7 @@ from hearth.tools import (
     ReadFileTool,
     Tool,
     ToolContext,
+    ToolError,
     default_tools,
 )
 
@@ -1676,6 +1679,324 @@ def test_a_call_that_still_repeats_after_that_ends_the_turn(
     model = FakeModel(grep(1), grep(2), bad, grep(3), grep(4), Completion("No."))
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("where do we call Legistar?") == "No."
+
+
+def user_messages(agent: Agent) -> list[str]:
+    return [m["content"] for m in agent.messages if m["role"] == "user"]
+
+
+def one_call(name: str, n: int, **arguments: Any) -> Completion:
+    return Completion("", tool_calls=[call(name, f"c{n}", **arguments)])
+
+
+def test_the_same_call_that_keeps_failing_ends_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Asked for a reminder every weekday, on a version that had none that
+    # repeat, bonsai-2:27b made 25 remind calls, until the step limit: one,
+    # another, and then the first again each time. All were refused, and the
+    # user was asked about the first one six times before answering "always".
+    def remind(n: int, when: str) -> Completion:
+        return one_call("remind", n, when=when, text="Join standup")
+
+    settings.max_steps = 25
+    when = "whenever standup is"
+    model = FakeModel(
+        remind(0, when), remind(1, "at standup"), *(remind(n, when) for n in range(23))
+    )
+    agent = make_agent(model, settings, tmp_path, mode="ask")
+    asked: list[str] = []
+
+    def confirm(tool: Tool, args: dict[str, Any]) -> str:
+        asked.append(args["when"])
+        return "y"
+
+    agent.policy.confirm = confirm
+    request = "can you remind me every weekday at 9 to join standup?"
+
+    note = agent.run(request)
+
+    # Three in a row, the message, and once more: not 25.
+    assert asked == [when, "at standup", when, when, when, when]
+    assert agent.last_stats.steps == 6
+    assert user_messages(agent) == [request, FAILED_REPEAT_NUDGE]
+    assert [m["role"] for m in model.requests[5][-2:]] == ["tool", "user"]
+    assert agent.last_stats.nudges == 1
+    assert note.startswith(
+        "(Stopped: the model kept making the same remind call, and it failed each "
+        "time. Try asking again in other words. The last error: Hearth could not "
+        "read 'whenever standup is' as a time. Give it as 'in 20 minutes', "
+    )
+    assert agent.messages[-1] == {"role": "assistant", "content": note}
+    assert [e for e in agent.ui.events if e[0] == "notice"] == [("notice", note)]
+
+
+def test_a_model_that_heeds_the_word_about_its_failing_call_goes_on(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "notes.txt").write_text("buy milk\n")
+    model = FakeModel(
+        *(one_call("read_file", n, path="todo.txt") for n in range(3)),
+        one_call("read_file", 3, path="notes.txt"),
+        Completion("There is no todo.txt. notes.txt says to buy milk."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("read my todo").startswith("There is no todo.txt.")
+
+    assert user_messages(agent) == ["read my todo", FAILED_REPEAT_NUDGE]
+    assert agent.last_stats.nudges == 1
+    # Not a request of the user's, for the turns counted and the ones trimmed.
+    assert not is_turn_start({"role": "user", "content": FAILED_REPEAT_NUDGE})
+    # Told in the middle of a job that it may finish, a model tends to.
+    assert "final answer" not in FAILED_REPEAT_NUDGE
+
+
+@pytest.mark.parametrize(
+    ("failing", "error"),
+    [
+        (call("teleport", to="mars"), "there is no tool named 'teleport'"),
+        (
+            ToolCall("c", "glob", {}, '{"pattern": *}', parse_error="not JSON"),
+            "not JSON. Call glob again with valid JSON.",
+        ),
+        (call("read_file"), "missing required argument(s): path"),
+        (call("bash", command="rm -rf /"), "Blocked: this command could destroy"),
+        (call("read_file", path="nope.txt"), "no such file: "),
+        # Cut off where it repeated itself, which has no stop of its own.
+        (
+            ToolCall("c", "write_file", {"path": "x.csv", "content": "0,0,0"},
+                     parse_error=LOOPED_CALL, cut_off=True),
+            "the reply got stuck repeating itself",
+        ),
+    ],
+)  # fmt: skip
+def test_a_call_that_keeps_failing_is_stopped_whatever_the_failure(
+    failing: ToolCall, error: str, settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_steps = 25
+    model = FakeModel(*[Completion("", tool_calls=[failing]) for _ in range(25)])
+    agent = make_agent(model, settings, tmp_path)
+
+    note = agent.run("go")
+
+    assert note.startswith(f"(Stopped: the model kept making the same {failing.name} ")
+    assert f"The last error: {error}" in note
+    assert "already made" not in note  # REPEATED_FAILURE is for the model
+    assert agent.last_stats.steps == 4
+    assert user_messages(agent) == ["go", FAILED_REPEAT_NUDGE]
+
+
+def test_a_tool_that_crashes_on_the_same_call_is_stopped_too(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(self: ReadFileTool, args: dict[str, Any], ctx: ToolContext) -> str:
+        raise RuntimeError("word " * 100)
+
+    monkeypatch.setattr(ReadFileTool, "run", crash)
+    settings.max_steps = 25
+    model = FakeModel(*(one_call("read_file", n, path="a.txt") for n in range(25)))
+    agent = make_agent(model, settings, tmp_path)
+    note = agent.run("read a.txt")
+    assert agent.last_stats.steps == 4
+    # A long error is cut.
+    assert "The last error: RuntimeError: word word" in note
+    assert note.endswith("word…)") and len(note) < 550
+
+
+def test_failed_calls_that_differ_are_not_stopped(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A model that corrects its edit step by step is doing its work, and so is
+    # one that comes back to a call after others.
+    (tmp_path / "a.py").write_text("LIMIT = 10\n")
+
+    def edit(n: int, old: str) -> Completion:
+        return one_call("edit_file", n, path="a.py", old_text=old, new_text="LIMIT = 5")
+
+    tries = ["limit: 10", "limit=10", "Limit is 10", "limit ten", "the limit", "ten"]
+    settings.max_steps = 25
+    model = FakeModel(
+        *(edit(n, old) for n, old in enumerate(tries)),
+        *(edit(n, tries[n % 2]) for n in range(8)),
+        edit(20, tries[0]),
+        edit(21, tries[1]),
+        edit(22, tries[1]),
+        edit(23, "LIMIT = 10"),
+        Completion("The limit is 5."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("set the limit to 5") == "The limit is 5."
+    assert (tmp_path / "a.py").read_text() == "LIMIT = 5\n"
+    assert agent.last_stats.nudges == 0
+
+
+def test_a_failing_command_is_a_result_and_may_be_run_again_after_an_edit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def check(n: int) -> Completion:
+        return one_call("bash", n, command="echo broken && false")
+
+    def edit(n: int) -> Completion:
+        return one_call("write_file", n, path="a.txt", content=f"try {n}\n")
+
+    settings.max_steps = 25
+    rounds = [step(n) for n in range(5) for step in (edit, check)]
+    agent = make_agent(FakeModel(*rounds, Completion("No.")), settings, tmp_path)
+    assert agent.run("fix it") == "No."
+    assert tool_results(agent)[1].endswith("[exit code 1]")
+    assert agent.last_stats.nudges == 0
+
+    # Run again with nothing in between, it is a call that repeats its result.
+    agent = make_agent(FakeModel(*map(check, range(25))), settings, tmp_path)
+    assert agent.run("fix it") == REPEAT_NOTE
+    assert user_messages(agent)[1:] == [REPEAT_NUDGE]
+    assert agent.last_stats.steps == 4
+
+
+def test_one_failing_call_under_several_spellings_is_one_call(
+    settings: Settings, tmp_path: Path
+) -> None:
+    spellings: list[dict[str, Any]] = [
+        {"path": "nope.txt"},
+        {"path": "./nope.txt"},
+        {"file_path": str(tmp_path / "nope.txt")},
+        {"path": "nope.txt"},
+    ]
+    model = FakeModel(*(one_call("read_file", n, **a) for n, a in enumerate(spellings)))
+    agent = make_agent(model, settings, tmp_path)
+    assert "same read_file call" in agent.run("read nope.txt")
+    marked = [REPEATED_FAILURE in r for r in tool_results(agent)]
+    assert marked == [False, True, True, True]
+
+
+def test_an_error_that_tells_the_time_is_still_the_same_failure(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The error lists the reminders there are, each with the time left.
+    clock = datetime(2026, 12, 22, 9, 0).astimezone()
+
+    def now() -> datetime:
+        nonlocal clock
+        clock += timedelta(minutes=1)
+        return clock
+
+    monkeypatch.setattr(reminders, "now", now)
+    settings.max_steps = 25
+    model = FakeModel(
+        one_call("remind", 0, when="in 3 hours", text="Lunch"),
+        *(one_call("reminders", n, cancel=7) for n in range(1, 25)),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    note = agent.run("cancel the standup reminder")
+
+    errors = [r.removesuffix(f"\n{REPEATED_FAILURE}") for r in tool_results(agent)[1:]]
+    assert len(set(errors)) == len(errors) == 4
+    assert "there is no reminder 7. Reminders: 1. " in note
+
+
+def test_a_call_that_worked_and_then_failed_is_not_one_in_a_row(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes = iter("ok ok fail fail ok ok fail fail ok".split())
+
+    def run(self: ReadFileTool, args: dict[str, Any], ctx: ToolContext) -> str:
+        if next(outcomes) == "fail":
+            raise ToolError("the disk is busy")
+        return "buy milk"
+
+    monkeypatch.setattr(ReadFileTool, "run", run)
+    settings.max_steps = 25
+    model = FakeModel(
+        *(one_call("read_file", n, path="a.txt") for n in range(9)), Completion("Milk.")
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("read a.txt") == "Milk."
+    assert agent.last_stats.nudges == 0
+
+    # Nor does a failure before it make a call that works a failing one.
+    model = FakeModel(
+        one_call("web_apis", 0),
+        *(one_call("glob", n, pattern="*.md") for n in range(1, 5)),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("find the notes") == REPEAT_NOTE
+    assert user_messages(agent)[1:] == [REPEAT_NUDGE]
+
+
+@pytest.mark.parametrize(
+    ("path", "nudge"), [("nope.txt", FAILED_REPEAT_NUDGE), ("a.txt", REPEAT_NUDGE)]
+)
+def test_a_call_repeated_within_one_reply_is_told_before_it_is_stopped(
+    path: str, nudge: str, settings: Settings, tmp_path: Path
+) -> None:
+    # The model wrote all of them before it saw what the first one gave.
+    (tmp_path / "a.txt").write_text("buy milk\n")
+    calls = [call("read_file", f"c{n}", path=path) for n in range(5)]
+    model = FakeModel(
+        Completion("", tool_calls=calls), one_call("read_file", 9, path=path)
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("read it").startswith("(Stopped: the model kept making the same ")
+    assert user_messages(agent)[1:] == [nudge]
+
+
+def test_a_third_run_of_a_failing_call_ends_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.max_steps = 25
+    model = FakeModel(
+        *(one_call("read_file", n, path=f"{p}.txt") for p in "abcd" for n in range(3))
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert "same read_file call" in agent.run("read them")
+    assert agent.last_stats.steps == 9
+    assert agent.last_stats.nudges == MAX_NUDGES
+
+
+def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A failed call in between neither ends a run of searches nor counts.
+    settings.max_steps = 25
+    model = FakeModel(
+        one_call("grep", 0, pattern="stripe"),
+        one_call("grep", 1, pattern="Stripe"),
+        *(one_call("read_file", n, path="stripe.py") for n in range(3)),
+        one_call("grep", 2, pattern="payments"),
+        Completion("It is not there."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("where do we call Stripe?") == "It is not there."
+    first, second = user_messages(agent)[1:]
+    assert first == FAILED_REPEAT_NUDGE
+    assert second.startswith("Your last 3 searches found nothing:\n")
+
+
+def test_calls_with_a_rule_of_their_own_get_no_word_about_failing_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The same call, cut off at the same place each time: CUT_OFF_NOTE after
+    # five, and no message before it.
+    settings.max_steps = 25
+    model = FakeModel(*(_cut_write(f"c{n}", "a = 1\n") for n in range(25)))
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("write big.py") == CUT_OFF_NOTE
+    assert agent.last_stats.steps == CUT_OFF_CALLS_BEFORE_STOP
+    assert user_messages(agent) == ["write big.py"]
+
+    # Ollama's error for a call that is not JSON can name the tool and give no
+    # more: whether the call was the same is not known.
+    for raw in ("", "{}"):
+        unread = ToolCall("c", "edit_file", {}, raw, parse_error="could not be read")
+        model = FakeModel(
+            *[Completion("", tool_calls=[unread])] * 5, Completion("I could not.")
+        )
+        agent = make_agent(model, settings, tmp_path)
+        assert agent.run("edit a.py") == "I could not."
+        assert agent.last_stats.nudges == 0
 
 
 def test_searches_in_a_row_that_find_nothing_get_a_word_from_the_user(

@@ -190,6 +190,25 @@ Small models waste steps in a few regular ways, and the agent handles each:
   steps. A path spelled another way (`api.py`, `./api.py`, the full path),
   or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
   it gets no remark.
+- **A call that keeps failing.** Asked for a reminder every weekday, on a
+  version that had none that repeat, `bonsai-2:27b` used all 25 steps and
+  about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
+  25 were one call, though from its second time on the result said that this
+  exact call had failed and not to repeat it. Now, when the same call has
+  failed three times in a row, the model gets a message like one from you: to
+  read what the error says is wrong, and to make another call or say what it
+  tried. If the same call comes yet again, the request ends with a note that
+  names the tool and quotes the last error. No model has been run with that
+  message yet. "The same call" is told as above, and it has to fail in the
+  same way (refused, say, or an error from the tool). The error's words may
+  change, since some hold the time left until a reminder.
+  Failed calls that differ are not counted, so a model can correct an edit
+  step by step, and any other call in between starts the count again. A
+  command that ends with an exit code other than 0 is a result, not a failed
+  call: with the same output each time, and nothing in between, it is a
+  repeated call. Calls to MCP servers' tools and calls cut off by the token
+  limit have counts of their own. A call that Hearth could not read, and of
+  whose arguments nothing came, is not counted, since it may not be the same.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
   (`stripe|Stripe`, then `stripe` with `ignore_case`), which
@@ -207,8 +226,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   servers' tools that fail, whatever their arguments, it gets a message like
   one from you that lists them and says that guessing again will not work.
   Refused by the server, by you at the prompt, or for a missing argument all
-  count; a call that works, to any tool, starts the count again. If the
-  server's entry in `mcp.json` lists tools as `read_only`, the message names
+  count; a call that works, to any tool, starts the count again. The same call
+  over and over has this count too, not the one for a call that keeps failing.
+  If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
   third run of failed calls ends the request with a note. The message was
