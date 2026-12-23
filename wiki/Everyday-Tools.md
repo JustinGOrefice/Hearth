@@ -193,7 +193,7 @@ again.
 Google's access token lasts an hour. After that, Hearth gets a new one
 itself, with the refresh token from the sign-in and without the browser. A
 sign-in made in personal mode on December 12, 2026 was still renewed on
-December 21. So the 7-day limit Google sets for apps whose status is
+December 22. So the 7-day limit Google sets for apps whose status is
 "Testing" does not apply to it (#250).
 
 If the client secret changes, because it was rotated in the console, every
@@ -489,7 +489,7 @@ Not yet followed with a real account:
 - **"Use this client for an AI-powered agent".** A Desktop client made in
   personal mode signed in, and its calls worked. Whether that setting was
   needed for it is not checked.
-- **How long a Google sign-in lasts past nine days.** It renews itself, and
+- **How long a Google sign-in lasts past ten days.** It renews itself, and
   outlasted the 7-day limit for "Testing" apps (see [Sign in](#3-sign-in)).
   Whether it ends at some later point is not known.
 - **The scopes** that drafts and changing events need: reading works with
@@ -519,9 +519,12 @@ Not yet followed with a real account:
   it asked for the newest five, and the server gave them newest first. On
   the calendar, with the prompt's time zone, it asked for the right days,
   and gave the right times once the server gave them in New York's zone
-  (see [What to ask](#what-to-ask)). Not checked: which permissions the
-  sign-in screen lists, how long the sign-in lasts, the models' answers
-  about a mailbox with recent mail in it, drafts, a clash that overlaps,
-  creating and changing events, and sending. `get-calendar-view` needs a
+  (see [What to ask](#what-to-ask)). The sign-in still worked 11 days later,
+  without a new device code (#250). Asked again that day about a mailbox
+  whose newest email was years old, the model searched for that week's mail
+  over and over until Hearth stopped it. Not checked: which permissions the
+  sign-in screen lists, whether the sign-in ends at some later point, the
+  models' answers about a mailbox with recent mail in it, drafts, a clash
+  that overlaps, creating and changing events, and sending. `get-calendar-view` needs a
   start and an end time, and `list-mail-messages` takes Graph's `$filter`
   and `$search`.
