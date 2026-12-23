@@ -3691,8 +3691,11 @@ def test_an_answer_cut_off_at_the_limit_says_so(
     # It stopped in the middle of a sentence, and nothing said why.
     settings.max_tokens = 600
     cut = "To turn on dark mode:\n1. Open Settings.\n2. Choose"
+    # Only Ollama drops a cut-off call, so here a short text is an answer too,
+    # however many tokens the server counted.
+    usage = {"prompt_tokens": 3000, "completion_tokens": 600}
     model = FakeModel(
-        Completion(cut, finish_reason="length"),
+        Completion(cut, finish_reason="length", usage=usage),
         Completion("You're welcome.", finish_reason="stop"),
     )
     agent = make_agent(model, settings, tmp_path)
@@ -3717,7 +3720,7 @@ def test_an_answer_cut_off_at_the_limit_says_so(
 def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
     settings: Settings, tmp_path: Path
 ) -> None:
-    # Ollama's error for such a call names only the tool.
+    # A call of which only the tool's name came, as in Ollama's error for it.
     def cut(call_id: str) -> Completion:
         unseen = ToolCall(call_id, "write_file", {}, parse_error=CUT_OFF, cut_off=True)
         return Completion("", tool_calls=[unseen], finish_reason="length")
@@ -3730,8 +3733,8 @@ def test_a_cut_off_call_that_came_without_its_text_is_not_called_a_repeat(
 
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
     assert results == [f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"] * 2
-    # Nothing of the call came, and no token count with it: it is not asked
-    # for again with a bigger limit (#125).
+    # No token count came with it, so it is not asked for again with a bigger
+    # limit (#125). On Ollama it is: see test_ollama.py.
     assert agent.last_stats.longer_replies == 0
 
 

@@ -148,7 +148,8 @@ UNREAD_CALL_NOTE = (
 # write_file came back this way three times in a row, was told each time that
 # its reply was empty, and never that it had been cut off (GPU runs for
 # #125). A reply that spent the limit on thinking looks the same, so the
-# words cover both.
+# words cover both. Sent too when a few words came before the dropped call
+# (Agent._dropped_call).
 CUT_OFF_NUDGE = (
     "Your reply reached its length limit before a tool call or an answer was "
     "complete, so nothing of it arrived. A tool call as long as that one "
@@ -788,6 +789,16 @@ CUT_OFF_ADVICE = (
 # Kept free in the window besides the prompt the server counted, when a
 # request is sent again with all the room left for its reply (#125).
 LONGER_REPLY_MARGIN = 256
+# When Ollama gives no count, as in its error for a cut-off call, the prompt
+# is taken to be this many times Hearth's own estimate of it. The estimate
+# can be well under the count: in 1,914 requests from saved runs of
+# bonsai-2:27b and ornith-1.5:9b, the count was up to 1.40 times the estimate,
+# and up to 2,536 tokens over it. The worst were conversations holding a CSV
+# file, since these models give each digit a token of its own: the file alone
+# came to 1.9 times its estimate, as text in Chinese does, so a long prompt of
+# little else can still be over. On a short prompt the room is
+# OLLAMA_LONGER_REPLY either way (#125).
+UNCOUNTED_PROMPT = 1.5
 # The most room a second ask has on Ollama. Ollama sends nothing of a tool call
 # until the call is whole, so a reply that runs on sends nothing at all, and
 # one that runs past Settings.request_timeout loses the request: on the GPU,
@@ -795,6 +806,18 @@ LONGER_REPLY_MARGIN = 256
 # out at 600 s. The longest whole call it sent, with or without the cap, took
 # 8,799 tokens (#125).
 OLLAMA_LONGER_REPLY = 16_384
+# A reply that ends at the limit on Ollama with some text and no call held a
+# call that Ollama dropped, if its text and thinking have fewer bytes than
+# this for each token Ollama counted for it. Every token of text is at least
+# one byte, in any language, so a reply with fewer bytes than tokens is
+# missing some; the rest is for the few that do not show, such as line breaks
+# at the end. Characters would not do: these models take one or two tokens for
+# an Amharic letter, and six for the two characters of a flag. In the GPU runs
+# for #125, bonsai-2:27b wrote 81 to 685 bytes before such a call, of a reply
+# of 2,048 tokens: 0.33 at most. Of 330 whole answers of more than 20 tokens,
+# saved from runs on Ollama, none had less than 2.2. An answer of nothing but
+# digits, a token each, has 1.
+DROPPED_CALL_BYTES = 0.8
 LOOPED_CALL_ADVICE = (
     "Make the call again without the repeated part, or write a long file a "
     "part at a time."
@@ -1109,7 +1132,9 @@ class Agent:
                 _count(completion, stats)
                 if longer := self._longer_reply(completion):
                     # The same request with room for the whole call (#125).
-                    # Ollama sends nothing of the call to name.
+                    # A call that Ollama dropped has no name to give. Words
+                    # that came before the call have been shown, and may come
+                    # again: the notice between the two says why.
                     cut_call = next(
                         (c for c in completion.tool_calls if c.cut_off), None
                     )
@@ -1164,8 +1189,11 @@ class Agent:
                     # promises a step is not one either, once work has begun.
                     empty = not completion.content.strip()
                     # Empty because the token limit cut it short: "try again"
-                    # would bring the same reply.
-                    cut_off = empty and completion.finish_reason == "length"
+                    # would bring the same reply. So is one of a few words
+                    # and a call that Ollama dropped: the words are no answer.
+                    cut_off = self._dropped_call(completion) or (
+                        empty and completion.finish_reason == "length"
+                    )
                     # Empty but for a tool call that could not be read.
                     unread = empty and not cut_off and bool(completion.unread_call)
                     # Empty but for thinking, which may hold the answer.
@@ -1177,8 +1205,10 @@ class Agent:
                     # On the last step there is none left for what a nudge
                     # asks for, and asking would throw the answer away.
                     last = step == self.settings.max_steps - 1
-                    stalled = empty or (
-                        stats.tool_calls > 0 and announces_step(completion.content)
+                    stalled = (
+                        empty
+                        or cut_off
+                        or (stats.tool_calls > 0 and announces_step(completion.content))
                     )
                     if stalled and nudges < MAX_NUDGES and not (last and thought):
                         nudges += 1
@@ -1205,7 +1235,7 @@ class Agent:
                         reply = f"{thought}\n\n{THINKING_NOTE}"
                         self.messages[-1]["content"] = reply
                         return reply
-                    if empty:
+                    if empty or cut_off:
                         note = (
                             CUT_OFF_NOTE
                             if cut_off
@@ -1214,7 +1244,7 @@ class Agent:
                             else EMPTY_NOTE
                         )
                         self.ui.notice(note)
-                        return note
+                        return f"{completion.content}\n\n{note}".strip()
                     # An edit written as JSON that is not a call (#218).
                     if (
                         not (last or self._edit_nudged)
@@ -1341,51 +1371,70 @@ class Agent:
         more room costs nothing then. A call stuck repeating itself is not
         asked again (LOOPED_CALL): more room would only repeat it longer.
 
-        Ollama sends nothing of such a call. When it drops the call and the
-        reply comes back empty (_dropped_call), the reply is asked again all
-        the same: the bigger limit needs the request, not the call. The
-        prompt is then the larger of Ollama's count and Hearth's own
-        estimate: Ollama may count only the part of the prompt it did not
-        keep from the request before, and a room worked out from that would
-        run past the window. (On the GPU, Ollama 0.40.19 counted the whole
-        prompt either way.) When it ends the request with an error instead
-        (unparsed_call), there is no count, and the call is not asked again.
+        Ollama sends nothing of such a call. When it drops the call
+        (_dropped_call), the reply is asked again all the same: the bigger
+        limit needs the request, not the call. The prompt is then the larger
+        of Ollama's count and Hearth's own estimate: Ollama may count only the
+        part of the prompt it did not keep from the request before, and a room
+        worked out from that would run past the window. (On the GPU, Ollama
+        0.40.19 counted the whole prompt either way.) When it ends the request
+        with an error instead (unparsed_call), there is no count, and the
+        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate.
 
         On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
         reply arrives until its call is whole, so a call that runs on, as
         bonsai-2:27b's sometimes did, sends nothing until the room is full,
         and with all the window's room that took past the request timeout.
-        A capped reply that fills its room ends as a dropped call again, and
-        gets CUT_OFF_NUDGE. With HEARTH_MAX_TOKENS at the cap or above, there
-        is no second ask on Ollama.
+        A capped reply that fills its room ends as a dropped call or an error
+        again, and gets CUT_OFF_NUDGE or CUT_OFF_ADVICE. With
+        HEARTH_MAX_TOKENS at the cap or above, there is no second ask on
+        Ollama.
         """
-        prompt = int(completion.usage.get("prompt_tokens", 0))
-        if self._dropped_call(completion):
-            prompt = max(prompt, self._sent_tokens)
-        elif not any(
+        dropped = self._dropped_call(completion)
+        if not dropped and not any(
             c.cut_off and c.parse_error == CUT_OFF for c in completion.tool_calls
         ):
             return None
-        if not prompt:  # without the server's count, the room is not known
+        ollama = getattr(self.client, "drops_cut_off_calls", False)
+        prompt = int(completion.usage.get("prompt_tokens", 0))
+        if ollama and not prompt:
+            prompt = int(self._sent_tokens * UNCOUNTED_PROMPT)
+        elif dropped:
+            prompt = max(prompt, self._sent_tokens)
+        if not prompt:  # with no count at all, the room is not known
             return None
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
-        if getattr(self.client, "drops_cut_off_calls", False):
+        if ollama:
             room = min(room, OLLAMA_LONGER_REPLY)
         return room if room > self.settings.max_tokens else None
 
     def _dropped_call(self, completion: Completion) -> bool:
-        """Whether the reply is a tool call the server left out because the
+        """Whether the server left a tool call out of the reply because the
         token limit cut it short: on Ollama, a reply that ends at the limit
-        with no text, thinking or call. A reply that spent the limit on
-        thinking is not one, and more room would only let it think longer.
+        with no call, and with no text or thinking either. A reply of
+        thinking alone is not one: more room would only let it think longer.
+
+        A model may say a few words before its call: "I'll write the file in
+        parts…", and then nothing more of the reply's 2,048 tokens. Those
+        words are not an answer. An answer that the limit cut short accounts
+        for the tokens the server counted, so a reply with fewer bytes than
+        DROPPED_CALL_BYTES for each of them held a call. The server's count
+        includes the thinking, so that is added to the text: otherwise a short
+        answer after a long think would look like a dropped call.
         """
-        return bool(
-            getattr(self.client, "drops_cut_off_calls", False)
-            and completion.finish_reason == "length"
-            and not (completion.tool_calls or completion.unread_call)
-            and not completion.content.strip()
-            and not completion.reasoning.strip()
-        )
+        if (
+            not getattr(self.client, "drops_cut_off_calls", False)
+            or completion.finish_reason != "length"
+            or completion.tool_calls
+            or completion.unread_call
+        ):
+            return False
+        text, thinking = completion.content.strip(), completion.reasoning.strip()
+        if not text:
+            return not thinking
+        arrived = len((text + thinking).encode(errors="replace"))
+        written = int(completion.usage.get("completion_tokens", 0))
+        return arrived < written * DROPPED_CALL_BYTES
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None
@@ -1427,7 +1476,8 @@ class Agent:
         except ServerError as exc:
             # Ollama ends the request when a call is not valid JSON. Taken back
             # as a call that did not parse, it is asked for again below; one
-            # that stopped at the token limit is answered as cut off.
+            # that stopped at the token limit is asked for with more room, and
+            # answered as cut off if it stops there too (_longer_reply).
             if call := unparsed_call(str(exc), schemas):
                 return Completion(
                     content="",
