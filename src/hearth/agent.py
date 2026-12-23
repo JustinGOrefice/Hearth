@@ -1955,7 +1955,12 @@ class Agent:
             )
             text = f"{note}\n{result}"
             self._took_in(reader)
-            self.ui.tool_end(tool.name, text, ok=True)
+            # The look shows as a step of its own, as the model's would: in
+            # `hearth serve` the step lines are all a run made again from the
+            # editor's text has to know an email was read by (#339).
+            self.ui.tool_end(tool.name, note, ok=True)
+            self.ui.tool_start(reader.name, reader.summary(given))
+            self.ui.tool_end(reader.name, result, ok=True)
             if reader.outside_text:
                 return f"{note}\n{mark_outside(reader.name, result, note_tag())}"
             return text

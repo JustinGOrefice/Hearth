@@ -70,6 +70,7 @@ from hearth.permissions import (
     PermissionPolicy,
 )
 from hearth.prompt import build_system_prompt
+from hearth.serve import Transcript, outside_in_steps
 from hearth.tools import (
     BashTool,
     ToolContext,
@@ -3121,11 +3122,13 @@ def test_a_look_made_instead_is_marked_when_its_tool_is_in_from_others(
         turn_on_in(2, "heater", "garage"),
         Completion("There is no garage heater."),
     )
+    said: list[str] = []
     agent = Agent(
         model,
         settings,
         PermissionPolicy("auto"),
         tmp_path,
+        ui=Transcript(said.append, lambda _: None),
         mcp=FakeBridge([acts, look]),
     )
     agent.run("Turn on the garage heater.")
@@ -3138,6 +3141,12 @@ def test_a_look_made_instead_is_marked_when_its_tool_is_in_from_others(
     assert results(agent)[1] == f"{looked}\n{shown}"
     # Hearth's look brought someone else's text in as the model's would.
     assert agent.outside_from == "home_GetLiveContext"
+    # It shows as a step of its own, so `hearth serve` finds it in the reply
+    # the editor sends back, once the run is no longer kept (#339).
+    reply = "".join(said)
+    assert "> ● **home_GetLiveContext**" in reply
+    found = outside_in_steps([{"role": "assistant", "content": reply}], agent.tools)
+    assert found == "home_GetLiveContext"
 
 
 # -- calls that act, once someone else's text is in (#339) ------------------------

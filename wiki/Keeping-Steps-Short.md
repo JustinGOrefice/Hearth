@@ -273,7 +273,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   outdoor sensor and not the thermostat upstairs. Every area the model
   guessed was the right room or one the house does not have, and a look at
   one the house does not have is refused. The model gets what the look
-  shows, and is told that its own call did not run.
+  shows, and is told that its own call did not run. On screen the look is
+  a step of its own, after the call that did not run (#339).
   Calls that act run again from the model's next reply, the first to see
   the look. One written in the same reply as a look, Hearth's or the
   model's own, does not run either, and the model is told it was written
