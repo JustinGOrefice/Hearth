@@ -64,8 +64,13 @@ READ_ALONE_PROMPT = (
     "and copy any text in it exactly, line by line."
 )
 # The most of the user's message that goes with the image: a long one
-# would not leave the image room.
+# would not leave the image room. Its start and its end, as an editor puts
+# the question after the files attached to it.
 READ_APART_CHARS = 2000
+
+# Why a reading ended before it was done, under the image's "cut_off", which
+# is True where the token limit ended it.
+LOOPED = "looped"
 
 KEY = "attached"
 SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -400,7 +405,14 @@ def name_note(image: dict[str, Any]) -> str:
         return f"[image: {name}]"
     read, cut_off = image["read"], image.get("cut_off")
     if read and cut_off:
-        seen = f"{read}\n(The reading stopped there, at the token limit.)"
+        why = (
+            "as it began to repeat itself"
+            if cut_off == LOOPED
+            else "at the token limit"
+        )
+        seen = f"{read}\n(The reading stopped there, {why}.)"
+    elif cut_off == LOOPED:
+        seen = "(nothing: you began to repeat yourself before the reading began)"
     elif cut_off:
         seen = "(nothing: the reading stopped at the token limit before it began)"
     else:
@@ -419,12 +431,36 @@ def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
             {"role": "system", "content": READ_ALONE_PROMPT},
             {"role": "user", "content": content},
         ]
-    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
-    content.append({"type": "text", "text": f"The message: {message}"})
+    if len(text) > READ_APART_CHARS:
+        half = READ_APART_CHARS // 2
+        text = f"{text[:half]}\n…\n{text[-half:]}"
+    content.append({"type": "text", "text": f"The message: {text}"})
     return [
         {"role": "system", "content": READ_APART_PROMPT},
         {"role": "user", "content": content},
     ]
+
+
+def apart_notice(image: dict[str, Any], model: str) -> str:
+    """Said to the user before the model reads an image on its own."""
+    return (
+        f"(Reading {image.get('name', 'the image')} on its own first: with "
+        f"an image, {model} takes only a short prompt.)"
+    )
+
+
+def cut_off_notice(image: dict[str, Any], max_tokens: int) -> str:
+    """Said to the user after a reading that ended before it was done."""
+    name = image.get("name", "the image")
+    if image.get("cut_off") == LOOPED:
+        return (
+            f"(The reading of {name} was stopped before it was done, as the "
+            "model began to repeat itself.)"
+        )
+    return (
+        f"(The reading of {name} stopped at the limit of {max_tokens:,} "
+        "tokens, before it was done.)"
+    )
 
 
 def image_part(image: dict[str, Any]) -> dict[str, Any]:

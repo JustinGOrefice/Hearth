@@ -28,7 +28,7 @@ from hearth.images import (
     short_data,
     with_images,
 )
-from hearth.llm import Completion, LemonadeClient, ServerError
+from hearth.llm import REPETITION, Completion, LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
 
 from .test_assistant_agent import FakeModel, RecordingUI
@@ -489,28 +489,39 @@ def test_a_reading_that_fails_leaves_no_message(
 
 
 @pytest.mark.parametrize(
-    ("thinking", "said", "kept", "note"),
+    ("thinking", "thought", "said", "kept", "note"),
     [
         # Thinking off: the server's thinking comes in the text, and with no
         # </think> yet, none of it is a reading.
         (
             False,
+            "",
             "The user wants the chart read. Maybe the bars are",
             "",
             "(nothing: the reading stopped at the token limit before it began)",
         ),
         (
             False,
+            "",
             "Thinking.</think>\n\nA bar chart: sales",
             "A bar chart: sales",
             "A bar chart: sales\n(The reading stopped there, at the token limit.)",
         ),
-        # Thinking on: the thinking went apart, so the text is the reading.
+        # Thinking on: the client sets the thinking apart once it has ended,
+        # and what is left is the reading. Until then it is in the text.
         (
             True,
+            "Thinking.",
             "A bar chart: sales",
             "A bar chart: sales",
             "A bar chart: sales\n(The reading stopped there, at the token limit.)",
+        ),
+        (
+            True,
+            "",
+            "The user wants the chart read. Maybe the bars are",
+            "",
+            "(nothing: the reading stopped at the token limit before it began)",
         ),
     ],
 )
@@ -518,6 +529,7 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
     settings: Settings,
     tmp_path: Path,
     thinking: bool,
+    thought: str,
     said: str,
     kept: str,
     note: str,
@@ -526,7 +538,7 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
     would stand for the picture for the rest of the conversation."""
     settings.model = "Qwen3.5-4B-NPU"
     settings.thinking = thinking
-    cut = Completion(content=said, tool_calls=[], finish_reason="length")
+    cut = Completion(content=said, reasoning=thought, finish_reason="length")
     model = FakeModel(cut, reply("I could not read it."))
     agent = agent_for(model, settings, tmp_path)
     agent.run("what does it show?", [picture()])
@@ -543,6 +555,37 @@ def test_a_reading_cut_off_at_the_token_limit_says_so(
     ) in agent.ui.events
 
 
+@pytest.mark.parametrize(
+    ("said", "seen"),
+    [
+        # With no </think> yet it is all thinking, and none of it a reading.
+        ("A look.", "(nothing: you began to repeat yourself before the reading began)"),
+        (
+            "A look.</think>\n\nA chart.",
+            "A chart.\n(The reading stopped there, as it began to repeat itself.)",
+        ),
+    ],
+    ids=["in-the-thinking", "in-the-reading"],
+)
+def test_a_reading_that_repeats_itself_is_not_taken_as_done(
+    settings: Settings, tmp_path: Path, said: str, seen: str
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    looped = Completion(content=said, finish_reason=REPETITION)
+    model = FakeModel(looped, reply("I can't say."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what is this?", [picture()])
+    assert first_question(model.requests[1]) == (
+        f"what is this?\n[image: chart.png. You read it on its own first, and saw:\n"
+        f"{seen}\n]"
+    )
+    assert (
+        "notice",
+        "(The reading of chart.png was stopped before it was done, as the model "
+        "began to repeat itself.)",
+    ) in agent.ui.events
+
+
 def test_what_was_read() -> None:
     assert images.what_was_read("Thinking.</think>\n\nA chart.") == "A chart."
     assert images.what_was_read("A chart.\n") == "A chart."
@@ -553,9 +596,11 @@ def test_what_was_read() -> None:
 
 
 def test_a_long_message_is_cut_for_the_reading() -> None:
-    sent = images.apart_request(picture(), "x" * 5000)
-    text = first_question(sent)[-1]["text"]
-    assert text.endswith("x" * 10 + "…")
+    """An editor puts the files attached first and the question last (#306)."""
+    asks = f"See the file.{'x' * 5000}What does the picture say?"
+    text = first_question(images.apart_request(picture(), asks))[-1]["text"]
+    assert text.startswith("The message: See the file.xxx")
+    assert text.endswith("xxxWhat does the picture say?") and "x\n…\nx" in text
     assert len(text) < images.READ_APART_CHARS + 100
 
 

@@ -11,7 +11,10 @@ Ollama's own OpenAI-compatible endpoint cannot set.
 
 For a model the server runs, only the model is shared: the editor runs its own
 agent loop and tools, and Hearth's tools, permissions, memory and nudges play
-no part.
+no part. An image goes to the model as the editor sent it, but for a model in
+images.READ_APART, whose server takes only a short prompt with one: that model
+reads each image on its own first, as in the terminal, and what it read goes
+in the image's place (#306).
 
 The model ``hearth-agent`` is Hearth's own agent instead. A request for it runs
 the agent loop here, in the folder the server works in, and the reply is the
@@ -26,6 +29,7 @@ makes in the terminal before it attaches one are made here too (#306).
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import itertools
 import json
@@ -43,14 +47,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent import Agent, AgentUI, McpSource
+from .agent import Agent, AgentUI, McpSource, read_apart
 from .config import Settings
 from .images import KEY as ATTACHED
 from .images import (
+    READ_APART,
     ImageError,
     _entry,
     _reads,
+    apart_notice,
+    cut_off_notice,
     from_data_url,
+    name_note,
     over_half,
     refuse_webp,
     without_data,
@@ -97,6 +105,9 @@ PASSED_OPTIONS = (
 # long one is kept unused. Each holds its whole history, tool output included.
 KEPT_SESSIONS = 4
 SESSION_IDLE_SECONDS = 30 * 60
+# How many images' readings are kept between requests, for a model that reads
+# them apart. Each is a few hundred words.
+KEPT_READINGS = 64
 # /v1/models, Lemonade's /api/v1/models and a bare /models all name one route.
 _VERSION_PREFIX = re.compile(r"^(/api)?(/v\d+)?(?=/)")
 
@@ -431,6 +442,15 @@ def _code(text: str, limit: int) -> str:
 # turn of the conversation, about 500 tokens each time, and the agent has the
 # date and its own tools for the rest.
 EDITOR_NOTES = ("system_reminder", "current_datetime")
+# How VS Code's agent host begins the text for something attached. Its extension
+# puts all that is attached in one block instead.
+ATTACHED_TEXTS = (
+    "Attached image ",
+    "Attached document: ",
+    "Image file at path ",
+    "<attachment ",
+)
+ATTACHED_BLOCK = "<attachments>"
 
 
 def without_editor_notes(text: str) -> str:
@@ -454,6 +474,65 @@ def without_editor_notes(text: str) -> str:
     return text
 
 
+def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages, with each image back in the user's message it came in.
+
+    VS Code's Custom Endpoint sends a message that has an image as several
+    user messages: the text before the image, the image alone, and the text
+    after it (its code, 1.151.1). So a user message that is only images
+    belongs to the one before it (#306), and the text after it is looked at:
+    see _goes_on. Two messages that both have text stay apart: each may be a
+    question.
+    """
+    out: list[dict[str, Any]] = []
+    after_images = False  # the message before this one is only images
+    for message in messages:
+        images = message["role"] == "user" and _only_images(message["content"])
+        beside = bool(out) and out[-1]["role"] == message["role"] == "user"
+        if beside and (images or (after_images and _goes_on(out[-1], message))):
+            before = out.pop()
+            parts = [*_parts(before["content"]), *_parts(message["content"])]
+            message = {**before, "content": parts}
+        out.append(message)
+        after_images = images
+    return out
+
+
+def _goes_on(before: dict[str, Any], message: dict[str, Any]) -> bool:
+    """Whether the user's message, which has text, is more of the one before
+    it, which ends in an image.
+
+    It can also be the user's next one: VS Code's agent host puts the question
+    before the image, and keeps no reply for a message that was stopped or
+    refused. Joined to that, the old image would be refused again, or read
+    again for both. So it goes on only where nothing came before the image,
+    where the image is in the extension's block of what is attached, or where
+    it is text for something else attached.
+    """
+    said = "".join(_texts(before))
+    return (
+        not said.strip()
+        or ATTACHED_BLOCK in said
+        or "".join(_texts(message)).startswith(ATTACHED_TEXTS)
+    )
+
+
+def _texts(message: dict[str, Any]) -> list[str]:
+    parts = _parts(message["content"])
+    return [part["text"] for part in parts if _is_text_part(part)]
+
+
+def _parts(content: Any) -> list[Any]:
+    return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
+def _only_images(content: Any) -> bool:
+    return isinstance(content, list) and all(
+        _is_image_part(part) or (_is_text_part(part) and not part["text"].strip())
+        for part in content
+    )
+
+
 def agent_turns(
     messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
@@ -474,7 +553,7 @@ def agent_turns(
     """
     turns: list[dict[str, Any]] = []
     pictures: list[list[Any]] = []  # each turn's image parts
-    for message in messages:
+    for message in rejoined(messages):
         role, content = message["role"], message.get("content")
         if role not in ("user", "assistant"):
             continue
@@ -515,6 +594,52 @@ def _editor_image(part: dict[str, Any], name: str) -> dict[str, Any]:
         return from_data_url(url, name)
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
+
+
+def answered_messages(messages: list[dict[str, Any]]) -> int:
+    """How many of the messages the assistant has answered: those before its
+    last reply. An empty reply, as one stopped by the user can be, is none."""
+    replies = (
+        at
+        for at, message in enumerate(messages)
+        if message["role"] == "assistant"
+        and (message["content"] or message.get("tool_calls"))
+    )
+    return max(replies, default=0)
+
+
+def new_question(messages: list[dict[str, Any]]) -> int | None:
+    """Which message is the user's latest, or None if it has been answered."""
+    asked = (at for at, m in enumerate(messages) if m["role"] == "user")
+    latest = max(asked, default=-1)
+    return latest if latest >= answered_messages(messages) else None
+
+
+def editor_images(messages: list[dict[str, Any]]) -> list[dict[int, dict[str, Any]]]:
+    """Each message's images, by their place among its parts, and named by
+    their place in the conversation, as agent_turns names them.
+
+    BadRequest says why an image of the user's new question cannot be read. In
+    any other message such an image has only its name: the user cannot take it
+    back, and the rest of the chat would be refused with it.
+    """
+    question = new_question(messages)
+    names = (f"image {number}" for number in itertools.count(1))
+    out: list[dict[int, dict[str, Any]]] = []
+    for at, message in enumerate(messages):
+        content, images = message["content"], {}
+        for place, part in enumerate(content if isinstance(content, list) else []):
+            if not _is_image_part(part):
+                continue
+            name = next(names)
+            try:
+                images[place] = _editor_image(part, name)
+            except BadRequest:
+                if at == question:
+                    raise
+                images[place] = {"name": name}
+        out.append(images)
+    return out
 
 
 def numbered_after(
@@ -606,13 +731,15 @@ def conversation_key(turns: list[dict[str, Any]]) -> Conversation:
 
     Spacing is left out: an editor may tidy the spaces and line breaks of a
     reply before it sends it back. So are images, and with them a message
-    that was only an image: an editor may not send its images back.
+    that was only an image: an editor may not send its images back. And so is
+    where one of the user's messages ends and the next begins, as VS Code
+    sends the text around an image apart (`rejoined`).
     """
-    return tuple(
-        (turn["role"], text)
-        for turn in turns
-        if (text := " ".join(turn["content"].split()))
+    said = (
+        (role, " ".join(word for turn in run for word in turn["content"].split()))
+        for role, run in itertools.groupby(turns, key=lambda turn: turn["role"])
     )
+    return tuple((role, text) for role, text in said if text)
 
 
 class Sessions:
@@ -662,6 +789,52 @@ class Sessions:
         for key, (used, _) in list(self._kept.items()):
             if now - used > self._idle:
                 del self._kept[key]
+
+
+class Readings:
+    """What the model read in the images of recent requests, by image and message.
+
+    The editor sends the whole conversation each turn, its images included,
+    and a reading takes a minute or two on the NPU (#305).
+    """
+
+    def __init__(self, limit: int = KEPT_READINGS) -> None:
+        self._limit = limit
+        # Least recently used first, as in Sessions.
+        self._kept: dict[tuple[str, str], dict[str, Any]] = {}
+        self._lock = threading.Lock()  # each request runs on a thread of its own
+
+    def find(
+        self, model: str, image: dict[str, Any], text: str, new: bool
+    ) -> dict[str, Any] | None:
+        """What was read in the image, or None. A message not answered yet asks
+        something of its own, so the reading must be one for that text. For
+        an answered one any reading of the image will do: the editor may not
+        send its text back as it was."""
+        key = self._key(model, image, text)
+        with self._lock:
+            if key not in self._kept and not new:
+                same = (kept for kept in reversed(self._kept) if kept[0] == key[0])
+                key = next(same, key)
+            read = self._kept.pop(key, None)
+            if read is not None:
+                self._kept[key] = read
+            return read
+
+    def keep(
+        self, model: str, image: dict[str, Any], text: str, read: dict[str, Any]
+    ) -> None:
+        key = self._key(model, image, text)
+        with self._lock:
+            self._kept.pop(key, None)
+            self._kept[key] = read
+            while len(self._kept) > self._limit:
+                del self._kept[next(iter(self._kept))]
+
+    @staticmethod
+    def _key(model: str, image: dict[str, Any], text: str) -> tuple[str, str]:
+        picture = hashlib.sha256(f"{model}\n{image['data']}".encode())
+        return picture.hexdigest(), hashlib.sha256(text.encode()).hexdigest()
 
 
 class _WatchedModel:
@@ -741,6 +914,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.context_tokens = context_tokens
         self.agent_mode = "auto" if settings.permission_mode == "auto" else "readonly"
         self.sessions = Sessions()
+        self.readings = Readings()
 
     @property
     def url(self) -> str:
@@ -831,8 +1005,15 @@ class _Handler(BaseHTTPRequestHandler):
         if model == AGENT_MODEL:
             self._agent_chat(body, arguments["messages"])
             return
-        if body.get("stream"):
-            stream = ChunkStream(self._event, model)
+        stream = ChunkStream(self._event, model) if body.get("stream") else None
+        thought: list[str] = []  # the readings, for a reply that is not streamed
+        if model in READ_APART:
+            arguments["messages"] = self._read_apart(
+                arguments["messages"],
+                model,
+                stream.reasoning if stream else thought.append,
+            )
+        if stream:
             completion = without_cut_off_calls(
                 client.chat(
                     **arguments,
@@ -850,7 +1031,73 @@ class _Handler(BaseHTTPRequestHandler):
                 client.chat(**arguments, on_event=self._check_client)
             )
             self._log_usage(model, completion)
+            completion.reasoning = "".join([*thought, completion.reasoning])
             self._json(200, completion_body(completion, model))
+
+    def _read_apart(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        think: Callable[[str], None],
+    ) -> list[dict[str, Any]]:
+        """The messages with what the model read in each image in its place.
+
+        The readings go to think as they stream, as in the terminal. One made
+        for an earlier request is used again. BadRequest says which image of
+        the new question cannot be read, before any is.
+        """
+        messages = rejoined(messages)
+        answered = answered_messages(messages)
+        question = new_question(messages)
+        out: list[dict[str, Any]] = []
+        for at, images in enumerate(editor_images(messages)):
+            message = messages[at]
+            if not images:
+                out.append(message)
+                continue
+            parts = list(message["content"])
+            text = without_editor_notes(
+                "\n".join(part["text"] for part in parts if _is_text_part(part))
+            ).strip()
+            for place, image in images.items():
+                name = image["name"]  # one that cannot be read has only this
+                if "data" in image:
+                    new, asked = at >= answered, at == question
+                    read = self._reading(model, image, text, new, asked, think)
+                    image = {**read, "name": name}
+                parts[place] = {"type": "text", "text": name_note(image)}
+            out.append(plain_message({**message, "content": parts}))
+        return out
+
+    def _reading(
+        self,
+        model: str,
+        image: dict[str, Any],
+        text: str,
+        new: bool,
+        asked: bool,
+        think: Callable[[str], None],
+    ) -> dict[str, Any]:
+        """What the model read in the image for a message, now or before.
+
+        new: the message has no answer yet; asked: it is the one to answer now.
+        """
+        settings, readings = self.server.settings, self.server.readings
+        read = readings.find(model, image, text, new)
+        # Asked again, a reading that was cut off may come out whole, but not
+        # at a temperature of 0.
+        again = asked and settings.temperature > 0
+        if read is not None and not (again and read.get("cut_off")):
+            return read
+        think(apart_notice(image, model) + "\n\n")
+        watched = _WatchedModel(self.server.client, self._check_client)
+        read = read_apart(watched, settings, model, image, text, think)
+        if read.get("cut_off"):
+            think("\n\n" + cut_off_notice(read, settings.max_tokens))
+        think("\n\n")
+        readings.keep(model, image, text, read)
+        self.server.log(f"  {model}: read {image['name']} on its own first")
+        return read
 
     def _log_usage(self, model: str, completion: Completion) -> None:
         """Log what a reply cost, before the end of the reply is sent.
