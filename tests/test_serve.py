@@ -37,6 +37,7 @@ from hearth.serve import (
     READ_ONLY_NOTE,
     BadRequest,
     ProxyServer,
+    Readings,
     Sessions,
     Transcript,
     _code,
@@ -1656,6 +1657,251 @@ def test_an_answer_left_in_the_thinking_after_a_reading_still_shows(
     )
 
 
+# The NPU model by its own name, for an editor that runs its own agent loop.
+NPU = "Qwen3.5-4B-NPU"
+
+
+def seen_as(name: str, reading: str) -> str:
+    """What stands for an image in the request, once the model has read it."""
+    return f"[image: {name}. You read it on its own first, and saw:\n{reading}\n]"
+
+
+def answer_step(text: str) -> bytes:
+    return step(f"I have the reading.\n</think>\n\n{text}")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_image_passed_on_to_the_npu_model_is_read_on_its_own_first(
+    serve, stream: bool
+) -> None:
+    """Its server takes at most 4,096 tokens of prompt with an image, and the
+    editor's own prompt is longer than that (#306)."""
+    seen: list[dict] = []
+    log: list[str] = []
+    replies = in_turn(
+        read_on_its_own(), answer_step("Buy milk."), answer_step("Nothing.")
+    )
+    client = serve(lemonade(replies, seen), log)
+    prompt = {"role": "system", "content": "You are an editor's assistant."}
+    question = asked(
+        "<current_datetime>9:41</current_datetime>What does the note say?",
+        image_part(),
+    )
+    tool = {"type": "function", "function": {"name": "create_file"}}
+    fields = {"model": NPU, "stream": stream, "tools": [tool], "max_tokens": 50}
+    response = ask(client, messages=[prompt, question], **fields)
+
+    # The reading: a short prompt, the image and what the user wrote, with
+    # Hearth's own token limit, and none of the editor's prompt or tools.
+    reading, main = seen
+    assert reading["messages"] == [
+        {"role": "system", "content": images.READ_APART_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                image_part(),
+                {"type": "text", "text": "The message: What does the note say?"},
+            ],
+        },
+    ]
+    assert not reading.get("tools") and reading["max_tokens"] == Settings().max_tokens
+    # The request as the editor sent it, with the reading in the image's place.
+    assert main["tools"] == [tool] and main["max_tokens"] == 50
+    assert main["messages"] == [
+        prompt,
+        {
+            "role": "user",
+            "content": "<current_datetime>9:41</current_datetime>What does the note "
+            f"say?\n{seen_as('image 1', NPU_READING)}",
+        },
+    ]
+    # The reading shows as thinking, and the reply is the answer alone.
+    if stream:
+        chunks = events(response)
+        thought = "".join(deltas(chunks, "reasoning_content"))
+        assert "".join(deltas(chunks, "content")) == "Buy milk."
+        assert chunks[-1] == "[DONE]"
+    else:
+        message = response.json()["choices"][0]["message"]
+        thought = message["reasoning_content"]
+        assert message["content"] == "Buy milk."
+    assert thought.startswith(f"{READING_NOTICE}\n\nThe user wants the note read.")
+    assert f"{NPU_READING}\n\nI have the reading." in thought
+    said_in_log = [line for line in log if line.startswith("  ")]
+    assert said_in_log[0] == f"  {NPU}: read image 1 on its own first"
+    assert said_in_log[1].startswith(f"  {NPU}: 100 in / 10 out tokens")
+
+    # The editor sends the whole conversation again. The image is not read
+    # again, though its message comes back without the time it was sent.
+    follow_up = [
+        prompt,
+        asked("What does the note say?", image_part()),
+        {"role": "assistant", "content": "Buy milk."},
+        {"role": "user", "content": "Anything else?"},
+    ]
+    second = ask(client, messages=follow_up, **fields)
+    assert reply(second, stream) == "Nothing."
+    assert len(seen) == 3
+    assert seen[2]["messages"][1]["content"] == (
+        f"What does the note say?\n{seen_as('image 1', NPU_READING)}"
+    )
+    assert "on its own first:" not in second.text
+
+
+def test_each_image_is_read_for_the_message_it_came_with(serve) -> None:
+    seen: list[dict] = []
+    replies = in_turn(
+        step("A cat."), step("A dog."), answer_step("Pets."),  # fmt: skip
+        step("Grey fur."), answer_step("Grey."),
+        answer_step("Yes."),
+    )  # fmt: skip
+    client = serve(lemonade(replies, seen))
+    cat, dog = image_part(), image_part(jpeg(32, 32), "image/jpeg")
+    # The same image twice in a message is read once.
+    first = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "This:"}, cat,
+            {"type": "text", "text": "and these:"}, dog, cat,
+        ],
+    }  # fmt: skip
+    ask(client, model=NPU, messages=[first])
+    assert len(seen) == 3
+    assert [m["messages"][1]["content"][0] for m in seen[:2]] == [cat, dog]
+    assert seen[2]["messages"][0]["content"] == "\n".join(
+        [
+            "This:", seen_as("image 1", "A cat."), "and these:",
+            seen_as("image 2", "A dog."), seen_as("image 3", "A cat."),
+        ]
+    )  # fmt: skip
+
+    # A new question about an image read before is a reading of its own.
+    ask(client, model=NPU, messages=[asked("What colour is it?", cat)])
+    assert len(seen) == 5
+    assert seen[4]["messages"][0]["content"].endswith(seen_as("image 1", "Grey fur."))
+
+    # In the editor's own agent loop the newest message is a tool's result.
+    # The question before it has been read for, though its text may come back
+    # changed, as a time or a list of files in it would be.
+    looping = [
+        asked("At 9:42: what colour is it?", cat),
+        {"role": "assistant", "content": None, "tool_calls": []},
+        {"role": "tool", "tool_call_id": "a", "content": "done"},
+    ]
+    ask(client, model=NPU, messages=looping)
+    assert len(seen) == 6
+    assert seen[5]["messages"][0]["content"].endswith(seen_as("image 1", "Grey fur."))
+
+
+def test_an_image_the_npu_model_cannot_take_gets_a_400(serve) -> None:
+    seen: list[dict] = []
+    client = serve(lemonade(step("No."), seen))
+    link = {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+    question = asked("What are these?", image_part(), link)
+    response = ask(client, model=NPU, stream=True, messages=[question])
+    assert response.status_code == 400
+    error = response.json()["error"]["message"]
+    assert error.startswith("image 2 is not a data: URL.")
+    assert seen == [], "the first image was not read either"
+
+
+def test_an_image_for_another_model_goes_as_the_editor_sent_it(serve) -> None:
+    seen: list[dict] = []
+    client = serve(lemonade(step("A square."), seen))
+    question = asked("What is this?", image_part())
+    ask(client, model="Qwen3.5-4B-GGUF", messages=[question])
+    assert [request["messages"] for request in seen] == [[question]]
+
+
+def test_a_reading_cut_off_by_the_token_limit_says_so(serve) -> None:
+    cut_off = sse(delta(content="The user wants"), delta(finish_reason="length"))
+    seen: list[dict] = []
+    replies = in_turn(cut_off, answer_step("I can't say."), answer_step("Sorry."))
+    client = serve(lemonade(replies, seen))
+    question = asked("What is this?", image_part())
+    chunks = events(ask(client, model=NPU, stream=True, messages=[question]))
+    limit = f"{Settings().max_tokens:,}"
+    assert (
+        f"The user wants\n\n(The reading of image 1 stopped at the limit of {limit} "
+        "tokens, before it was done.)\n\nI have the reading."
+    ) in "".join(deltas(chunks, "reasoning_content"))
+    assert seen[1]["messages"][0]["content"] == (
+        "What is this?\n[image: image 1. You read it on its own first, and saw:\n"
+        "(nothing: the reading stopped at the token limit before it began)\n]"
+    )
+    # Asking again would get the same reply.
+    ask(client, model=NPU, messages=[question])
+    assert len(seen) == 3
+
+
+def test_a_reading_that_failed_is_not_kept(serve) -> None:
+    seen: list[dict] = []
+    replies = [
+        httpx.Response(500, json={"error": {"message": "no memory"}}),
+        httpx.Response(200, content=read_on_its_own()),
+        httpx.Response(200, content=answer_step("Buy milk.")),
+    ]
+    client = serve(lemonade(lambda request: replies.pop(0), seen))
+    question = asked("What is this?", image_part())
+    failed = ask(client, model=NPU, messages=[question])
+    assert failed.status_code == 502 and "no memory" in failed.text
+    assert len(seen) == 1
+    again = ask(client, model=NPU, messages=[question])
+    assert reply(again, False) == "Buy milk."
+    assert len(seen) == 3
+
+
+def test_stopping_a_reading_stops_lemonade_and_keeps_nothing(serve) -> None:
+    sent = {"chunks": 0}
+
+    def endless() -> Iterator[bytes]:
+        yield sse(delta(content="A long"))
+        while sent["chunks"] < 2000:
+            sent["chunks"] += 1
+            time.sleep(0.005)
+            yield sse(delta(content=f"{sent['chunks']} "))
+
+    replies: list[Any] = [endless(), read_on_its_own(), answer_step("Buy milk.")]
+    seen: list[dict] = []
+    log: list[str] = []
+    client = serve(
+        lemonade(lambda request: httpx.Response(200, content=replies.pop(0)), seen), log
+    )
+    host, port = client.base_url.host, client.base_url.port
+    assert port is not None
+    question = asked("What is this?", image_part())
+    # Not streamed, so only the check for a closed connection can tell.
+    request = json.dumps({"model": NPU, "messages": [question]}).encode()
+    with socket.create_connection((host, port)) as editor:
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: sent["chunks"] >= 5)
+    assert wait_for(lambda: log)
+    assert log == ["  the client stopped the reply"]
+    assert sent["chunks"] < 2000 and len(seen) == 1
+
+    ask(client, model=NPU, messages=[question])
+    assert len(seen) == 3, "the image is read again, from the start"
+
+
+def test_only_the_latest_readings_are_kept() -> None:
+    readings = Readings(limit=2)
+    cat, dog = {"data": "Y2F0"}, {"data": "ZG9n"}
+    readings.keep(NPU, cat, "what?", {"read": "a cat"})
+    readings.keep(NPU, dog, "what?", {"read": "a dog"})
+    assert readings.find(NPU, cat, "what?", new=True) == {"read": "a cat"}
+    readings.keep(NPU, cat, "colour?", {"read": "grey"})
+    assert readings.find(NPU, dog, "what?", new=False) is None, "used longest ago"
+    # A new message needs a reading for its own text. An old one takes its
+    # own, or else the latest of that image.
+    assert readings.find(NPU, cat, "size?", new=True) is None
+    assert readings.find(NPU, cat, "what?", new=False) == {"read": "a cat"}
+    assert readings.find(NPU, cat, "size?", new=False) == {"read": "a cat"}
+    assert readings.find("another-NPU", cat, "what?", new=False) is None
+
+
 def test_stopping_the_agent_stops_lemonade(serve, tmp_path: Path) -> None:
     sent = {"chunks": 0}
 
@@ -1725,7 +1971,8 @@ def test_a_reply_nobody_waits_for_runs_no_more_tools(serve, tmp_path: Path) -> N
         )
         assert wait_for(lambda: seen)  # the model has answered: the tools run next
 
-    assert wait_for(lambda: log)
+    # On a busy Windows machine bash alone can take over 5 s to start.
+    assert wait_for(lambda: log, 30)
     assert log == ["  the client stopped the reply"]
     time.sleep(0.4)  # longer than the first call takes
     assert not (tmp_path / "late.txt").exists()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +15,9 @@ from .config import CONTEXT_MARGIN, Settings
 from .images import KEY as ATTACHED
 from .images import (
     READ_APART,
+    apart_notice,
     apart_request,
+    cut_off_notice,
     drop_images,
     notes_chars,
     part_tokens,
@@ -1036,36 +1038,17 @@ class Agent:
         """The image as the conversation keeps it once the model has read it
         on its own: what it read, and not the image's data. The reading
         streams as thinking does, so the user sees it."""
-        self.ui.notice(
-            f"(Reading {image.get('name', 'the image')} on its own first: with "
-            f"an image, {self.settings.model} takes only a short prompt.)"
-        )
+        model = self.settings.model
+        self.ui.notice(apart_notice(image, model))
         try:
-            completion = self.client.chat(
-                apart_request(image, text),
-                model=self.settings.model,
-                max_tokens=self.settings.max_tokens,
-                temperature=self.settings.temperature,
-                on_text=self.ui.reasoning,
-                on_reasoning=self.ui.reasoning,
-                repair_final_chunk=self.settings.model.endswith("-NPU"),
-                options=None if self.settings.thinking else {"enable_thinking": False},
+            read = read_apart(
+                self.client, self.settings, model, image, text, self.ui.reasoning
             )
         finally:
             self.ui.end_message()
-        read = what_was_read(completion.content)
-        if completion.finish_reason != "length":
-            return {**without_data(image), "read": read}
-        # Cut off at the token limit. With thinking off the server's thinking
-        # comes in the text, so with no </think> yet the text is all thinking,
-        # and not a reading. Asking again would get the same reply.
-        if not self.settings.thinking and "</think>" not in completion.content:
-            read = ""
-        self.ui.notice(
-            f"(The reading of {image.get('name', 'the image')} stopped at the "
-            f"limit of {self.settings.max_tokens:,} tokens, before it was done.)"
-        )
-        return {**without_data(image), "read": read, "cut_off": True}
+        if read.get("cut_off"):
+            self.ui.notice(cut_off_notice(image, self.settings.max_tokens))
+        return read
 
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:
@@ -2524,6 +2507,41 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
         if calls := message.get("tool_calls"):
             chars += len(json.dumps(calls))
     return int(chars / CHARS_PER_TOKEN) + images
+
+
+def read_apart(
+    client: ChatModel,
+    settings: Settings,
+    model: str,
+    image: dict[str, Any],
+    text: str,
+    show: Callable[[str], None],
+) -> dict[str, Any]:
+    """The image once the model has read it in a request of its own, for the
+    message in text: what it read, and not the image's data. "cut_off" is set
+    where the token limit ended the reading. show gets it as it streams.
+
+    The agent reads images this way, and so does `hearth serve` for a request
+    it passes on to the model (#306)."""
+    completion = client.chat(
+        apart_request(image, text),
+        model=model,
+        max_tokens=settings.max_tokens,
+        temperature=settings.temperature,
+        on_text=show,
+        on_reasoning=show,
+        repair_final_chunk=model.endswith("-NPU"),
+        options=None if settings.thinking else {"enable_thinking": False},
+    )
+    read = what_was_read(completion.content)
+    if completion.finish_reason != "length":
+        return {**without_data(image), "read": read}
+    # Cut off at the token limit. With thinking off the server's thinking
+    # comes in the text, so with no </think> yet the text is all thinking,
+    # and not a reading. Asking again would get the same reply.
+    if not settings.thinking and "</think>" not in completion.content:
+        read = ""
+    return {**without_data(image), "read": read, "cut_off": True}
 
 
 def context_length(client: ChatClient, model: str, default: int = 32768) -> int:

@@ -23,7 +23,7 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
       "name": "Qwen3.5 4B (NPU)",
       "url": "http://localhost:13315/v1/chat/completions",
       "toolCalling": true,
-      "vision": false,
+      "vision": true,
       "maxInputTokens": 30720,
       "maxOutputTokens": 2048
     }
@@ -40,11 +40,18 @@ has loaded the model on Lemonade, its window is 20,416 at the defaults (see
 `maxInputTokens` to 18368; `hearth --doctor` reports the window. A request that sets no temperature
 or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
 
-Keep `"vision": false` here. This entry sends an image to the model as the
-editor gave it, and with an image `Qwen3.5-4B-NPU`'s server takes at most
-4,096 tokens of prompt. Reading the image on its own first, as the terminal
-does, is part 2 of #306. For images, use
-[`hearth-agent`](VS-Code#agent-work-in-the-editor).
+`"vision": true` lets you attach an image to a message. With an image,
+`Qwen3.5-4B-NPU`'s server takes at most 4,096 tokens of prompt, less than an
+editor's own prompt may need. So the model reads each image on its own first,
+with your message, as in the terminal (see [Images](Using-Hearth#images)). The
+reading shows as thinking, and the request goes on with it in the image's
+place (#306). A reading takes from half a minute to two minutes on the NPU.
+Hearth keeps the 64 most recently used ones while it runs, so an image that
+comes back with the rest of the chat is not read again. A new question with the
+same image attached is. An image must come in the request, as a `data:` URL, and be
+a PNG, JPEG, GIF, WebP or BMP; anything else gets an error that says why. Any
+other model gets an image as the editor sent it, so set `"vision": false` for
+one that reads none.
 
 With this entry the editor runs its own agent loop and tools, so Hearth's
 tools, permissions, memory and nudges are not used, and the benchmark results

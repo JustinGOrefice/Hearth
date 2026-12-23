@@ -553,9 +553,11 @@ def test_what_was_read() -> None:
 
 
 def test_a_long_message_is_cut_for_the_reading() -> None:
-    sent = images.apart_request(picture(), "x" * 5000)
-    text = first_question(sent)[-1]["text"]
-    assert text.endswith("x" * 10 + "…")
+    """An editor puts the files attached first and the question last (#306)."""
+    asks = f"See the file.{'x' * 5000}What does the picture say?"
+    text = first_question(images.apart_request(picture(), asks))[-1]["text"]
+    assert text.startswith("The message: See the file.xxx")
+    assert text.endswith("xxxWhat does the picture say?") and "x\n…\nx" in text
     assert len(text) < images.READ_APART_CHARS + 100
 
 

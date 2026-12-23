@@ -11,7 +11,10 @@ Ollama's own OpenAI-compatible endpoint cannot set.
 
 For a model the server runs, only the model is shared: the editor runs its own
 agent loop and tools, and Hearth's tools, permissions, memory and nudges play
-no part.
+no part. An image goes to the model as the editor sent it, but for a model in
+images.READ_APART, whose server takes only a short prompt with one: that model
+reads each image on its own first, as in the terminal, and what it read goes
+in the image's place (#306).
 
 The model ``hearth-agent`` is Hearth's own agent instead. A request for it runs
 the agent loop here, in the folder the server works in, and the reply is the
@@ -26,6 +29,7 @@ makes in the terminal before it attaches one are made here too (#306).
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import itertools
 import json
@@ -43,14 +47,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent import Agent, AgentUI, McpSource
+from .agent import Agent, AgentUI, McpSource, read_apart
 from .config import Settings
 from .images import KEY as ATTACHED
 from .images import (
+    READ_APART,
     ImageError,
     _entry,
     _reads,
+    apart_notice,
+    cut_off_notice,
     from_data_url,
+    name_note,
     over_half,
     refuse_webp,
     without_data,
@@ -97,6 +105,9 @@ PASSED_OPTIONS = (
 # long one is kept unused. Each holds its whole history, tool output included.
 KEPT_SESSIONS = 4
 SESSION_IDLE_SECONDS = 30 * 60
+# How many images' readings are kept between requests, for a model that reads
+# them apart. Each is a few hundred words.
+KEPT_READINGS = 64
 # /v1/models, Lemonade's /api/v1/models and a bare /models all name one route.
 _VERSION_PREFIX = re.compile(r"^(/api)?(/v\d+)?(?=/)")
 
@@ -664,6 +675,52 @@ class Sessions:
                 del self._kept[key]
 
 
+class Readings:
+    """What the model read in the images of recent requests, by image and message.
+
+    The editor sends the whole conversation each turn, its images included,
+    and a reading takes a minute or two on the NPU (#305).
+    """
+
+    def __init__(self, limit: int = KEPT_READINGS) -> None:
+        self._limit = limit
+        # Least recently used first, as in Sessions.
+        self._kept: dict[tuple[str, str], dict[str, Any]] = {}
+        self._lock = threading.Lock()  # each request runs on a thread of its own
+
+    def find(
+        self, model: str, image: dict[str, Any], text: str, new: bool
+    ) -> dict[str, Any] | None:
+        """What was read in the image, or None. A new message asks something
+        of its own, so the reading must be one for that text. For a message
+        already answered any reading of the image will do: the editor may not
+        send its text back as it was."""
+        key = self._key(model, image, text)
+        with self._lock:
+            if key not in self._kept and not new:
+                same = (kept for kept in reversed(self._kept) if kept[0] == key[0])
+                key = next(same, key)
+            read = self._kept.pop(key, None)
+            if read is not None:
+                self._kept[key] = read
+            return read
+
+    def keep(
+        self, model: str, image: dict[str, Any], text: str, read: dict[str, Any]
+    ) -> None:
+        key = self._key(model, image, text)
+        with self._lock:
+            self._kept.pop(key, None)
+            self._kept[key] = read
+            while len(self._kept) > self._limit:
+                del self._kept[next(iter(self._kept))]
+
+    @staticmethod
+    def _key(model: str, image: dict[str, Any], text: str) -> tuple[str, str]:
+        picture = hashlib.sha256(f"{model}\n{image['data']}".encode())
+        return picture.hexdigest(), hashlib.sha256(text.encode()).hexdigest()
+
+
 class _WatchedModel:
     """The model server for one request, giving up once the editor has stopped reading."""
 
@@ -741,6 +798,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.context_tokens = context_tokens
         self.agent_mode = "auto" if settings.permission_mode == "auto" else "readonly"
         self.sessions = Sessions()
+        self.readings = Readings()
 
     @property
     def url(self) -> str:
@@ -831,8 +889,15 @@ class _Handler(BaseHTTPRequestHandler):
         if model == AGENT_MODEL:
             self._agent_chat(body, arguments["messages"])
             return
-        if body.get("stream"):
-            stream = ChunkStream(self._event, model)
+        stream = ChunkStream(self._event, model) if body.get("stream") else None
+        thought: list[str] = []  # the readings, for a reply that is not streamed
+        if model in READ_APART:
+            arguments["messages"] = self._read_apart(
+                arguments["messages"],
+                model,
+                stream.reasoning if stream else thought.append,
+            )
+        if stream:
             completion = without_cut_off_calls(
                 client.chat(
                     **arguments,
@@ -850,7 +915,61 @@ class _Handler(BaseHTTPRequestHandler):
                 client.chat(**arguments, on_event=self._check_client)
             )
             self._log_usage(model, completion)
+            completion.reasoning = "".join([*thought, completion.reasoning])
             self._json(200, completion_body(completion, model))
+
+    def _read_apart(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        think: Callable[[str], None],
+    ) -> list[dict[str, Any]]:
+        """The messages with what the model read in each image in its place.
+
+        The readings go to think as they stream, as in the terminal. One made
+        for an earlier request is used again. BadRequest says which image
+        cannot be read, before any is.
+        """
+        server = self.server
+        names = (f"image {number}" for number in itertools.count(1))
+        pictures = [
+            {
+                place: _editor_image(part, next(names))
+                for place, part in enumerate(message["content"])
+                if _is_image_part(part)
+            }
+            if isinstance(message["content"], list)
+            else {}
+            for message in messages
+        ]
+        watched = _WatchedModel(server.client, self._check_client)
+        out: list[dict[str, Any]] = []
+        for message, images in zip(messages, pictures, strict=True):
+            if not images:
+                out.append(message)
+                continue
+            parts = list(message["content"])
+            text = without_editor_notes(
+                "\n".join(part["text"] for part in parts if _is_text_part(part))
+            ).strip()
+            new = message is messages[-1]
+            for place, image in images.items():
+                read = server.readings.find(model, image, text, new)
+                if read is None:
+                    think(apart_notice(image, model) + "\n\n")
+                    read = read_apart(
+                        watched, server.settings, model, image, text, think
+                    )
+                    if read.get("cut_off"):
+                        limit = server.settings.max_tokens
+                        think("\n\n" + cut_off_notice(image, limit))
+                    think("\n\n")
+                    server.readings.keep(model, image, text, read)
+                    server.log(f"  {model}: read {image['name']} on its own first")
+                note = name_note({**read, "name": image["name"]})
+                parts[place] = {"type": "text", "text": note}
+            out.append(plain_message({**message, "content": parts}))
+        return out
 
     def _log_usage(self, model: str, completion: Completion) -> None:
         """Log what a reply cost, before the end of the reply is sent.

@@ -64,7 +64,8 @@ READ_ALONE_PROMPT = (
     "and copy any text in it exactly, line by line."
 )
 # The most of the user's message that goes with the image: a long one
-# would not leave the image room.
+# would not leave the image room. Its start and its end, as an editor puts
+# the question after the files attached to it.
 READ_APART_CHARS = 2000
 
 KEY = "attached"
@@ -419,12 +420,30 @@ def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
             {"role": "system", "content": READ_ALONE_PROMPT},
             {"role": "user", "content": content},
         ]
-    message = text if len(text) <= READ_APART_CHARS else text[:READ_APART_CHARS] + "…"
-    content.append({"type": "text", "text": f"The message: {message}"})
+    if len(text) > READ_APART_CHARS:
+        half = READ_APART_CHARS // 2
+        text = f"{text[:half]}\n…\n{text[-half:]}"
+    content.append({"type": "text", "text": f"The message: {text}"})
     return [
         {"role": "system", "content": READ_APART_PROMPT},
         {"role": "user", "content": content},
     ]
+
+
+def apart_notice(image: dict[str, Any], model: str) -> str:
+    """Said to the user before the model reads an image on its own."""
+    return (
+        f"(Reading {image.get('name', 'the image')} on its own first: with "
+        f"an image, {model} takes only a short prompt.)"
+    )
+
+
+def cut_off_notice(image: dict[str, Any], max_tokens: int) -> str:
+    """Said to the user after a reading that the token limit ended."""
+    return (
+        f"(The reading of {image.get('name', 'the image')} stopped at the "
+        f"limit of {max_tokens:,} tokens, before it was done.)"
+    )
 
 
 def image_part(image: dict[str, Any]) -> dict[str, Any]:
