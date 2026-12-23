@@ -21,6 +21,9 @@ NAME_LIMIT = 64
 _NOT_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
 # A word of a tool's name: update-calendar-event, GetLiveContext, get_event.
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
+_SAME_WORD = {"email": "mail", "emails": "mails"}
+# How a plural ends, and its singular: events, branches, repositories.
+_PLURALS = (("s", ""), ("es", ""), ("ies", "y"))
 
 
 class McpHost(Protocol):
@@ -238,16 +241,25 @@ def _named(value: Any) -> frozenset[str]:
 
 def subject(tool: str) -> frozenset[str]:
     """The words of a tool's name that say what it is about: calendar and
-    event for update-calendar-event.
+    event for update-calendar-event. A word that may be a plural comes with
+    what it may be the plural of, so that branches and branch share one.
 
     The first word is left out, after a group's name (`todo__get_items`) if
     there is one: it says what the tool does (get, create) or whose it is (the
-    Hass of HassTurnOn). Plurals count as singular, and email as mail.
+    Hass of HassTurnOn). An email counts as mail.
     """
     group, _, action = tool.rpartition("__")
     words = [*_WORD.findall(group), *_WORD.findall(action)[1:]]
-    singular = (word.lower().removesuffix("s") for word in words)
-    return frozenset("mail" if w == "email" else w for w in singular if len(w) > 2)
+    about = set()
+    for word in (word.lower() for word in words if len(word) > 2):
+        word = _SAME_WORD.get(word, word)
+        about.add(word)
+        about.update(
+            word.removesuffix(plural) + singular
+            for plural, singular in _PLURALS
+            if word.endswith(plural)
+        )
+    return frozenset(about)
 
 
 def readers_for(tool: McpTool, readers: list[McpTool]) -> list[McpTool]:

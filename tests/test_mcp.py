@@ -2552,22 +2552,31 @@ def test_the_reading_tools_that_fit_a_tool_that_acts(
 
 
 @pytest.mark.parametrize(
-    ("tool", "about"),
+    ("act", "read", "same"),
     [
-        ("update-calendar-event", {"calendar", "event"}),
-        ("list_events", {"event"}),
-        ("list-mail-messages", {"mail", "message"}),
-        ("create-draft-email", {"draft", "mail"}),
-        ("getJiraIssue", {"jira", "issue"}),
-        # Not Hass, which is not what the tool is about, nor "on".
-        ("HassTurnOn", {"turn"}),
+        ("update-calendar-event", "list_events", True),
+        ("create-draft-email", "list-mail-messages", True),
+        ("send_mail", "search_emails", True),
+        ("editJiraIssue", "getJiraIssue", True),
+        ("create_branch", "list_branches", True),
+        ("create_release", "list_releases", True),
+        ("delete_address", "list_addresses", True),
+        ("create_repository", "search_repositories", True),
         # A group's name counts whole.
-        ("todo__get_items", {"todo", "item"}),
-        ("search", set()),
+        ("gh_issues__delete", "gh_issues__list", True),
+        ("update-calendar-event", "get-mail-message", False),
+        # Not the first word: what a tool does, or whose it is.
+        ("update_event", "update_task", False),
+        ("HassTurnOn", "HassGetState", False),
+        # Nor one as short as on.
+        ("switch_on_light", "report_on_battery", False),
+        ("search", "search", False),
     ],
 )
-def test_the_words_that_say_what_a_tool_is_about(tool: str, about: set[str]) -> None:
-    assert subject(tool) == about
+def test_the_names_of_tools_about_one_thing_share_a_word(
+    act: str, read: str, same: bool
+) -> None:
+    assert bool(subject(act) & subject(read)) == same
 
 
 def test_a_look_that_breaks_does_not_end_the_turn(
