@@ -1813,8 +1813,8 @@ def test_each_image_is_read_for_the_message_it_came_with(serve) -> None:
 
 def in_pieces(question: str, *images: dict[str, Any]) -> list[dict[str, Any]]:
     """The user's message as VS Code 1.151.1 sends one with images: its
-    Custom Endpoint makes a user message of each part, and its own prompt
-    puts what is attached first and the question last."""
+    Custom Endpoint makes a user message of each part, and its extension's
+    prompt puts what is attached first and the question last."""
     return [
         {"role": "user", "content": "<attachments>"},
         *({"role": "user", "content": [image]} for image in images),
@@ -1823,6 +1823,21 @@ def in_pieces(question: str, *images: dict[str, Any]) -> list[dict[str, Any]]:
             "content": f"</attachments>\n<userRequest>\n{question}\n</userRequest>",
         },
     ]
+
+
+def by_the_agent_host(question: str, *images: dict[str, Any]) -> list[dict[str, Any]]:
+    """The same from VS Code's agent host, where new chats start: the time and
+    the question first, and each image after a line that names it. It keeps no
+    reply for a message that was refused or stopped."""
+    stamp = "<current_datetime>2026-12-23T12:30:00-05:00</current_datetime>"
+    text = f"{stamp}\n\n{question}"
+    pieces: list[dict[str, Any]] = []
+    for image in images:
+        text += '\nAttached image "Pasted Image"'
+        pieces.append({"role": "user", "content": text.strip()})
+        pieces.append({"role": "user", "content": [image]})
+        text = ""
+    return pieces or [{"role": "user", "content": text}]
 
 
 def test_a_message_sent_in_pieces_is_put_back_together() -> None:
@@ -1838,6 +1853,8 @@ def test_a_message_sent_in_pieces_is_put_back_together() -> None:
         {"role": "user", "content": [before, cat, dog, after]},
         later,  # a question of its own, asked after a reply was stopped
     ]
+    about_the_tag = in_pieces("What does <current_datetime> do?", cat)
+    assert len(rejoined(about_the_tag)) == 1
     # With the image last, and with an answer between two messages.
     text = {"role": "user", "content": "What?"}
     alone = {"role": "user", "content": [cat]}
@@ -1845,6 +1862,16 @@ def test_a_message_sent_in_pieces_is_put_back_together() -> None:
         {"role": "user", "content": [{"type": "text", "text": "What?"}, cat]},
         answer,
         alone,
+    ]
+    # The agent host's next message is one of its own, with no answer between.
+    first = by_the_agent_host("Pets?", cat, dog)
+    second, third = by_the_agent_host("This?", dog), by_the_agent_host("Bye.")
+    lines = [{"type": "text", "text": first[at]["content"]} for at in (0, 2)]
+    line = {"type": "text", "text": second[0]["content"]}
+    assert rejoined([*first, *second, *third]) == [
+        {"role": "user", "content": [lines[0], cat, lines[1], dog]},
+        {"role": "user", "content": [line, dog]},
+        *third,
     ]
     # Whole messages stay as they are.
     whole = [asked("What?", cat), asked("And?", dog), later, answer, later]
@@ -1895,22 +1922,75 @@ def test_an_image_sent_in_pieces_is_read_for_its_question(serve) -> None:
     assert last == {"role": "user", "content": "Just the code."}
 
 
+def test_the_agent_hosts_next_message_does_not_read_the_image_again(serve) -> None:
+    """A reply that failed or was stopped leaves the image's message right
+    before the next one, and joined to it the image was read for both."""
+    seen: list[dict] = []
+    replies = [
+        httpx.Response(200, content=step("Error 0x80070005.")),
+        httpx.Response(500, json={"error": {"message": "no memory"}}),
+        httpx.Response(200, content=answer_step("0x80070005.")),
+    ]
+    client = serve(lemonade(lambda request: replies.pop(0), seen))
+    chat = by_the_agent_host("Which error does it show?", image_part())
+    assert ask(client, model=NPU, messages=chat).status_code == 502
+    reading = seen[0]["messages"][1]["content"][1]["text"]
+    assert reading.startswith("The message: Which error does it show?")
+    chat += by_the_agent_host("Just the code.")
+    ask(client, model=NPU, messages=chat)
+    assert len(seen) == 3
+    first, last = seen[2]["messages"]
+    assert first["content"].endswith(seen_as("image 1", "Error 0x80070005."))
+    assert last == chat[-1]
+
+
+def test_the_agent_takes_the_message_after_a_refused_image(
+    serve, tmp_path: Path
+) -> None:
+    """The user can only send another image, as the error says to. The refused
+    one stays in the chat, with no reply, and must not be refused again."""
+    seen: list[dict] = []
+    settings = agent_settings(tmp_path)
+    settings.model = GGUF
+    replies = in_turn(step("A cat."), step("Hello."))
+    client = serve(lemonade(replies, seen, listing(GGUF_ENTRY)), settings=settings)
+    bad = image_part(webp(b"VP8L", 64, 48), "image/webp")
+    refused = by_the_agent_host("What is this?", bad)
+    assert ask_agent(client, messages=refused).status_code == 400
+    good = [*refused, *by_the_agent_host("And as a PNG?", image_part())]
+    assert said(ask_agent(client, messages=good)) == "A cat."
+    request = seen[0]["messages"][-1]["content"]
+    assert [part for part in request if part["type"] == "image_url"] == [image_part()]
+    assert "And as a PNG?" in request[-1]["text"]
+    assert "What is this?" not in request[-1]["text"]
+    hello = [*refused, *by_the_agent_host("Never mind. Say hello.")]
+    assert said(ask_agent(client, messages=hello)) == "Hello."
+
+
+@pytest.mark.parametrize("pieces", [in_pieces, by_the_agent_host])
 @pytest.mark.parametrize("model", ["Qwen3.5-4B-NPU", "hearth-agent"])
 def test_an_image_in_pieces_that_cannot_be_read_gets_a_400(
-    serve, tmp_path: Path, model: str
+    serve,
+    tmp_path: Path,
+    model: str,
+    pieces: Callable[..., list[dict[str, Any]]],
 ) -> None:
     seen: list[dict] = []
     client = serve(lemonade(step("No."), seen), settings=agent_settings(tmp_path))
     link = {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
-    response = ask(client, model=model, messages=in_pieces("What is this?", link))
+    response = ask(client, model=model, messages=pieces("What is this?", link))
     assert response.status_code == 400
     assert response.json()["error"]["message"].startswith("image 1 is not a data: URL")
     assert seen == []
 
 
+@pytest.mark.parametrize("pieces", [in_pieces, by_the_agent_host])
 @pytest.mark.parametrize("sent_back", [True, False], ids=["image", "no-image"])
 def test_the_agent_gets_an_image_sent_in_pieces(
-    serve, tmp_path: Path, sent_back: bool
+    serve,
+    tmp_path: Path,
+    sent_back: bool,
+    pieces: Callable[..., list[dict[str, Any]]],
 ) -> None:
     """The image was in no message that the agent took for the request, so it
     answered without it, and nobody was told (#306)."""
@@ -1920,7 +2000,7 @@ def test_the_agent_gets_an_image_sent_in_pieces(
     settings.model = NPU
     replies = in_turn(read_on_its_own(), answer_step("Milk."), answer_step("No."))
     client = serve(lemonade(replies, seen), log, settings)
-    question = in_pieces("What does the note say?", image_part())
+    question = pieces("What does the note say?", image_part())
     first = said(ask_agent(client, messages=question))
     assert first == f"{READING_NOTICE}\n\nMilk."
     assert "What does the note say?" in seen[0]["messages"][1]["content"][1]["text"]
@@ -1930,7 +2010,7 @@ def test_the_agent_gets_an_image_sent_in_pieces(
 
     # The next message carries on the same run, and nothing is read again.
     follow_up = [
-        *(question if sent_back else [question[0], question[-1]]),
+        *(m for m in question if sent_back or isinstance(m["content"], str)),
         {"role": "assistant", "content": first},
         {"role": "user", "content": "Anything else?"},
     ]

@@ -442,6 +442,8 @@ def _code(text: str, limit: int) -> str:
 # turn of the conversation, about 500 tokens each time, and the agent has the
 # date and its own tools for the rest.
 EDITOR_NOTES = ("system_reminder", "current_datetime")
+# VS Code's agent host begins each of the user's messages with the time.
+MESSAGE_STAMP = "<current_datetime>"
 
 
 def without_editor_notes(text: str) -> str:
@@ -470,8 +472,12 @@ def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     VS Code's Custom Endpoint sends a message that has an image as several
     user messages: the text before the image, the image alone, and the text
-    after it, which holds the question (its code, 1.151.1). So a user message
-    that is only images belongs to the user messages beside it (#306). Two
+    after it (its code, 1.151.1). So a user message that is only images
+    belongs to the user messages beside it (#306). The question may be before
+    the image or after it, as VS Code has two forms. Where it is before, the
+    text after the image can be the user's next message, as a stopped or
+    refused one leaves no reply between them. MESSAGE_STAMP tells: joined, the
+    old image would be refused or read again with the new question. Two
     messages that both have text stay apart: each may be a question.
     """
     out: list[dict[str, Any]] = []
@@ -479,13 +485,18 @@ def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for message in messages:
         images = message["role"] == "user" and _only_images(message["content"])
         beside = bool(out) and out[-1]["role"] == message["role"] == "user"
-        if beside and (images or after_images):
+        if beside and (images or (after_images and not _stamped(message))):
             before = out.pop()
             parts = [*_parts(before["content"]), *_parts(message["content"])]
             message = {**before, "content": parts}
         out.append(message)
         after_images = images
     return out
+
+
+def _stamped(message: dict[str, Any]) -> bool:
+    first = next(filter(_is_text_part, _parts(message["content"])), {"text": ""})
+    return first["text"].startswith(MESSAGE_STAMP)
 
 
 def _parts(content: Any) -> list[Any]:
