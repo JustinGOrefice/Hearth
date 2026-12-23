@@ -3,6 +3,7 @@ against a fake authorization server (#159). They need the `mcp` extra, which
 CI installs; without it they are skipped."""
 
 import _thread
+import contextlib
 import io
 import json
 import os
@@ -1865,10 +1866,8 @@ def test_a_login_killed_anywhere_leaves_the_old_sign_in_or_the_new(
                 if ring:
                     patch.setattr(ring, name, dying(getattr(ring, name)))
             left, dead = steps, False
-            try:
+            with contextlib.suppress(Killed):
                 sign_in(home, "new", ring)
-            except Killed:
-                pass
         outcomes.append(saved_sign_in(home, ring))
         # The next login goes through, and leaves nothing of either.
         (home / "mcp-auth" / "mail.lock").unlink(missing_ok=True)
