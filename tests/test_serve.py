@@ -1833,8 +1833,8 @@ def by_the_agent_host(question: str, *images: dict[str, Any]) -> list[dict[str, 
     text = f"{stamp}\n\n{question}"
     pieces: list[dict[str, Any]] = []
     for image in images:
-        text += '\nAttached image "Pasted Image"'
-        pieces.append({"role": "user", "content": text.strip()})
+        text += 'Attached image "Pasted Image" (the image is included inline below)'
+        pieces.append({"role": "user", "content": text})
         pieces.append({"role": "user", "content": [image]})
         text = ""
     return pieces or [{"role": "user", "content": text}]
@@ -1853,31 +1853,68 @@ def test_a_message_sent_in_pieces_is_put_back_together() -> None:
         {"role": "user", "content": [before, cat, dog, after]},
         later,  # a question of its own, asked after a reply was stopped
     ]
-    about_the_tag = in_pieces("What does <current_datetime> do?", cat)
-    assert len(rejoined(about_the_tag)) == 1
-    # With the image last, and with an answer between two messages.
+    # With the image last, and with an answer between two messages. With the
+    # image first, as an earlier message has it in VS Code's old Ask mode.
     text = {"role": "user", "content": "What?"}
     alone = {"role": "user", "content": [cat]}
+    assert rejoined([alone, text, later]) == [
+        {"role": "user", "content": [cat, {"type": "text", "text": "What?"}]},
+        later,
+    ]
     assert rejoined([text, alone, answer, alone]) == [
         {"role": "user", "content": [{"type": "text", "text": "What?"}, cat]},
         answer,
         alone,
-    ]
-    # The agent host's next message is one of its own, with no answer between.
-    first = by_the_agent_host("Pets?", cat, dog)
-    second, third = by_the_agent_host("This?", dog), by_the_agent_host("Bye.")
-    lines = [{"type": "text", "text": first[at]["content"]} for at in (0, 2)]
-    line = {"type": "text", "text": second[0]["content"]}
-    assert rejoined([*first, *second, *third]) == [
-        {"role": "user", "content": [lines[0], cat, lines[1], dog]},
-        {"role": "user", "content": [line, dog]},
-        *third,
     ]
     # Whole messages stay as they are.
     whole = [asked("What?", cat), asked("And?", dog), later, answer, later]
     assert rejoined(whole) == whole
     shown = {"role": "tool", "tool_call_id": "a", "content": [cat]}
     assert rejoined([later, answer, shown, alone]) == [later, answer, shown, alone]
+
+
+@pytest.mark.parametrize(
+    "following",
+    [
+        "<current_datetime>9:42</current_datetime>\n\nAnd now?",
+        # With text selected in the editor, that comes before the time.
+        "<ide_selection>\nx = 1\n</ide_selection>\n\n"
+        "<current_datetime>9:42</current_datetime>\n\nAnd now?",
+        # Typed while a request that failed is made again.
+        "Never mind.",
+        # /compact
+        "Please create a detailed summary of the conversation so far.",
+    ],
+    ids=["next", "selection", "typed-meanwhile", "compact"],
+)
+def test_the_agent_hosts_next_message_is_one_of_its_own(following: str) -> None:
+    """It keeps no reply for a message that was stopped or refused, so the
+    next one comes right after that one's image. What each begins with is
+    from its own code, 1.151.1."""
+    cat, dog = image_part(), image_part(jpeg(32, 32), "image/jpeg")
+    pasted = '<attachment mimeType="text/plain" name="Pasted">\nPets.\n</attachment>'
+    first = [
+        *by_the_agent_host("Pets?", cat, dog),
+        {"role": "user", "content": pasted},
+    ]
+    whole = [
+        {"type": "text", "text": first[0]["content"]},
+        cat,
+        {"type": "text", "text": first[2]["content"]},
+        dog,
+        {"type": "text", "text": pasted},
+    ]
+    assert rejoined(first) == [{"role": "user", "content": whole}]
+    text = {"role": "user", "content": following}
+    alone = {"role": "user", "content": [cat]}
+    assert rejoined([*first[:-1], text]) == [
+        {"role": "user", "content": whole[:-1]},
+        text,
+    ]
+    assert rejoined([*first[:-1], text, alone]) == [
+        {"role": "user", "content": whole[:-1]},
+        {"role": "user", "content": [{"type": "text", "text": following}, cat]},
+    ]
 
 
 def test_an_image_sent_in_pieces_is_read_for_its_question(serve) -> None:

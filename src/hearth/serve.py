@@ -442,8 +442,15 @@ def _code(text: str, limit: int) -> str:
 # turn of the conversation, about 500 tokens each time, and the agent has the
 # date and its own tools for the rest.
 EDITOR_NOTES = ("system_reminder", "current_datetime")
-# VS Code's agent host begins each of the user's messages with the time.
-MESSAGE_STAMP = "<current_datetime>"
+# How VS Code's agent host begins the text for something attached. Its extension
+# puts all that is attached in one block instead.
+ATTACHED_TEXTS = (
+    "Attached image ",
+    "Attached document: ",
+    "Image file at path ",
+    "<attachment ",
+)
+ATTACHED_BLOCK = "<attachments>"
 
 
 def without_editor_notes(text: str) -> str:
@@ -473,19 +480,16 @@ def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     VS Code's Custom Endpoint sends a message that has an image as several
     user messages: the text before the image, the image alone, and the text
     after it (its code, 1.151.1). So a user message that is only images
-    belongs to the user messages beside it (#306). The question may be before
-    the image or after it, as VS Code has two forms. Where it is before, the
-    text after the image can be the user's next message, as a stopped or
-    refused one leaves no reply between them. MESSAGE_STAMP tells: joined, the
-    old image would be refused or read again with the new question. Two
-    messages that both have text stay apart: each may be a question.
+    belongs to the one before it (#306), and the text after it is looked at:
+    see _goes_on. Two messages that both have text stay apart: each may be a
+    question.
     """
     out: list[dict[str, Any]] = []
     after_images = False  # the message before this one is only images
     for message in messages:
         images = message["role"] == "user" and _only_images(message["content"])
         beside = bool(out) and out[-1]["role"] == message["role"] == "user"
-        if beside and (images or (after_images and not _stamped(message))):
+        if beside and (images or (after_images and _goes_on(out[-1], message))):
             before = out.pop()
             parts = [*_parts(before["content"]), *_parts(message["content"])]
             message = {**before, "content": parts}
@@ -494,9 +498,28 @@ def rejoined(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _stamped(message: dict[str, Any]) -> bool:
-    first = next(filter(_is_text_part, _parts(message["content"])), {"text": ""})
-    return first["text"].startswith(MESSAGE_STAMP)
+def _goes_on(before: dict[str, Any], message: dict[str, Any]) -> bool:
+    """Whether the user's message, which has text, is more of the one before
+    it, which ends in an image.
+
+    It can also be the user's next one: VS Code's agent host puts the question
+    before the image, and keeps no reply for a message that was stopped or
+    refused. Joined to that, the old image would be refused again, or read
+    again for both. So it goes on only where nothing came before the image,
+    where the image is in the extension's block of what is attached, or where
+    it is text for something else attached.
+    """
+    said = "".join(_texts(before))
+    return (
+        not said.strip()
+        or ATTACHED_BLOCK in said
+        or "".join(_texts(message)).startswith(ATTACHED_TEXTS)
+    )
+
+
+def _texts(message: dict[str, Any]) -> list[str]:
+    parts = _parts(message["content"])
+    return [part["text"] for part in parts if _is_text_part(part)]
 
 
 def _parts(content: Any) -> list[Any]:
