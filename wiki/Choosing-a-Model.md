@@ -279,6 +279,22 @@ named)`. The summary and `--report` give them a table of their own, below the
 standard tasks' and not counted in it. In the grid of tasks and models, `-`
 is a task that model was not given.
 
+How often a model moves the right event when the event's id is long has a
+script of its own, as each model does it both ways: with Hearth's short names
+for such ids (see [Long ids](MCP-Servers#long-ids)) and with the ids whole, as
+they were before:
+
+```bash
+uv run python -m hearth.bench.long_ids -m bonsai-2:27b --repeat 10
+```
+
+It asks for a call to be added to a made-up mailbox and then moved. The ids
+are made up too, in the shape Outlook.com's have, and nothing is sent to
+Microsoft. For each run it prints whether the event was moved, was not, or
+another one was changed, and how many calls the mailbox refused for an id it
+does not have. `--length 100` asks for ids of another length, and `--out` names
+a file for the results. There are no results yet.
+
 A model that searches well can need far less than the budget for either
 `long-report-doc` or `long-compare`, the two tasks these pages call `long-*`
 (`long-write` is not one of them). On

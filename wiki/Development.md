@@ -19,6 +19,7 @@ src/hearth/
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form
+├── short_ids.py     # short names for the long ids in MCP servers' results
 ├── mcp_client.py    # the bridge: one event loop thread holding every server (mcp extra)
 ├── mcp_auth.py      # OAuth: token storage, the login page and redirect (mcp extra)
 └── bench/           # hearth-bench
@@ -28,6 +29,7 @@ src/hearth/
     ├── longer.py    # a larger newsdesk, for tasks that fill the conversation budget
     ├── web.py       # a made-up web, for tasks that search
     ├── fake_mcp.py  # a fake MCP server, for the notes, calendar, email and house tasks (mcp extra)
+    ├── long_ids.py  # a script: how often a model moves the right event when its id is long
     └── pdf.py       # makes small PDFs, for the tasks and the tests
 ```
 

@@ -1178,7 +1178,6 @@ def start_servers(
     home: Path,
     *,
     debug_log: Path | None = None,
-    output_limit: int = 6000,
     say: Callable[[str], None] = print,
     ask: Callable[[Any], Any] | None = None,
 ) -> tuple[Any | None, list[str]]:
@@ -1201,7 +1200,6 @@ def start_servers(
         config,
         home,
         debug_log=debug_log,
-        output_limit=output_limit,
         say=say,
         ask=ask,
     )
@@ -1226,7 +1224,6 @@ def open_mcp(
         config,
         settings.home,
         debug_log=settings.debug_log,
-        output_limit=settings.tool_output_chars,
         say=ui.info,
         ask=ui.ask_form if can_ask else None,
     )
@@ -1508,6 +1505,7 @@ class Recorder:
             return
         session.messages = agent.messages
         session.todos = agent.ctx.todos
+        session.short_ids = agent.ctx.short_ids.saved()
         session.working = agent.ctx.cwd
         session.model = agent.settings.model
         session.backend = agent.settings.backend or ""
@@ -1637,6 +1635,7 @@ def resume(
     agent.reset()
     agent.messages.extend(session.messages)
     agent.ctx.todos = list(session.todos)
+    agent.ctx.short_ids.load(session.short_ids)
     agent.ctx.cwd = agent.cwd = folder
     recorder.session = session
     title = _visible(session.title) or "(no title)"

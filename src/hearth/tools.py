@@ -41,6 +41,7 @@ from .documents import (
     is_document,
 )
 from .llm import LINE_RANGES, alias_note, rename_aliases
+from .short_ids import ShortIds
 
 # external: a tool from an MCP server, which can do anything its server does.
 Kind = Literal["read", "write", "exec", "network", "memory", "external"]
@@ -172,6 +173,8 @@ class ToolContext:
     # The calls in the model's reply being run, by name and arguments, so that
     # remember does not point at a fact a forget beside it takes out (#219).
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    # The names the model has for long ids in MCP servers' results (#251).
+    short_ids: ShortIds = field(default_factory=ShortIds)
 
     @property
     def reminders_file(self) -> Path:
@@ -320,7 +323,8 @@ class Tool(ABC):
         """A line for the permission prompt: what this call sends, and where."""
         return ""
 
-    def check_args(self, args: dict[str, Any]) -> None:
+    def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
+        """Raise ToolError for a call that cannot be run as it is."""
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")

@@ -989,6 +989,7 @@ class Agent:
     def reset(self) -> None:
         self.messages.clear()
         self.ctx.todos.clear()
+        self.ctx.short_ids.clear()
         self._latest.clear()
         self._sent_note = False
 
@@ -1449,7 +1450,7 @@ class Agent:
             ).format(name=call.name)
             return self._fail(call, "bad-json", f"Error: {call.parse_error}. {again}")
         try:
-            tool.check_args(args)
+            tool.check_args(args, self.ctx)
         except ToolError as exc:
             return self._fail(call, "bad-args", f"Error: {exc}", tool)
         if self._copies_note(args):
