@@ -31,6 +31,7 @@ DAY = "Friday, December 25, 2026"
 HERE = "  On this computer's clock: "
 UNREAD = "  Hearth cannot read that time zone, so it cannot say what time this is here."
 END_FIRST = "  The end is before the start."
+NO_LENGTH = "  The start and the end are the same time."
 LAST_DAY = "  In Google and Outlook the last day is the one before: "
 # The call from #251: a call was asked for "from 1:30pm to 2:30pm".
 CALL = {
@@ -201,6 +202,59 @@ def test_an_end_before_its_start_is_pointed_out(start: str, end: str) -> None:
 )
 def test_an_end_that_is_not_before_its_start_is_not(start: str, end: str) -> None:
     assert END_FIRST not in told(event(start, end))
+
+
+def test_a_start_and_an_end_at_the_same_time_are_pointed_out() -> None:
+    # Asked to move an event that keeps its hour, bonsai-2:27b sent the new
+    # start as the end too (#251).
+    at = "2026-12-25T18:30:00"
+    assert told(outlook(at, at, "UTC")) == [
+        f"{DAY}, 6:30 PM to 6:30 PM (UTC)",
+        f"{HERE}{DAY}, 1:30 PM to 1:30 PM",
+        NO_LENGTH,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "zone", "same"),
+    [
+        ("2026-12-25T13:00:00", "2026-12-25T13:00", "", True),
+        # Midnight, where the call does not say that the event is all day.
+        ("2026-12-25T00:00:00", "2026-12-25T00:00:00", "", True),
+        # A zone Hearth cannot read is still one zone.
+        ("2026-12-25T13:00:00", "2026-12-25T13:00:00", "Mars", True),
+        # One moment in two zones, here on two days, and one clock time in two.
+        ("2026-12-26T01:00:00Z", "2026-12-25T20:00:00-05:00", "", True),
+        ("2026-12-25T13:00:00Z", "2026-12-25T13:00:00-05:00", "", False),
+        # The hour that New York's clock shows twice when it goes back.
+        ("2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00", "", False),
+        ("2026-12-25T13:00:00", "2026-12-25T13:00:01", "", False),
+        ("2026-12-25T13:00:00", "2026-12-26T13:00:00", "", False),
+        # One day. Then a day and a time, where what is meant is not known.
+        ("2026-12-25", "2026-12-25", "", False),
+        ("2026-12-25", "2026-12-25T00:00:00", "", False),
+        # No time on the clock in UTC, so not known.
+        ("0001-01-01T00:00:00+05:00", "0001-01-01T01:00:00+05:00", "", False),
+    ],
+)
+def test_the_same_time_is_the_same_moment(
+    start: str, end: str, zone: str, same: bool
+) -> None:
+    assert (NO_LENGTH in told(event(start, end, timeZone=zone))) is same
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"start": {"date": "2026-12-25"}, "end": {"date": "2026-12-25"}},
+        event("2026-12-25", "2026-12-25", allDay=True),
+        outlook("2026-12-25T00:00:00", "2026-12-25T00:00:00", "UTC", isAllDay=True),
+        # Google's server takes any time in an all-day event as midnight.
+        event("2026-12-25T09:00:00", "2026-12-25T09:00:00", allDay=True),
+    ],
+)
+def test_an_all_day_event_on_one_day_is_not_pointed_out(args: dict[str, Any]) -> None:
+    assert NO_LENGTH not in told(args)
 
 
 @needs_zones
