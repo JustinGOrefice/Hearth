@@ -270,7 +270,7 @@ clock too:
   one.
 - An end before its start is pointed out. So is an end at the same time as its
   start, also when the two are written in different time zones: `The start and
-  the end are the same time.` Asked to move an appointment for its usual hour,
+  the end are the same time.` Asked to move an hour-long appointment,
   `bonsai-2:27b` sent the new start as the end too (#251). The same day as start
   and end is not pointed out, with or without "all day": that is one day.
 - For an event the call says is all day, the prompt names the last day too.

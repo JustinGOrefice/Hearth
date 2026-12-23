@@ -205,8 +205,8 @@ def test_an_end_that_is_not_before_its_start_is_not(start: str, end: str) -> Non
 
 
 def test_a_start_and_an_end_at_the_same_time_are_pointed_out() -> None:
-    # Asked to move an event that keeps its hour, bonsai-2:27b sent the new
-    # start as the end too (#251).
+    # Asked to move an hour-long event, bonsai-2:27b sent the new start as the
+    # end too (#251).
     at = "2026-12-25T18:30:00"
     assert told(outlook(at, at, "UTC")) == [
         f"{DAY}, 6:30 PM to 6:30 PM (UTC)",
