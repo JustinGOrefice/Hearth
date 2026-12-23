@@ -248,6 +248,8 @@ def test_oauth_entry(tmp_path: Path) -> None:
     )
     assert server.scopes == ["read", "send"] and server.timeout == 5.0
     assert server.start_timeout == 90.0
+    # Kept by name, to say which to check when the client is refused.
+    assert server.client_variables == ["SECRET"]
     assert parse_server("x", {"command": "x"}, {}).start_timeout == 30.0
 
 

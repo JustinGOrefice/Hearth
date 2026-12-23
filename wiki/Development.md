@@ -13,7 +13,7 @@ src/hearth/
 ├── prompt.py        # system prompt, project instructions, memory
 ├── memory.py        # the remembered facts in memory.md: read, add, remove
 ├── sessions.py      # saved conversations, for hearth --continue and --resume
-├── reminders.py     # reminders.json, and reading "tomorrow 9am" as a time
+├── reminders.py     # reminders.json, and reading "tomorrow 9am" or "every weekday at 9"
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them

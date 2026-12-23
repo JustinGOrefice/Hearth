@@ -368,6 +368,80 @@ def test_a_call_cut_off_on_llamacpp_is_asked_for_again(
     assert agent.last_stats.prompt_tokens == 3000 + 3000 + 3090
 
 
+def test_a_call_cut_off_on_llamacpp_without_room_does_not_stop_the_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # In #175's run, the window cut Qwen3.5-9B-GGUF off in the middle of a
+    # write_file with too little room left to ask again. The cut call stayed
+    # in the conversation, and llama-server, which reads each call's
+    # arguments as JSON, refused the next request (#312).
+    settings.model = "Qwen3.5-9B-GGUF"
+    cut = (
+        '{"path":"docs/reports.md","content":"stars_per_feed: 14 days\\n'
+        "duplicates_per_week: "
+    )
+
+    def reply(delta: dict[str, Any], finish: str, timings: dict[str, int]) -> bytes:
+        chunks = [
+            {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+             "timings": timings},
+        ]  # fmt: skip
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks).encode()
+
+    function = {"name": "write_file", "arguments": cut}
+    write = {"tool_calls": [{"index": 0, "id": "c1", "function": function}]}
+    replies = [
+        # 20,416 - 18,980 - 256 leaves 1,180 tokens: no more than the limit.
+        reply(write, "length",
+              {"cache_n": 17000, "prompt_n": 1980, "predicted_n": 1500}),
+        reply({"content": "Done."}, "stop",
+              {"cache_n": 18900, "prompt_n": 150, "predicted_n": 3}),
+    ]  # fmt: skip
+    sent: list[dict[str, Any]] = []
+
+    def refusal(messages: list[dict[str, Any]]) -> bytes | None:
+        """llama-server's answer, before it reads the prompt, to arguments
+        that are not JSON."""
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                try:
+                    json.loads(call["function"]["arguments"])
+                except json.JSONDecodeError as exc:
+                    error = {"code": 500, "message": "Failed to parse tool call "
+                             f"arguments as JSON: {exc}"}  # fmt: skip
+                    return f"data: {json.dumps({'error': error})}\n\n".encode()
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        answer = refusal(body["messages"]) or replies.pop(0)
+        return httpx.Response(
+            200, content=answer, headers={"content-type": "text/event-stream"}
+        )
+
+    client = LemonadeClient(
+        "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
+    )
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("auto"),
+        cwd=tmp_path,
+        ui=RecordingUI(),
+    )
+    agent.context_tokens = 20416
+
+    assert agent.run("document reports.py in docs/reports.md") == "Done."
+
+    assert [body["max_tokens"] for body in sent] == [2048, 2048]
+    assert agent.last_stats.longer_replies == 0
+    assert agent.messages[2]["content"] == f"Error: {CUT_OFF}. {CUT_OFF_ADVICE}"
+    # The conversation keeps the call as it was cut.
+    assert agent.messages[1]["tool_calls"][0]["function"]["arguments"] == cut
+
+
 @pytest.mark.parametrize("server", ["npu", "llamacpp"])
 def test_an_empty_reply_at_the_limit_is_not_asked_for_again_on_lemonade(
     server: str, settings: Settings, tmp_path: Path
