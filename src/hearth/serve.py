@@ -21,7 +21,7 @@ while: when the next request carries on the same conversation, it goes on with
 the tool results it already has instead of starting again. An image sent with
 the new message goes to the agent with it, so the agent's own handling
 applies, such as reading it on its own first on the NPU. The checks `/image`
-makes in the terminal before it attaches one are not made yet (#306).
+makes in the terminal before it attaches one are made here too (#306).
 """
 
 from __future__ import annotations
@@ -46,7 +46,15 @@ from urllib.parse import urlsplit
 from .agent import Agent, AgentUI, McpSource
 from .config import Settings
 from .images import KEY as ATTACHED
-from .images import ImageError, from_data_url
+from .images import (
+    ImageError,
+    _entry,
+    _reads,
+    from_data_url,
+    over_half,
+    refuse_webp,
+    without_data,
+)
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .permissions import PermissionPolicy
 from .tools import shown_lines
@@ -498,6 +506,33 @@ def numbered_after(
     ]
 
 
+def images_for(
+    agent: Agent, images: list[dict[str, Any]], entry: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """The request's images as the agent takes them, once they have passed the
+    checks `/image` makes in the terminal; ImageError says which they failed.
+
+    entry: the model's in the server's list. Where that is not known, or does
+    not say whether the model reads images, a new run sends them, as the
+    terminal does, and one that carries on does as it did before.
+    """
+    reads = _reads(entry) if entry else None
+    if reads is not None:
+        agent.reads_images = reads
+    if not agent.reads_images:
+        # Only their names go to the model. Kept with their data they would
+        # count towards the budget, and push earlier turns out for nothing.
+        return [without_data(image) for image in images]
+    for image in images:
+        refuse_webp(image, agent.settings.model, entry)
+    if over := over_half(images, agent.budget):
+        raise ImageError(
+            f"The images of this message come to {over}. Send fewer in one "
+            "message, or smaller ones."
+        )
+    return images
+
+
 def turn_text(role: str, text: str) -> str:
     """What the agent takes of one message's text; empty if nothing."""
     if role == "assistant":
@@ -792,7 +827,11 @@ class _Handler(BaseHTTPRequestHandler):
             say, stream.reasoning if stream else thought.append, self._check_client
         )
         model = _WatchedModel(server.client, self._check_client)
-        agent = server.sessions.take(conversation_key(history))
+        # Asked only for a message with images, and before the kept agent is
+        # taken: while the server answers, that one stays where it is.
+        entry = _entry(server.client, server.settings.model) if images else None
+        key = conversation_key(history)
+        agent = server.sessions.take(key)
         carried_on = agent is not None
         if agent is None:
             agent = Agent(
@@ -809,6 +848,15 @@ class _Handler(BaseHTTPRequestHandler):
             # Its history holds the earlier turns' tool calls and results.
             agent.client, agent.ui = model, transcript
             images = numbered_after(agent.messages, history, images)
+        if images:
+            try:
+                images = images_for(agent, images, entry)
+            except ImageError as exc:
+                # The run has taken nothing of this message, so the next one
+                # can still carry it on.
+                if carried_on:
+                    server.sessions.keep(key, agent)
+                raise BadRequest(str(exc)) from None
         # Where the model must, the agent reads each image apart first (#305).
         transcript.finish(agent.run(request, images))
         # Kept before the end of the reply is sent, as the editor may send the
