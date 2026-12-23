@@ -734,9 +734,9 @@ def test_a_conversation_saved_before_there_were_names_loads(tmp_path: Path) -> N
 def test_the_script_has_each_model_try_both_ways(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    class CopierServer(Copier, Server):
-        def __init__(self) -> None:
-            Copier.__init__(self)
+    class CopierServer(Server):
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            return Copier().chat(messages)
 
     def warm_up(client: Any, model: str, window: int) -> float:
         if model == "gone":
