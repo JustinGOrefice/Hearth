@@ -291,9 +291,11 @@ uv run python -m hearth.bench.long_ids -m bonsai-2:27b --repeat 10
 It asks for a call to be added to a made-up mailbox and then moved. The ids
 are made up too, in the shape Outlook.com's have, and nothing is sent to
 Microsoft. For each run it prints whether the event was moved, was not, or
-another one was changed, and how many calls the mailbox refused for an id it
-does not have. `--length 100` asks for ids of another length, and `--out` names
-a file for the results. There are no results yet.
+another one was changed, and how many calls were refused for an id the mailbox
+does not have, or for a wrong short name. Each run has other ids than the one
+before it. `--length 80` asks for ids of another length, to see from where on a
+model needs the names: up to 100 characters Hearth leaves them whole both ways.
+`--out` names a file for the results. There are no results yet.
 
 A model that searches well can need far less than the budget for either
 `long-report-doc` or `long-compare`, the two tasks these pages call `long-*`

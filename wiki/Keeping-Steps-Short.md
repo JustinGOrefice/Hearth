@@ -96,7 +96,7 @@ Small models waste steps in a few regular ways, and the agent handles each:
   three times: 172 characters, refused as malformed. Reading the calendar
   again gave it the right id, and it sent the same wrong one, 8 times in all,
   until Hearth stopped it after 10 steps. So where an MCP server's result has
-  an id of more than 64 characters, the model sees a short name such as
+  an id of more than 100 characters, the model sees a short name such as
   `hearth-id-4f9a2c`, and a call with that name reaches the server with the
   id (see [Long ids](MCP-Servers#long-ids)). A wrong name is refused, never
   put right to the closest one. It also saves the tokens of those ids on

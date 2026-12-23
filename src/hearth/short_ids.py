@@ -21,8 +21,11 @@ from typing import Any
 # Ids up to this long stay as they are. Models copy the ones that are common:
 # Gmail's have 16 characters, Google Calendar's 26, a git hash 40, and the
 # longest usual hash, SHA-256, has 64. The one that was seen to go wrong had
-# 140. No model has been tried on the lengths between.
-LONGEST_KEPT = 64
+# 140. No model has been tried on the lengths between, and a name takes
+# something away too: it does not work inside a filter, the one place where
+# Outlook's list-mail-messages takes a conversation's id, which should have 76
+# characters (conversationId eq '...'). So one of a length between stays whole.
+LONGEST_KEPT = 100
 # An argument's or a field's name that says its value is an id, or a token to
 # get the next page with, which has to go back unchanged too. A field such as
 # contentBytes or data can hold base64 that looks the same, and is no id.
@@ -43,6 +46,8 @@ PREFIX = "hearth-id-"
 # A whole value that can only be meant as a short name, right or not.
 _LIKE_NAME = re.compile(rf"\s*{PREFIX}\S*\s*", re.IGNORECASE)
 _NAME = re.compile(rf"{PREFIX}[0-9a-f]{{6}}")
+# A name that ends there: one with a letter more is another, copied wrong.
+_WHOLE_NAME = re.compile(rf"{_NAME.pattern}(?![A-Za-z0-9])")
 # A string in JSON text, with the colon after it if it is the name of a field.
 _JSON_STRING = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?')
 
@@ -108,6 +113,8 @@ class ShortIds:
     def restore(self, server: str, args: dict[str, Any]) -> dict[str, Any]:
         """The arguments with the id in place of each short name that is a
         whole value and stands for an id of this server."""
+        if not _may_have_name(args):
+            return args
 
         def stands_for(name: str) -> str:
             owner, whole = self._ids.get(name.strip(), ("", ""))
@@ -125,6 +132,8 @@ class ShortIds:
         longer text, where it is not turned back. An email or a file would keep
         it, and a filter would find nothing.
         """
+        if not _may_have_name(args):
+            return ""
         left: list[str] = []
 
         def note(name: str) -> str:
@@ -132,8 +141,10 @@ class ShortIds:
             return name
 
         _each_name(args, note)
-        if left:
-            name = left[0].strip()
+        name = left[0].strip() if left else ""
+        # Not hearth-id-4f9a2c/attachments: that name is right, and reading the
+        # item again would only give it once more.
+        if name and (name in self._ids or not self._known(_WHOLE_NAME, name)):
             if owner := self._ids.get(name, ("", ""))[0]:
                 return (
                     f"{name} stands for an id from the MCP server {owner}, and only "
@@ -145,8 +156,7 @@ class ShortIds:
                 f"conversation. Call a tool of {server} that lists or reads the "
                 "item again, and give the id as its result shows it."
             )
-        inside = (n for n in _NAME.findall(json.dumps(args)) if n in self._ids)
-        if name := next(inside, ""):
+        if name := self._known(_NAME, json.dumps(args)):
             return (
                 f"{name} stands for a long id only as the whole value of an "
                 f"argument, and here it is inside longer text, so {server} was not "
@@ -154,6 +164,10 @@ class ShortIds:
                 "that takes the id."
             )
         return ""
+
+    def _known(self, pattern: re.Pattern[str], text: str) -> str:
+        """The first name of this conversation in a text, or ""."""
+        return next((n for n in pattern.findall(text) if n in self._ids), "")
 
     def clear(self) -> None:
         self._ids.clear()
@@ -197,6 +211,13 @@ def _json_values(text: str) -> Iterator[tuple[int, int, list[str]]]:
             continue
         yield line.end(), end, list(ids)
         at = end
+
+
+def _may_have_name(args: dict[str, Any]) -> bool:
+    """Whether any text in the arguments may be or hold a short name. Few calls
+    have one, and the rest need no walk through all that is in them, which a
+    call nested deeper than Python goes would end the turn with."""
+    return PREFIX in json.dumps(args).lower()
 
 
 def _each_name(value: Any, change: Callable[[str], str]) -> Any:

@@ -136,13 +136,16 @@ when it gives that name in a call, the server gets the id:
   ...
 ```
 
-- **Which ids.** One of more than 64 characters: letters, digits, `-` and `_`,
+- **Which ids.** One of more than 100 characters: letters, digits, `-` and `_`,
   with up to two `=` at the end, that is not made of words. It has to be a
   value of its own in JSON, in a field whose name ends in `id`, `ids`, `token`
   or `cursor`. A token for the next page is one too, as the server has to get
   it back unchanged. Shorter ids stay as they are: Gmail's 16 characters,
   Google Calendar's 26, a git hash's 40, and SHA-256's 64. No model has been
-  tried on the lengths between 64 and 140. The same id keeps its name.
+  tried on the lengths between 64 and 140. Up to 100 they stay whole, as an id
+  with a short name cannot be used in a filter: Outlook's id for a
+  conversation, which should have 76, has no other use there. The same id keeps
+  its name.
 - **What stays whole.** An id in a link or in other text, one in a result that
   is not JSON, and one in a field with another name, unless it has a name
   already. A file's content in `contentBytes` or `data` looks much the same
@@ -154,9 +157,10 @@ when it gives that name in a call, the server gets the id:
 - **What a name works for.** A tool of the server the id came from, as the
   whole value of an argument, however deep in the call. For another server's
   tool, or inside longer text, the call is not made and the model is told why.
-  So a tool that takes an id only as part of a path or a filter, such as
-  `conversationId eq '...'`, cannot be given one by its short name. A whole id
-  in a call goes to the server as it is.
+  So a tool that takes an id only as part of a path or a filter cannot be given
+  one by its short name: Outlook's `download-bytes`, with
+  `/me/messages/<id>/attachments/<id>/$value`, or a filter by `parentFolderId`.
+  A whole id in a call goes to the server as it is.
 - **A name Hearth does not know**, given as a whole value, is refused too, and
   the model is told to list or read the item again. Hearth does not pick the
   closest one, nor the closest id: the ids of two events differ in a few

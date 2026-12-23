@@ -20,10 +20,17 @@ from hearth.agent import (
     Agent,
 )
 from hearth.bench import long_ids
-from hearth.bench.long_ids import ID_LENGTH, Mailbox, Outcome, WholeIds, made_up_id
+from hearth.bench.long_ids import (
+    ID_LENGTH,
+    CountedIds,
+    Mailbox,
+    Outcome,
+    WholeIds,
+    made_up_id,
+)
 from hearth.bench.tasks import TASKS
 from hearth.config import Settings
-from hearth.llm import Completion
+from hearth.llm import Completion, ServerError
 from hearth.mcp_config import McpConfig, parse_server
 from hearth.mcp_tools import McpTool, result_text
 from hearth.permissions import PermissionPolicy
@@ -144,7 +151,7 @@ def test_the_made_up_ids_are_of_the_shape_that_was_copied_wrong() -> None:
 def test_a_model_that_cannot_copy_a_long_id_moves_the_event(settings: Settings) -> None:
     settings.home.mkdir()
 
-    def talk(ids: ShortIds) -> tuple[Outcome, Mailbox, Copier]:
+    def talk(ids: CountedIds) -> tuple[Outcome, Mailbox, Copier]:
         outcome, mailbox, model = Outcome("m", "", 140, 1), Mailbox(), Copier()
         long_ids.converse(model, settings, mailbox, ids, outcome)
         return outcome, mailbox, model
@@ -154,7 +161,7 @@ def test_a_model_that_cannot_copy_a_long_id_moves_the_event(settings: Settings) 
     assert outcome.result == "not moved" and mailbox.refused > 5
     # With short names the first call is right, and the model saw no such id
     # as a value: the event's link has it still.
-    outcome, mailbox, model = talk(ShortIds())
+    outcome, mailbox, model = talk(CountedIds())
     assert (outcome.result, outcome.steps, mailbox.refused) == ("moved", 4, 0)
     assert mailbox.events[-1]["start"] == at(15)
     assert not any(f'"{made_up_id(5)}' in text for text in model.seen)
@@ -173,7 +180,9 @@ def test_a_model_that_cannot_copy_a_long_id_moves_the_event(settings: Settings) 
         "1b0c9f7de2a34c1f8b7a6e5d4c3b2a190f8e7d6c",  # a git hash
         "3f2a9c1e-7b64-4d0f-9a58-6c1e2d3b4f5a",
         "e3" * 32,  # SHA-256
-        made_up_id(1, 64),
+        # Outlook's for a conversation, which only a filter takes.
+        made_up_id(1, 76),
+        made_up_id(1, 100),
         # Words, with a date or a number among them.
         "notes-on-the-meeting-of-2026-03-13-about-the-move-to-the-new-office-2",
         "a_name_with_internationalization_and_many_other_words_joined_by_lines1",
@@ -197,9 +206,9 @@ def test_an_id_a_model_can_copy_and_what_is_no_id_stay(text: str) -> None:
     [
         ONE,
         ONE.rstrip("="),
-        made_up_id(1, 65),
-        "040000008200E00074C5B7101A82E008" * 3,  # an iCalUId's shape
-        "_60q30c1g60o30e1i60o4ac1g60rj8gp" * 3,  # an event brought into Google
+        made_up_id(1, 101),
+        "040000008200E00074C5B7101A82E008" * 4,  # an iCalUId's shape
+        "_60q30c1g60o30e1i60o4ac1g60rj8gp" * 4,  # an event brought into Google
     ],
 )
 def test_a_long_id_gets_a_short_name(text: str) -> None:
@@ -405,11 +414,15 @@ def test_a_name_is_turned_back_where_it_is_a_whole_value(
         ({"eventId": A.upper()}, "there is no id for HEARTH-ID-AAAAAA"),
         ({"body": {"ids": [ONE, f"{PREFIX}1"]}}, f"there is no id for {PREFIX}1"),
         ({"body": f'{{"id": "{PREFIX}000000"}}'}, "there is no id for"),
+        ({"eventId": A + "a"}, f"there is no id for {A}a, so outlook was not"),
         # Another server's.
         ({"eventId": B}, "from the MCP server mail, and only mail's tools take it"),
         # In longer text, a path, a filter or the name of a field.
         ({"body": f"See event {A}."}, "only as the whole value of an argument"),
         ({"target": f"/me/events/{A}/attachments"}, "inside longer text"),
+        # Right, so it does not help to read the item again for its name.
+        ({"target": f"{A}/attachments"}, f"{A} stands for a long id only as the"),
+        ({"ids": f"{A},{A}"}, f"{A} stands for a long id only as the whole"),
         ({"filter": f"conversationId eq '{A}'"}, "inside longer text"),
         ({"body": f'{{"id": "{A}"'}, "inside longer text"),  # not JSON
         ({"body": {A: 1}}, "inside longer text"),
@@ -421,6 +434,21 @@ def test_a_name_that_cannot_be_turned_back_is_never_sent(
     ids: ShortIds, given: dict[str, Any], why: str
 ) -> None:
     assert why in ids.refusal("outlook", ids.restore("outlook", given))
+
+
+def test_a_call_nested_deeper_than_python_goes_can_still_be_made() -> None:
+    # json reads and writes such a call on some Pythons, where a walk through
+    # it would end the turn with a RecursionError.
+    body: list[Any] = []
+    for _ in range(sys.getrecursionlimit() + 200):
+        body = [body]
+    try:
+        json.dumps(body)
+    except RecursionError:
+        pytest.skip("this Python's json goes no deeper than its code")
+    args = {"body": body}
+    assert ShortIds().restore("s", args) is args
+    assert ShortIds().refusal("s", args) == ""
 
 
 def test_an_unknown_name_is_refused_without_a_call_or_a_question(
@@ -710,11 +738,31 @@ def test_the_script_has_each_model_try_both_ways(
         def __init__(self) -> None:
             Copier.__init__(self)
 
+    def warm_up(client: Any, model: str, window: int) -> float:
+        if model == "gone":
+            raise ServerError("no such model")
+        return 0.0
+
+    def mailbox(length: int, number: int) -> Mailbox:
+        mailboxes.append(Mailbox(length, number))
+        return mailboxes[-1]
+
+    class TwoWrongNames(CountedIds):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refused = 2
+
+    mailboxes: list[Mailbox] = []
+    monkeypatch.setattr(long_ids, "CountedIds", TwoWrongNames)
     monkeypatch.setenv("HEARTH_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(long_ids, "connect", lambda settings: CopierServer())
-    monkeypatch.setattr(long_ids, "warm_up", lambda *args: 0.0)
+    monkeypatch.setattr(long_ids, "warm_up", warm_up)
+    monkeypatch.setattr(long_ids, "Mailbox", mailbox)
     out = tmp_path / "out.json"
-    assert long_ids.main(["-m", "m", "--repeat", "2", "--out", str(out)]) == 0
+    assert long_ids.main(["-m", "gone,m", "--repeat", "2", "--out", str(out)]) == 0
+    # A run has other ids than the one before it, and the same for both ways.
+    ids = [[e["id"] for e in m.events[:4]] for m in mailboxes]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
     assert capsys.readouterr().out.splitlines()[-2:] == [
         "m  short ids: moved 2 of 2",
         "m  whole ids: moved 0 of 2",
@@ -727,6 +775,7 @@ def test_the_script_has_each_model_try_both_ways(
         ("whole", 2, "not moved"),
     ]
     assert rows[0]["length"] == ID_LENGTH and rows[1]["refused"] > 5
+    assert rows[0]["refused"] == 2  # by Hearth, before the mailbox
 
 
 def test_the_script_tells_another_event_from_the_right_one(settings: Settings) -> None:
@@ -748,3 +797,15 @@ def test_the_script_tells_another_event_from_the_right_one(settings: Settings) -
     model = Model(Completion("I can't."))
     long_ids.converse(model, settings, Mailbox(), WholeIds(), done)
     assert done.result == "added 0 events, not one"
+
+
+def test_the_script_counts_a_short_name_copied_wrong(settings: Settings) -> None:
+    # Hearth refuses it, so the mailbox never sees that call.
+    settings.home.mkdir()
+    add = calling("outlook_create-calendar-event", {"body": {"start": at(13)}})
+    wrong = changing(f"{PREFIX}00000z", start=at(15))
+    model = Model(add, Completion("Added."), wrong, Completion("Done."))
+    ids, mailbox = CountedIds(), Mailbox()
+    done = Outcome("m", "short", ID_LENGTH, 1)
+    long_ids.converse(model, settings, mailbox, ids, done)
+    assert (done.result, ids.refused, mailbox.refused) == ("not moved", 1, 0)
