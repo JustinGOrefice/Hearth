@@ -177,7 +177,8 @@ when it gives that name in a call, the server gets the id:
   names. A saved conversation's file has the ids too.
 
 This was checked with a scripted model that copies ids the way `bonsai-2:27b`
-did, and a stand-in for the server. No real model has been run with it yet:
+did, and with the Outlook server itself, given made-up ids by a stand-in for
+Microsoft. No real model has been run with it yet:
 [Choosing a model](Choosing-a-Model) has the command that measures it.
 
 ## Permissions
