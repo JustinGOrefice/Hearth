@@ -1319,39 +1319,43 @@ def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) ->
 
     store = TokenStore(server, settings.home, keyring=usable_keyring())
     if args.action == "logout":
-        if store.logout():
+        try:
+            found = store.logout()
+        except OSError as exc:
+            ui.error(f"Could not sign out of {server.name}: {exc}")
+            return 1
+        if found:
             ui.info(f"Signed out of {server.name}: its tokens are forgotten.")
         else:
             ui.info(f"{server.name} had no saved tokens.")
         return 0
-    store.logout()  # a fresh sign-in, not the tokens that may have failed
     listener = LoginListener()
     # Starting includes the sign-in in the browser: at least six minutes.
     limit = max(server.start_timeout, 360.0)
     signing_in = dataclasses.replace(server, start_timeout=limit)
     single = type(config)(servers=[signing_in], path=config.path)
-    try:
-        with McpBridge(single, settings.home, login=listener, say=ui.info) as bridge:
+    bridge = McpBridge(single, settings.home, login=listener, say=ui.info)
+    why = ""
+    with bridge, contextlib.closing(listener):
+        try:
             bridge.start()
-            state = bridge.servers[server.name]
-            if state.status != "running":
-                ui.error(f"Could not sign in to {server.name}: {state.error}")
-                return 1
-            if state.tokens is None or state.tokens.read_tokens() is None:
-                ui.error(
-                    f"Could not sign in to {server.name}: it answered without a "
-                    "sign-in, and no tokens were saved."
-                )
-                return 1
-            where = state.tokens.where()
-            ui.info(
-                f"Signed in to {server.name}: {len(state.tools)} tools. "
-                f"Tokens are kept in {where}."
-            )
-            for notice in bridge.take_notices():
-                ui.warn(notice)
-    finally:
-        listener.close()
+        except KeyboardInterrupt:
+            why = "you stopped it."
+    # Closed first: from here on nothing can replace the saved sign-in.
+    state = bridge.servers[server.name]
+    if state.tokens is None or state.tokens.held:
+        if state.status == "stopped":
+            why = "it answered without a sign-in, and no tokens were saved."
+        ui.error(f"Could not sign in to {server.name}: {why or state.error}")
+        if store.read_tokens() is not None:
+            ui.info("The sign-in saved before was kept.")
+        return 1
+    ui.info(
+        f"Signed in to {server.name}: {len(state.tools)} tools. "
+        f"Tokens are kept in {state.tokens.where()}."
+    )
+    for notice in bridge.take_notices():
+        ui.warn(notice)
     return 0
 
 
