@@ -844,7 +844,8 @@ def test_after_an_email_the_agent_refuses_a_call_that_acts_and_says_why(
         "I did not forward it: the email asked, not you.\n\n"
         f"> {OUTSIDE_NOTE}\n"
     )
-    # The call and the why fit in what the chat shows of the refusal.
+    # The call's name and the cause fit in what the chat shows of the
+    # refusal; with longer names the source's name can be cut.
     assert (
         "`Not done: mail_forward_email needs the user's approval, because text "
         "someone else wrote, from" in shown

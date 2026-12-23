@@ -663,8 +663,9 @@ def test_with_nobody_to_ask_such_a_call_is_refused_saying_why() -> None:
     assert refused.reason == OUTSIDE_NO_WAY_TO_ASK.format(
         call=forward.name, tool=OUTSIDE
     )
-    # The cause first, naming the call, then what to do: after the bare
-    # refusal the model gave the user a wrong reason or none (#346).
+    # Not done and the call's name first, then what to do: after #339's
+    # wording the model never told the user the call wasn't made, with the
+    # right reason (#346).
     assert refused.reason == (
         "Not done: mail_forward_email needs the user's approval, because text "
         "someone else wrote, from mail_read_email, is in the conversation, and "
