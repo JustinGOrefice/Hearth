@@ -67,6 +67,7 @@ from .tools import (
     default_tools,
     format_todos,
     list_reminders,
+    repeats,
     shown_lines,
     truncate,
 )
@@ -1665,7 +1666,7 @@ def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
                     f"There is no reminder {number.strip()}. /reminders lists them."
                 )
             else:
-                ui.info(f"Cancelled reminder {gone.id}: {gone.text}")
+                ui.info(f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}")
         else:
             ui.error("Type /reminders to list them, or /reminders cancel N.")
     except reminders.ReminderFileError as exc:
@@ -1737,7 +1738,9 @@ def give_back(path: Path, taken: list[reminders.Reminder], ui: TerminalUI) -> No
         try:
             reminders.give_back(path, reminder)
         except reminders.ReminderFileError as exc:
-            ui.error(f"Reminder {reminder.id} ({reminder.text}) is lost: {exc}")
+            # A repeat's next time is in the file already.
+            lost = "was not shown this time" if reminder.repeat else "is lost"
+            ui.error(f"Reminder {reminder.id} ({reminder.text}) {lost}: {exc}")
 
 
 def watch_reminders(
@@ -1762,9 +1765,8 @@ def watch_reminders(
                 reminders.beat(home, at)
                 deliver(path, reminders.take_due(path, at, watcher=True), at,
                         show, ui)  # fmt: skip
-                waiting = [r for r in reminders.pending(path) if not r.unshown]
-                if upcoming := waiting:
-                    ahead = (upcoming[0].due - reminders.now()).total_seconds()
+                if upcoming := reminders.next_for_watcher(path):
+                    ahead = (upcoming - reminders.now()).total_seconds()
                     wait = min(wait, max(ahead, 0.5))
             except (reminders.ReminderFileError, OSError) as exc:
                 ui.error(str(exc))

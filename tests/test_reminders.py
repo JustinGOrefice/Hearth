@@ -17,8 +17,14 @@ import pytest
 
 from hearth import notify, reminders
 from hearth.permissions import PermissionPolicy
-from hearth.reminders import TimeError, parse_when
-from hearth.tools import RemindersTool, RemindTool, ToolContext, ToolError
+from hearth.reminders import TimeError, parse_repeat, parse_when
+from hearth.tools import (
+    RemindersTool,
+    RemindTool,
+    ToolContext,
+    ToolError,
+    list_reminders,
+)
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -541,3 +547,342 @@ def test_a_reminder_given_back_keeps_every_key(tmp_path: Path) -> None:
     # The watcher leaves it for a session; a session takes it.
     assert reminders.take_due(path, AT, watcher=True) == []
     assert [r.id for r in reminders.take_due(path, AT)] == [4]
+
+
+# -- repeats -----------------------------------------------------------------------
+
+
+def repeat(text: str) -> reminders.Repeat:
+    found = parse_repeat(text)
+    assert found is not None, f"{text!r} was not read as a repeat"
+    return found
+
+
+@needs_zones
+@pytest.mark.parametrize(
+    ("text", "understood", "first"),
+    [
+        ("every day at 8am", "every day at 08:00", (12, 11, 8, 0)),
+        ("daily at 9", "every day at 09:00", (12, 11, 9, 0)),
+        ("everyday at 11:15", "every day at 11:15", (12, 10, 11, 15)),
+        ("every weekday at 9", "every weekday at 09:00", (12, 11, 9, 0)),
+        ("weekdays at 9:30", "every weekday at 09:30", (12, 11, 9, 30)),
+        ("every monday at 10", "every Monday at 10:00", (12, 14, 10, 0)),
+        ("Remind me at 10 on Mondays.", "every Monday at 10:00", (12, 14, 10, 0)),
+        ("every monday and thursday at 6pm", "every Monday and Thursday at 18:00",
+         (12, 10, 18, 0)),
+        ("each mon, wed and fri at noon", "every Monday, Wednesday and Friday at 12:00",
+         (12, 11, 12, 0)),
+        ("every weekend at 10", "every Saturday and Sunday at 10:00", (12, 12, 10, 0)),
+        # The time due now is not later than now: the first is next week's.
+        ("every thursday at 10am", "every Thursday at 10:00", (12, 17, 10, 0)),
+        # As "tomorrow at 3" is, and "tomorrow morning".
+        ("every day at 3", "every day at 15:00", (12, 10, 15, 0)),
+        ("every evening at 8", "every day at 20:00", (12, 10, 20, 0)),
+        ("every morning", "every day at 09:00", (12, 11, 9, 0)),
+        ("every monday morning", "every Monday at 09:00", (12, 14, 9, 0)),
+        ("every weekday in the evening", "every weekday at 18:00", (12, 10, 18, 0)),
+        ("9pm every night", "every day at 21:00", (12, 10, 21, 0)),
+    ],
+)  # fmt: skip
+def test_reads_a_repeat_and_its_first_time(
+    text: str, understood: str, first: tuple[int, ...]
+) -> None:
+    found = repeat(text)
+    assert str(found) == understood
+    assert wall(found.after(ny(*NOW), NEW_YORK)) == first
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "every", "every hour", "every 2 hours", "every 2 days at 9", "hourly",
+        "weekly", "monthly", "every month on the 1st at 9", "every year at 9",
+        "every other friday", "every other friday at 3", "every 3 mondays",
+        "every first monday at 9", "every day at 8am and 8pm",
+        "every monday at 9 and thursday at 10", "every weekday except friday at 9",
+        "every day until friday at 9", "every day at 9 for 2 weeks",
+        "daily on weekdays at 9", "every morning and evening at 8",
+        "every day at 8 tonight", "in 3 weekdays", "every night at 12",
+        "every night at 1",
+    ],
+)  # fmt: skip
+def test_a_repeat_it_does_not_do_is_refused_with_those_it_does(text: str) -> None:
+    with pytest.raises(TimeError) as refused:
+        parse_repeat(text)
+    said = str(refused.value)
+    assert said.startswith(f"Hearth could not read {text!r} as a repeat.")
+    assert reminders.REPEAT_EXAMPLES in said and "tell the user so" in said
+
+
+@pytest.mark.parametrize("text", ["every day", "daily", "every monday", "weekdays"])
+def test_a_repeat_with_no_time_of_day_is_not_guessed(text: str) -> None:
+    with pytest.raises(TimeError, match="gives no time of day. Ask the user for one"):
+        parse_repeat(text)
+
+
+def test_a_repeat_at_no_time_of_day_is_an_error() -> None:
+    with pytest.raises(TimeError, match="every day at 25:00 is not a time of day"):
+        parse_repeat("every day at 25:00")
+
+
+@pytest.mark.parametrize(
+    "text", ["in 20 minutes", "at 9", "monday at 9", "tues at 9", "tomorrow", ""]
+)
+def test_a_single_reminder_is_not_a_repeat(text: str) -> None:
+    assert parse_repeat(text) is None
+
+
+@needs_zones
+def test_the_model_is_only_shown_times_that_can_be_read() -> None:
+    parameters = RemindTool().schema()["function"]["parameters"]
+    shown = RemindTool.description + parameters["properties"]["when"]["description"]
+    assert "'every weekday at 9'" in shown
+    for text in re.findall(r"'([^']+)'", shown.replace("user's", "") +
+                           reminders.EXAMPLES + reminders.REPEAT_EXAMPLES):  # fmt: skip
+        assert parse_repeat(text) or when(text)
+
+
+def days_of(found: reminders.Repeat, start: datetime, times: int) -> list[datetime]:
+    """The next times it is due after start, each counted from the last."""
+    due = [start]
+    for _ in range(times):
+        due.append(found.after(due[-1], NEW_YORK))
+    return due[1:]
+
+
+@needs_zones
+def test_a_repeat_keeps_its_time_of_day_when_the_clocks_change() -> None:
+    back = days_of(repeat("every day at 9"), ny(2026, 10, 30, 12, 0), 3)
+    assert [wall(d) for d in back] == [(10, 31, 9, 0), (11, 1, 9, 0), (11, 2, 9, 0)]
+    assert [d.utcoffset() for d in back] == [timedelta(hours=n) for n in (-4, -5, -5)]
+    forward = days_of(repeat("every day at 9"), ny(2026, 3, 6, 12, 0), 3)
+    assert [wall(d) for d in forward] == [(3, 7, 9, 0), (3, 8, 9, 0), (3, 9, 9, 0)]
+    # 02:30 does not come on 8 March, so it is 03:30 there and 02:30 again after.
+    skipped = days_of(repeat("every day at 2:30am"), ny(2026, 3, 6, 12, 0), 3)
+    assert [wall(d) for d in skipped] == [(3, 7, 2, 30), (3, 8, 3, 30), (3, 9, 2, 30)]
+    # 01:30 comes twice on 1 November: only the first counts.
+    twice = days_of(repeat("every day at 1:30am"), ny(2026, 10, 31, 12, 0), 2)
+    assert [wall(d) for d in twice] == [(11, 1, 1, 30), (11, 2, 1, 30)]
+    assert twice[0].utcoffset() == timedelta(hours=-4)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="the zone cannot be set")
+def test_a_repeat_keeps_its_time_of_day_in_the_systems_own_zone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    try:
+        with monkeypatch.context() as patched:
+            # The rules are in the name, so that it needs no time zone data.
+            patched.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            at = datetime(2026, 3, 7, 12, 0).astimezone()
+            gap = repeat("every day at 2:30am").after(at)
+            assert wall(gap) == (3, 8, 3, 30)
+            assert gap.utcoffset() == timedelta(hours=-4)
+            assert wall(repeat("every day at 2:30am").after(gap)) == (3, 9, 2, 30)
+            assert wall(repeat("every day at 9").after(at)) == (3, 8, 9, 0)
+    finally:
+        time.tzset()
+
+
+# Wednesday 9 December 2026, 17:00, for a repeat first due on Thursday at 9:00.
+SET = AT - timedelta(hours=17)
+NINE = AT - timedelta(hours=1)
+DAY = timedelta(days=1)
+
+
+def set_repeat(path: Path, text: str = "every weekday at 9") -> reminders.Reminder:
+    found = repeat(text)
+    return reminders.add(
+        path, "standup", found.after(SET, AT.tzinfo), text, SET, found
+    )  # fmt: skip
+
+
+@pytest.fixture
+def path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(reminders, "now", lambda: AT)
+    monkeypatch.setattr(reminders, "zone", lambda: AT.tzinfo)
+    return tmp_path / "reminders.json"
+
+
+def entries(path: Path) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = json.loads(path.read_text("utf-8"))["reminders"]
+    return found
+
+
+def test_a_delivered_repeat_is_set_again_under_its_number(path: Path) -> None:
+    made = set_repeat(path)
+    [entry] = entries(path)
+    assert entry == {
+        "id": 1, "text": "standup", "due": "2026-12-10T09:00:00-05:00",
+        "asked": "every weekday at 9", "set": "2026-12-09T17:00:00-05:00",
+        "repeat": {"days": ["mon", "tue", "wed", "thu", "fri"], "at": "09:00"},
+    }  # fmt: skip
+    assert reminders.pending(path) == [made]
+    assert reminders.take_due(path, NINE - timedelta(seconds=1)) == []
+    # Thursday's, then Friday's, then Monday's.
+    for day in (0, 1, 4):
+        at = NINE + day * DAY
+        [taken] = reminders.take_due(path, at + timedelta(seconds=1))
+        assert (taken.id, taken.due) == (1, at)
+        assert reminders.announcement(taken, at) == "standup"
+        assert reminders.take_due(path, at + timedelta(seconds=1)) == []
+    assert entries(path) == [{**entry, "due": "2026-12-15T09:00:00-05:00"}]
+    assert json.loads(path.read_text("utf-8"))["version"] == 1
+    assert reminders.cancel(path, 1) is not None
+    assert reminders.take_due(path, AT + 30 * DAY) == [] == entries(path)
+
+
+def test_times_missed_are_one_late_reminder(path: Path) -> None:
+    set_repeat(path)
+    # Off from Wednesday evening to 14:00 on Tuesday: four times passed.
+    at = NINE + 5 * DAY + timedelta(hours=5)
+    [late] = reminders.take_due(path, at)
+    assert reminders.announcement(late, at) == "standup (due Tue 15 Dec, 09:00)"
+    assert reminders.take_due(path, at) == []
+    assert [r.due for r in reminders.pending(path)] == [NINE + 6 * DAY]
+
+
+def test_a_repeat_on_time_after_missed_days_is_not_called_late(path: Path) -> None:
+    set_repeat(path)
+    at = NINE + DAY + timedelta(seconds=20)
+    [taken] = reminders.take_due(path, at)
+    assert reminders.announcement(taken, at) == "standup"
+
+
+def test_a_session_and_the_watcher_at_once_deliver_a_repeat_once(path: Path) -> None:
+    for _ in range(10):
+        set_repeat(path)
+    start = threading.Barrier(4)
+    taken: list[int] = []
+    errors: list[Exception] = []
+
+    def deliver(watcher: bool) -> None:
+        try:
+            start.wait()
+            taken.extend(r.id for r in reminders.take_due(path, NINE, watcher))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=deliver, args=(watcher,))
+        for watcher in (True, False, True, False)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and sorted(taken) == list(range(1, 11))
+    left = reminders.pending(path)
+    assert [(r.id, r.due) for r in left] == [(n, NINE + DAY) for n in range(1, 11)]
+
+
+def test_a_repeat_given_back_is_shown_by_a_session_and_goes_on(path: Path) -> None:
+    set_repeat(path)
+    [entry] = entries(path)
+    [taken] = reminders.take_due(path, NINE, watcher=True)
+    reminders.give_back(path, taken)
+    # The one entry, at the time that was not shown: not a second beside it.
+    assert entries(path) == [{**entry, "unshown": True}]
+    assert reminders.take_due(path, AT, watcher=True) == []
+    assert reminders.next_for_watcher(path) == NINE + DAY
+    [shown] = reminders.take_due(path, AT)
+    assert reminders.announcement(shown, AT) == "standup (due Thu 10 Dec, 09:00)"
+    assert entries(path) == [{**entry, "due": "2026-12-11T09:00:00-05:00"}]
+
+
+def test_the_watcher_takes_a_repeat_again_at_its_next_time(path: Path) -> None:
+    """One failed notification must not end a repeat for as long as no session
+    is opened, and each failure must not leave one more to show."""
+    set_repeat(path)
+    for day in (0, 1, 4):
+        at = NINE + day * DAY
+        assert reminders.next_for_watcher(path) == at
+        [taken] = reminders.take_due(path, at, watcher=True)
+        assert taken.due == at
+        reminders.give_back(path, taken)
+        assert reminders.take_due(path, at, watcher=True) == []
+    # A session shows the last one, and it goes on.
+    assert [r.due for r in reminders.take_due(path, at)] == [at]
+    assert [(r.due, r.unshown) for r in reminders.pending(path)] == [(at + DAY, False)]
+
+
+def test_a_late_repeat_given_back_is_not_taken_again_at_once(path: Path) -> None:
+    set_repeat(path)
+    at = NINE + 5 * DAY + timedelta(hours=5)
+    [taken] = reminders.take_due(path, at, watcher=True)
+    reminders.give_back(path, taken)
+    assert reminders.take_due(path, at, watcher=True) == []
+    assert reminders.next_for_watcher(path) == NINE + 6 * DAY
+
+
+def test_a_repeat_cancelled_while_it_was_shown_stays_cancelled(path: Path) -> None:
+    set_repeat(path)
+    [taken] = reminders.take_due(path, NINE, watcher=True)
+    assert reminders.cancel(path, 1) is not None
+    reminders.give_back(path, taken)
+    assert entries(path) == []
+
+
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        "weekdays",
+        {"every": "month", "day": 1, "at": "09:00"},
+        {"days": ["thu"], "at": "09:00", "until": "2026-12-31"},
+        {"days": ["thursday-ish"], "at": "09:00"},
+        {"days": [], "at": "09:00"},
+        {"days": ["thu"], "at": "25:00"},
+        {"days": ["thu"], "at": 9},
+        {"days": 3, "at": "09:00"},
+    ],
+)
+def test_a_repeat_it_cannot_read_is_shown_once_and_kept(
+    path: Path, unknown: object
+) -> None:
+    entry = {"id": 4, "text": "standup", "due": "2026-12-10T09:00:00-05:00",
+             "repeat": unknown}  # fmt: skip
+    path.write_text(json.dumps({"version": 1, "next": 5, "reminders": [entry]}))
+    what = ", with a repeat this version of Hearth cannot read: standup"
+    before = NINE - timedelta(minutes=5)
+    assert list_reminders(reminders.pending(path), before) == (
+        f"Reminders:\n4. Thu 10 Dec, 09:00 (in 5 minutes){what}"
+    )
+    [taken] = reminders.take_due(path, NINE)
+    assert "cannot read its repeat" in reminders.announcement(taken, NINE)
+    assert entries(path) == [{**entry, "shown": entry["due"]}]
+    # Neither again, nor does the watcher wake for it.
+    assert reminders.take_due(path, AT + 30 * DAY) == []
+    assert reminders.take_due(path, AT + 30 * DAY, watcher=True) == []
+    assert reminders.next_for_watcher(path) is None
+    listed = list_reminders(reminders.pending(path), AT)
+    assert listed == f"Reminders:\n4. Thu 10 Dec, 09:00 (shown){what}"
+    assert reminders.cancel(path, 4) is not None and entries(path) == []
+
+
+def test_the_tools_say_that_a_reminder_repeats(ctx: ToolContext) -> None:
+    out = RemindTool().run({"when": "every weekday at 9", "text": "standup"}, ctx)
+    assert out == (
+        "Reminder 1 set for every weekday at 09:00, first on Fri 11 Dec, 09:00 "
+        "(in 23 hours): standup"
+    )
+    [made] = reminders.pending(ctx.reminders_file)
+    assert made.asked == "every weekday at 9"
+    tool = RemindersTool()
+    assert tool.run({}, ctx) == (
+        "Reminders:\n1. Fri 11 Dec, 09:00 (in 23 hours), every weekday at 09:00: "
+        "standup"
+    )
+    assert tool.run({"cancel": 1}, ctx) == (
+        "Cancelled reminder 1, every weekday at 09:00: standup"
+    )
+    assert tool.run({}, ctx) == "No reminders are set."
+
+
+def test_remind_refuses_a_repeat_it_cannot_do(ctx: ToolContext) -> None:
+    with pytest.raises(ToolError, match="'every weekday at 9', 'every weekend at 10'"):
+        RemindTool().run({"when": "every 2 hours", "text": "drink water"}, ctx)
+    with pytest.raises(ToolError, match="gives no time of day"):
+        RemindTool().run({"when": "every day", "text": "drink water"}, ctx)
+    assert not ctx.reminders_file.exists()

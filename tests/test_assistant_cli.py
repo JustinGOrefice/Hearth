@@ -1782,6 +1782,83 @@ def test_watch_gives_back_what_it_could_not_show_when_stopped(
     assert [(r.text, r.unshown) for r in left] == [("second", True), ("third", True)]
 
 
+def _set_repeat(settings: Settings, text: str) -> None:
+    """A repeat due every day, whose last time was within the last minute."""
+    from hearth import reminders
+
+    at = reminders.now().replace(second=0, microsecond=0)
+    repeat = reminders.Repeat(frozenset(range(7)), at.hour, at.minute)
+    reminders.add(settings.reminders_path, text, at, "", at, repeat)
+
+
+def test_watch_shows_a_repeat_and_sets_the_next(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    from datetime import timedelta
+
+    from hearth import reminders
+
+    _set_repeat(settings, "standup")
+    shown: list[str] = []
+    waits: list[float] = []
+
+    def show(text: str) -> str | None:
+        shown.append(text)
+        return None
+
+    cli.watch_reminders(settings, ui, show=show, sleep=waits.append, rounds=3)
+    assert shown == ["standup"] and waits == [reminders.WATCH_SLEEP] * 3
+    cli.show_due(settings.reminders_path, ui)
+    assert "Reminder: standup" not in output(ui)
+    [left] = reminders.pending(settings.reminders_path)
+    assert timedelta(hours=22) < left.due - reminders.now() < timedelta(hours=26)
+    cli.reminders_command("", settings.reminders_path, ui)
+    assert ", every day at " in output(ui)
+    cli.reminders_command("cancel 1", settings.reminders_path, ui)
+    assert "Cancelled reminder 1, every day at " in output(ui)
+    assert reminders.pending(settings.reminders_path) == []
+
+
+def test_a_repeat_the_watcher_could_not_show_is_shown_once_by_a_session(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    from hearth import reminders
+
+    _set_repeat(settings, "standup")
+    tried: list[str] = []
+    waits: list[float] = []
+
+    def show(text: str) -> str | None:
+        tried.append(text)
+        return "no D-Bus session"
+
+    cli.watch_reminders(settings, ui, show=show, sleep=waits.append, rounds=3)
+    # Neither tried again at once, nor does the watcher wake for it.
+    assert tried == ["standup"] and waits == [reminders.WATCH_SLEEP] * 3
+    cli.show_due(settings.reminders_path, ui)
+    cli.show_due(settings.reminders_path, ui)
+    assert output(ui).count("Reminder: standup") == 1
+    [left] = reminders.pending(settings.reminders_path)
+    assert left.due > reminders.now() and not left.unshown
+
+
+def test_a_repeat_that_cannot_go_back_is_not_called_lost(
+    settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import reminders
+
+    def fails(path: Path, reminder: reminders.Reminder) -> None:
+        raise reminders.ReminderFileError("disk full")
+
+    _set_repeat(settings, "standup")
+    taken = reminders.take_due(settings.reminders_path, reminders.now())
+    monkeypatch.setattr(reminders, "give_back", fails)
+    cli.deliver(settings.reminders_path, taken, reminders.now(),
+                lambda t: "no notify-send", ui)  # fmt: skip
+    assert "Reminder 1 (standup) was not shown this time: disk full" in output(ui)
+    assert len(reminders.pending(settings.reminders_path)) == 1
+
+
 def test_one_reminder_that_cannot_go_back_does_not_keep_out_the_rest(
     settings: Settings, ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
