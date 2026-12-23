@@ -583,6 +583,11 @@ def repeat(text: str) -> reminders.Repeat:
         ("every monday morning", "every Monday at 09:00", (12, 14, 9, 0)),
         ("every weekday in the evening", "every weekday at 18:00", (12, 10, 18, 0)),
         ("9pm every night", "every day at 21:00", (12, 10, 21, 0)),
+        # Said outright, so there is nothing to ask.
+        ("every evening at 5am", "every day at 05:00", (12, 11, 5, 0)),
+        ("every night at 12am", "every day at 00:00", (12, 11, 0, 0)),
+        ("every night at 06:00", "every day at 06:00", (12, 11, 6, 0)),
+        ("every evening at 5", "every day at 17:00", (12, 10, 17, 0)),
     ],
 )  # fmt: skip
 def test_reads_a_repeat_and_its_first_time(

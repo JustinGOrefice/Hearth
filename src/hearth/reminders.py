@@ -395,6 +395,8 @@ _REPEAT_DAYS = {
     **{name: frozenset({n}) for name, n in _WEEKDAYS.items()},
 }
 _REPEAT_PARTS = _PARTS_OF_DAY.keys() - {"tonight"}
+# Hours that _hours reads as noon or later in the afternoon, also at night.
+_NOT_AT_NIGHT = {"12", "1", "2", "3", "4"}
 _EVERY = {"every", "each"}
 # Repeats Hearth does not do. Here so that the answer says which it does.
 _OTHER_REPEATS = {
@@ -513,7 +515,8 @@ def parse_repeat(text: str) -> Repeat | None:
         )
     part = parts[0] if parts else None
     [(hour, minute)] = _hours(clock, part, True, original)
-    if part in ("evening", "night") and 5 <= hour < 17:
+    unsaid = clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT
+    if part in ("evening", "night") and unsaid:
         # "every night at 12", or at 1. Hearth can do it once it knows which.
         raise TimeError(
             f"{original!r} is not clear. Ask the user if the time is am or pm, "
