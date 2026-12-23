@@ -69,6 +69,9 @@ class ServerConfig:
     auth: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
+    # The environment variables those two are read from, by name, to say which
+    # to check when the sign-in service refuses them.
+    client_variables: list[str] = field(default_factory=list)
     scopes: list[str] = field(default_factory=list)
     timeout: float = CALL_TIMEOUT
     start_timeout: float = START_TIMEOUT
@@ -195,7 +198,13 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         if key in entry:
             if server.auth is None:
                 raise ConfigError(f'{key} needs "auth": "oauth"')
-            setattr(server, key, _expand(_str(entry, key), key, env))
+            given = _str(entry, key)
+            setattr(server, key, _expand(given, key, env))
+            server.client_variables += [
+                name
+                for name in dict.fromkeys(_VARIABLE.findall(given))
+                if name not in server.client_variables
+            ]
     if "scopes" in entry:
         if server.auth is None:
             raise ConfigError('scopes needs "auth": "oauth"')

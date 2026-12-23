@@ -924,14 +924,16 @@ class Agent:
         a server that stopped has its tools taken away."""
         if self.mcp is None:
             return
-        for notice in self.mcp.take_notices():
-            self.ui.notice(notice)
+        self._pass_on_notices()
         if self.mcp.version == self._mcp_version:
             return
         self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
         self.tools = {**own, **self.mcp.list_tools(own)}
-        for notice in self.mcp.take_notices():
+        self._pass_on_notices()
+
+    def _pass_on_notices(self) -> None:
+        for notice in self.mcp.take_notices() if self.mcp is not None else []:
             self.ui.notice(notice)
 
     @property
@@ -1430,7 +1432,12 @@ class Agent:
         except ToolError as exc:
             if isinstance(tool, McpTool) and not tool.read_only:
                 self._hold_acts(tool.server)
-            return self._fail(call, "tool-error", f"Error: {exc}", tool)
+            failed = self._fail(call, "tool-error", f"Error: {exc}", tool)
+            if isinstance(tool, McpTool):
+                # If its server stopped, why, in full: only the start of the
+                # error is shown, and `-p` has no next message to say it at.
+                self._pass_on_notices()
+            return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(
                 call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
