@@ -43,6 +43,7 @@ from .llm import (
 from .mcp_tools import (
     McpTool,
     bare_match,
+    readers_for,
     servers_meant,
     suggest_grouped_tool,
     tools_meant,
@@ -280,6 +281,16 @@ FAILING_NOTE = (
 # (LOOKED_IN), or nothing when a look with it is refused. With that it
 # passed 48 of 50 home runs and opened no garage door; bonsai-2:27b passed 25
 # of 25 every time. LOOK_FIRST is said only when no look works.
+#
+# A look has to be one that can work and that shows what the refused call was
+# about. The Outlook server lists get-calendar-view first, which requires two
+# dates, so Hearth's look, which gave none, could not work. The one tool there
+# that can be called with nothing lists the mail: after a refused change to an
+# event that shows nothing of use, and as a look it would let the next change
+# run. So of several tools only those that fit the refused call are looked with
+# (readers_for), and only with every argument they require. If there is none,
+# LOOK_FIRST names those that fit, or the first few when none can be told to,
+# each with what it requires. No model has been run with this part.
 #
 # The call was held back after one with guessed arguments was refused, so
 # its arguments are guesses too, and a look narrowed by a guess hides what
@@ -856,11 +867,14 @@ class Agent:
     )
     # The servers that refused a call that acts this turn and have a tool
     # that only reads, until the reply after one of those has worked: their
-    # tools that act wait until then (LOOKED_INSTEAD). And the servers
+    # tools that act wait until then (LOOKED_INSTEAD). Each with those of its
+    # tools that fit the refused call (readers_for). And the servers
     # looked at in the reply whose calls are running, by Hearth or by the
     # model: a server leaves _look_first only when that reply's calls are
     # done (LOOK_ABOVE).
-    _look_first: set[str] = field(default_factory=set, init=False, repr=False)
+    _look_first: dict[str, list[McpTool]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _looked: set[str] = field(default_factory=set, init=False, repr=False)
     # The ids of calls made this turn from commands written as text.
     _written: set[str] = field(default_factory=set, init=False, repr=False)
@@ -1190,7 +1204,8 @@ class Agent:
                             message["content"] = f"{written_note}\n{message['content']}"
                     self.messages.append(message)
                 # The next reply is the first to see this one's looks.
-                self._look_first -= self._looked
+                for server in self._looked:
+                    self._look_first.pop(server, None)
                 self._looked.clear()
                 if self._declined:
                     note = DECLINED_NOTE.format(tool=self._declined)
@@ -1482,7 +1497,7 @@ class Agent:
                 and not tool.read_only
                 and not _MISBUILT.search(str(exc))
             ):
-                self._hold_acts(tool.server)
+                self._hold_acts(tool)
             failed = self._fail(call, "tool-error", f"Error: {exc}", tool)
             if isinstance(tool, McpTool):
                 # If its server stopped, why, in full: only the start of the
@@ -1810,22 +1825,23 @@ class Agent:
             if isinstance(tool, McpTool) and tool.read_only and tool.server == server
         ]
 
-    def _hold_acts(self, server: str) -> None:
-        """Hold back the server's tools that act, if it has tools that only
-        read, until the reply after one of those has worked (LOOKED_INSTEAD,
-        LOOK_ABOVE)."""
-        if self._readers(server):
-            self._look_first.add(server)
+    def _hold_acts(self, tool: McpTool) -> None:
+        """Hold back the tools that act of the server that refused a call to
+        this one, if it has tools that only read, until the reply after one of
+        those has worked (LOOKED_INSTEAD, LOOK_ABOVE)."""
+        if readers := self._readers(tool.server):
+            self._look_first[tool.server] = readers_for(tool, readers)
 
     def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
         """Answer a call held back until the model has looked with a look:
-        the server's tool that only reads and takes the most of the call's
-        arguments it may be given (LOOKED_IN), given those, or nothing if a
-        look with them is refused. LOOK_FIRST, as a failed call, if no look
-        works.
+        of the server's tools that only read and fit the refused call, the one
+        that takes the most of this call's arguments it may be given
+        (LOOKED_IN), given those, or nothing if a look with them is refused.
+        One that requires more than that is not called. LOOK_FIRST, as a
+        failed call, if no look works.
 
         The look runs without asking, as a tool listed as read_only does."""
-        readers = self._readers(tool.server)
+        fit = self._look_first[tool.server]
 
         def taken(reader: McpTool) -> dict[str, Any]:
             takes = reader.parameters.get("properties")
@@ -1837,9 +1853,15 @@ class Agent:
                 if key in takes and key in LOOKED_IN and value not in ("", [], None)
             }
 
-        reader = max(readers, key=lambda r: len(taken(r)))
-        tries = [taken(reader), {}] if taken(reader) else [{}]
-        for given in tries:
+        able = [r for r in fit if not r.lacks(taken(r))]
+        able.sort(key=lambda r: len(taken(r)), reverse=True)
+        looks = [
+            (reader, given)
+            for reader in able[:1]
+            for given in ([taken(reader), {}] if taken(reader) else [{}])
+            if not reader.lacks(given)
+        ]
+        for reader, given in looks:
             try:
                 result = reader.run(given, self.ctx)
             # Any error, as a call the model makes is caught: a look Hearth
@@ -1866,7 +1888,12 @@ class Agent:
             return text
         look = LOOK_FIRST.format(
             server=tool.server,
-            readers=" or ".join(r.name for r in readers[:READERS_NAMED]),
+            readers=" or ".join(
+                f"{r.name} (it needs {' and '.join(needs)})"
+                if (needs := r.lacks({}))
+                else r.name
+                for r in (fit or self._readers(tool.server))[:READERS_NAMED]
+            ),
         )
         return self._fail(call, "look-first", look, tool)
 

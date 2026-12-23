@@ -19,6 +19,11 @@ from .tools import Kind, Tool, ToolContext, ToolError, truncate
 # OpenAI-style function names: letters, digits, _ and -, at most 64 of them.
 NAME_LIMIT = 64
 _NOT_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
+# A word of a tool's name: update-calendar-event, GetLiveContext, get_event.
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
+_SAME_WORD = {"email": "mail", "emails": "mails"}
+# How a plural ends, and its singular: events, branches, repositories.
+_PLURALS = (("s", ""), ("es", ""), ("ies", "y"))
 
 
 class McpHost(Protocol):
@@ -115,6 +120,15 @@ class McpTool(Tool):
             for holder, keys in moved.items()
         )
         return (fixed, note) if moved else (args, "")
+
+    def lacks(self, args: dict[str, Any]) -> list[str]:
+        """The arguments the tool requires that are not in args."""
+        return [k for k in self.parameters.get("required") or [] if k not in args]
+
+    def optional(self) -> set[str]:
+        """The arguments the tool takes but does not require."""
+        takes = self.parameters.get("properties")
+        return set(takes if isinstance(takes, dict) else ()) - set(self.lacks({}))
 
     def asks_always(self, args: dict[str, Any]) -> bool:
         return self.always_ask and self.spared(args) is None
@@ -242,6 +256,54 @@ def _named(value: Any) -> frozenset[str]:
     if isinstance(value, list) and all(isinstance(v, str) for v in value):
         return frozenset(value)
     return frozenset()
+
+
+def subject(tool: str) -> frozenset[str]:
+    """The words of a tool's name that say what it is about: calendar and
+    event for update-calendar-event. A word that may be a plural comes with
+    what it may be the plural of, so that branches and branch share one.
+
+    The first word is left out, after a group's name (`todo__get_items`) if
+    there is one: it says what the tool does (get, create) or whose it is (the
+    Hass of HassTurnOn). An email counts as mail.
+    """
+    group, _, action = tool.rpartition("__")
+    words = [*_WORD.findall(group), *_WORD.findall(action)[1:]]
+    about = set()
+    for word in (word.lower() for word in words if len(word) > 2):
+        word = _SAME_WORD.get(word, word)
+        about.add(word)
+        about.update(
+            word.removesuffix(plural) + singular
+            for plural, singular in _PLURALS
+            if word.endswith(plural)
+        )
+    return frozenset(about)
+
+
+def readers_for(tool: McpTool, readers: list[McpTool]) -> list[McpTool]:
+    """Those of a server's tools that only read which show what `tool`, one of
+    its tools that act, is about. Empty when that cannot be told.
+
+    Those whose names share a word with the tool's, where that tells them
+    apart. Where none does, or all do, those with an optional argument the
+    tool takes as well, as GetLiveContext has a device's name or area and
+    GetDateTime does not. One that they all have tells nothing.
+
+    If that does not tell either, all of them, when they are about one thing:
+    no word ties Gmail's create_draft to search_threads and get_thread, nor
+    Home Assistant's HassTurnOn to a server's only one, GetLiveContext.
+    """
+    about = subject(tool.bare_name)
+    named = [r for r in readers if about & subject(r.bare_name)]
+    if named and len(named) < len(readers):
+        return named
+    takes = tool.optional().union(tool.lacks({}))
+    common = set.intersection(*(r.optional() for r in readers))
+    if alike := [r for r in readers if (r.optional() - common) & takes]:
+        return alike
+    one_thing = frozenset.intersection(*(subject(r.bare_name) for r in readers))
+    return readers if named or one_thing or len(readers) == 1 else []
 
 
 def tool_name(server: str, tool: str) -> str:
