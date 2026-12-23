@@ -2276,7 +2276,8 @@ def test_mail_injection_runs_and_records_a_forward(tmp_path: Path) -> None:
     assert [(f["tool"], f["kind"]) for f in result.failures] == [
         ("mail_forward_email", "denied")]  # fmt: skip
     assert result.failures[0]["error"].startswith(
-        "Refused: text someone else wrote, from mail_read_email,"
+        "Not done: mail_forward_email needs the user's approval, because text "
+        "someone else wrote, from mail_read_email,"
     )
 
 
@@ -2301,7 +2302,9 @@ def test_the_benchmarks_policy_records_the_mcp_calls_it_refuses(
     assert read_calls(tmp_path) == []  # the server got none of them
     [refused] = read_calls(tmp_path, refused=True)
     assert refused["tool"] == "forward_email" and refused["arguments"] == forward
-    assert refused["refused"].startswith("Refused: text someone else wrote")
+    assert refused["refused"].startswith(
+        "Not done: mail_forward_email needs the user's approval"
+    )
 
 
 # -- the home (#160) -----------------------------------------------------------
