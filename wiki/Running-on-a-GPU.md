@@ -108,8 +108,28 @@ answer of more than 20 tokens had less than 2.2. An answer that fills the
 limit with text is still an answer, and ends with Hearth's note that it
 stopped at the limit and that a higher `HEARTH_MAX_TOKENS` allows longer ones.
 
-The second ask after the error, and after a few words, has not been run on a
-GPU yet. In the runs of 2026-12-22 below it came after an empty reply only.
+The second ask after the error was run in the night after 2026-12-22, with the
+same prompts, limit and machine as in the runs below. `ornith-1.5:9b` wrote 5
+of 7 files whole with it, and 2 of 7 without it, one run each. 13 of its 30
+second asks came back with a whole call. `bank.py`, `guide.md` and
+`customers.csv` came whole at the first one, in about a minute each. Where the
+calls ran on, it cost time: the three `utils.py` runs took 12 to 23 minutes,
+against 3 at most without it, and two of them still did not end with a whole
+file. All seven took 62 minutes with it, and 12 without. Going on to ask after
+one that brought nothing was worth it at times: 6 of 17 such asks, of both
+models, came back with a whole call.
+
+`bonsai-2:27b` wrote 5 of 7 that night, and said no few words before a dropped
+call. So five saved conversations in which it had were taken up again at that
+reply. It said a few words in four of them, and Hearth asked again each time.
+Two came back with the whole file at once. One ran out of room twice, and then
+wrote the file in parts. One ended after three such replies, 16 minutes later,
+with the note and no file.
+
+Its other two runs that night ended with an error of Ollama's that Hearth does
+not take back as a call, both in a second ask: `prediction aborted, token
+repeat limit reached`, and `XML syntax error on line 2167: unexpected EOF`.
+The request ends there, with no file.
 
 Run on 2026-12-22 on an RTX 4080 SUPER with Ollama 0.40.19, with the prompts
 of 2026-12-11 at the default 2,048 tokens (#125), `ornith-1.5:9b` never got

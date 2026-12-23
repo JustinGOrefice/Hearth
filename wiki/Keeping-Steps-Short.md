@@ -171,8 +171,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   text is at least one byte, so some of the reply is missing. The words have
   been shown by then, and may come again with the longer reply; the note that
   Hearth is asking again stands between the two. On the GPU the second ask
-  after an empty reply took `bonsai-2:27b` from 3 to 6 whole files of 7;
-  after the error, and after a few words, it has not been run on a GPU yet
+  after an empty reply took `bonsai-2:27b` from 3 to 6 whole files of 7, and
+  after the error it took `ornith-1.5:9b` from 2 to 5, with up to 23 minutes
+  for one file where its calls ran on
   (see [Running on a GPU](Running-on-a-GPU)). After three such replies in a
   row with no call, or five cut-off calls in a row, the request ends with a
   note that says so and names `HEARTH_MAX_TOKENS`. The calls need their own
