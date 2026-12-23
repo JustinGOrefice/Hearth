@@ -1272,17 +1272,20 @@ def test_a_login_with_a_wrong_secret_keeps_the_sign_in(
     assert auth.refreshed == 1 and len(opened) == 2
 
 
-# The browser is sent to sign in a second time, as the listener closes.
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_a_login_whose_tokens_the_server_does_not_take_keeps_the_sign_in(
     settings: Settings, signed_in: tuple[OAuthServer, ServerConfig, list[str]]
 ) -> None:
-    auth, _, _ = signed_in
+    """The browser was opened a second time, and what came back was then called
+    a "State parameter mismatch"."""
+    auth, _, opened = signed_in
     path = settings.home / "mcp-auth" / "mail.json"
     before = path.read_text(encoding="utf-8")
     auth.code_answer = (200, b'{"access_token": "not-known", "token_type": "Bearer"}')
     status, text = mcp("login", "mail")
-    assert status == 1 and text.endswith(KEPT) and "not-known" not in text
+    assert status == 1 and len(opened) == 2 and "not-known" not in text
+    assert text.endswith(
+        f"Could not sign in to mail: the server did not take the new sign-in{KEPT}"
+    )
     assert path.read_text(encoding="utf-8") == before
 
 
@@ -1470,6 +1473,116 @@ def test_a_running_hearth_does_not_put_the_old_sign_in_back(
         assert state is not None
         state.save_tokens(token())
     assert TokenStore(server, settings.home, keyring=ring).read_tokens() is None
+
+
+@pytest.mark.parametrize("house", [False, True])
+def test_a_running_hearth_goes_on_with_the_new_sign_in(
+    home: Path, monkeypatch: pytest.MonkeyPatch, house: bool
+) -> None:
+    """Once the old one is refused. It took the new tokens, but not the client
+    they are for, which goes by the new login's port. So it could not renew
+    them, and where Hearth registers itself, it registered another client over
+    the new sign-in's: the next start then had to sign in again."""
+    browser(monkeypatch)
+    auth = OAuthServer(house=house)
+    made: list[Any] = []
+    real = mcp_client.oauth_provider
+
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(mcp_client, "oauth_provider", kept)
+
+    with http_server(auth) as url:
+        entry = {"client_id": "http://127.0.0.1"} if house else {}
+        server = parse_server("mail", {"url": url, "auth": "oauth", **entry}, {})
+        path = home / "mcp-auth" / "mail.json"
+        login(server, home)
+        with bridge_for(server, home=home) as bridge:
+            auth.end_sign_ins()
+            login(server, home)
+            new = json.loads(path.read_text(encoding="utf-8"))
+            for renewed in (0, 1):  # the old sign-in runs out, then the new one
+                made[1][0].context.token_expiry_time = time.time() - 5
+                if renewed:
+                    auth.expire_all()
+                assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+                assert auth.refreshed == renewed
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["tokens"] != new["tokens"]
+    assert {**saved, "tokens": None} == {**new, "tokens": None}
+
+
+def test_a_logout_lasts_for_a_sign_in_from_before_they_had_names(
+    tmp_path: Path,
+) -> None:
+    """A running Hearth took no file for that sign-in, and saved it again."""
+    import asyncio
+
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+    TokenStore(server, tmp_path).save_tokens(token())
+    running = TokenStore(server, tmp_path)
+    assert asyncio.run(running.get_tokens()) == token()
+    running.save_tokens(token(refresh="renewed"))
+    tokens = TokenStore(server, tmp_path).read_tokens()
+    assert tokens is not None and tokens["tokens"]["refresh_token"] == "renewed"
+    assert TokenStore(server, tmp_path).logout()
+    running.save_tokens(token(refresh="again"))
+    assert TokenStore(server, tmp_path).read_tokens() is None
+    # Where there was no file to begin with, what a run saves is its own.
+    first = TokenStore(server, tmp_path)
+    assert asyncio.run(first.get_tokens()) is None
+    for refresh in ("one", "two"):
+        first.save_tokens(token(refresh=refresh))
+        tokens = TokenStore(server, tmp_path).read_tokens()
+        assert tokens is not None and tokens["tokens"]["refresh_token"] == refresh
+
+
+def test_a_login_between_the_tokens_and_the_client_being_read(
+    tmp_path: Path,
+) -> None:
+    """The client was then taken for none, as it is for another port, and a
+    running Hearth registered one more."""
+    import asyncio
+
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
+
+    def sign_in_as(name: str, port: int) -> None:
+        back = f"http://127.0.0.1:{port}/callback"
+        store = TokenStore(server, tmp_path, redirect_uri=back, login=True)
+        client = OAuthClientInformationFull(
+            client_id=name,
+            redirect_uris=[back],  # type: ignore[list-item]
+        )
+        asyncio.run(store.set_client_info(client))
+        store.save_tokens(token())
+        store.replace_saved()
+
+    sign_in_as("old", 5001)
+    running = TokenStore(server, tmp_path)
+    asyncio.run(running.get_tokens())
+    sign_in_as("new", 5002)
+    client = asyncio.run(running.get_client_info())
+    assert client is not None and client.client_id == "new"
+
+
+def test_a_connection_with_nothing_on_it_does_not_hold_up_a_login() -> None:
+    """A browser may open one ahead of need. The redirect waited for it to
+    close, and so did the end of the login."""
+    import socket
+
+    listener = LoginListener(timeout=20)
+    address = ("127.0.0.1", listener.port)
+    began = time.monotonic()
+    with socket.create_connection(address):
+        page = httpx.get(f"{listener.redirect_uri}?code=c&state=s", timeout=20)
+        assert page.status_code == 200 and listener.wait().code == "c"
+        with socket.create_connection(address):
+            listener.close()
+    assert time.monotonic() - began < 15
 
 
 def house_entry(url: str, **extra: Any) -> ServerConfig:
@@ -1834,21 +1947,28 @@ def test_a_login_replaces_nothing_while_the_file_cannot_be_read(
     assert everything_kept(tmp_path, ring) == before
 
 
-def test_tokens_read_as_a_login_replaces_them_are_the_new_ones(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["a login", "a renewal the keyring refuses"])
+def test_tokens_read_as_they_are_replaced_are_the_new_ones(
+    tmp_path: Path, change: str
+) -> None:
     class Slow(MemoryKeyring):
-        """A login comes in between the file and the keyring being read."""
+        """The change comes in between the file and the keyring being read."""
 
-        login = False
+        change = ""
 
         def get_password(self, service: str, username: str) -> str | None:
-            if self.login:
-                self.login = False
+            change, self.change = self.change, ""
+            if change == "a login":
                 sign_in(tmp_path, "new", self)
+            elif change:
+                self.fail_writes = True
+                store = TokenStore(HOUSE, tmp_path, keyring=self)
+                store.save_tokens(token(refresh="new-refresh"))
             return super().get_password(service, username)
 
     ring = Slow()
     sign_in(tmp_path, "old", ring)
-    ring.login = True
+    ring.change = change
     tokens = TokenStore(HOUSE, tmp_path, keyring=ring).read_tokens()
     assert tokens is not None and tokens["tokens"]["refresh_token"] == "new-refresh"
 

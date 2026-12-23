@@ -336,9 +336,10 @@ hearth mcp logout mail    # forgets its tokens
 `login` is always a new sign-in, and the one saved before stays in use until
 the server has started with the new one. The new one then replaces it, and no
 copy of the old tokens is left. If the login fails, or you stop it with Ctrl-C,
-it has changed nothing saved, and Hearth says `The sign-in saved before was kept.`
-A Hearth that is running meanwhile goes on with the sign-in it started with,
-until the service refuses it, and does not save it over the new one.
+nothing saved has changed. If there was a sign-in, Hearth says
+`The sign-in saved before was kept.` A Hearth that is running meanwhile goes on
+with the sign-in it started with, and does not save it over the new one. When
+the service refuses the old one, it takes the new one.
 
 The browser comes back to a listener on `127.0.0.1`, which says to go back to
 the terminal. From WSL the browser may not open: paste the printed address

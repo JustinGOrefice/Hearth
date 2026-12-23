@@ -87,7 +87,7 @@ class LoginNeeded(Exception):
 
 
 class LoginRefused(Exception):
-    """The sign-in service gave a login no tokens: why, in Hearth's words."""
+    """A login got no tokens, or none the server takes: why, in Hearth's words."""
 
 
 # -- a sign-in or renewal that failed ---------------------------------------------
@@ -267,15 +267,20 @@ class TokenStore:
         self.failed_renewal: FailedRenewal | None = None
         # What a login has got and not saved yet: what the file would hold.
         self._held: dict[str, Any] | None = {} if login else None
-        # Which sign-in the tokens last read are of, "" for one from before
-        # they had a name, None before any were read.
+        # Which saved sign-in was last read (see `_name_of`), None before that.
         self._sign_in: str | None = None
 
     # The SDK's four methods.
 
     async def get_tokens(self) -> OAuthToken | None:
         data, saved = self._saved()
-        self._sign_in = data.get("sign_in", "")
+        self._sign_in = _name_of(data)
+        client = data.get("client")
+        uris = client.get("redirect_uris") if isinstance(client, dict) else None
+        if not self.held and isinstance(uris, list) and uris:
+            # Each login comes back to another port. Its client goes by that
+            # one, also in a run that started with the sign-in before it.
+            self.redirect_uri = str(uris[0])
         if saved is None:
             return None
         self.expires_at = saved.get("expires_at")
@@ -307,13 +312,9 @@ class TokenStore:
             info = OAuthClientInformationFull.model_validate(client)
         except ValueError:
             return None
-        # A client registered for another redirect port cannot be sent back to
-        # this listener: register again. So too for what `save_tokens` keeps
-        # for an entry that had a client ID and no longer has.
-        uris = [str(uri) for uri in info.redirect_uris or []]
-        if not info.client_id or (self.redirect_uri and self.redirect_uri not in uris):
-            return None
-        return info
+        # Not what `save_tokens` keeps for an entry that had a client ID and no
+        # longer has: register then.
+        return info if info.client_id else None
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
         self._save(client=client_info.model_dump(mode="json", exclude_none=True))
@@ -363,9 +364,9 @@ class TokenStore:
                 return data, None
             tokens = self._in_keyring(self._entries(data)[0])
             now = self._read_file()
-            if tokens is not None or now.get("sign_in") == data.get("sign_in"):
+            if tokens is not None or now == data:
                 return data, tokens
-            data = now  # a login in another terminal has just replaced it
+            data = now  # another Hearth has just moved or replaced them
 
     def save_tokens(self, tokens: OAuthToken) -> None:
         self.expires_at = (
@@ -392,7 +393,7 @@ class TokenStore:
             return
         with reminders.locked(self.path, error=TimeoutError):
             before = self._read_file()
-            if self._sign_in not in (None, before.get("sign_in", "")):
+            if self._sign_in not in (None, _name_of(before)):
                 return
             data = {**before, **changes}
             entries = self._entries(before)
@@ -403,6 +404,7 @@ class TokenStore:
                     del data["tokens"]
             if data != before:
                 self._write_file(data)
+            self._sign_in = _name_of(data)
             if "tokens" in data:
                 self._forget(*entries)
 
@@ -560,6 +562,12 @@ class TokenStore:
             with contextlib.suppress(OSError):
                 temporary.unlink()
             raise
+
+
+def _name_of(data: dict[str, Any]) -> str:
+    """Which sign-in a token file holds. One from before they had names is not
+    the same as no file: after a logout there is none."""
+    return str(data.get("sign_in", "unnamed")) if data else "none"
 
 
 def _once_free(action: Callable[[], T]) -> T:
@@ -771,11 +779,6 @@ def oauth_provider(
         warn=warn,
         login=login is not None,
     )
-    if not login:
-        saved = store._read_file().get("client")
-        uris = saved.get("redirect_uris") if isinstance(saved, dict) else None
-        if isinstance(uris, list) and uris:
-            store.redirect_uri = str(uris[0])
     metadata = OAuthClientMetadata(
         client_name="Hearth",
         software_id="hearth-assistant",
@@ -793,6 +796,9 @@ def oauth_provider(
         if login is None:
             # Never wait on a browser from -p or serve.
             raise LoginNeeded(server.name, store.not_renewed)
+        if store.read_tokens() is not None:
+            # A second page in one login. The listener takes one redirect.
+            raise LoginRefused("the server did not take the new sign-in")
         say(
             f"Sign in to {server.name} in your browser. If it does not open, "
             f"open this address:\n{url}"
@@ -835,6 +841,10 @@ class LoginListener:
         listener = self
 
         class Handler(BaseHTTPRequestHandler):
+            # A browser may open a connection and send nothing on it. One at a
+            # time is answered, and closing waits for it.
+            timeout = 2.0
+
             def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
                 parts = urlsplit(self.path)
                 if parts.path != CALLBACK_PATH:
