@@ -196,11 +196,15 @@ sign-in made in personal mode on December 12, 2026 was still renewed on
 December 22. So the 7-day limit Google sets for apps whose status is
 "Testing" does not apply to it (#250).
 
-If the client secret changes, because it was rotated in the console, every
-renewal fails, and Hearth says the server is not signed in. A new `login`
-won't help, as it sends the same secret. Put the new secret in
-`GOOGLE_CLIENT_SECRET` instead: the saved sign-in then works again, with no
-new `login`.
+If `GOOGLE_CLIENT_SECRET` is wrong, because the secret was rotated in the
+console or a character is missing, every renewal fails. Google's servers still
+list their tools, so they look connected. Hearth says what is wrong when it
+starts, in `--doctor` and at a call: `the sign-in service does not accept the
+client ID or secret it was sent (HTTP 401, invalid_client)`. A new `login`
+won't help, as it sends the same secret, and it forgets the saved sign-in. Put
+the right secret in `GOOGLE_CLIENT_SECRET` instead: the saved sign-in then
+works again, with no new `login`. [When a sign-in is not
+renewed](MCP-Servers#when-a-sign-in-is-not-renewed) has the other reasons.
 
 ### What to ask
 

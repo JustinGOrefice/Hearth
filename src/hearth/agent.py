@@ -291,6 +291,20 @@ LOOK_FIRST = (
     "change things wait until you have looked. Call {readers} to see what is "
     "there and what state it is in, then act on what it shows."
 )
+# A look cannot help a call that was refused for how it was written: Microsoft
+# Graph's codes for a request it could not read, or with a field of the wrong
+# shape, and what a server made with MCP's TypeScript SDK, as the Outlook one
+# is, says of a call that does not fit the tool's schema, which it never runs.
+# Refused so, bonsai-2:27b sent the same Outlook draft again, was told to look,
+# listed the mail and sent it once more, over and over: each look that worked
+# began the count of failed calls again, so nothing stopped it (#251). After
+# such a refusal the next call is run, and the word after FAILURES_BEFORE_NUDGE
+# of them names no tool to look with. Not every 400 is one: Graph's
+# ErrorInvalidIdMalformed is a guessed id, which a look puts right.
+_MISBUILT = re.compile(
+    r"\b(?:BadRequest|RequestBodyRead|UnableToDeserializePostBody"
+    r"|Invalid arguments for tool)\b"
+)
 # A "no" to a permission question ends the turn. Told only that the user had
 # declined and to ask them how to proceed, a model sent the same bash command
 # three more times, to be asked about each, until the user stopped it (#230).
@@ -813,9 +827,10 @@ class Agent:
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
-    # with its tool. A call that works, to any tool, starts the count again;
-    # a failed call to one of Hearth's own tools neither ends it nor counts.
-    _failing: list[tuple[McpTool, str]] = field(
+    # with its tool, and whether the server refused it for how it was written
+    # (_MISBUILT). A call that works, to any tool, starts the count again; a
+    # failed call to one of Hearth's own tools neither ends it nor counts.
+    _failing: list[tuple[McpTool, str, bool]] = field(
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
@@ -924,14 +939,16 @@ class Agent:
         a server that stopped has its tools taken away."""
         if self.mcp is None:
             return
-        for notice in self.mcp.take_notices():
-            self.ui.notice(notice)
+        self._pass_on_notices()
         if self.mcp.version == self._mcp_version:
             return
         self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
         self.tools = {**own, **self.mcp.list_tools(own)}
-        for notice in self.mcp.take_notices():
+        self._pass_on_notices()
+
+    def _pass_on_notices(self) -> None:
+        for notice in self.mcp.take_notices() if self.mcp is not None else []:
             self.ui.notice(notice)
 
     @property
@@ -1428,9 +1445,18 @@ class Agent:
                 return self._fail(call, "denied", decision.reason, tool)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
-            if isinstance(tool, McpTool) and not tool.read_only:
+            if (
+                isinstance(tool, McpTool)
+                and not tool.read_only
+                and not _MISBUILT.search(str(exc))
+            ):
                 self._hold_acts(tool.server)
-            return self._fail(call, "tool-error", f"Error: {exc}", tool)
+            failed = self._fail(call, "tool-error", f"Error: {exc}", tool)
+            if isinstance(tool, McpTool):
+                # If its server stopped, why, in full: only the start of the
+                # error is shown, and `-p` has no next message to say it at.
+                self._pass_on_notices()
+            return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
             return self._fail(
                 call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
@@ -1520,9 +1546,13 @@ class Agent:
         """
         if not self._sent_note:
             return False
+        fields = list(args.items())
+        for value in args.values():
+            if isinstance(value, dict):  # where McpTool.coerce may have put it
+                fields += value.items()
         texts = [
             value
-            for key, value in args.items()
+            for key, value in fields
             if key != "old_text"
             and isinstance(value, str)
             and ARGUMENT_REMOVED in value
@@ -1644,7 +1674,8 @@ class Agent:
         tool = self.tools.get(name)
         if tool is None:
             return None
-        adapted = tool.adapt(arguments)[0]
+        # coerce: an MCP tool's argument that belongs inside another is known.
+        adapted = tool.coerce(tool.adapt(arguments)[0])[0]
         known = tool.parameters.get("properties") or {}
         unknown = [key for key in adapted if known and key not in known]
         if not tool.fits({k: v for k, v in adapted.items() if k not in unknown}):
@@ -1722,9 +1753,11 @@ class Agent:
 
     def _failing_nudge(self) -> str:
         """The message for the failed calls in `_failing`, with the tools of
-        their servers that only read, other than the ones that failed."""
-        failed = [tool for tool, _ in self._failing]
+        their servers that only read, other than the ones that failed. None,
+        if every call was refused for how it was written (_MISBUILT)."""
+        failed = [tool for tool, _, _ in self._failing]
         servers = list(dict.fromkeys(tool.server for tool in failed))
+        look = not all(misbuilt for _, _, misbuilt in self._failing)
         readers = [
             tool.name
             for tool in self.tools.values()
@@ -1732,8 +1765,9 @@ class Agent:
             and tool.read_only
             and tool.server in servers
             and tool not in failed
+            and look
         ]
-        return failing_nudge([text for _, text in self._failing], servers, readers)
+        return failing_nudge([text for _, text, _ in self._failing], servers, readers)
 
     def _readers(self, server: str) -> list[McpTool]:
         """The server's tools that its entry in mcp.json lists as read_only."""
@@ -1828,7 +1862,8 @@ class Agent:
             result += f"\n{REPEATED_FAILURE}"
         self._failed_calls.add(key)
         if isinstance(tool, McpTool):
-            self._failing.append((tool, f"{tool.name} {tool.summary(call.arguments)}"))
+            text = f"{tool.name} {tool.summary(call.arguments)}"
+            self._failing.append((tool, text, bool(_MISBUILT.search(result))))
         # Something else happened: the next call is not one in a row.
         self._last_call, self._in_a_row = None, 0
         self.ui.tool_end(call.name, result, ok=False)

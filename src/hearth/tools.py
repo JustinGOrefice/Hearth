@@ -2699,8 +2699,9 @@ class RemindTool(Tool):
     description = (
         "Set a reminder or a timer. Hearth shows it when it is due, in a session "
         "or as a desktop notification. Give `when` in the user's own words, "
-        "such as 'in 20 minutes', 'at 15:00', 'tomorrow 9am' or 'friday 14:30': "
-        "Hearth works out the time. Do not work out a time yourself."
+        "such as 'in 20 minutes', 'at 15:00', 'tomorrow 9am', 'friday 14:30' or "
+        "'every weekday at 9': Hearth works out the time. Do not work out a time "
+        "yourself."
     )
     parameters = _obj(
         ["when", "text"],
@@ -2719,16 +2720,20 @@ class RemindTool(Tool):
             raise ToolError("text is empty: say what to remind the user of")
         at = reminders.now()
         try:
-            due = reminders.parse_when(when, at, reminders.zone())
-            made = reminders.add(ctx.reminders_file, text, due, when, at)
+            repeat = reminders.parse_repeat(when)
+            if repeat:
+                due = repeat.after(at, reminders.zone())
+            else:
+                due = reminders.parse_when(when, at, reminders.zone())
+            made = reminders.add(ctx.reminders_file, text, due, when, at, repeat)
         except reminders.TimeError as exc:
             raise ToolError(str(exc)) from exc
         except reminders.ReminderFileError as exc:
             raise ToolError(str(exc)) from exc
-        return (
-            f"Reminder {made.id} set for {reminders.describe(due)} "
-            f"({reminders.until(due, at)}): {text}"
-        )
+        first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
+        if repeat:
+            first = f"{repeat}, first on {first}"
+        return f"Reminder {made.id} set for {first}: {text}"
 
 
 class RemindersTool(Tool):
@@ -2767,16 +2772,27 @@ class RemindersTool(Tool):
                 )
         except reminders.ReminderFileError as exc:
             raise ToolError(str(exc)) from exc
-        return f"Cancelled reminder {gone.id}: {gone.text}"
+        return f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}"
+
+
+def repeats(reminder: reminders.Reminder) -> str:
+    """, every weekday at 09:00, after a reminder's number or time; empty for
+    one that comes once."""
+    if reminder.unread_repeat:
+        return ", with a repeat this version of Hearth cannot read"
+    return f", {reminder.repeat}" if reminder.repeat else ""
 
 
 def list_reminders(found: list[reminders.Reminder], at: datetime) -> str:
     if not found:
         return "No reminders are set."
-    return "Reminders:\n" + "\n".join(
-        f"{r.id}. {reminders.describe(r.due)} ({reminders.until(r.due, at)}): {r.text}"
-        for r in found
-    )
+    lines = ["Reminders:"]
+    for r in found:
+        wait = reminders.until(r.due, at) if r.next_show() else "shown"
+        lines.append(
+            f"{r.id}. {reminders.describe(r.due)} ({wait}){repeats(r)}: {r.text}"
+        )
+    return "\n".join(lines)
 
 
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (

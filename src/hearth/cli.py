@@ -67,6 +67,7 @@ from .tools import (
     default_tools,
     format_todos,
     list_reminders,
+    repeats,
     shown_lines,
     truncate,
 )
@@ -460,7 +461,15 @@ def _describe_call(tool: Tool, args: dict[str, Any]) -> str:
 
 
 def _describe_args(args: dict[str, Any]) -> str:
-    shown = {k: _cut(v) for k, v in args.items()}
+    """The arguments as JSON, with each long value cut. An object's fields are
+    cut one by one: Outlook takes an event's times and guests in one `body`,
+    where a long text would hide them (#251)."""
+    shown = {
+        k: {name: _cut(field) for name, field in v.items()}
+        if isinstance(v, dict)
+        else _cut(v)
+        for k, v in args.items()
+    }
     return json.dumps(shown, indent=2).replace("\n", "\n  ")
 
 
@@ -1197,6 +1206,7 @@ def start_servers(
         ask=ask,
     )
     bridge.start()
+    notices += bridge.not_renewed()
     return bridge, notices
 
 
@@ -1393,6 +1403,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                 ui.warn(f"  not signed in: run `hearth mcp login {name}`")
             elif state.tokens is not None:
                 ui.info(f"  tokens kept in {state.tokens.where()}")
+                if why := state.not_renewed:  # it runs, but will refuse a call
+                    ui.warn(f"  {why}")
             for tool in mine:
                 hints = ", ".join(
                     f"{key}={value}"
@@ -1869,7 +1881,7 @@ def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
                     f"There is no reminder {number.strip()}. /reminders lists them."
                 )
             else:
-                ui.info(f"Cancelled reminder {gone.id}: {gone.text}")
+                ui.info(f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}")
         else:
             ui.error("Type /reminders to list them, or /reminders cancel N.")
     except reminders.ReminderFileError as exc:
@@ -1941,7 +1953,9 @@ def give_back(path: Path, taken: list[reminders.Reminder], ui: TerminalUI) -> No
         try:
             reminders.give_back(path, reminder)
         except reminders.ReminderFileError as exc:
-            ui.error(f"Reminder {reminder.id} ({reminder.text}) is lost: {exc}")
+            # A repeat's next time is in the file already.
+            lost = "was not shown this time" if reminder.repeat else "is lost"
+            ui.error(f"Reminder {reminder.id} ({reminder.text}) {lost}: {exc}")
 
 
 def watch_reminders(
@@ -1966,9 +1980,8 @@ def watch_reminders(
                 reminders.beat(home, at)
                 deliver(path, reminders.take_due(path, at, watcher=True), at,
                         show, ui)  # fmt: skip
-                waiting = [r for r in reminders.pending(path) if not r.unshown]
-                if upcoming := waiting:
-                    ahead = (upcoming[0].due - reminders.now()).total_seconds()
+                if upcoming := reminders.next_for_watcher(path):
+                    ahead = (upcoming - reminders.now()).total_seconds()
                     wait = min(wait, max(ahead, 0.5))
             except (reminders.ReminderFileError, OSError) as exc:
                 ui.error(str(exc))

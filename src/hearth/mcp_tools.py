@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .llm import read_text_value
 from .tools import Kind, Tool, ToolContext, ToolError, truncate
 
 # OpenAI-style function names: letters, digits, _ and -, at most 64 of them.
@@ -66,6 +67,54 @@ class McpTool(Tool):
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if self.read_only else "external"
+
+    def coerce(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """As every tool's, once each argument is where the schema has it."""
+        args, moved = self._put_inside(args)
+        args, note = super().coerce(args)
+        return args, "\n".join(filter(None, (moved, note)))
+
+    def _put_inside(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Move an argument the tool does not take into the one object
+        argument that has a field of that name.
+
+        Outlook's create-draft-email takes the whole message in one argument,
+        `body`, and the message's text is a `body` too.
+        bonsai-2:27b gave the text as `body`, with `subject` and
+        `toRecipients` beside it. No schema says what a `toRecipients` there
+        is, so the list came as text, the server passed it on as it was, and
+        Microsoft refused the message (#251). Its update-calendar-event drops
+        such fields when there is a `body` as well.
+
+        A field that `body` already has, or that two arguments could hold,
+        stays where it is. So does a null: update-calendar-event leaves out
+        one beside `body`, and inside it would refuse the call or clear the
+        field. Returns the arguments to use and a note for the model, empty
+        when nothing was moved.
+        """
+        takes = self.parameters.get("properties", {})
+        fields = {name: _object_fields(spec) for name, spec in takes.items()}
+        fixed, moved = dict(args), dict[str, list[str]]()
+        for key, value in args.items():
+            holders = [name for name, inside in fields.items() if key in inside]
+            if key in takes or len(holders) != 1:
+                continue
+            holder = holders[0]
+            held = fixed.get(holder, {})
+            if not isinstance(held, dict) or key in held:
+                continue
+            if isinstance(value, str):
+                value = read_text_value(value, fields[holder][key])
+            if value is None:
+                continue
+            fixed[holder] = {**held, key: value}
+            del fixed[key]
+            moved.setdefault(holder, []).append(key)
+        note = "\n".join(
+            f"({self.name} takes {', '.join(keys)} inside {holder}: put there.)"
+            for holder, keys in moved.items()
+        )
+        return (fixed, note) if moved else (args, "")
 
     def asks_always(self, args: dict[str, Any]) -> bool:
         return self.always_ask and self.spared(args) is None
@@ -150,6 +199,20 @@ class McpTool(Tool):
 # The arguments Home Assistant picks devices by: an `unless` naming only these
 # is told in terms of devices (#254).
 _DEVICE_FILTERS = frozenset({"domain", "device_class"})
+
+
+def _object_fields(spec: Any) -> dict[str, Any]:
+    """The fields of an argument that takes an object, with their schemas.
+    Pydantic writes an optional one as anyOf the object and null."""
+    if not isinstance(spec, dict):
+        return {}
+    own = spec.get("properties")
+    fields = dict(own) if isinstance(own, dict) else {}
+    for key in ("anyOf", "oneOf", "allOf"):
+        options = spec.get(key)
+        for option in options if isinstance(options, list) else []:
+            fields.update(_object_fields(option))
+    return fields
 
 
 def _named(value: Any) -> frozenset[str]:

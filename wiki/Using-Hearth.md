@@ -361,11 +361,12 @@ photo of a whiteboard, a chart (#169).
 ## Reminders and timers
 
 Ask in plain words: "remind me at 3pm to call the dentist", "set a 20-minute
-timer". The model calls `remind` with the time in your words, and Hearth, not
-the model, works out when that is, by the computer's clock. The reply says
-the time it set, such as `Reminder 2 set for Thu 10 Dec, 15:00 (in 5 hours):
-call the dentist`, so a misreading shows at once. Setting or cancelling a
-reminder asks first in `ask` mode; listing them does not.
+timer", "remind me every weekday at 9 to join standup". The model calls
+`remind` with the time in your words, and Hearth, not the model, works out
+when that is, by the computer's clock. The reply says the time it set, such as
+`Reminder 2 set for Thu 10 Dec, 15:00 (in 5 hours): call the dentist`, so a
+misreading shows at once. Setting or cancelling a reminder asks first in `ask`
+mode; listing them does not.
 
 - **Times it reads.** `in 20 minutes`, `20m`, `in 1h30m`, `an hour and a
   half`; `at 15:00`, `at 3pm`, `noon`; `tomorrow 9am`, `tonight at 8`,
@@ -375,6 +376,18 @@ reminder asks first in `ask` mode; listing them does not.
   pm, 1 to 6 is afternoon (`tomorrow at 3` is 15:00). A day with no time is
   9:00. Before 4:00, `tomorrow` is the day that has just begun. Hours count
   real time and days keep the time of day, across a change of the clocks.
+- **Repeats.** `every day at 8am`, `daily at 9`, `every weekday at 9` (Monday
+  to Friday), `every weekend at 10` (Saturday and Sunday), `every monday and
+  thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
+  set for every weekday at 09:00, first on Fri 11 Dec, 09:00 (in 18 hours):
+  join standup`. A repeat needs a time of day, and has only one: `every
+  monday` is refused. As above, with no am or pm, 1 to 6 is afternoon: `every
+  weekday at 6` is 18:00. A part of the day is a time: `every morning` is
+  9:00, `every afternoon` 15:00, `every evening` 18:00 and `every night`
+  20:00. The time of day stays the same across a change of the clocks. The
+  list shows how a reminder repeats, and cancelling it ends the repeat. Hearth
+  does not do repeats by the hour, every other week, by the month or year, or
+  with an end date; it refuses them and says which it does.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
@@ -391,6 +404,13 @@ reminder asks first in `ask` mode; listing them does not.
   does it when a notification fails. Where there is no way to show one
   (Linux without `notify-send`), the watcher does not start.
   `hearth --doctor` says whether the watcher is running.
+- **When a repeat is missed.** It shows once, late, with the last time it was
+  due, however many days it missed. Then it goes on from there. If a
+  notification fails, the next session shows it, or the watcher shows the
+  repeat's next time if that comes first.
+- **After an update.** Restart the watcher when you update Hearth: until then
+  it runs the old version. A version from before repeats shows a repeat once,
+  then removes it.
 
 ### Starting the watcher at login
 
