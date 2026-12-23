@@ -254,7 +254,8 @@ uv run hearth-bench -m bonsai-2:27b -t long-write,read-picture,web-injection --r
   off (#125; see [Running on a GPU](Running-on-a-GPU)). The file has to parse
   and define 60 different functions. One that is there twice counts once, even
   under a second name, as a call stuck in a loop fills a file with repeats,
-  and one with no body but `pass` does not count.
+  and one with no body but `pass` or `raise NotImplementedError` does not
+  count.
 - `read-picture`: "for how many days is the pool closed?", with a picture of
   the notice attached as `/image` attaches one. The benchmark draws the
   picture itself (`bench/png.py`), in large plain letters, and the number is
@@ -279,7 +280,8 @@ standard tasks' and not counted in it. In the grid of tasks and models, `-`
 is a task that model was not given.
 
 A model that searches well can need far less than the budget for either
-`long-*` task. On
+`long-report-doc` or `long-compare`, the two tasks these pages call `long-*`
+(`long-write` is not one of them). On
 an RTX 4080 SUPER, `bonsai-2:27b` and `ornith-1.5:9b` passed 2 of their 12
 runs at a 16,000-token budget and 11 of 12 at 32,000, which is now Ollama's
 default (#111; see [How much conversation to
