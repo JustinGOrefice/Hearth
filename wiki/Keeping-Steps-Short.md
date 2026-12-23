@@ -207,8 +207,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   command that ends with an exit code other than 0 is a result, not a failed
   call: with the same output each time, and nothing in between, it is a
   repeated call. Calls to MCP servers' tools and calls cut off by the token
-  limit have counts of their own. A call that Hearth could not read, and of
-  whose arguments nothing came, is not counted, since it may not be the same.
+  limit have counts of their own. A call to a server's tool that was not
+  valid JSON never reached the tool, so it counts here. A call that Hearth
+  could not read, and of whose arguments nothing came, is not counted, since
+  it may not be the same.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
   (`stripe|Stripe`, then `stripe` with `ignore_case`), which
@@ -225,7 +227,7 @@ Small models waste steps in a few regular ways, and the agent handles each:
   the house's state (GPU runs for #212). After three calls in a row to MCP
   servers' tools that fail, whatever their arguments, it gets a message like
   one from you that lists them and says that guessing again will not work.
-  Refused by the server, by you at the prompt, or for a missing argument all
+  Refused by the server, by the permission mode, or for a missing argument all
   count; a call that works, to any tool, starts the count again. The same call
   over and over has this count too, not the one for a call that keeps failing.
   If the server's entry in `mcp.json` lists tools as `read_only`, the message names

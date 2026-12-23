@@ -1871,6 +1871,27 @@ def test_one_failing_call_under_several_spellings_is_one_call(
     assert marked == [False, True, True, True]
 
 
+def test_a_call_without_its_path_is_not_the_call_for_the_folder(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Where a path may be left out, that means the folder. Here it is missing.
+    model = FakeModel(
+        one_call("edit_file", 0),
+        one_call("edit_file", 1, path="."),
+        one_call("edit_file", 2, path=".", old_text="a", new_text="b"),
+        one_call("read_file", 3),
+        one_call("read_file", 4, path="."),
+        Completion("Which file?"),
+    )
+    settings.max_steps = 25
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("fix it") == "Which file?"
+    results = tool_results(agent)
+    assert all(r.startswith("Error: ") for r in results)
+    assert not any(REPEATED_FAILURE in r for r in results)
+    assert agent.last_stats.nudges == 0
+
+
 def test_an_error_that_tells_the_time_is_still_the_same_failure(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1973,6 +1994,17 @@ def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
     first, second = user_messages(agent)[1:]
     assert first == FAILED_REPEAT_NUDGE
     assert second.startswith("Your last 3 searches found nothing:\n")
+
+
+def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(
+    settings: Settings, tmp_path: Path
+) -> None:
+    searches = [call("grep", f"s{n}", pattern=f"stripe{n}") for n in range(3)]
+    reply = Completion("", tool_calls=[*searches, call("read_file", path="stripe.py")])
+    agent = make_agent(FakeModel(reply, reply, reply), settings, tmp_path)
+    assert agent.run("where do we call Stripe?") == UNFOUND_NOTE
+    words = [text[:12] for text in user_messages(agent)[1:]]
+    assert words == ["Your last 3 "] * 2
 
 
 def test_calls_with_a_rule_of_their_own_get_no_word_about_failing_again(

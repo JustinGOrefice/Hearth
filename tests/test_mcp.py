@@ -15,6 +15,7 @@ from hearth.agent import (
     ARGUMENT_REMOVED,
     COMPACT_OVER,
     COPIED_NOTE,
+    FAILED_REPEAT_NUDGE,
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
@@ -1837,6 +1838,21 @@ def test_the_same_failing_call_to_a_server_keeps_the_count_of_failed_calls(
     assert agent.run("Is the front door locked?") == FAILING_NOTE
     assert [text[:12] for text in said(agent)[1:]] == ["Your last 3 "] * 2
     assert ui.notices == [FAILING_NOTE]
+
+
+def test_a_call_to_a_server_that_is_not_json_is_stopped_as_one_to_hearths_own(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It never reached the tool, so the count of failed calls passes over it.
+    unread = ToolCall("c", "home_HassTurnOn", {}, '{"name": *}', parse_error="not JSON")
+    settings.max_steps = 25
+    model = Model(*[Completion("", tool_calls=[unread])] * 25)
+    bridge = FakeBridge(house_tools(House(), read_only=True))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    note = agent.run("Is the front door locked?")
+    assert "making the same home_HassTurnOn call" in note
+    assert said(agent)[1:] == [FAILED_REPEAT_NUDGE]
+    assert agent.last_stats.steps == 4
 
 
 def results(agent: Agent) -> list[str]:

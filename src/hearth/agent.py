@@ -1888,7 +1888,9 @@ class Agent:
         error = result
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
-        if tool is not None:  # read as the tool reads it, as for one that works
+        # Read as the tool reads it, as for one that works. Not one that lacks an
+        # argument: with its path missing it would be the call for the folder.
+        if tool is not None and kind != "bad-args":
             key = self._call_key(tool, tool.coerce(tool.adapt(call.arguments)[0])[0])
         # A cut-off call that came with none of its text (Ollama's error names
         # only the tool) cannot be told from the one before it.
@@ -1899,13 +1901,13 @@ class Agent:
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
             self._failing.append((tool, text, bool(_MISBUILT.search(result))))
-        # Something else happened: the next call is not one in a row.
-        # ...unless it is this call again and fails in the same way, which is
-        # told by the kind of failure: the error for a reminder there is none of
-        # lists the others with the minutes left, so it changes by itself. Left
-        # out are the calls another count stops (_failing, and
-        # CUT_OFF_CALLS_BEFORE_STOP, which passes over a call cut in a loop), and
-        # those that came with no arguments to tell one from the next by.
+        # Is it the last call again, failing in the same way? That is told by
+        # the kind of failure, not the error's words: the error for a reminder
+        # there is none of lists the others with the minutes left, so it changes
+        # by itself. Left out, and not one in a row with any other, are the
+        # calls another count stops (_failing, and CUT_OFF_CALLS_BEFORE_STOP,
+        # which passes over a call cut in a loop), and those that came with no
+        # arguments to tell one from the next by.
         failed = f"{kind} {key}"
         unread = call.parse_error and not call.arguments
         if (
