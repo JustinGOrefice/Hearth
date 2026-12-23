@@ -254,19 +254,25 @@ def readers_for(tool: McpTool, readers: list[McpTool]) -> list[McpTool]:
     """Those of a server's tools that only read which show what `tool`, one of
     its tools that act, is about. Empty when that cannot be told.
 
-    The server's only one always counts: no word ties Home Assistant's
-    GetLiveContext to HassTurnOn. Of several, those whose names share a word
-    with the tool's. If none does, those that take an optional argument the
-    tool takes as well, as GetLiveContext takes a device's name or area and
-    GetDateTime does not. One that they all take tells nothing.
+    Those whose names share a word with the tool's, where that tells them
+    apart. Where none does, or all do, those with an optional argument the
+    tool takes as well, as GetLiveContext has a device's name or area and
+    GetDateTime does not. One that they all have tells nothing.
+
+    If that does not tell either, all of them, when they are about one thing:
+    no word ties Gmail's create_draft to search_threads and get_thread, nor
+    Home Assistant's HassTurnOn to a server's only one, GetLiveContext.
     """
-    if len(readers) == 1:
-        return readers
     about = subject(tool.bare_name)
-    if named := [r for r in readers if about & subject(r.bare_name)]:
+    named = [r for r in readers if about & subject(r.bare_name)]
+    if named and len(named) < len(readers):
         return named
+    takes = tool.optional().union(tool.lacks({}))
     common = set.intersection(*(r.optional() for r in readers))
-    return [r for r in readers if (r.optional() - common) & tool.optional()]
+    if alike := [r for r in readers if (r.optional() - common) & takes]:
+        return alike
+    one_thing = frozenset.intersection(*(subject(r.bare_name) for r in readers))
+    return readers if named or one_thing or len(readers) == 1 else []
 
 
 def tool_name(server: str, tool: str) -> str:

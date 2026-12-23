@@ -52,6 +52,7 @@ from hearth.mcp_tools import (
     bare_match,
     parse_form,
     prepare_schema,
+    readers_for,
     result_text,
     servers_meant,
     subject,
@@ -2394,21 +2395,29 @@ def google_tools(host: Host, *required: str) -> list[McpTool]:
     ]  # fmt: skip
 
 
+class Refusing(Host):
+    """A server that refuses every call to one of its tools."""
+
+    def __init__(self, refused: str) -> None:
+        super().__init__()
+        self.refused = refused
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        result = super().call_tool(server, tool, args)
+        if tool == self.refused:
+            raise ToolError("there is nothing with that id")
+        return result
+
+
 def test_a_look_is_made_with_the_tool_that_can_be_called_not_the_first(
     settings: Settings, tmp_path: Path
 ) -> None:
-    class Calendar(Host):
-        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
-            super().call_tool(server, tool, args)
-            if tool == "update_event":
-                raise ToolError("there is no such event")
-            return "Stand-up, id e7"
-
-    host, move = Calendar(), calling("calendar_update_event", {"eventId": "standup"})
+    host = Refusing("update_event")
+    move = calling("calendar_update_event", {"eventId": "standup"})
     after_a_refusal(settings, tmp_path, google_tools(host), move, move)
     assert host.calls[1:] == [("calendar", "list_events", {})]
     # If it does require something, it is named with that.
-    host = Calendar()
+    host = Refusing("update_event")
     tools = google_tools(host, "startTime")
     agent = after_a_refusal(settings, tmp_path, tools, move, move)
     assert len(host.calls) == 1
@@ -2464,6 +2473,82 @@ def test_a_look_that_requires_the_area_is_made_only_with_it(
     host, agent = looked(turn_on(2, "heater two"))
     assert len(host.calls) == 1
     assert "Call home_GetLiveContext (it needs area) to see" in results(agent)[1]
+
+
+def test_where_every_reading_tool_is_about_one_thing_a_look_is_made(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Google's mail in the wiki's entry. No word ties create_draft to a thread,
+    # but the threads are all the server has to read, and they show the id of
+    # the message to answer. What each requires is a guess, as for Calendar.
+    host = Refusing("create_draft")
+    tools = [
+        McpTool(host, "mail", "create_draft", "",
+                takes(optional=("replyToMessageId", "body"))),
+        McpTool(host, "mail", "get_thread", "", takes("threadId"), read_only=True),
+        McpTool(host, "mail", "search_threads", "", read_only=True,
+                input_schema=takes(optional=("query",))),
+    ]  # fmt: skip
+    draft = calling("mail_create_draft", {"replyToMessageId": "latest"})
+    after_a_refusal(settings, tmp_path, tools, draft, draft)
+    assert host.calls[1:] == [("mail", "search_threads", {})]
+
+
+HOUSE = ("name", "area")
+
+
+@pytest.mark.parametrize(
+    ("act", "reads", "fit"),
+    [
+        # A word that every name has, as a group's, tells nothing apart. The
+        # arguments do.
+        (
+            ("assist__HassTurnOn", takes(optional=HOUSE)),
+            {
+                "assist__GetDateTime": takes(),
+                "assist__GetLiveContext": takes(optional=HOUSE),
+            },
+            ["assist__GetLiveContext"],
+        ),
+        # Where they do not either, all of them fit.
+        (
+            ("update-calendar-event", takes("eventId")),
+            {
+                "get-calendar-view": takes("startDateTime"),
+                "get-calendar-event": takes("eventId"),
+            },
+            ["get-calendar-view", "get-calendar-event"],
+        ),
+        (
+            ("copy_mail_to_event", takes("id")),
+            {"list_mail": takes(), "list_events": takes()},
+            ["list_mail", "list_events"],
+        ),
+        # An argument the tool requires ties it to one too.
+        (
+            ("set_state", takes("entity_id")),
+            {"get_time": takes(), "read_house": takes(optional=("entity_id",))},
+            ["read_house"],
+        ),
+        # The server's only one, whatever it is called.
+        (("post_message", takes()), {"search": takes()}, ["search"]),
+        # Nothing tells.
+        (
+            ("post_message", takes("channel_id")),
+            {"get_users": takes(), "get_history": takes("channel_id")},
+            [],
+        ),
+    ],
+)
+def test_the_reading_tools_that_fit_a_tool_that_acts(
+    act: tuple[str, dict[str, Any]], reads: dict[str, Any], fit: list[str]
+) -> None:
+    readers = [
+        McpTool(Host(), "s", name, "", schema, read_only=True)
+        for name, schema in reads.items()
+    ]
+    tool = McpTool(Host(), "s", act[0], "", act[1])
+    assert [r.bare_name for r in readers_for(tool, readers)] == fit
 
 
 @pytest.mark.parametrize(
