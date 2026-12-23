@@ -323,9 +323,19 @@ runs at a 16,000-token budget and 11 of 12 at 32,000, which is now Ollama's
 default (#111; see [How much conversation to
 send](Running-on-a-GPU#how-much-conversation-to-send)). At 16,000,
 `ornith-1.5:9b`'s report list left out the reports it had read first, and
-`bonsai-2:27b` read the files again until it ran out of steps. The best
-budget on the NPU, where reading the conversation is slow, is for #37 to
-measure.
+`bonsai-2:27b` read the files again until it ran out of steps.
+
+Lemonade's models keep a budget of 16,000 tokens and an output limit of 6,000
+characters (#37). On Lemonade, Hearth replaces the older pages `read_file` gave
+of a long file, and with that no run of these two tasks by `Qwen3.5-9B-GGUF` or
+`Qwen3.5-4B-GGUF` was cut to fit the budget. With an output limit of 12,000, 11
+of 12 runs took longer than at 6,000, and 6 passed against 5 (2026-12-22 and
+23). The 9B, with thinking on, passed 5 of 6 at either limit. Both misses gave
+some reports the wrong days: 8 of the 42 at 12,000, and 7 at 6,000, in a run
+that was then cut short when the laptop slept. The 4B, with thinking off,
+passed 1 of 6 against none. On the NPU the two tasks can't rank the limits: the
+models tried there failed both at every setting.
+
 Each task gets Hearth's own step limit, 25 (`--max-steps` sets another), and
 `answered` in the summary counts the passes that ended with an answer rather
 than at the limit. Until #139 the benchmark stopped at 15 steps, and the NPU
