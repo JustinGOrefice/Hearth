@@ -2153,8 +2153,17 @@ def test_glob_takes_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
     # Files that match inside the folder are the ones meant.
     assert found("src/app/*.py", "src/app") == ["src/app/src/app/deep.py"]
     assert found("app/m*.py", "src") == ["src/app/mod.py"]
-    out = GlobTool().run({"pattern": "src/*.md", "path": "src"}, ctx)
-    assert out == "No files matched."
+    # Nor does a pattern that only happens to match those names find a file.
+    make_tree(ctx.cwd, "flat/top.py")
+    make_tree(notes, "flat/top.py")
+    for pattern, path in [
+        ("src/*.md", "src"),
+        ("*/*.py", "flat"),
+        ("*/top.py", "flat"),
+        ("*/*.py", f"{notes.as_posix()}/flat"),
+    ]:
+        out = GlobTool().run({"pattern": pattern, "path": path}, ctx)
+        assert out == "No files matched.", (pattern, path)
 
 
 def test_a_search_inside_a_linked_working_directory_is_still_inside(

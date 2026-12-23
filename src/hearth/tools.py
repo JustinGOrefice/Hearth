@@ -2174,16 +2174,20 @@ class GlobTool(Tool):
         patterns = _expand_braces(str(args["pattern"]))
         files = list(_walk_files(root))
 
-        def matching(name_of: Callable[[Path], str]) -> list[Path]:
+        def matching(name_of: Callable[[Path], str], patterns: list[str]) -> list[Path]:
             return [
                 p for p in files if any(_glob_match(name_of(p), q) for q in patterns)
             ]
 
         name_of = ctx.names_in(root)
-        # Inside the folder searched, or else by the names given below, for a
-        # pattern taken from those: src/app/*.py, with src as the folder.
-        matches = matching(lambda p: p.relative_to(root).as_posix())
-        matches = matches or matching(name_of)
+        matches = matching(lambda p: p.relative_to(root).as_posix(), patterns)
+        if not matches:
+            # A pattern taken from the names given below begins with the folder
+            # searched: src/app/*.py, with src as the folder. Only such a one,
+            # as */*.py would find src/top.py, which is in no folder of src.
+            folder = name_of(root / "x")[:-1]
+            named = [q for q in patterns if q.startswith(folder)]
+            matches = matching(name_of, named)
         if not matches:
             return NO_FILES
         matches.sort(key=_mtime, reverse=True)
