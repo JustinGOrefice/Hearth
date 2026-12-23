@@ -287,8 +287,9 @@ register Hearth gets an error that says its entry needs a `client_id`.
 
 `hearth`, `hearth -p` and `hearth serve` use the tokens saved at sign-in, and
 refresh them when they run out. They never wait on a browser: when there are no
-tokens, or they cannot be refreshed, the server's notice says which `login`
-command to run.
+tokens, the server's notice says which `login` command to run. When they cannot
+be refreshed, it says why: see [When a sign-in is not
+renewed](#when-a-sign-in-is-not-renewed).
 
 Some servers, Google's among them, list their tools to anyone and want a
 sign-in only for a call. `login` signs in to them all the same, and says
@@ -312,6 +313,32 @@ kept. Tokens are never written to `HEARTH_DEBUG_LOG`.
 Windows and macOS, where Hearth's own `web_fetch` uses `certifi`'s list. So
 behind a network that inspects HTTPS with its own certificate, a remote MCP
 server may work where `web_fetch` fails.
+
+### When a sign-in is not renewed
+
+An access token runs out, often after an hour, and Hearth asks the sign-in
+service for a new one. If the service gives none, Hearth says why, with the
+HTTP status and the service's error code:
+
+- when it starts, also for a server that runs all the same because it lists
+  its tools to anyone;
+- under the server in `--doctor`. For a server that runs it is a warning, as
+  `not signed in` is, and does not change the exit code;
+- at a call that needed the sign-in, to you and to the model. The server
+  counts as stopped after that, until Hearth is started again.
+
+| Hearth says | What it means | What to do |
+|---|---|---|
+| `does not accept the client ID or secret it was sent (HTTP 401, invalid_client)` | the `client_id` or `client_secret` in the entry is wrong, or the secret was changed in the service's console | Correct it, in `mcp.json` or in the environment variable the message names, and start Hearth again: the saved sign-in then works. Don't run `login` first. It forgets the saved sign-in, then fails, as it sends the same secret |
+| `its sign-in has ended`, with `invalid_grant` | the service ended the sign-in: it was revoked, or is too old | `hearth mcp login NAME` |
+| `does not accept Hearth any more` | the service no longer knows the client Hearth registered. The entry has none of its own to check | `hearth mcp login NAME`, which registers it again |
+| `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
+| `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Start Hearth again later |
+| `cannot connect to it` | the server, or its sign-in service, did not answer at all | Check the network and the `url` |
+
+Hearth shows the error code only if it looks like one of OAuth's (lower-case
+words joined by `_`). It does not show the service's own description, or any
+secret or token.
 
 ## What each step costs
 

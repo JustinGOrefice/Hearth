@@ -993,6 +993,7 @@ def start_servers(
         ask=ask,
     )
     bridge.start()
+    notices += bridge.not_renewed()
     return bridge, notices
 
 
@@ -1189,6 +1190,8 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
                 ui.warn(f"  not signed in: run `hearth mcp login {name}`")
             elif state.tokens is not None:
                 ui.info(f"  tokens kept in {state.tokens.where()}")
+                if state.not_renewed:  # it runs, but a call will be refused
+                    ui.warn(f"  {state.not_renewed}")
             for tool in mine:
                 hints = ", ".join(
                     f"{key}={value}"

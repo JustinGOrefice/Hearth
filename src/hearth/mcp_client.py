@@ -102,6 +102,12 @@ class ServerState:
     # Whether a notice already said it stopped, so it is said once.
     told: bool = False
 
+    @property
+    def not_renewed(self) -> str:
+        """Why its saved sign-in was not renewed, or "" if nothing failed. It
+        may run all the same: some servers want a sign-in only for a call."""
+        return self.tokens.not_renewed if self.tokens is not None else ""
+
 
 class McpBridge:
     def __init__(
@@ -218,6 +224,15 @@ class McpBridge:
         if state is not None and state.status == "running":
             return None
         return state.error if state is not None else ""
+
+    def not_renewed(self) -> list[str]:
+        """One line for each server that runs, but whose saved sign-in was not
+        renewed: it lists its tools, and will refuse a call."""
+        return [
+            f"MCP server {name}: {state.not_renewed}."
+            for name, state in self.servers.items()
+            if state.status == "running" and state.not_renewed
+        ]
 
     def instructions(self) -> dict[str, str]:
         """By server, the `instructions` of its entry in mcp.json (#302)."""
@@ -505,9 +520,13 @@ class McpBridge:
                 state.status = "failed"
                 state.error = "it stopped"
                 said = f"the MCP server {state.config.name} stopped during the call"
-                if state.tokens is not None and state.tokens.read_tokens() is None:
-                    # A server that lists its tools to anyone, and refuses a
-                    # call: the sign-in the call needed ended the connection.
+                # A server that lists its tools to anyone, and refuses a call:
+                # the sign-in the call needed ended the connection.
+                if state.not_renewed:
+                    state.error = state.not_renewed
+                    # Or a model with a shell might look at the secret itself.
+                    said += f": {state.error}. Only the user can do that: tell them"
+                elif state.tokens is not None and state.tokens.read_tokens() is None:
                     state.error = str(LoginNeeded(state.config.name))
                     said = f"the MCP server {state.config.name} {state.error}"
                 if state.stop is not None:
