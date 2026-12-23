@@ -1838,6 +1838,64 @@ def test_grep_in_a_folder_gives_no_file_more_than_a_quarter_of_the_output(
     assert len(alone.splitlines()) > len(data)
 
 
+def test_a_search_outside_the_working_directory_gives_whole_paths(
+    ctx: ToolContext,
+) -> None:
+    # glob listed a folder of notes as todo.md and home/boiler.md, and the
+    # model then opened todo.md in the working directory, again and again
+    # (#353). Each name must open as it is given.
+    notes = ctx.cwd.parent / "notes"
+    make_tree(notes, "todo.md", "home/boiler.md")
+    todo, boiler = f"{notes.as_posix()}/todo.md", f"{notes.as_posix()}/home/boiler.md"
+    folder = {"path": str(notes)}
+
+    *found, count = GlobTool().run({"pattern": "*", **folder}, ctx).splitlines()
+    assert sorted(found) == [boiler, todo] and count == "(2 files)"
+    for name in found:
+        assert "x = 1" in ReadFileTool().run({"path": name}, ctx)
+    # The pattern is still matched inside the folder searched.
+    out = GlobTool().run({"pattern": "home/*.md", **folder}, ctx)
+    assert out == f"{boiler}\n(1 file)"
+
+    out = GrepTool().run({"pattern": "x", **folder}, ctx)
+    assert sorted(out.splitlines()) == [f"{boiler}:1: x = 1", f"{todo}:1: x = 1"]
+    out = GrepTool().run({"pattern": "x", "path": str(notes / "todo.md")}, ctx)
+    assert out == f"{todo}:1: x = 1"
+    # A folder that holds the working directory is outside it too.
+    make_tree(ctx.cwd, "a.py")
+    out = GlobTool().run({"pattern": "*.py", "path": ".."}, ctx)
+    assert out == f"{ctx.cwd.as_posix()}/a.py\n(1 file)"
+
+    out = ReplaceInFilesTool().run({"old": "x", "new": "y", **folder}, ctx)
+    assert sorted(out.splitlines()[1:]) == [f"{boiler}: 1", f"{todo}: 1"]
+
+
+def test_a_search_inside_the_working_directory_gives_paths_in_the_folder_searched(
+    ctx: ToolContext,
+) -> None:
+    make_tree(ctx.cwd, "pkg/app/mod.py")
+    for path in ("pkg", str(ctx.cwd / "pkg")):
+        out = GlobTool().run({"pattern": "*.py", "path": path}, ctx)
+        assert out == "app/mod.py\n(1 file)"
+        out = GrepTool().run({"pattern": "x", "path": path}, ctx)
+        assert out == "app/mod.py:1: x = 1"
+    # read_file finds such a name by itself.
+    args, note = ReadFileTool().repair({"path": "app/mod.py"}, ctx)
+    assert args == {"path": "pkg/app/mod.py"} and "used pkg/app/mod.py" in note
+
+
+def test_a_search_inside_a_linked_working_directory_is_still_inside(
+    ctx: ToolContext,
+) -> None:
+    # After `cd` through a link, bash gives the link's path as the folder.
+    make_tree(ctx.cwd, "pkg/mod.py")
+    link = ctx.cwd.parent / "link"
+    make_symlink(link, ctx.cwd, target_is_directory=True)
+    ctx.cwd = link
+    assert GlobTool().run({"pattern": "*.py"}, ctx) == "pkg/mod.py\n(1 file)"
+    assert GrepTool().run({"pattern": "x"}, ctx) == "pkg/mod.py:1: x = 1"
+
+
 def test_hidden_folders_are_searched_after_everything_else(ctx: ToolContext) -> None:
     # A Qwen3.5-4B-NPU run asked a project where its feeds were. The project
     # keeps saved articles in .claude/, and those filled grep's output, so
