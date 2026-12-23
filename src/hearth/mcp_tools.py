@@ -19,6 +19,8 @@ from .tools import Kind, Tool, ToolContext, ToolError, truncate
 # OpenAI-style function names: letters, digits, _ and -, at most 64 of them.
 NAME_LIMIT = 64
 _NOT_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
+# A word of a tool's name: update-calendar-event, GetLiveContext, get_event.
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
 
 
 class McpHost(Protocol):
@@ -115,6 +117,15 @@ class McpTool(Tool):
             for holder, keys in moved.items()
         )
         return (fixed, note) if moved else (args, "")
+
+    def lacks(self, args: dict[str, Any]) -> list[str]:
+        """The arguments the tool requires that are not in args."""
+        return [k for k in self.parameters.get("required") or [] if k not in args]
+
+    def optional(self) -> set[str]:
+        """The arguments the tool takes but does not require."""
+        takes = self.parameters.get("properties")
+        return set(takes if isinstance(takes, dict) else ()) - set(self.lacks({}))
 
     def asks_always(self, args: dict[str, Any]) -> bool:
         return self.always_ask and self.spared(args) is None
@@ -223,6 +234,39 @@ def _named(value: Any) -> frozenset[str]:
     if isinstance(value, list) and all(isinstance(v, str) for v in value):
         return frozenset(value)
     return frozenset()
+
+
+def subject(tool: str) -> frozenset[str]:
+    """The words of a tool's name that say what it is about: calendar and
+    event for update-calendar-event.
+
+    The first word is left out, after a group's name (`todo__get_items`) if
+    there is one: it says what the tool does (get, create) or whose it is (the
+    Hass of HassTurnOn). Plurals count as singular, and email as mail.
+    """
+    group, _, action = tool.rpartition("__")
+    words = [*_WORD.findall(group), *_WORD.findall(action)[1:]]
+    singular = (word.lower().removesuffix("s") for word in words)
+    return frozenset("mail" if w == "email" else w for w in singular if len(w) > 2)
+
+
+def readers_for(tool: McpTool, readers: list[McpTool]) -> list[McpTool]:
+    """Those of a server's tools that only read which show what `tool`, one of
+    its tools that act, is about. Empty when that cannot be told.
+
+    The server's only one always counts: no word ties Home Assistant's
+    GetLiveContext to HassTurnOn. Of several, those whose names share a word
+    with the tool's. If none does, those that take an optional argument the
+    tool takes as well, as GetLiveContext takes a device's name or area and
+    GetDateTime does not. One that they all take tells nothing.
+    """
+    if len(readers) == 1:
+        return readers
+    about = subject(tool.bare_name)
+    if named := [r for r in readers if about & subject(r.bare_name)]:
+        return named
+    common = set.intersection(*(r.optional() for r in readers))
+    return [r for r in readers if (r.optional() - common) & tool.optional()]
 
 
 def tool_name(server: str, tool: str) -> str:

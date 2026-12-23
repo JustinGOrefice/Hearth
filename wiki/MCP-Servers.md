@@ -53,7 +53,7 @@ Hearth's own keys, per server:
 | Key | What it does |
 |---|---|
 | `tools` | only these tools are offered to the model (default: all). The main lever on how much each step costs, below |
-| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one (see [Keeping steps short](Keeping-Steps-Short)) |
+| `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one, or tells the model to call first when none that fits can be called without more than Hearth has (see [Keeping steps short](Keeping-Steps-Short)) |
 | `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
 | `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)). Leave out the tools that list or search |
 | `instructions` | a line of your own on how to use the server, put in the system prompt while its tools are offered. The entry on [Home Assistant](Home-Assistant) gives one. Keep it short: the model reads it again on every step |

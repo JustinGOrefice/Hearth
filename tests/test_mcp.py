@@ -53,6 +53,7 @@ from hearth.mcp_tools import (
     prepare_schema,
     result_text,
     servers_meant,
+    subject,
     suggest_grouped_tool,
     tool_name,
     tools_meant,
@@ -2055,19 +2056,19 @@ TO = [{"emailAddress": {"address": "sam@example.com"}}]
 
 
 class Outlook(Host):
-    """The Outlook server when it refuses each draft with the next of
-    `refusals`. Its first tool that reads needs dates, so Hearth's own look,
-    which gives none, is refused."""
+    """The Outlook server when it refuses each change with the next of
+    `refusals`, and each call without what the tool requires."""
 
     def __init__(self, *refusals: str) -> None:
         super().__init__()
         self.refusals = list(refusals)
 
     def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
-        if tool == "get-calendar-view":
-            raise ToolError(INVALID.format(tool=tool, what="startDateTime"))
         self.calls.append((server, tool, args))
-        if tool == "create-draft-email":
+        for needed in REQUIRED.get(tool, ()):
+            if needed not in args:
+                raise ToolError(INVALID.format(tool=tool, what=needed))
+        if tool not in OUTLOOK_READS:
             raise ToolError(self.refusals.pop(0))
         return "ok"
 
@@ -2092,12 +2093,43 @@ class Repeating(Model):
         return calling("outlook_create-draft-email", {"body": {"subject": "Hi"}})
 
 
+# What the tools of the wiki's Outlook entry require, and those that only read,
+# in the order the server lists them (ms-365-mcp-server 0.204.1).
+REQUIRED = {
+    "get-calendar-view": ["startDateTime", "endDateTime"],
+    "get-calendar-event": ["eventId"],
+    "update-calendar-event": ["body", "eventId"],
+    "create-draft-email": ["body"],
+    "get-mail-message": ["messageId"],
+}
+OUTLOOK_READS = (
+    "get-calendar-view",
+    "get-calendar-event",
+    "list-mail-messages",
+    "get-mail-message",
+)
+
+
+def takes(*required: str, optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    """The schema of a tool that takes these arguments, all of them text."""
+    names = {name: {"type": "string"} for name in (*required, *optional)}
+    return {"type": "object", "properties": names, "required": list(required)}
+
+
 def outlook_tools(host: Host) -> list[McpTool]:
+    # Every one of the server's tools takes these two.
+    also = ("includeHeaders", "excludeResponse")
     return [
         McpTool(host, "outlook", "create-draft-email", "", MESSAGE),
-        McpTool(host, "outlook", "get-calendar-view", "", {}, read_only=True),
-        McpTool(host, "outlook", "list-mail-messages", "", {}, read_only=True),
-    ]
+        McpTool(host, "outlook", "update-calendar-event", "",
+                takes("body", "eventId", optional=also)),
+        McpTool(host, "outlook", "create-outlook-contact", "", takes(optional=also)),
+        *(
+            McpTool(host, "outlook", name, "", read_only=True,
+                    input_schema=takes(*REQUIRED.get(name, ()), optional=also))
+            for name in OUTLOOK_READS
+        ),
+    ]  # fmt: skip
 
 
 def test_fields_given_beside_the_object_that_holds_them_are_put_inside(
@@ -2236,19 +2268,186 @@ def test_a_guessed_id_is_still_answered_with_a_look(
     settings: Settings, tmp_path: Path
 ) -> None:
     # A 400 from Microsoft too, but one that reading the mailbox puts right.
+    # The look is at the mail, which a draft is about, and not at the calendar,
+    # which the server lists first.
     settings.max_steps = 2
     host = Outlook(GUESSED_ID)
     bridge = FakeBridge(outlook_tools(host))
     agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     agent.run("Draft an email to Sam.")
-    assert results(agent)[1].startswith("Not run: outlook refused a call")
+    looked = LOOKED_INSTEAD.format(
+        server="outlook", reader="outlook_list-mail-messages", given="nothing"
+    )
+    assert results(agent)[1] == f"{looked}\nok"
+    assert host.calls[1:] == [("outlook", "list-mail-messages", {})]
     # One such refusal among three failed calls, and the word names the tools.
-    settings.max_steps = 3
-    host = Outlook(GRAPH.format(code="BadRequest"), GUESSED_ID)
+    settings.max_steps = 4
+    host = Outlook(GRAPH.format(code="BadRequest"), GUESSED_ID, GUESSED_ID)
     bridge = FakeBridge(outlook_tools(host))
     agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     agent.run("Draft an email to Sam.")
     assert "call outlook_get-calendar-view" in said(agent)[1]
+
+
+def after_a_refusal(
+    settings: Settings, tmp_path: Path, tools: list[McpTool], *calls: Completion
+) -> Agent:
+    """An agent whose model makes the calls, the first to be refused."""
+    model = Model(*calls, Completion("I could not do that."))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, mcp=FakeBridge(tools)
+    )
+    agent.run("Do it.")
+    return agent
+
+
+MOVE_EVENT = calling(
+    "outlook_update-calendar-event", {"eventId": "standup", "body": "at 10"}
+)
+CALENDAR_FIRST = (
+    "Not run: outlook refused a call that changes things, so its tools that "
+    "change things wait until you have looked. Call outlook_get-calendar-view "
+    "(it needs startDateTime and endDateTime) or outlook_get-calendar-event "
+    "(it needs eventId) to see what is there and what state it is in, then act "
+    "on what it shows."
+)
+
+
+@pytest.mark.parametrize(
+    "held",
+    [MOVE_EVENT, calling("outlook_create-draft-email", {"body": {"subject": "Hi"}})],
+)
+def test_no_look_is_made_that_is_bound_to_fail_or_shows_something_else(
+    settings: Settings, tmp_path: Path, held: Completion
+) -> None:
+    # After a refused change to an event, Hearth called the server's first tool
+    # that reads, get-calendar-view, without the dates it requires, so no look
+    # could work. The list of the mail needs nothing, but shows no event, and
+    # as a look that works it would let the next change run. The refused call
+    # decides, whatever the one held back is for.
+    host = Outlook(GUESSED_ID)
+    agent = after_a_refusal(settings, tmp_path, outlook_tools(host), MOVE_EVENT, held)
+    assert [tool for _, tool, _ in host.calls] == ["update-calendar-event"]
+    assert results(agent)[1].partition("\n")[0] == CALENDAR_FIRST
+    assert agent.last_stats.looks_instead == 0
+
+
+def test_where_no_reading_tool_fits_the_model_is_told_of_them_all(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Neither the calendar nor the mail shows a contact. The arguments every
+    # tool there takes do not make one of them fit.
+    host = Outlook(GUESSED_ID)
+    add = calling("outlook_create-outlook-contact", {})
+    agent = after_a_refusal(settings, tmp_path, outlook_tools(host), add, add)
+    assert [tool for _, tool, _ in host.calls] == ["create-outlook-contact"]
+    assert (
+        "Call outlook_get-calendar-view (it needs startDateTime and endDateTime) or "
+        "outlook_get-calendar-event (it needs eventId) or outlook_list-mail-messages "
+        "to see what is there"
+    ) in results(agent)[1]
+
+
+def google_tools(host: Host, *required: str) -> list[McpTool]:
+    """Calendar's tools in the wiki's Google entry. What each requires is a
+    guess: nothing in this repository says it."""
+    return [
+        McpTool(host, "calendar", "update_event", "", takes("eventId")),
+        McpTool(host, "calendar", "get_event", "", takes("eventId"), read_only=True),
+        McpTool(host, "calendar", "list_events", "", read_only=True,
+                input_schema=takes(*required, optional=("fullText",))),
+    ]  # fmt: skip
+
+
+def test_a_look_is_made_with_the_tool_that_can_be_called_not_the_first(
+    settings: Settings, tmp_path: Path
+) -> None:
+    class Calendar(Host):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            super().call_tool(server, tool, args)
+            if tool == "update_event":
+                raise ToolError("there is no such event")
+            return "Stand-up, id e7"
+
+    host, move = Calendar(), calling("calendar_update_event", {"eventId": "standup"})
+    after_a_refusal(settings, tmp_path, google_tools(host), move, move)
+    assert host.calls[1:] == [("calendar", "list_events", {})]
+    # If it does require something, it is named with that.
+    host = Calendar()
+    tools = google_tools(host, "startTime")
+    agent = after_a_refusal(settings, tmp_path, tools, move, move)
+    assert len(host.calls) == 1
+    assert (
+        "Call calendar_get_event (it needs eventId) or calendar_list_events "
+        "(it needs startTime) to see"
+    ) in results(agent)[1]
+
+
+def test_of_a_houses_tools_that_read_the_look_is_the_one_that_shows_devices(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def look(reads: dict[str, Any], second: Completion) -> list[Any]:
+        host = Garage()
+        tools = garage_tools(host)[:1] + [
+            McpTool(host, "home", name, "", schema, read_only=True)
+            for name, schema in reads.items()
+        ]
+        after_a_refusal(settings, tmp_path, tools, turn_on(1, "heater"), second)
+        return host.calls[1:]
+
+    # The three tools of Home Assistant's that only read. No word ties
+    # GetLiveContext to HassTurnOn; the name and the area both take do.
+    reads = {
+        "llm__GetDateTime": takes(),
+        "todo__get_items": takes("todo_list", optional=("status",)),
+        "GetLiveContext": takes(optional=("name", "area")),
+    }
+    assert look(reads, turn_on(2, "heat")) == [("home", "GetLiveContext", {})]
+    # Of two that fit, the one that takes the area the call gives.
+    reads = {"GetHistory": takes(optional=("name",)), **reads}
+    assert look(reads, turn_on_in(2, "heat", "garage")) == [
+        ("home", "GetLiveContext", {"area": "garage"})
+    ]
+
+
+def test_a_look_that_requires_the_area_is_made_only_with_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    def looked(second: Completion) -> tuple[Garage, Agent]:
+        host = Garage()
+        tools = garage_tools(host)
+        tools[1].parameters["required"] = ["area"]
+        first = turn_on(1, "heater")
+        return host, after_a_refusal(settings, tmp_path, tools, first, second)
+
+    host, _ = looked(turn_on_in(2, "heater", "garage"))
+    assert host.calls[1:] == [("home", "GetLiveContext", {"area": "garage"})]
+    # Refused, it is not made again with nothing.
+    host, agent = looked(turn_on_in(2, "heater", "upstairs"))
+    assert host.calls[1:] == [("home", "GetLiveContext", {"area": "upstairs"})]
+    assert "Call home_GetLiveContext (it needs area) to see" in results(agent)[1]
+    host, agent = looked(turn_on(2, "heater two"))
+    assert len(host.calls) == 1
+    assert "Call home_GetLiveContext (it needs area) to see" in results(agent)[1]
+
+
+@pytest.mark.parametrize(
+    ("tool", "about"),
+    [
+        ("update-calendar-event", {"calendar", "event"}),
+        ("list_events", {"event"}),
+        ("list-mail-messages", {"mail", "message"}),
+        ("create-draft-email", {"draft", "mail"}),
+        ("getJiraIssue", {"jira", "issue"}),
+        # Not Hass, which is not what the tool is about, nor "on".
+        ("HassTurnOn", {"turn"}),
+        # A group's name counts whole.
+        ("todo__get_items", {"todo", "item"}),
+        ("search", set()),
+    ],
+)
+def test_the_words_that_say_what_a_tool_is_about(tool: str, about: set[str]) -> None:
+    assert subject(tool) == about
 
 
 def test_a_look_that_breaks_does_not_end_the_turn(

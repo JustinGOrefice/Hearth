@@ -242,6 +242,21 @@ Small models waste steps in a few regular ways, and the agent handles each:
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
   a run of failed calls, and a server with no `read_only` tool gets none.
+  With several `read_only` tools, Hearth looks with one that fits the refused
+  call: its name shares a word with the refused tool's, not counting the first
+  word (`update-calendar-event` and `get-calendar-view`). Where no name does,
+  one fits that takes an optional argument the refused tool takes too, if not
+  all of them take it. The look must also require nothing beyond the area the
+  call gave. If there is no such tool, Hearth makes no look. The model is told
+  that its call did not run, and which tool to call first and what it
+  requires: "Call outlook_get-calendar-view (it needs startDateTime and
+  endDateTime) or …". Where none can be told to fit, it is told of the first
+  three. Before, where no tool took the call's area, Hearth looked with the
+  first one listed. With the
+  [Outlook.com](Everyday-Tools#outlookcom-mail-and-calendar) entry that is
+  `get-calendar-view`, which requires two dates, so the look could not work.
+  The list of the mail requires nothing, but shows nothing about an event. No
+  model has been run with this part.
   Nor is there a look after a call that was refused for how it was written,
   by Microsoft (`BadRequest` and the like) or by the server's own check of the
   arguments (`Invalid arguments for tool`, as the Outlook server says): what
