@@ -12,7 +12,9 @@ import pytest
 from hearth import agent as agent_module
 from hearth import cli
 from hearth.agent import (
+    ARGUMENT_REMOVED,
     COMPACT_OVER,
+    COPIED_NOTE,
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
@@ -23,6 +25,7 @@ from hearth.agent import (
     OUTSIDE_TAIL,
     SAME_AS_ABOVE,
     SAME_RESULT,
+    WRITTEN_CALL_NOTE,
     Agent,
     AgentUI,
     context_window,
@@ -1052,6 +1055,19 @@ def test_a_send_is_known_by_its_argument_names(
     assert first in out
 
 
+def test_an_objects_fields_are_each_shown_after_a_long_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An event for Outlook, whose tool takes all of it in one `body`: cut as
+    # one value, a long text hid when it is and who is invited (#251).
+    when = {"dateTime": "2026-12-24T14:00:00", "timeZone": "America/New_York"}
+    guests = [{"emailAddress": {"address": "sam@example.com"}}]
+    event = {"content": "z" * 300, "start": when, "attendees": guests}
+    out = confirmed({"body": event}, monkeypatch)
+    shown = {"body": {**event, "content": "z" * 200 + "..."}}
+    assert json.dumps(shown, indent=2).replace("\n", "\n  ") in out
+
+
 def test_a_call_with_no_recipient_is_shown_as_before(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2010,6 +2026,229 @@ def test_when_no_look_works_the_call_is_held_back_and_counts_as_failed(
     ]
     # The refusal and the two held back are three failed calls in a row.
     assert (agent.last_stats.looks_instead, agent.last_stats.nudges) == (0, 1)
+
+
+MESSAGE = {
+    "type": "object",
+    "required": ["body"],
+    "properties": {
+        "confirm": {"type": "boolean"},
+        "body": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": ["string", "null"]},
+                "toRecipients": {"type": "array", "items": {"type": "object"}},
+                "isDraft": {"type": ["boolean", "null"]},
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": ["string", "null"]},
+                        "contentType": {"type": "string", "enum": ["text", "html"]},
+                    },
+                },
+            },
+        },
+    },
+}
+TEXT = {"content": "Thursday works.", "contentType": "text"}
+TO = [{"emailAddress": {"address": "sam@example.com"}}]
+
+
+class Outlook(Host):
+    """The Outlook server when it refuses each draft with the next of
+    `refusals`. Its first tool that reads needs dates, so Hearth's own look,
+    which gives none, is refused."""
+
+    def __init__(self, *refusals: str) -> None:
+        super().__init__()
+        self.refusals = list(refusals)
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        if tool == "get-calendar-view":
+            raise ToolError(INVALID.format(tool=tool, what="startDateTime"))
+        self.calls.append((server, tool, args))
+        if tool == "create-draft-email":
+            raise ToolError(self.refusals.pop(0))
+        return "ok"
+
+
+# What the server says of a call that does not fit the tool's schema, which it
+# never sends to Microsoft, and how it passes on a refusal by Microsoft.
+INVALID = "Input validation error: Invalid arguments for tool {tool}: {what}: Invalid"
+GRAPH = (
+    '{{"error":"Microsoft Graph API error: 400 Bad Request - {{\\"error\\": '
+    '{{\\"code\\": \\"{code}\\", \\"message\\": \\"...\\"}}}}"}}'
+)
+GUESSED_ID = GRAPH.format(code="ErrorInvalidIdMalformed")
+
+
+class Repeating(Model):
+    """Sends the same draft again and again, and lists the mail when it is
+    told to look, as bonsai-2:27b did (#251)."""
+
+    def chat(self, messages: Any, *, model: Any, tools: Any = None, **kw: Any) -> Any:
+        if "until you have looked. Call" in messages[-1]["content"]:
+            return calling("outlook_list-mail-messages", {})
+        return calling("outlook_create-draft-email", {"body": {"subject": "Hi"}})
+
+
+def outlook_tools(host: Host) -> list[McpTool]:
+    return [
+        McpTool(host, "outlook", "create-draft-email", "", MESSAGE),
+        McpTool(host, "outlook", "get-calendar-view", "", {}, read_only=True),
+        McpTool(host, "outlook", "list-mail-messages", "", {}, read_only=True),
+    ]
+
+
+def test_fields_given_beside_the_object_that_holds_them_are_put_inside(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # What bonsai-2:27b sent for an Outlook draft (#251): the recipients came
+    # as text, since no schema says what they are at the top of the call.
+    host = Host()
+    given = {"body": TEXT, "subject": "Thursday", "toRecipients": json.dumps(TO)}
+    model = Model(
+        calling("outlook_create-draft-email", given), Completion("The draft is ready.")
+    )
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == "The draft is ready."
+    sent = {**TEXT, "subject": "Thursday", "toRecipients": TO}
+    assert host.calls == [("outlook", "create-draft-email", {"body": sent})]
+    assert results(agent) == [
+        "(outlook_create-draft-email takes subject, toRecipients inside body: "
+        "put there.)\nok"
+    ]
+    # The call as the model wrote it is left as it was.
+    assert given == {
+        "body": TEXT,
+        "subject": "Thursday",
+        "toRecipients": json.dumps(TO),
+    }
+
+
+def test_only_a_field_with_one_place_to_go_is_put_inside() -> None:
+    tool = outlook_tools(Host())[0]
+    # Text stays text where the field takes text, and other values are read.
+    for text in ("[1]", "True"):
+        args, _ = tool.coerce({"body": TEXT, "subject": text, "isDraft": "true"})
+        assert args == {"body": {**TEXT, "subject": text, "isDraft": True}}
+    # With no body at all, one is made of what was given beside it.
+    assert tool.coerce({"subject": "Hi"})[0] == {"body": {"subject": "Hi"}}
+    # Python's True is read as well, and text keeps the new lines at its ends.
+    args, _ = tool.coerce({"body": TEXT, "subject": "\nHi\n", "isDraft": "True"})
+    assert args == {"body": {**TEXT, "subject": "\nHi\n", "isDraft": True}}
+    # The model is told of the move and of what else was read for it.
+    _, note = tool.coerce({"subject": "Hi", "confirm": "true"})
+    assert "takes subject inside body" in note and "confirm takes true or false" in note
+    # A field the tool takes there, one body has already, one nothing takes,
+    # one beside a body that is not an object, and one that is null, which
+    # update-calendar-event leaves out there, stay where they are.
+    for untouched in [
+        {"body": {"subject": "Hi"}, "confirm": True},
+        {"body": {"subject": "Hi"}, "subject": "Hello"},
+        {"body": TEXT, "colour": "red"},
+        {"body": "Thursday works.", "subject": "Hi"},
+        {"body": {"subject": "Hi"}, "toRecipients": None, "isDraft": "null"},
+    ]:
+        assert tool.coerce(untouched) == (untouched, "")
+
+
+def test_an_object_that_may_be_null_holds_its_fields_too() -> None:
+    # As Pydantic writes `End` and `End | None`.
+    names = {"anyOf": [{"type": "string"}, {"type": "array"}]}
+    end = {"type": "object", "properties": {"names": names}}
+    maybe = {"anyOf": [end, {"type": "null"}]}
+    one = McpTool(Host(), "files", "copy", "", {"properties": {"target": maybe}})
+    # A field that takes text or a list gets the list.
+    assert one.coerce({"names": '["x"]'})[0] == {"target": {"names": ["x"]}}
+    # Nothing is moved that two objects could hold.
+    for target in (end, maybe):
+        two = {"properties": {"source": end, "target": target}}
+        copy = McpTool(Host(), "files", "copy", "", two)
+        given = {"source": {}, "names": "x"}
+        assert copy.coerce(given) == (given, "")
+
+
+def test_a_call_written_as_text_keeps_the_fields_beside_the_object(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Host()
+    call = {
+        "name": "outlook_create-draft-email",
+        "arguments": {"body": TEXT, "subject": "Thursday", "colour": "red"},
+    }
+    model = Model(
+        calling("outlook_list-mail-messages", {}),
+        Completion(json.dumps(call)),
+        Completion("The draft is ready."),
+    )
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    assert host.calls[1][2] == {"body": {**TEXT, "subject": "Thursday"}}
+    assert results(agent)[1] == (
+        f"{WRITTEN_CALL_NOTE}\n(outlook_create-draft-email has no colour: left out.)\n"
+        "(outlook_create-draft-email takes subject inside body: put there.)\nok"
+    )
+
+
+def test_the_note_for_removed_text_is_not_sent_from_inside_an_object(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Moved into the object, the copied note was sent as the text (#251).
+    host = Host()
+    copied = {"body": {}, "subject": ARGUMENT_REMOVED}
+    model = Model(calling("outlook_create-draft-email", copied), Completion("ok"))
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent._sent_note = True
+    agent.run("Draft it again.")
+    assert host.calls == [] and results(agent) == [f"Error: {COPIED_NOTE}"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        INVALID.format(tool="create-draft-email", what="body.toRecipients"),
+        GRAPH.format(code="BadRequest"),
+        GRAPH.format(code="RequestBodyRead"),
+        GRAPH.format(code="UnableToDeserializePostBody"),
+    ],
+)
+def test_a_call_refused_for_how_it_was_written_waits_for_no_look(
+    settings: Settings, tmp_path: Path, refusal: str
+) -> None:
+    # Told to look after each refusal, bonsai-2:27b listed the mail and sent
+    # the same draft again, and each look began the count of failed calls
+    # again, so nothing stopped it (#251).
+    settings.max_steps = 25
+    host = Outlook(*[refusal] * 25)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    assert agent.run("Draft an email to Sam.") == FAILING_NOTE
+    assert [tool for _, tool, _ in host.calls] == ["create-draft-email"] * 9
+    # The word after three of them names no tool to look with.
+    assert said(agent)[1].endswith(FAILING_NUDGE_END)
+
+
+def test_a_guessed_id_is_still_answered_with_a_look(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A 400 from Microsoft too, but one that reading the mailbox puts right.
+    settings.max_steps = 2
+    host = Outlook(GUESSED_ID)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    assert results(agent)[1].startswith("Not run: outlook refused a call")
+    # One such refusal among three failed calls, and the word names the tools.
+    settings.max_steps = 3
+    host = Outlook(GRAPH.format(code="BadRequest"), GUESSED_ID)
+    bridge = FakeBridge(outlook_tools(host))
+    agent = Agent(Repeating(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    agent.run("Draft an email to Sam.")
+    assert "call outlook_get-calendar-view" in said(agent)[1]
 
 
 def test_a_look_that_breaks_does_not_end_the_turn(

@@ -454,7 +454,15 @@ def _always_asks(tool: Tool) -> str:
 
 
 def _describe_args(args: dict[str, Any]) -> str:
-    shown = {k: _cut(v) for k, v in args.items()}
+    """The arguments as JSON, with each long value cut. An object's fields are
+    cut one by one: Outlook takes an event's times and guests in one `body`,
+    where a long text would hide them (#251)."""
+    shown = {
+        k: {name: _cut(field) for name, field in v.items()}
+        if isinstance(v, dict)
+        else _cut(v)
+        for k, v in args.items()
+    }
     return json.dumps(shown, indent=2).replace("\n", "\n  ")
 
 

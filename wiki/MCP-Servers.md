@@ -196,6 +196,8 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 
 - Every recipient is shown, one to a line and never cut, however many there
   are. Other long arguments, the body among them, are cut at 200 characters.
+  The fields of an object are cut one by one, so an event's long text does not
+  hide its times or who is invited.
 - A recipient is an argument whose name has `to` at its start or end, or
   `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
   `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
