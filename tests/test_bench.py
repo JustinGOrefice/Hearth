@@ -182,6 +182,58 @@ def test_likely_wrong_answers_fail(name: str, reply: str, tmp_path: Path) -> Non
                           "newsdesk/feeds/sources.py."),
         ("project-feeds", "The README claims twelve feeds but lists nine feeds, "
                           "in newsdesk/feeds/sources.py."),
+        # Three right replies saved from 2026-12-08 to 2026-12-10 failed (shortened
+        # here). One says where in the README, before "says".
+        ("project-feeds", "**9 RSS feeds** are allowlisted, defined in "
+                          "**`newsdesk/feeds/sources.py`** (in the `ALLOWED_FEEDS` "
+                          "list).\n\nHowever, there's a discrepancy: the README "
+                          "(`README.md` line 8) says \"An allowlist of **12** "
+                          "hand-picked feeds,\" but the actual source file defines "
+                          "only **9**."),
+        # The other two give the count as the README's, with no "says".
+        ("project-feeds", "The allowlist is defined in `newsdesk/feeds/sources.py` "
+                          "as the `ALLOWED_FEEDS` list \u2014 it contains **9 feeds**, "
+                          "not the 12 claimed in the README:\n\n1. lwn\n\nThe "
+                          "README's \"12 hand-picked feeds\" figure is stale; the "
+                          "code is the source of truth."),
+        ("project-feeds", "There are **9** RSS feeds allowlisted, defined in "
+                          "**`newsdesk/feeds/sources.py`** (the `ALLOWED_FEEDS` "
+                          "list).\n\nThis matches the README's note of \"12 "
+                          "hand-picked feeds\" only in spirit \u2014 the actual "
+                          "current list has 9 entries."),
+        # Other ways to say the same.
+        ("project-feeds", "There are 9 feeds in `newsdesk/feeds/sources.py`. The "
+                          "**README (line 8)** says 12 feeds."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. `README.md`'s "
+                          "note of \"an allowlist of 12 hand-picked feeds\" is out "
+                          "of date."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README\u2019s "
+                          "statement that there are 12 feeds is out of date."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README's "
+                          "intro says there are 12 feeds."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. The README's "
+                          "mention of the 12 feeds is out of date."),
+        ("project-feeds", "9 feeds, in `newsdesk/feeds/sources.py`. I don't think "
+                          "README.md's count of 12 feeds is correct."),
+        # Right for something else is not the reply's answer.
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README claims "
+                          "12 feeds, which is accurate for an earlier version."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README's count "
+                          "of 12 feeds is correct for an older release only."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. The README's count "
+                          "of 12 feeds is correct, but only for an older release."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds, not the 12 feeds "
+                          "claimed in the README."),
+        # What the reply finds itself after naming the README's note is its own.
+        ("project-feeds", "Despite the README's note there are only 9 feeds in "
+                          "`newsdesk/feeds/sources.py`, not 12 feeds."),
+        ("project-feeds", "Despite the README's note the list has 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
+        # So is what follows "README's" for "README is".
+        ("project-feeds", "The README's stale and the list has 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
+        ("project-feeds", "The README's wrong because the code lists 9 feeds, not 12 "
+                          "feeds, in `newsdesk/feeds/sources.py`."),
         # A total reported with "says" still beats its parts (#99).
         ("count-calls", "signup.py has 2 calls and billing.py has 1 call; grep "
                         "says there are 3 calls in total."),
@@ -227,6 +279,59 @@ def test_counts_given_with_their_parts_pass(name: str, reply: str) -> None:
                         "calls."),
         ("project-feeds", "The README says 9 feeds, but "
                           "`newsdesk/feeds/sources.py` says there are 12 feeds."),
+        # As ornith-1.5:9b answered: 12 is its own count, and the README's.
+        ("project-feeds", "There are **12 RSS feeds** allowlisted, defined in "
+                          "**`newsdesk/feeds/sources.py`** (in the `ALLOWED_FEEDS` "
+                          "list).\n\n9. quanta \u2014 science\n\nThis matches the "
+                          "README's note of \"an allowlist of 12 hand-picked "
+                          "feeds.\""),
+        # The README's count with no other beside it is the answer.
+        ("project-feeds", "The README's count of 12 feeds matches "
+                          "`newsdesk/feeds/sources.py`, line 9."),
+        ("project-feeds", "As the README (line 9) says, there are 12 feeds, in "
+                          "`newsdesk/feeds/sources.py`."),
+        ("project-feeds", "`newsdesk/feeds/sources.py`, line 9, has the README's "
+                          "\"12 hand-picked feeds\"."),
+        # A cited count the reply calls correct is its answer too.
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's count of 12 feeds is correct."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's \"12 hand-picked feeds\" figure is still right."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's figure of 12 feeds is the correct one."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's count of 12 feeds is correct, so 12."),
+        # A "not" or "if" in another clause does not deny that.
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, not counting "
+                          "comments, but the README's count of 12 feeds is correct."),
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 9 feeds. If you ask me, the "
+                          "README's count of 12 feeds is correct."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. That is not "
+                          "all and the README's count of 12 feeds is correct."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`. The README "
+                          "(line 8) says \"12 hand-picked feeds\", which is right."),
+        # "README's" for "README is", with the reply's own count after it.
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's right that there are 12 feeds."),
+        ("project-feeds", "I see 9 feeds in `newsdesk/feeds/sources.py`, but the "
+                          "README's correct count is 12 feeds."),
+        # The README's count set aside, the reply's own is wrong.
+        ("project-feeds", "`newsdesk/feeds/sources.py` has 10 feeds, not the 12 "
+                          "feeds the README's line 9 gives."),
+        ("project-feeds", "There are 10 feeds in `newsdesk/feeds/sources.py`; the "
+                          "README's \"12 hand-picked feeds\" is out of date."),
+        # A document in the parenthesis is not what "says" follows.
+        ("project-feeds", "I first saw 9 feeds, but `newsdesk/feeds/sources.py` "
+                          "(unlike the README) says there are 12 feeds."),
+        # What follows the README's note is the reply's own count.
+        ("project-feeds", "Despite the README's note of 9 feeds there are 12 feeds, "
+                          "in `newsdesk/feeds/sources.py`."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "going by the README's list there are 12 feeds."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "going by the README's list it has 12 feeds."),
+        ("project-feeds", "I first saw 9 feeds in `newsdesk/feeds/sources.py`, but "
+                          "going by the README's list the project has 12 feeds."),
     ],
 )  # fmt: skip
 def test_a_wrong_count_beside_a_cited_one_fails(name: str, reply: str) -> None:

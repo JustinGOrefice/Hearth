@@ -196,7 +196,7 @@ budget, at 79fbb51 on 2026-12-09:
 |---|---|---|---|---|---|---|
 | `bonsai-2:27b` | 69 | 69 | 0 | 5.2 | 0 | `count-calls` 0/3 |
 | `ornith-1.5:9b` | 67 | 67 | 0 | 3.2 | 1 | `project-retries` 1/3; `config-port`, `project-feeds`, `long-compare` 2/3 |
-| `mimo-v2.6:9b-q8_0` | 65 | 64 | 5 | 5.7 | 36 | `two-failing-tests` 0/3, `project-retries` 1/3; `project-feeds`, `long-report-doc` 2/3 |
+| `mimo-v2.6:9b-q8_0` | 66 | 65 | 5 | 5.7 | 36 | `two-failing-tests` 0/3, `project-retries` 1/3; `long-report-doc` 2/3 |
 | `gpt-oss:20b` | 56 | 56 | 3 | 2.0 | 17 | `project-retries`, `project-page-size`, `long-report-doc` 0/3; `two-failing-tests`, `many-files`, `long-compare` 1/3; `long-file-edit` 2/3 |
 
 Against the same models at 15 steps and the same budget (the 32,000 row of
@@ -266,6 +266,6 @@ files again until it was stopped, 50 `read_file` calls in `long-compare`. The
 
 More tool output did not help. With `HEARTH_TOOL_OUTPUT_CHARS` at 12,000
 instead of 6,000, `bonsai-2:27b` passed 69 at both 32,000 and 60,000, the same,
-and `ornith-1.5:9b` 66 and 67, against 67 and 69. `ornith-1.5:9b` read each
+and `ornith-1.5:9b` 66 and 68, against 67 and 69. `ornith-1.5:9b` read each
 long file in fewer, larger pieces and then missed the fields `long-compare`
 asks for (1 of 6 runs passed, against 5 of 6 at 6,000). It stays 6,000.

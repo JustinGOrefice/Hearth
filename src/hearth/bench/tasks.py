@@ -146,20 +146,53 @@ _LINKS = (
 
 
 # Just before a number: the number is someone else's, cited to correct it ("the
-# README claims 12 feeds", "says \"an allowlist of 12", "9 feeds, not 12").
+# README claims 12 feeds", "says \"an allowlist of 12", "the README's note of 12
+# feeds", "9 feeds, not 12").
 _QUOTE = r"[\s*_`\"'\u201c\u201d]"
-_DOCUMENT = r"\b(?:readme|docs?|documentation|docstring|comment)"
+# The document as a model names it: "README.md says", "the `README` says",
+# "the README\u2019s says".
+_DOCUMENT = rf"\b(?:readme|docs?|documentation|docstring|comment)(?:\.\w+)?{_QUOTE}*"
+# Words that end what the document has and start what the reply finds itself:
+# "despite the README's note there are 9 feeds", and with "README's" for "README
+# is", "the README's stale and the code lists 9 feeds", "the README's right that
+# there are 12 feeds". Not "the README's statement that there are 12 feeds".
+_OWN = (
+    r"(?:(?<!that )(?<!says )(?<!of )(?:there|i|we|it|the)\b|"
+    r"(?:and|as|because|but|since|so|while|correct|right|accurate)\b(?!-))"
+)
 _CITED = re.compile(
     # Words only, not numbers: the window stops at the cited count, and never
     # reaches the reply's own ("claims 12 feeds but lists 9 feeds").
     # "says" and "states" only after a document: "grep says there are 3 calls"
-    # is the reply's own count.
-    # The document as a model names it: "README.md says", "the `README` says",
-    # "the README\u2019s says".
-    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:\.\w+)?{_QUOTE}*(?:['\u2019]s)?\s+"
-    rf"(?:says|said|states|stated))\b"
-    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}"
-    rf"{_QUOTE}*$|\bnot{_QUOTE}*$",
+    # is the reply's own count. Where in the document may come between: "the
+    # README (`README.md` line 8) says".
+    rf"(?:\b(?:claims?|claimed)|{_DOCUMENT}(?:['\u2019]s)?"
+    rf"(?:{_QUOTE}*\([^()\n]*\){_QUOTE}*)?\s+(?:says|said|states|stated))\b"
+    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER})[a-z][\w'-]*){{0,4}}{_QUOTE}*$"
+    # What the document has: "the README's \"12 feeds\"", "the README's note of
+    # \"an allowlist of 12 feeds\"".
+    rf"|{_DOCUMENT}['\u2019]s\b"
+    rf"(?:{_QUOTE}+(?!{_WORD_NUMBER}|{_OWN})[a-z][\w'-]*){{0,5}}"
+    rf"{_QUOTE}*$"
+    rf"|\bnot(?:{_QUOTE}+the)?{_QUOTE}*$",
+    re.IGNORECASE,
+)
+# Just after a cited count and its noun: the reply takes the count for its answer
+# ("the README's count of 12 feeds is correct", "12 feeds, which is right"). Not
+# when more words qualify it: "which is right for an older version", "is correct,
+# but only for an older version".
+_AGREED = re.compile(
+    rf"(?:{_QUOTE}*,{_QUOTE}+which|{_QUOTE}+[a-z]+)?{_QUOTE}+(?:is|are){_QUOTE}+"
+    rf"(?:(?:still|the){_QUOTE}+)?(?:correct|right|accurate)"
+    rf"(?:{_QUOTE}+(?:one|number|figure|count))?"
+    rf"(?={_QUOTE}*(?:[.;:!?)\n\u2013\u2014]|,(?!{_QUOTE}+(?:but|though|if|only)\b)|$))",
+    re.IGNORECASE,
+)
+# Before that, in the same clause: the reply denies it ("I don't think the README's
+# count of 12 feeds is correct", but not "if you ask me, the README's count ...").
+_DENIED = re.compile(
+    r"(?:\b(?:not|no|never|doubt|if|whether)\b|n['\u2019]t\b)"
+    r"(?:(?!\b(?:but|and|so|because)\b)(?:[^.,;:\n\u2013\u2014]|\.\w))*$",
     re.IGNORECASE,
 )
 
@@ -168,8 +201,9 @@ def counted(text: str, noun: str) -> list[float]:
     """The numbers text gives as a count of noun: those the noun follows, with at
     most three words between that do not link to something else ("**9** RSS
     feeds", "5 times"). A number a unit of time up to hours follows ("30
-    seconds", "30s", "2 hrs") is no count, whatever comes after it. A count cited as someone else's is
-    left out: in "9 feeds; the README claims 12 feeds" the answer is 9."""
+    seconds", "30s", "2 hrs") is no count, whatever comes after it. A count cited
+    as someone else's is left out, unless the reply calls it correct: in "9 feeds;
+    the README claims 12 feeds" the answer is 9."""
     return _counts(text, noun)[0]
 
 
@@ -187,8 +221,16 @@ def _counts(text: str, noun: str) -> tuple[list[float], list[float]]:
         number = match.group(1)
         value = _NUMBER_WORDS.get(number.lower())
         count = float(value if value is not None else number.replace(",", ""))
-        (cited if _CITED.search(text, 0, match.start()) else values).append(count)
+        (cited if _is_cited(text, match) else values).append(count)
     return values, cited
+
+
+def _is_cited(text: str, match: re.Match[str]) -> bool:
+    """match, a number and its noun in text, is someone else's count."""
+    if not _CITED.search(text, 0, match.start()):
+        return False
+    agreed = _AGREED.match(text, match.end())
+    return not agreed or _DENIED.search(text, 0, match.start()) is not None
 
 
 def says_count(expected: float, noun: str) -> Check:
@@ -199,11 +241,13 @@ def says_count(expected: float, noun: str) -> Check:
     Here the answer is the largest number given with the noun, as a total is
     never smaller than its parts ("3 calls: 2 calls in signup.py and 1 in
     billing.py"). A count the reply cites to correct it ("the README claims 12
-    feeds", "the docstring says 3", "9 feeds, not 12") is left out, unless
-    the reply gives no count of its own: then the largest cited count is
-    checked. "says" after anything else ("grep says there are 3 calls")
-    gives the reply's own count. A reply that gives no number
-    with the noun ("FETCH_ATTEMPTS is 5") is checked as says_number checks it.
+    feeds", "the README's note of 12 feeds", "the docstring says 3", "9 feeds,
+    not 12") is left out, unless the reply gives no count of its own: then the
+    largest cited count is checked. "says" after anything else ("grep says there
+    are 3 calls") gives the reply's own count, and so does a cited count the
+    reply calls correct ("the README's count of 12 feeds is correct"). A reply
+    that gives no number with the noun ("FETCH_ATTEMPTS is 5") is checked as
+    says_number checks it.
     """
     anywhere = says_number(expected)
 
