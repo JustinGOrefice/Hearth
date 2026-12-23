@@ -679,7 +679,7 @@ def test_project_tasks_share_one_realistic_project() -> None:
 
 
 def test_project_has_a_long_file_and_a_flooding_data_file() -> None:
-    # Near the limits #37 wants to tune: more than read_file shows at once,
+    # Near the limits #37 measured: more than read_file shows at once,
     # even at 12,000 characters, and a data file a broad grep fills up on.
     parse = PROJECT_FILES["newsdesk/feeds/parse.py"]
     assert parse.index("def _entry_datetime") > 12_000

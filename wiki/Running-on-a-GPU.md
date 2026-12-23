@@ -321,7 +321,7 @@ The window grows with the budget: `bonsai-2:27b` takes 8.5 GiB at 16,000, 9.5
 at 32,000 and 11.3 at 60,000. On a card with less memory, a smaller
 `HEARTH_CONTEXT_BUDGET` keeps the model off the CPU.
 
-On the NPU, a file's older pages are replaced by a note once its pages pass
+On Lemonade, a file's older pages are replaced by a note once its pages pass
 8,000 characters ([Keeping steps few and short](Keeping-Steps-Short)). On Ollama they
 are not. For the day they were (#177), `bonsai-2:27b` failed both `long-*`
 tasks in every run, where it had passed 2 of 2 just before
