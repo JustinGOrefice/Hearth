@@ -30,7 +30,7 @@ class McpHost(Protocol):
     """What runs a call: the bridge, or a stand-in in the tests."""
 
     def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
-        """Run one of a server's tools, and return its result as text."""
+        """Run one of a server's tools, and return its whole result as text."""
 
 
 class McpTool(Tool):
@@ -206,8 +206,27 @@ class McpTool(Tool):
         text = json.dumps(args, ensure_ascii=False)
         return text if len(text) <= 100 else text[:100] + "…"
 
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Put a long id where the model gave Hearth's short name for it. The
+        user is then asked about what the server gets."""
+        return ctx.short_ids.restore(self.server, args), ""
+
+    def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
+        super().check_args(args, ctx)
+        if ctx and (why := ctx.short_ids.refusal(self.server, args)):
+            raise ToolError(why)
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
-        return self.host.call_tool(self.server, self.bare_name, args)
+        def shown(text: str) -> str:
+            # Cut last: a cut id would be named as if it were whole.
+            return truncate(ctx.short_ids.shorten(self.server, text), ctx.output_limit)
+
+        try:
+            return shown(self.host.call_tool(self.server, self.bare_name, args))
+        except ToolError as exc:
+            raise ToolError(shown(str(exc))) from exc
 
 
 # The arguments Home Assistant picks devices by: an `unless` naming only these
@@ -495,10 +514,8 @@ def _inline(node: Any, defs: dict[str, Any], seen: tuple[str, ...]) -> Any:
 # -- results --------------------------------------------------------------------
 
 
-def result_text(
-    content: Iterable[Any], structured: Any, is_error: bool, limit: int
-) -> str:
-    """What a call returned, as the text the model reads.
+def result_text(content: Iterable[Any], structured: Any, is_error: bool) -> str:
+    """What a call returned, as text, whole: McpTool.run cuts it.
 
     Text is joined; an image or audio is a short note, as a small model can do
     nothing with it; structured content is shown as JSON when there is no
@@ -523,7 +540,7 @@ def result_text(
             )
     if not "".join(parts).strip() and structured is not None:
         parts = [json.dumps(structured, ensure_ascii=False, indent=1)]
-    text = truncate("\n".join(parts), limit)
+    text = "\n".join(parts)
     if is_error:
         raise ToolError(text or "the tool reported an error")
     return text or "(no output)"

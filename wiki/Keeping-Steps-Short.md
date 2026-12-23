@@ -90,6 +90,19 @@ Small models waste steps in a few regular ways, and the agent handles each:
   went out as a list. With the new times given beside `body`, a change to an
   event went out without them before, and the server said it had worked; now
   they are in it (#251).
+- **Long ids copied wrong.** `bonsai-2:27b` added an event to an Outlook.com
+  calendar and was asked to move it. It wrote the event's id, 140 characters
+  in which a stretch of about 32 stands twice in a row, with that stretch
+  three times: 172 characters, refused as malformed. Reading the calendar
+  again gave it the right id, and it sent the same wrong one, 8 times in all,
+  until Hearth stopped it after 10 steps. So where an MCP server's result has
+  an id of more than 100 characters, the model sees a short name such as
+  `hearth-id-4f9a2c`, and a call with that name reaches the server with the
+  id (see [Long ids](MCP-Servers#long-ids)). A wrong name is refused, never
+  put right to the closest one. It also saves the tokens of those ids on
+  every step. With a scripted model that copies an id that way, the event moves
+  in 2 steps, where it was still not moved after 25 before. No real model has
+  been run with it yet (#251).
 - **Arguments that are almost JSON.** gpt-oss writes a trailing comma
   (`{"path": "notes.txt",}`) or a stray quote after a number
   (`"limit": 50"}`), and asking again for valid JSON costs a step. Outside

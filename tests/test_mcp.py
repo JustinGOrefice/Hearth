@@ -63,7 +63,7 @@ from hearth.mcp_tools import (
 )
 from hearth.permissions import PermissionPolicy
 from hearth.prompt import build_system_prompt
-from hearth.tools import ToolError, default_tools
+from hearth.tools import ToolContext, ToolError, default_tools
 
 # -- the config file ----------------------------------------------------------------
 
@@ -473,28 +473,31 @@ def test_results_are_joined_text() -> None:
         {"type": "resource", "resource": {"uri": "file:///b", "text": "bee"}},
         {"type": "resource", "resource": {"uri": "file:///c", "blob": "..."}},
     ]
-    assert result_text(blocks, None, False, 1000) == (
+    assert result_text(blocks, None, False) == (
         "one\n[image omitted]\n[audio omitted]\n[resource: file:///a]\nbee\n"
         "[resource omitted: file:///c]"
     )
-    assert result_text([], {"temp": 21}, False, 1000) == '{\n "temp": 21\n}'
-    assert result_text([], None, False, 1000) == "(no output)"
-    assert "characters omitted" in result_text([{"type": "text", "text": "x" * 500}],
-                                               None, False, 100)  # fmt: skip
+    assert result_text([], {"temp": 21}, False) == '{\n "temp": 21\n}'
+    assert result_text([], None, False) == "(no output)"
 
 
 def test_an_error_result_raises_tool_error() -> None:
     with pytest.raises(ToolError, match="no such light"):
-        result_text([{"type": "text", "text": "no such light"}], None, True, 1000)
+        result_text([{"type": "text", "text": "no such light"}], None, True)
     with pytest.raises(ToolError, match="reported an error"):
-        result_text([], None, True, 1000)
+        result_text([], None, True)
 
 
-def test_the_tool_runs_through_its_host_by_its_bare_name() -> None:
-    host = Host({"HassTurnOn": "on"})
+def test_the_tool_runs_through_its_host_by_its_bare_name(tmp_path: Path) -> None:
+    host = Host({"HassTurnOn": "on", "GetLiveContext": "x" * 500})
     tool = mcp_tool(host)
-    assert tool.run({"name": "lamp"}, None) == "on"  # type: ignore[arg-type]
+    ctx = ToolContext(cwd=tmp_path, memory_path=tmp_path / "memory.md")
+    assert tool.run({"name": "lamp"}, ctx) == "on"
     assert host.calls == [("home", "HassTurnOn", {"name": "lamp"})]
+    # A long result is cut to the limit there is for every tool's.
+    ctx.output_limit = 100
+    long = mcp_tool(host, "GetLiveContext").run({}, ctx)
+    assert "[400 characters omitted]" in long
     assert tool.schema()["function"]["name"] == "home_HassTurnOn"
     # Repairs read the parameters: a boolean given as a string is mended.
     assert tool.coerce({"name": "x", "on": "False"})[0] == {"name": "x", "on": False}

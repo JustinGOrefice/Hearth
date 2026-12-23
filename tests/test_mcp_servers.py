@@ -33,7 +33,7 @@ from hearth.mcp_client import McpBridge  # noqa: E402
 from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
-from hearth.tools import ToolError  # noqa: E402
+from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
 
@@ -53,6 +53,11 @@ def bridge_for(*servers: ServerConfig, home: Path, **kwargs: Any) -> McpBridge:
 
 
 @pytest.fixture
+def ctx(tmp_path: Path) -> ToolContext:
+    return ToolContext(cwd=tmp_path, memory_path=tmp_path / "memory.md")
+
+
+@pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # No real keyring in the tests: the file, unless a test gives one.
     monkeypatch.setattr(mcp_auth, "usable_keyring", lambda: None)
@@ -62,7 +67,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 # -- stdio --------------------------------------------------------------------------
 
 
-def test_lists_and_calls_tools_over_stdio(home: Path, tmp_path: Path) -> None:
+def test_lists_and_calls_tools_over_stdio(
+    home: Path, tmp_path: Path, ctx: ToolContext
+) -> None:
     log = tmp_path / "debug.log"
     with bridge_for(stdio(read_only=["add"]), home=home, debug_log=log) as bridge:
         tools = bridge.list_tools(["bash"])
@@ -70,12 +77,12 @@ def test_lists_and_calls_tools_over_stdio(home: Path, tmp_path: Path) -> None:
         add = tools["t_add"]
         assert add.kind({}) == "read" and tools["t_echo"].kind({}) == "external"
         assert add.annotations.get("readOnlyHint") is True  # type: ignore[attr-defined]
-        assert add.run({"a": 2, "b": 5}, None) == "7"  # type: ignore[arg-type]
-        assert tools["t_picture"].run({}, None) == "[image omitted]\na cat"  # type: ignore[arg-type]
+        assert add.run({"a": 2, "b": 5}, ctx) == "7"
+        assert tools["t_picture"].run({}, ctx) == "[image omitted]\na cat"
         # A pydantic model's $ref is written out in place.
         assert "$ref" not in json.dumps(tools["t_distance"].parameters)
         with pytest.raises(ToolError, match="Error executing tool fail"):
-            tools["t_fail"].run({"why": "nope"}, None)  # type: ignore[arg-type]
+            tools["t_fail"].run({"why": "nope"}, ctx)
     # The server's stderr went to the debug log, not the terminal.
     assert "ValueError: nope" in log.read_text(encoding="utf-8")
 
@@ -226,11 +233,13 @@ def test_the_tool_a_name_meant_is_the_one_that_ends_with_it() -> None:
     assert mcp_client._closest("Set", ["a__Set", "b__Set"]) is None  # which one?
 
 
-def test_a_server_that_dies_is_reported_once_and_its_tools_removed(home: Path) -> None:
+def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
+    home: Path, ctx: ToolContext
+) -> None:
     with bridge_for(stdio(), home=home) as bridge:
         version = bridge.version
         with pytest.raises(ToolError, match="stopped during the call"):
-            bridge.list_tools()["t_die"].run({}, None)  # type: ignore[arg-type]
+            bridge.list_tools()["t_die"].run({}, ctx)
         assert bridge.version > version
         assert bridge.list_tools() == {}
         assert bridge.take_notices() == [
@@ -329,11 +338,11 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
         assert set(t.split("_")[0] for t in bridge.list_tools()) == {"t"}
 
 
-def test_a_call_that_hangs_ends_at_the_time_limit(home: Path) -> None:
+def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) -> None:
     with bridge_for(stdio(timeout=1), home=home) as bridge:
         slow = bridge.list_tools()["t_slow"]
         with pytest.raises(ToolError, match="did not answer within 1 seconds"):
-            slow.run({"seconds": 30}, None)  # type: ignore[arg-type]
+            slow.run({"seconds": 30}, ctx)
         # The server goes on answering.
         assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
 

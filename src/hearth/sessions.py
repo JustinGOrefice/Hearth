@@ -55,6 +55,9 @@ class Session:
     backend: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     todos: list[dict[str, str]] = field(default_factory=list)
+    # The short names in the messages for MCP servers' long ids, each with the
+    # server and the id (ShortIds.saved).
+    short_ids: dict[str, list[str]] = field(default_factory=dict)
     started: datetime = field(default_factory=lambda: datetime.now().astimezone())
     updated: datetime | None = None
     id: str = field(default_factory=lambda: secrets.token_hex(3))
@@ -81,6 +84,7 @@ class Session:
             "model": self.model,
             "backend": self.backend,
             "todos": self.todos,
+            "short_ids": self.short_ids,
             "messages": [as_saved(message) for message in self.messages],
         }
 
@@ -164,6 +168,7 @@ def load(path: Path) -> Session:
             raise TypeError("not an object")
         messages = data["messages"]
         todos = data.get("todos") or []
+        short_ids = data.get("short_ids") or {}
         if not isinstance(messages, list) or not all(
             isinstance(m, dict) and isinstance(m.get("role"), str) for m in messages
         ):
@@ -172,6 +177,13 @@ def load(path: Path) -> Session:
             isinstance(t, dict) and isinstance(t.get("content"), str) for t in todos
         ):
             raise TypeError("todos is not a list of items")
+        if not isinstance(short_ids, dict) or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(isinstance(text, str) for text in pair)
+            for pair in short_ids.values()
+        ):
+            raise TypeError("short_ids is not a table of names")
         started = datetime.fromisoformat(data["started"])
         updated = datetime.fromisoformat(data.get("updated") or data["started"])
         return Session(
@@ -184,6 +196,7 @@ def load(path: Path) -> Session:
                 {"content": t["content"], "status": str(t.get("status", "pending"))}
                 for t in todos
             ],
+            short_ids=short_ids,
             started=started,
             updated=updated,
             id=str(data.get("id", "")),

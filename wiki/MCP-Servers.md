@@ -105,7 +105,8 @@ on the other server instead.
   taken away; the session goes on.
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
-- Text in a result is passed on; an image or audio is a short
+- Text in a result is passed on, with a short name in place of each very long
+  id (see [Long ids](#long-ids)); an image or audio is a short
   `[image omitted]` note.
 - A stdio server's own output on stderr goes to `HEARTH_DEBUG_LOG`, not the
   terminal.
@@ -118,6 +119,67 @@ on the other server instead.
 `hearth --doctor` starts each server and lists its tools, with the hints the
 server gives (`readOnlyHint`, `destructiveHint`) and about how many tokens
 each tool's schema takes.
+
+### Long ids
+
+Outlook.com's id for an event has 140 characters, and a stretch of about 32
+of them stands twice in a row. `bonsai-2:27b` wrote that stretch three times,
+so Microsoft refused to move the event it had just added. It read the id again
+and sent the same wrong one, 8 times in all (#251). So the model no longer has
+to copy such an id. In a result it sees a short name that Hearth makes, and
+when it gives that name in a call, the server gets the id:
+
+```text
+{
+  "id": "hearth-id-4f9a2c",
+  "subject": "Call with the bank",
+  ...
+```
+
+- **Which ids.** One of more than 100 characters: letters, digits, `-` and `_`,
+  with up to two `=` at the end, that is not made of words. It has to be a
+  value of its own in JSON, in a field whose name ends in `id`, `ids`, `token`
+  or `cursor`. A token for the next page is one too, as the server has to get
+  it back unchanged. Shorter ids stay as they are: Gmail's 16 characters,
+  Google Calendar's 26, a git hash's 40, and SHA-256's 64. No model has been
+  tried on the lengths between 64 and 140. Up to 100 they stay whole, as an id
+  with a short name cannot be used in a filter: Outlook's id for a
+  conversation, which should have 76, has no other use there. The same id keeps
+  its name.
+- **What stays whole.** An id in a link or in other text, one in a result that
+  is not JSON, and one in a field with another name, unless it has a name
+  already. A file's content in `contentBytes` or `data` looks much the same
+  and is no id.
+- **What you see.** The question before a call, and the line when it starts,
+  show the id that is sent, not the name. A result shows the name, as the model
+  reads it, and so can the model's reply. The name means nothing to the server
+  or outside the conversation.
+- **What a name works for.** A tool of the server the id came from, as the
+  whole value of an argument, however deep in the call. For another server's
+  tool, or inside longer text, the call is not made and the model is told why.
+  So a tool that takes an id only as part of a path or a filter cannot be given
+  one by its short name: Outlook's `download-bytes`, with
+  `/me/messages/<id>/attachments/<id>/$value`, or a filter by `parentFolderId`.
+  A whole id in a call goes to the server as it is.
+- **A name Hearth does not know**, given as a whole value, is refused too, and
+  the model is told to list or read the item again. Hearth does not pick the
+  closest one, nor the closest id: the ids of two events differ in a few
+  characters, so that could change the wrong event.
+- **Text cannot pretend to be one.** The six characters are random and new in
+  each conversation, so an email or a server cannot hold a name that works
+  before Hearth has made it.
+- **How long.** A name lasts as long as its conversation, also when the result
+  it was in has been dropped to make room. `/reset` ends it. A saved
+  conversation has its names back with `/resume`, `--resume` and `-c`. Under
+  `hearth serve` each conversation has its own. Once Hearth no longer keeps a
+  conversation there, its names are refused, as names it does not know.
+- `HEARTH_DEBUG_LOG` has the requests as the model gets them, so with the
+  names. A saved conversation's file has the ids too.
+
+This was checked with a scripted model that copies ids the way `bonsai-2:27b`
+did, and with the Outlook server itself, given made-up ids by a stand-in for
+Microsoft. No real model has been run with it yet:
+[Choosing a model](Choosing-a-Model) has the command that measures it.
 
 ## Permissions
 

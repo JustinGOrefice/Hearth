@@ -62,9 +62,11 @@ conversation and keeps the old one saved.
   conversation. Only the newest 100 are kept.
 - **What they hold.** Everything the model saw: your requests, its replies,
   and the files, command output and web pages it read, which can include a
-  key from a file it opened. On Linux and macOS only you can read them
-  (0600, in a folder that is 0700). Delete a file, or the folder, to forget a
-  conversation; a file Hearth cannot read is named, not loaded.
+  key from a file it opened. Also the ids behind the short names in an MCP
+  server's results (see [Long ids](MCP-Servers#long-ids)). On Linux and macOS
+  only you can read them (0600, in a folder that is 0700). Delete a file, or
+  the folder, to forget a conversation; a file Hearth cannot read is named, not
+  loaded.
 - **Not saved.** A plain `hearth -p` without `-c`, so scripts do not push
   out real conversations, `hearth serve` (the editor keeps its own), and
   anything with `HEARTH_SAVE_SESSIONS=off`.

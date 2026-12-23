@@ -131,14 +131,12 @@ class McpBridge:
         home: Path,
         *,
         debug_log: Path | None = None,
-        output_limit: int = 6000,
         login: LoginListener | None = None,
         say: Callable[[str], None] = print,
         ask: Callable[[Form], FormAnswer] | None = None,
     ) -> None:
         self.config = config
         self.home = home
-        self.output_limit = output_limit
         self.login = login
         self.say = say
         # Puts a server's question to the user, on the thread that made the
@@ -561,10 +559,7 @@ class McpBridge:
             state.calls.remove(call)
             _CALL.reset(token)
         return result_text(
-            result.content,
-            result.structured_content,
-            bool(result.is_error),
-            self.output_limit,
+            result.content, result.structured_content, bool(result.is_error)
         )
 
     @staticmethod
