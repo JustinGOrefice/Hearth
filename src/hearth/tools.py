@@ -186,6 +186,37 @@ class ToolContext:
             candidate = self.cwd / candidate
         return candidate.resolve()
 
+    def from_bash(self, path: str) -> str:
+        """A path as Windows names it, where bash printed it under its own name.
+
+        C:/Users is /c/Users in Git Bash and /mnt/c/Users in WSL, and each has
+        a /tmp of its own. Windows reads /c/Users as C:/c/Users, so edit_file
+        took a note's exact path for a made-up one and changed the project's
+        file of that name, and write_file made the folders (#356). Any other
+        path comes back as it was given, as every path does outside Windows.
+        """
+        if os.name != "nt" or not path.startswith("/") or path.startswith("//"):
+            return path
+        if drive := _BASH_DRIVE.match(path):
+            top = f"{drive[1].upper()}:/"
+            meant = Path(top + path[drive.end() :])
+            known = os.path.isdir(top)
+        else:
+            own = bash_folder()
+            if own is None or not f"{path}/".startswith(own[0]):
+                return path
+            name, folder = own
+            inside = path[len(name) :]
+            meant = Path(folder, inside)
+            # In WSL's / the first folder has to be there: /testbed is made up.
+            first = inside.split("/")[0]
+            known = name != "/" or (first != "" and os.path.exists(Path(folder, first)))
+        if not known:
+            return path
+        if not os.path.exists(meant) and os.path.exists(self.resolve(path)):
+            return path  # a folder C:/tmp or C:/c is really there
+        return meant.as_posix()
+
     def in_another_folder(self, path: str | Path) -> bool:
         """Whether a path that does not exist leads into another real folder.
 
@@ -415,12 +446,19 @@ class Tool(ABC):
         project's todo.md (#354). Unless all its folders are the file's own,
         with a slash too many: on Linux /lib/x.js can mean lib/x.js or
         web/lib/x.js, though /lib exists.
+
+        A path bash printed is read as the file it names (#356). It is the
+        same file, so the model is not told; the user is shown the new path.
         """
         given = args.get("path")
         if self.path_kind is None or not isinstance(given, str) or not given:
             return args, ""
-        if _is_kind(ctx.resolve(given), self.path_kind):
+        meant = ctx.from_bash(given)
+        if meant != given:
+            args = {**args, "path": meant}
+        if _is_kind(ctx.resolve(meant), self.path_kind):
             return args, ""
+        # From the path as given: /c/x.py can be the project's c/x.py.
         found = ctx.candidates(given, self.path_kind)
         if len(found) != 1:
             return args, ""
@@ -432,7 +470,7 @@ class Tool(ABC):
             and not path.drive
             and _shared_tail(inside.parts[:-1], folders) == len(folders)
         )
-        if not extra_slash and ctx.in_another_folder(given):
+        if not extra_slash and ctx.in_another_folder(meant):
             return args, ""
         relative = inside.as_posix() or "."
         note = f"(There is no {self.path_kind} at {given}; used {relative} instead.)"
@@ -569,6 +607,9 @@ class BashLauncher:
     # Shell code that prints the folder as a path Hearth can start in next.
     # On Windows, $PWD is /mnt/c/... in WSL and /c/... in Git Bash.
     pwd: str = '"$PWD"'
+    # Shell code that prints, on Windows, where the folder is that only this
+    # bash knows by its name: /tmp in Git Bash, and all of / in WSL.
+    own_folder: tuple[str, str] | None = None
 
 
 def find_bash(
@@ -583,14 +624,43 @@ def find_bash(
     if PureWindowsPath(found).parent.name.lower() in _WSL_LAUNCHER_FOLDERS:
         wsl = which("wsl") or "wsl.exe"
         return BashLauncher(
-            (wsl, "--exec", "bash"), wsl=True, pwd='"$(wslpath -w "$PWD")"'
+            (wsl, "--exec", "bash"),
+            wsl=True,
+            pwd='"$(wslpath -w "$PWD")"',
+            own_folder=("/", "wslpath -w /"),
         )
-    return BashLauncher((found,), pwd='"$(cygpath -w "$PWD")"')  # Git Bash
+    return BashLauncher(  # Git Bash
+        (found,), pwd='"$(cygpath -w "$PWD")"', own_folder=("/tmp/", "cygpath -w /tmp")
+    )
 
 
 @functools.cache
 def bash_launcher() -> BashLauncher:
     return find_bash()
+
+
+@functools.cache
+def bash_folder() -> tuple[str, str] | None:
+    """The launcher's own_folder, and where bash says it is on Windows.
+
+    None when there is none, or bash could not say.
+    """
+    launcher = bash_launcher()
+    if launcher.own_folder is None:
+        return None
+    name, script = launcher.own_folder
+    try:
+        status, out, _ = run_shell([*launcher.argv, "-c", script], Path.home(), 30)
+    except (OSError, ToolError):
+        return None
+    folder = out.strip()
+    return (name, folder) if status == 0 and folder else None
+
+
+# How bash names a drive on Windows: /c/Users in Git Bash, /mnt/c/Users in WSL.
+# Not the drive alone: /c is more likely the project's folder c, and a search
+# of all of C: would take minutes.
+_BASH_DRIVE = re.compile(r"/(?:mnt/)?([A-Za-z])/(?=[^/])")
 
 
 # Small models type python or python3 as if both always existed. On Windows,
@@ -1330,6 +1400,18 @@ class WriteFileTool(Tool):
         content=_str("The complete new contents"),
     )
     default_kind = "write"
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Read a path bash printed as the file it names (#356).
+
+        Nothing else is corrected: the file may be a new one.
+        """
+        given = args.get("path")
+        if isinstance(given, str) and (meant := ctx.from_bash(given)) != given:
+            return {**args, "path": meant}, ""
+        return args, ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))

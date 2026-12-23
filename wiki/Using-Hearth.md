@@ -152,6 +152,13 @@ working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
 take `/`.
 
+Hearth's file tools also open the paths that bash prints there: `/c/Users/me`
+from Git Bash, `/mnt/c/Users/me` and `/home/me` from WSL, and the `/tmp` of
+either. They used to read `/c/Users/me/notes/todo.md` as a file under `C:\c`:
+`edit_file` then changed the project's `todo.md` instead, and `write_file` made
+a new file in a new folder `C:\c` (#356). You are asked about the path as
+Windows names it. The tools of MCP servers get a path as the model wrote it.
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has
