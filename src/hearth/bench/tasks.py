@@ -973,6 +973,7 @@ def _solve_report_doc(root: Path) -> str:
 _LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
 _TABLE_ROW = re.compile(r"\s*\|")
 _TABLE_RULE = re.compile(r"[\s|:]*-[\s|:-]*")  # |---|:-:|, under a header row
+_FENCE = re.compile(r"\s*(?:```|~~~)")
 
 
 def _is_item(line: str) -> bool:
@@ -1002,19 +1003,30 @@ def _sections(paragraph: str) -> list[str]:
 def _items(block: str) -> list[str]:
     """The items of the lists and the rows of the tables in block, each with
     the indented lines under it that are not items themselves. A table's
-    header row is left out: it names columns."""
+    header row is left out: it names columns. So is code in a fenced block,
+    and an indented line under a line that is not an item: code quoted from
+    the files names fields too."""
     items: list[list[str]] = []
+    item: list[str] | None = None
+    in_code = False
     lines = block.splitlines()
     for line, below in zip(lines, [*lines[1:], ""], strict=True):
-        if _TABLE_ROW.match(line) and _TABLE_RULE.fullmatch(below):
-            items.append([])  # ends the item above it, and is no item itself
-        elif _is_item(line):
-            items.append([line])
-        elif items and line[:1].isspace():
-            items[-1].append(line)
+        if _FENCE.match(line):
+            in_code = not in_code
+            if not line[:1].isspace():
+                item = None
+        elif in_code:
+            continue
+        elif _is_item(line) and not (
+            _TABLE_ROW.match(line) and _TABLE_RULE.fullmatch(below)
+        ):
+            item = [line]
+            items.append(item)
+        elif item is not None and line[:1].isspace():
+            item.append(line)
         else:
-            items.append([])
-    return ["\n".join(item) for item in items if item]
+            item = None
+    return ["\n".join(lines) for lines in items]
 
 
 def _blocks(text: str) -> list[str]:

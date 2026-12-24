@@ -1358,6 +1358,22 @@ def test_long_compare_fails_a_list_that_gives_a_field_still_read() -> None:
             "Dropped:\n- `comments_url`\n- `enclosure_length`\n- `geo_point`\n"
             "- Nothing else: titles, links and contents are all read the same"
         ),
+        (  # code quoted from the files, in a fenced block (#367's review)
+            "The new parser no longer reads comments_url, enclosure_length or "
+            "geo_point. The old importer copied the title like this:\n"
+            "```python\ndef copy_title(entry, el):\n"
+            '    entry["title"] = clean(el)\n```'
+        ),
+        (  # a diff in a fenced block under an item, whose lines start like items
+            "Dropped:\n- `comments_url`\n- `enclosure_length`\n- `geo_point`:\n"
+            "  ```diff\n  - entry['title'] = clean(el)\n"
+            "  + entry.title = clean(el)\n  ```"
+        ),
+        (  # an indented line under a sentence
+            "The new parser no longer reads comments_url, enclosure_length or "
+            "geo_point. Everything else is kept, for example:\n"
+            "    entry.title = clean(el)"
+        ),
     ],
     ids=[
         "table-then-added",
@@ -1369,6 +1385,9 @@ def test_long_compare_fails_a_list_that_gives_a_field_still_read() -> None:
         "split-by-a-blank-line",
         "on-the-line-below",
         "whole-words",
+        "fenced-code",
+        "fenced-diff",
+        "indented-code",
     ],
 )
 def test_long_compare_lets_an_item_name_fields_still_read_beside_others(
