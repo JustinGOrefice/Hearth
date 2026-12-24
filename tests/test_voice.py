@@ -11,9 +11,11 @@ import collections
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import platform
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -1459,12 +1461,223 @@ def test_the_heard_text_is_sent_on_enter(
     assert history == ([] if sent else ["Turn off the \x1b[2Jlights."])
 
 
-def test_words_not_sent_need_no_line_editor(
-    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("answer", "typed"),
+    [("", []), ("n", ["Turn off the [2Jlights. Now\r"]),
+     (EOFError(), ["Turn off the [2Jlights. Now\r"])],
+)  # fmt: skip
+def test_words_not_sent_are_typed_back_into_the_console(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch, answer: Any, typed: list[str]
 ) -> None:
-    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    # The Windows console has no history to add to, but keeps each line it
+    # reads, so the words are typed into it and read back: Up brings them
+    # back there too (#168).
     monkeypatch.delitem(sys.modules, "readline", raising=False)
+    answers = [answer, "Turn off the [2Jlights. Now"]
+    prompts: list[str] = []
+
+    def read(prompt: str = "") -> str:
+        prompts.append(prompt)
+        given = answers.pop(0)
+        if isinstance(given, BaseException):
+            raise given
+        return given
+
+    keys: list[str] = []
+
+    def type_in(text: str) -> bool:
+        keys.append(text)
+        return True
+
+    def clear() -> None:
+        pytest.fail("the words typed in were read back, and nothing is left")
+
+    monkeypatch.setattr("builtins.input", read)
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: False)
+    monkeypatch.setattr(cli, "type_into_console", type_in)
+    monkeypatch.setattr(cli, "clear_console_input", clear)
+    assert ui.send_heard("Turn off the \x1b[2Jlights.\nNow") is (answer == "")
+    assert keys == typed
+    # Read back once the console has them, to show them and keep them.
+    assert prompts == ["Send it? [Enter] yes / [n]o: "] + [""] * len(typed)
+    assert output(ui).endswith("Up brings it back: ") is bool(typed)
+
+
+@pytest.mark.parametrize(
+    ("typing", "reading"),
+    [(KeyboardInterrupt(), "Turn off the lights."), (None, KeyboardInterrupt()),
+     (None, EOFError())],
+)  # fmt: skip
+def test_words_typed_in_and_not_read_back_are_thrown_away(
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    typing: BaseException | None,
+    reading: Any,
+) -> None:
+    # A Ctrl-C once the words are typed in, and before they are read back,
+    # would leave them for the prompt to send, or for the shell to run once
+    # Hearth ends.
+    monkeypatch.delitem(sys.modules, "readline", raising=False)
+    answers = ["n", reading]
+
+    def read(prompt: str = "") -> str:
+        given = answers.pop(0)
+        if isinstance(given, BaseException):
+            raise given
+        return given
+
+    def type_in(text: str) -> bool:
+        if typing is not None:
+            raise typing  # Ctrl-C as the keys go in
+        return True
+
+    cleared: list[bool] = []
+
+    def clear() -> None:
+        cleared.append(True)
+
+    monkeypatch.setattr("builtins.input", read)
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: False)
+    monkeypatch.setattr(cli, "type_into_console", type_in)
+    monkeypatch.setattr(cli, "clear_console_input", clear)
+    try:
+        sent = ui.send_heard("Turn off the lights.")
+    except KeyboardInterrupt:
+        pytest.fail("the Ctrl-C ended Hearth, leaving the words for the shell")
+    assert sent is False
+    assert cleared == [True]
+    assert output(ui).endswith("\n")
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_words_not_sent_need_no_line_editor_or_console(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch, waiting: bool
+) -> None:
+    # Without a console nothing is typed. With keys already waiting, such as
+    # a next message typed ahead, the words would go in after them, and the
+    # read back would take the keys instead.
+    reads: list[str] = []
+    typed: list[str] = []
+
+    def read(prompt: str = "") -> str:
+        reads.append(prompt)
+        return "n"
+
+    def type_in(text: str) -> bool:
+        typed.append(text)
+        return False  # no console
+
+    monkeypatch.setattr("builtins.input", read)
+    monkeypatch.delitem(sys.modules, "readline", raising=False)
+    monkeypatch.setattr(cli, "console_key_waiting", lambda: waiting)
+    monkeypatch.setattr(cli, "type_into_console", type_in)
     assert ui.send_heard("Turn off the lights.") is False
+    assert typed == ([] if waiting else ["Turn off the lights.\r"])
+    assert reads == ["Send it? [Enter] yes / [n]o: "]  # nothing waits to be read
+    assert "Up" not in output(ui)
+
+
+def test_a_console_line_holds_no_keys() -> None:
+    # A newline would be Enter, and an escape would clear the line.
+    line = cli.console_line("Turn off\tthe \x1b[2Jlights.\r\n Now\u200b 😀 ")
+    assert line == "Turn off the [2Jlights. Now 😀"
+
+
+def test_nothing_is_typed_without_a_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("piped\n"))
+    assert cli.type_into_console("Turn off the lights.\r") is False
+    if sys.platform == "win32":
+        read, write = os.pipe()
+        os.close(write)
+        with os.fdopen(read) as pipe:
+            monkeypatch.setattr(sys, "stdin", pipe)
+            assert cli.type_into_console("Turn off the lights.\r") is False
+
+
+HEARD_SCRIPT = r"""
+import ctypes, json, msvcrt, os, sys
+from ctypes import wintypes
+
+from hearth import cli
+
+
+class Key(ctypes.Structure):
+    _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD),
+                ("vk", wintypes.WORD), ("scan", wintypes.WORD),
+                ("char", wintypes.WCHAR), ("state", wintypes.DWORD)]
+
+
+class Record(ctypes.Structure):
+    _fields_ = [("type", wintypes.WORD), ("key", Key)]
+
+
+UP = 0x26
+
+
+def press(*keys):
+    # Keys typed into this process's console: characters, or Up.
+    records = []
+    for key in keys:
+        if key == UP:
+            vk, char, state = UP, "\0", 0x100  # an arrow is an enhanced key
+        else:
+            vk = 0x0D if key == "\r" else ctypes.windll.user32.VkKeyScanW(ord(key)) & 0xFF
+            char, state = key, 0
+        for down in (True, False):
+            records.append(Record(1, Key(down, 1, vk, 0, char, state)))
+    written = wintypes.DWORD()
+    array = (Record * len(records))(*records)
+    assert ctypes.windll.kernel32.WriteConsoleInputW(
+        wintypes.HANDLE(msvcrt.get_osfhandle(0)), array, len(records),
+        ctypes.byref(written),
+    ), ctypes.WinError()
+
+
+# Started with a console of its own and pipes for its standard handles:
+# read from the console, as Hearth does in one.
+os.dup2(os.open("CONIN$", os.O_RDWR), 0)
+os.dup2(os.open("CONOUT$", os.O_RDWR), 1)
+sys.stdin = open(0, "r", closefd=False, encoding="utf-8")
+sys.stdout = open(1, "w", closefd=False, encoding="utf-8")
+
+# Each line's keys are in the console before it is read, in the order a
+# person would press them, so nothing depends on timing.
+ui = cli.TerminalUI(color=False)
+press("n", "\r")  # not sent
+sent = ui.send_heard("Turn of the lights 😀.")
+press(UP, "\r")  # brought back at the prompt, and sent
+messages = [cli.read_message("> ", "... ")]
+# Words typed in, and thrown away as after a Ctrl-C: the prompt doesn't get them.
+assert cli.type_into_console("left over\r")
+cli.clear_console_input()
+press("\x1a", "\r")  # Ctrl-Z: the input ends
+try:
+    messages.append(cli.read_message("> ", "... "))
+except EOFError:
+    pass
+with open(sys.argv[1], "w", encoding="utf-8") as out:
+    json.dump([sent, messages], out)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows console")
+def test_up_brings_back_words_not_sent_in_the_windows_console(tmp_path: Path) -> None:
+    # The console keeps the words it reads back in its own history (#168).
+    script = tmp_path / "heard.py"
+    script.write_text(HEARD_SCRIPT, encoding="utf-8")
+    result = tmp_path / "messages.json"
+    child = subprocess.run(
+        [sys.executable, str(script), str(result)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 0, child.stderr
+    assert json.loads(result.read_text(encoding="utf-8")) == [
+        False,
+        [["Turn of the lights 😀.", True]],
+    ]
 
 
 @pytest.mark.parametrize(
