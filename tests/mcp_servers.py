@@ -8,6 +8,7 @@ authorization server in front of it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import socket
@@ -407,7 +408,9 @@ class OAuthServer:
             token=access,
             client_id=client_id,
             scopes=scopes,
-            expires_at=int(time.time()) + self.token_lifetime,
+            # Rounded up: a client counts the lifetime from the answer, so a
+            # token must not run out here before it does there.
+            expires_at=math.ceil(time.time()) + self.token_lifetime,
             resource=resource,
         )
         self.refresh[refresh] = RefreshToken(
