@@ -8,6 +8,10 @@ name: Dependabot auto-merge
 # pinned to commits, and an update is new code that runs with this
 # repository's secrets, such as the Claude review's token. Claude's review
 # skips Dependabot's pull requests, so the owner looks and merges.
+#
+# So are updates to voice's ptts and onnx-asr (#168). dependabot.yml stops
+# their version updates, but not their security updates, and CI tries voice
+# only with stand-ins: a new version needs someone to listen to it.
 
 on: pull_request
 
@@ -28,11 +32,13 @@ jobs:
 
       # The ecosystem comes from the branch name (dependabot/github_actions/...);
       # both spellings are refused, so a change of name can't let one through.
-      - name: Turn on auto-merge for minor and patch updates, except actions
+      - name: Turn on auto-merge for minor and patch updates, except actions and voice
         if: >-
           steps.metadata.outputs.update-type != 'version-update:semver-major' &&
           !contains(fromJSON('["github_actions", "github-actions"]'),
-                    steps.metadata.outputs.package-ecosystem)
+                    steps.metadata.outputs.package-ecosystem) &&
+          !contains(steps.metadata.outputs.dependency-names, 'ptts') &&
+          !contains(steps.metadata.outputs.dependency-names, 'onnx-asr')
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}

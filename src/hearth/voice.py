@@ -14,8 +14,10 @@ numpy, is imported only once the extra is found.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
+import platform
 import re
 import sys
 import threading
@@ -69,19 +71,61 @@ class VoiceUI(Protocol):
     def send_heard(self, text: str) -> bool: ...
 
 
-def problem(python: tuple[int, ...] = sys.version_info[:2]) -> str | None:
-    """What to install for voice, or None when the extra is there. It looks
-    for the packages without importing them."""
+NO_BUILD_HINT = (
+    "Voice has no build for this system: onnxruntime, which listening needs, "
+    "has builds for Windows, Linux on x86-64 or ARM, and Macs with Apple silicon"
+)
+OLD_PROCESSOR_HINT = (
+    "Voice's speech needs a processor with AVX2, FMA and F16C, which this one "
+    "lacks: ptts's builds for Windows and Linux use them"
+)
+
+
+def builds_for(system: str, machine: str) -> bool:
+    """Whether the extra has builds for this system and processor: where
+    onnxruntime has them. pyproject.toml's markers on the extra say the same."""
+    if system == "win32":
+        return True
+    if system == "linux":
+        return machine in ("x86_64", "aarch64")
+    return system == "darwin" and machine == "arm64"
+
+
+def cpu_features() -> dict[str, bool]:
+    """The processor's features, as numpy found them; empty when this numpy
+    keeps them elsewhere."""
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__
+    except ImportError:
+        return {}
+    return dict(__cpu_features__)
+
+
+def problem(
+    python: tuple[int, ...] = sys.version_info[:2],
+    system: tuple[str, str] | None = None,
+) -> str | None:
+    """What voice needs that is missing, or None when it can start. It looks
+    for the packages without importing them, but numpy, once all are there.
+    system: sys.platform and platform.machine(), for the tests."""
+    system = system or (sys.platform, platform.machine())
+    if not builds_for(*system):
+        return NO_BUILD_HINT
     missing = [name for name in MODULES if importlib.util.find_spec(name) is None]
-    if not missing:
-        return None
     if missing == ["onnx_asr"] and python >= (3, 15):
         # The extra leaves onnx-asr out there (pyproject.toml).
         return (
             "Listening needs onnxruntime, which has no build for Python "
             f"{python[0]}.{python[1]} yet: run Hearth with Python 3.13 or 3.14"
         )
-    return INSTALL_HINT
+    if missing:
+        return INSTALL_HINT
+    # Loading ptts on a processor without these would end Hearth, not raise.
+    if system[1].lower() in ("x86_64", "amd64"):
+        features = cpu_features()
+        if not all(features.get(name, True) for name in ("AVX2", "FMA3", "F16C")):
+            return OLD_PROCESSOR_HINT
+    return None
 
 
 # A failed import of sounddevice is kept: each retry would leave another copy
@@ -258,8 +302,14 @@ class Speech:
         self._thread = threading.Thread(
             target=self._make, args=(tts, text), daemon=True
         )
-        player.start()
-        self._thread.start()
+        try:
+            player.start()
+            self._thread.start()
+        except BaseException:
+            # Speakers that open but won't start, or Ctrl-C: sounddevice
+            # closes a stream only when told to.
+            player.stop()
+            raise
 
     def _make(self, tts: Any, text: str) -> None:
         try:
@@ -287,27 +337,69 @@ class Speech:
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _TABLE_ROW = re.compile(r"^\s*\|")
-_RULE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
-_HEADING = re.compile(r"^\s*#{1,6}\s+")
+# A thematic break, or the line of "=" or "-" under a heading.
+_RULE = re.compile(r"^\s*(?:([-*_])(?:\s*\1){2,}|=+|-+)\s*$")
+_HEADING = re.compile(r"^\s*#{1,6}(?:\s+|$)")
+_CLOSING_HASHES = re.compile(r"(?:^|\s+)#+\s*$")
 _QUOTE = re.compile(r"^\s*(?:>\s?)+")
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+(?:\[[ xX]\]\s+)?")
 _CODE = re.compile(r"(`+)(.+?)\1")
-_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+# A link's target may hold a pair of parentheses, as Wikipedia's do.
+_TARGET = r"\((?:[^()\n]|\([^()\n]*\))*\)"
+_IMAGE = re.compile(r"!\[[^\]]*\]" + _TARGET)
+_LINK = re.compile(r"\[([^\]]+)\]" + _TARGET)
 # A URL's host, and its path, end before a mark that ends the sentence.
 _URL = re.compile(
     r"\b(?:https?://|www\.)([^\s/<>()\"']*[^\s/<>()\"'.,;:!?])"
     r"(?:/[^\s<>()\"']*[^\s<>()\"'.,;:!?]|/)?",
     re.IGNORECASE,
 )
-_TAG = re.compile(r"</?[A-Za-z][^>\n]*>")
+_COMMENT = re.compile(r"<!--.*?-->")
+# In angle brackets, an autolink or an email address is read. Any other tag
+# goes, such as a </think> the model left in its reply.
+_AUTOLINK = re.compile(r"<((?:https?://|www\.)[^\s<>]+)>", re.IGNORECASE)
+_EMAIL = re.compile(r"<([^\s<>@]+@[^\s<>@]+)>")
+# Within a word, the marks of text style go without a trace; any other tag
+# parts what is either side of it, as <br> does.
+_STYLE_TAG = re.compile(
+    r"</?(?:a|abbr|b|cite|code|del|em|font|i|ins|kbd|mark|q|s|samp|small"
+    r"|span|strike|strong|sub|sup|u|var)\b[^<>\n]*>",
+    re.IGNORECASE,
+)
+_TAG = re.compile(r"</?[A-Za-z][^<>\n]*>")
+# 6:00–7:00 PM: ptts drops the dash, and with it the "to".
+_RANGE = re.compile(r"(?<=\d)\s*[–—]\s*(?=\d)")
 _STRONG = re.compile(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1")
 _EMPHASIS = re.compile(
     r"(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])|(?<![\w_])_(?=\S)(.+?)(?<=\S)_(?![\w_])"
 )
-# Said when code or a table was left out, which only the screen can show.
+# Said when code, a table or Hearth's note was left out, which only the
+# screen shows.
 REST_ON_SCREEN = "The rest is on the screen."
-ALL_ON_SCREEN = "The answer is on the screen."
+ALL_ON_SCREEN = "The reply is on the screen."
+
+
+@functools.cache
+def _note_starts() -> tuple[str, ...]:
+    """How each of Hearth's notes begins: agent.py's *_NOTE texts, up to the
+    first of what is filled in."""
+    from . import agent
+
+    return tuple(
+        value.split("{", 1)[0]
+        for name, value in vars(agent).items()
+        if name.endswith("_NOTE") and isinstance(value, str) and value.startswith("(")
+    )
+
+
+def _wrapped(text: str) -> bool:
+    """Whether the parentheses that begin and end text are one pair."""
+    depth = 0
+    for i, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if depth == 0:
+            return i == len(text) - 1
+    return False
 
 
 def _host(match: re.Match[str]) -> str:
@@ -318,8 +410,11 @@ def _host(match: re.Match[str]) -> str:
 def _prose(text: str) -> str:
     text = _IMAGE.sub("", text)
     text = _LINK.sub(r"\1", text)
+    text = _COMMENT.sub("", text)
+    text = _EMAIL.sub(r"\1", _AUTOLINK.sub(r"\1", text))
+    text = _TAG.sub(" ", _STYLE_TAG.sub("", text))
     text = _URL.sub(_host, text)
-    text = _TAG.sub("", text)
+    text = _RANGE.sub(" to ", text)
     text = _STRONG.sub(r"\2", text)
     return _EMPHASIS.sub(lambda m: m.group(1) or m.group(2), text)
 
@@ -332,8 +427,11 @@ def _inline(text: str) -> str:
         parts += [_prose(text[last : match.start()]), _URL.sub(_host, match.group(2))]
         last = match.end()
     parts.append(_prose(text[last:]))
-    joined = "".join(parts).replace("\t", " ")
-    return " ".join("".join(c for c in joined if c.isprintable()).split())
+    # A no-break space is not printable, but it parts words all the same.
+    joined = "".join(
+        c if c.isprintable() else " " if c.isspace() else "" for c in "".join(parts)
+    )
+    return " ".join(joined.split())
 
 
 def _sentence(words: list[str]) -> str | None:
@@ -346,11 +444,13 @@ def _sentence(words: list[str]) -> str | None:
 
 def speakable(reply: str) -> str:
     """The reply as it is read aloud: its Markdown taken out, and without
-    Hearth's own notes, code, tables or URLs. Empty when nothing is left.
+    Hearth's own notes, code blocks, tables or URLs. Empty when nothing is
+    left.
 
-    Hearth's notes are the paragraphs in parentheses that agent.py adds,
+    Hearth's notes are the paragraphs that agent.py adds in parentheses,
     such as a turn stopped at its step limit: they say what Hearth did, and
-    are on the screen. A URL is read as its host alone.
+    are on the screen. A paragraph in parentheses the model wrote is read.
+    Code in a line is read, a file name say. A URL is read as its host alone.
     """
     kept: list[str] = []
     fence: str | None = None
@@ -369,27 +469,38 @@ def speakable(reply: str) -> str:
         else:
             kept.append(line)
     sentences: list[str] = []
-    for paragraph in re.split(r"\n\s*\n", "\n".join(kept)):
-        stripped = paragraph.strip()
-        if stripped.startswith("(") and stripped.endswith(")"):
-            continue
-        words: list[str] = []
-        for line in paragraph.split("\n"):
-            if _RULE.match(line):
-                continue
-            heading = _HEADING.match(line)
-            line = _QUOTE.sub("", _HEADING.sub("", line))
-            if heading or _ITEM.match(line):
-                if sentence := _sentence(words):
-                    sentences.append(sentence)
-                words = []
-            words.append(_inline(_ITEM.sub("", line)))
-            if heading:
-                if sentence := _sentence(words):
-                    sentences.append(sentence)
-                words = []
+
+    def end_sentence(words: list[str]) -> list[str]:
         if sentence := _sentence(words):
             sentences.append(sentence)
+        return []
+
+    for paragraph in re.split(r"\n\s*\n", "\n".join(kept)):
+        paragraph = paragraph.strip()
+        if paragraph.startswith(_note_starts()):
+            left_out = True
+            continue
+        if paragraph.startswith("(") and _wrapped(paragraph):
+            paragraph = paragraph[1:-1]
+        words: list[str] = []
+        for line in paragraph.split("\n"):
+            if _RULE.match(line):  # under a heading, it ends it
+                words = end_sentence(words)
+                continue
+            # Two spaces or a backslash at a line's end break the line, as
+            # between "Subject: ..." and "From: ...".
+            hard = line.endswith(("  ", "\\"))
+            line = line.removesuffix("\\")
+            heading = _HEADING.match(line)
+            if heading:
+                line = _CLOSING_HASHES.sub("", _HEADING.sub("", line))
+            line = _QUOTE.sub("", line)
+            if heading or _ITEM.match(line):
+                words = end_sentence(words)
+            words.append(_inline(_ITEM.sub("", line)))
+            if heading or hard:
+                words = end_sentence(words)
+        end_sentence(words)
     text = " ".join(sentences)
     if left_out:
         return f"{text} {REST_ON_SCREEN}" if text else ALL_ON_SCREEN
@@ -470,13 +581,23 @@ class Voice:
             return
         try:
             self._speech = self.speaker.say(text)
+        except KeyboardInterrupt:
+            # Pressed as the speakers open, to stop the reading: it is not
+            # read. Speech lets the speakers go.
+            pass
         except DeviceError as exc:
             self.ui.warn(f"{exc}. {WSL_HINT}." if is_wsl() else f"{exc}.")
 
     def quiet(self) -> None:
         """Stop the reply being read aloud, if one is."""
         speech, self._speech = self._speech, None
-        if speech is not None and (error := speech.stop()) is not None:
+        if speech is None:
+            return
+        try:
+            error = speech.stop()
+        except KeyboardInterrupt:
+            return  # Ctrl-C again while it stopped: Player.stop still ended it
+        if error is not None:
             self.ui.warn(
                 f"Couldn't read the reply aloud: {type(error).__name__}: {error}"
             )

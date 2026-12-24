@@ -22,7 +22,9 @@ updates:
     # Voice's packages stay at the versions it was tried with (#168): ptts is
     # a beta whose speech changes between releases, and onnx-asr was tried
     # with the Parakeet export voice.py pins. A newer one is a pull request of
-    # its own, with voice tried again.
+    # its own, with voice tried again. This stops only version updates: a
+    # security update to either still comes, and dependabot-auto-merge leaves
+    # it for review.
     ignore:
       - dependency-name: ptts
       - dependency-name: onnx-asr

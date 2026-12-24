@@ -51,9 +51,12 @@ benchmark's `fake_mcp.py` import the SDK; the rest of Hearth works without it.
 
 The voice tests (`tests/test_voice.py`) need no microphone, speakers or
 models: they hand in stand-ins for sounddevice, Parakeet, Phonon and the
-download. `tests/conftest.py` keeps every test off the real sound devices.
-Only `audio.py` needs the extra's numpy and sounddevice at import; `voice.py`
-imports the extra's packages inside the functions that use them.
+download. Only `voice.load_sounddevice` imports sounddevice, and
+`tests/conftest.py` puts a refusal in its place for every test, so no test
+needs PortAudio. Only `audio.py` needs numpy at import, and it takes
+sounddevice as an argument; `voice.py` imports the extra's packages inside the
+functions that use them. Without the voice extra, `tests/test_voice.py` is
+skipped as a whole, since it needs numpy.
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`. That job, `Lint, types,

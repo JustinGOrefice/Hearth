@@ -7,6 +7,7 @@ keeps every test off the real microphone and speakers.
 from __future__ import annotations
 
 import builtins
+import collections
 import contextlib
 import importlib.util
 import io
@@ -103,6 +104,8 @@ class FakeOutput:
         sd.outputs.append(self)
 
     def start(self) -> None:
+        if self.sd.output_start_error is not None:
+            raise self.sd.output_start_error
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
@@ -121,8 +124,12 @@ class FakeOutput:
     def abort(self) -> None:
         self.sd.events.append("abort output")
         self.aborted.set()
+        if self.sd.abort_error is not None:  # once, as a Ctrl-C would come
+            error, self.sd.abort_error = self.sd.abort_error, None
+            raise error
 
     def close(self) -> None:
+        self.sd.events.append("close output")
         self.aborted.set()
 
     def sound(self) -> Any:
@@ -151,6 +158,10 @@ class FakeSd:
         self.devices = devices
         self.events: list[str] = []
         self.outputs: list[FakeOutput] = []
+        # What opening, starting or aborting the speakers raises, if anything.
+        self.output_open_error: BaseException | None = None
+        self.output_start_error: BaseException | None = None
+        self.abort_error: BaseException | None = None
 
     def InputStream(self, **settings: Any) -> FakeInput:  # noqa: N802 - as sounddevice
         if not self.devices:
@@ -160,6 +171,8 @@ class FakeSd:
     def OutputStream(self, **settings: Any) -> FakeOutput:  # noqa: N802 - as sounddevice
         if not self.devices:
             raise PortAudioError("Error querying device -1")
+        if self.output_open_error is not None:
+            raise self.output_open_error
         return FakeOutput(self, **settings)
 
     def query_devices(self, kind: str | None = None) -> dict[str, Any]:
@@ -285,16 +298,76 @@ def wait_played(talk: voice.Voice) -> None:
         ("Done!\n\n## Next\n\nNothing.", "Done! Next. Nothing."),
         ('He said "yes."', 'He said "yes."'),
         ("a\tb\x1b[31mc", "a b[31mc."),
+        # A line broken with two spaces or a backslash ends a sentence.
+        (
+            "**Subject:** Budget review moved  \n**From:** Alice Chen",
+            "Subject: Budget review moved. From: Alice Chen.",
+        ),
+        ("Line one\\\nLine two.", "Line one. Line two."),
+        # ptts drops a dash between numbers, and the "to" with it.
+        (
+            "**Yoga** – 6:00–7:00 PM, on 2026-12-24",
+            "Yoga – 6:00 to 7:00 PM, on 2026-12-24.",
+        ),
+        ("Pages 3 — 5", "Pages 3 to 5."),
+        # A no-break space parts words, as a space does.
+        ("At 2\u202fPM, with Alice\u00a0Chen", "At 2 PM, with Alice Chen."),
+        ("Sent by Alice <alice@example.com>.", "Sent by Alice alice@example.com."),
+        (
+            "The docs are at <https://docs.python.org/3/>.",
+            "The docs are at docs.python.org.",
+        ),
+        ("Done.</think> The lights are off.", "Done. The lights are off."),
+        ("Line one<br>Line two.", "Line one Line two."),
+        ("It is <b>off</b>.", "It is off."),
+        ("On <!-- left out -->now", "On now."),
+        ("If x < 5 and y > 3, it is on", "If x < 5 and y > 3, it is on."),
+        (
+            "See [Python](https://en.wikipedia.org/wiki/Python_(language)) for more.",
+            "See Python for more.",
+        ),
+        ("#\nThe lights are off.", "The lights are off."),
+        ("# Lights #\nAll off", "Lights. All off."),
+        ("Lights\n======\nAll off", "Lights. All off."),
+        ("Lights\n---\nAll off", "Lights. All off."),
+        ("- milk\n- \n- eggs", "milk. eggs."),
+        # A paragraph in parentheses the model wrote is read.
+        ("Done.\n\n(I can dim the hall too.)", "Done. I can dim the hall too."),
+        ("(1) Off. (2) On", "(1) Off. (2) On."),
     ],
 )
 def test_speakable_takes_the_markdown_out(reply: str, spoken: str) -> None:
     assert voice.speakable(reply) == spoken
 
 
-def test_speakable_leaves_out_hearths_notes() -> None:
-    note = "(Stopped after 25 steps. Say what to do next, or ask again.)"
-    assert voice.speakable(f"The lights are off.\n\n{note}") == "The lights are off."
-    assert voice.speakable(note) == ""
+def hearths_notes() -> list[str]:
+    """Each note agent.py puts in a reply, filled in."""
+    from hearth import agent
+
+    return [
+        value.format_map(collections.defaultdict(lambda: 25))
+        for name, value in vars(agent).items()
+        if name.endswith("_NOTE") and isinstance(value, str) and value.startswith("(")
+    ]
+
+
+@pytest.mark.parametrize("note", hearths_notes())
+def test_speakable_leaves_out_hearths_notes_and_says_so(note: str) -> None:
+    assert voice.speakable(f"The lights are off.\n\n{note}") == (
+        f"The lights are off. {voice.REST_ON_SCREEN}"
+    )
+    assert voice.speakable(note) == voice.ALL_ON_SCREEN
+
+
+def test_hearths_notes_are_told_by_their_text() -> None:
+    from hearth import agent
+
+    starts = voice._note_starts()
+    assert len(starts) == len(hearths_notes()) >= 10
+    assert "(Stopped after " in starts  # agent.STEPS_NOTE, the step limit's
+    assert agent.STEPS_NOTE.format(steps=25).startswith("(Stopped after 25 steps.")
+    # Long enough not to be taken for a paragraph the model wrote.
+    assert min(len(start) for start in starts) >= len("(Stopped after ")
 
 
 @pytest.mark.parametrize(
@@ -315,7 +388,7 @@ def test_speakable_says_where_code_and_tables_are(reply: str, spoken: str) -> No
         assert said == voice.ALL_ON_SCREEN
 
 
-@pytest.mark.parametrize("reply", ["", "   ", "🙂", "---", "**", "(only a note)"])
+@pytest.mark.parametrize("reply", ["", "   ", "🙂", "---", "**", "( )", "\u00a0"])
 def test_speakable_is_empty_when_no_words_are_left(reply: str) -> None:
     assert voice.speakable(reply) == ""
 
@@ -323,35 +396,120 @@ def test_speakable_is_empty_when_no_words_are_left(reply: str) -> None:
 # -- what voice needs installed
 
 
+LINUX = ("linux", "x86_64")
+
+
 def finds(monkeypatch: pytest.MonkeyPatch, *missing: str) -> None:
+    """The extra's packages but `missing` are installed, on a processor
+    whose features numpy doesn't say."""
     real = importlib.util.find_spec
 
     def find_spec(name: str, *args: Any) -> Any:
         return None if name in missing else (real(name, *args) or object())
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(voice, "cpu_features", dict)
 
 
 def test_without_the_extra_voice_names_the_install_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     finds(monkeypatch, "ptts")
-    assert voice.problem() == voice.INSTALL_HINT
+    assert voice.problem(system=LINUX) == voice.INSTALL_HINT
     assert "uv sync --extra voice" in voice.INSTALL_HINT
     assert "--extra all" in voice.INSTALL_HINT
     finds(monkeypatch)
-    assert voice.problem() is None
+    assert voice.problem(system=LINUX) is None
 
 
 def test_on_python_315_voice_says_listening_has_no_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     finds(monkeypatch, "onnx_asr")
-    hint = voice.problem((3, 15))
+    hint = voice.problem((3, 15), LINUX)
     assert hint is not None and "no build for Python 3.15" in hint
-    assert voice.problem((3, 13)) == voice.INSTALL_HINT
+    assert voice.problem((3, 13), LINUX) == voice.INSTALL_HINT
     finds(monkeypatch, "onnx_asr", "ptts")
-    assert voice.problem((3, 15)) == voice.INSTALL_HINT
+    assert voice.problem((3, 15), LINUX) == voice.INSTALL_HINT
+
+
+SYSTEMS = [
+    (("win32", "AMD64"), True),
+    (("win32", "ARM64"), True),
+    (("linux", "x86_64"), True),
+    (("linux", "aarch64"), True),
+    (("darwin", "arm64"), True),
+    (("darwin", "x86_64"), False),  # an Intel Mac: onnxruntime has no build
+    (("linux", "armv7l"), False),
+    (("freebsd14", "amd64"), False),
+]
+
+
+@pytest.mark.parametrize(("system", "builds"), SYSTEMS)
+def test_voice_says_where_it_has_no_build(
+    monkeypatch: pytest.MonkeyPatch, system: tuple[str, str], builds: bool
+) -> None:
+    finds(monkeypatch, *voice.MODULES)  # there, the extra installs none of them
+    assert voice.problem(system=system) == (
+        voice.INSTALL_HINT if builds else voice.NO_BUILD_HINT
+    )
+
+
+@pytest.mark.parametrize(("system", "builds"), SYSTEMS)
+def test_the_extra_installs_its_packages_where_voice_has_a_build(
+    system: tuple[str, str], builds: bool
+) -> None:
+    import tomllib
+
+    markers = pytest.importorskip("packaging.markers")
+    project = tomllib.loads(
+        (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    where = {
+        "sys_platform": system[0],
+        "platform_machine": system[1],
+        "python_version": "3.13",
+        "python_full_version": "3.13.0",
+    }
+    for requirement in project["project"]["optional-dependencies"]["voice"]:
+        marker = requirement.partition(";")[2]
+        assert marker and markers.Marker(marker).evaluate(where) is builds, requirement
+
+
+@pytest.mark.parametrize(
+    ("system", "features", "said"),
+    [
+        (("win32", "AMD64"), {"AVX2": False, "FMA3": True, "F16C": True}, True),
+        (LINUX, {"AVX2": True, "FMA3": True, "F16C": False}, True),
+        (LINUX, {"AVX2": True, "FMA3": True, "F16C": True}, False),
+        (LINUX, {}, False),  # a numpy that doesn't say: ptts is tried
+        (("linux", "aarch64"), {"AVX2": False}, False),
+        (("darwin", "arm64"), {"AVX2": False}, False),
+    ],
+)
+def test_a_processor_ptts_cant_run_on_is_said_before_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+    system: tuple[str, str],
+    features: dict[str, bool],
+    said: bool,
+) -> None:
+    finds(monkeypatch)
+    monkeypatch.setattr(voice, "cpu_features", lambda: features)
+    assert (voice.problem(system=system) == voice.OLD_PROCESSOR_HINT) is said
+
+
+def test_the_processors_features_come_from_numpy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+
+    features = voice.cpu_features()
+    assert features and all(isinstance(on, bool) for on in features.values())
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        assert {"AVX2", "FMA3", "F16C"} <= features.keys()
+    moved = types.ModuleType("numpy._core._multiarray_umath")
+    monkeypatch.setitem(sys.modules, "numpy._core._multiarray_umath", moved)
+    assert voice.cpu_features() == {}
 
 
 def importing(monkeypatch: pytest.MonkeyPatch, error: Exception) -> list[str]:
@@ -662,7 +820,7 @@ def test_ctrl_c_while_hearing_cancels() -> None:
 def test_a_reply_is_read_aloud_without_its_markdown() -> None:
     tts = FakeTTS()
     talk, sd, ui = make_voice(tts=tts)
-    talk.speak("**Done.** The lights are off.\n\n(A note of Hearth's own.)")
+    talk.speak("**Done.** The lights are off.")
     wait_played(talk)
     assert tts.said == [("Done. The lights are off.", "Juniper")]
     sound = sd.outputs[0].sound()
@@ -682,8 +840,19 @@ def test_speech_plays_at_the_speakers_own_rate_when_they_refuse_24_khz() -> None
 def test_a_reply_with_nothing_to_say_is_not_read() -> None:
     tts = FakeTTS()
     talk, sd, _ = make_voice(tts=tts)
-    talk.speak("(Stopped: you said no to bash.)")
+    talk.speak("---")
     assert tts.said == [] and sd.outputs == []
+
+
+def test_a_reply_that_is_only_hearths_note_says_where_it_is() -> None:
+    from hearth.agent import DECLINED_NOTE
+
+    tts = FakeTTS()
+    talk, _, _ = make_voice(tts=tts)
+    talk.speak(DECLINED_NOTE.format(tool="bash"))
+    wait_played(talk)
+    assert tts.said == [(voice.ALL_ON_SCREEN, "Juniper")]
+    talk.quiet()
 
 
 def test_quiet_stops_the_reply_being_read() -> None:
@@ -719,6 +888,42 @@ def test_speakers_that_wont_open_are_said_at_once() -> None:
     talk, _, ui = make_voice(FakeSd(devices=False))
     talk.speak("The lights are off.")
     assert ui.said == ["Can't open the speakers: Error querying device -1."]
+
+
+def test_speakers_that_open_but_wont_start_are_let_go() -> None:
+    sd = FakeSd()
+    sd.output_start_error = PortAudioError("Device unavailable", -9985)
+    talk, _, ui = make_voice(sd)
+    talk.speak("The lights are off.")
+    talk.speak("The door is locked.")
+    assert ui.said == ["Can't use the speakers: ('Device unavailable', -9985)."] * 2
+    # sounddevice closes a stream only when told to.
+    assert sd.events == ["abort output", "close output"] * 2
+    assert talk._speech is None
+
+
+@pytest.mark.parametrize("when", ["open", "start"])
+def test_ctrl_c_as_the_speakers_open_stops_the_reading(when: str) -> None:
+    sd = FakeSd()
+    if when == "open":
+        sd.output_open_error = KeyboardInterrupt()
+    else:
+        sd.output_start_error = KeyboardInterrupt()
+    talk, _, ui = make_voice(sd)
+    talk.speak("The lights are off.")  # and the chat goes on
+    assert talk._speech is None and ui.said == []
+    assert sd.events == ([] if when == "open" else ["abort output", "close output"])
+
+
+def test_ctrl_c_while_the_reading_stops_still_lets_the_speakers_go() -> None:
+    talk, sd, ui = make_voice()
+    talk.speak("The lights are off.")
+    speech = talk._speech
+    sd.abort_error = KeyboardInterrupt()
+    talk.quiet()  # and the chat goes on
+    assert speech is not None and speech.player.done.is_set()
+    assert sd.events == ["abort output", "close output"]
+    assert ui.said == []
 
 
 def test_the_player_ends_after_its_last_chunk_and_fills_gaps_with_silence() -> None:
@@ -907,6 +1112,50 @@ def test_what_was_said_is_a_message_even_with_a_slash(
     assert users(agent) == ["/reset"]
 
 
+def test_ctrl_c_at_the_prompt_stops_the_reply_being_read(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    voices: Voices,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    keys: list[str | BaseException] = ["hi", KeyboardInterrupt(), "/exit"]
+
+    def read(prompt: str = "") -> str:
+        key = keys.pop(0)
+        if isinstance(key, BaseException):
+            raise key
+        return key
+
+    monkeypatch.setattr("builtins.input", read)
+    monkeypatch.setattr(cli, "lines_waiting", lambda: False)
+    assert cli.repl(agent, client, ui, voice_on=True) == 0
+    talk = voices.started[0]
+    assert talk.spoken == ["Hello from the NPU"]
+    # The Ctrl-C after the reply is the second quiet.
+    assert talk.calls == ["quiet", "speak", "quiet", "quiet", "close"]
+
+
+def test_a_turn_that_failed_is_not_read(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    voices: Voices,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+
+    def run(text: str, *args: Any) -> str:
+        raise KeyboardInterrupt  # Ctrl-C while the model writes
+
+    monkeypatch.setattr(agent, "run", run)
+    at_keyboard(monkeypatch, "hi", "/exit")
+    assert cli.repl(agent, client, ui, voice_on=True) == 0
+    assert voices.started[0].spoken == []
+    assert "(stopped)" in output(ui)
+
+
 def test_an_empty_block_does_not_record(
     settings: Settings,
     tmp_path: Path,
@@ -1088,19 +1337,36 @@ def test_agree_takes_only_a_yes(
     assert asked == ["Download them now? [y]es / [n]o: "]
 
 
-@pytest.mark.parametrize("installed", [True, False])
+PY315 = "Listening needs onnxruntime, which has no build for Python 3.15 yet"
+
+
+@pytest.mark.parametrize(
+    ("hint", "extra", "line"),
+    [
+        (None, "voice installed", "Voice: report for"),
+        (voice.INSTALL_HINT, "voice not installed", None),
+        # Installed, but it can't run: the doctor says why.
+        (PY315, "voice unavailable", f"Voice: {PY315}."),
+        (voice.OLD_PROCESSOR_HINT, "voice unavailable", "Voice: Voice's speech needs"),
+    ],
+)
 def test_doctor_says_whether_voice_is_installed(
     settings: Settings,
     ui: cli.TerminalUI,
     monkeypatch: pytest.MonkeyPatch,
-    installed: bool,
+    hint: str | None,
+    extra: str,
+    line: str | None,
 ) -> None:
-    monkeypatch.setattr(voice, "problem", lambda: None if installed else "install")
+    monkeypatch.setattr(voice, "problem", lambda: hint)
     monkeypatch.setattr(voice, "report", lambda home: f"Voice: report for {home}.")
     cli.doctor_mcp(settings, ui)
     text = output(ui)
-    assert ("voice installed" if installed else "voice not installed") in text
-    assert ("Voice: report for" in text) is installed
+    assert f", {extra}\n" in text
+    if line is None:
+        assert "Voice:" not in text
+    else:
+        assert line in text and text.count("Voice:") == 1
 
 
 # -- the calls into the extra's packages, with stand-ins for them
@@ -1113,6 +1379,25 @@ def test_sounddevice_is_imported_when_it_loads(monkeypatch: pytest.MonkeyPatch) 
     assert LOAD_SOUNDDEVICE() is module
 
 
+def switch_at_import(
+    monkeypatch: pytest.MonkeyPatch, switch: str, *modules: str
+) -> dict[str, str | None]:
+    """The environment variable `switch` as each of `modules` is imported:
+    the libraries read their telemetry switches then, not later."""
+    seen: dict[str, str | None] = {}
+    real = builtins.__import__
+
+    def fake(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name in modules:
+            seen[name] = os.environ.get(switch)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setenv(switch, "")  # so that it is put back as it was
+    monkeypatch.delenv(switch)
+    monkeypatch.setattr(builtins, "__import__", fake)
+    return seen
+
+
 def test_download_uses_hugging_face_without_its_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1120,10 +1405,10 @@ def test_download_uses_hugging_face_without_its_telemetry(
     hub = types.ModuleType("huggingface_hub")
     hub.hf_hub_download = lambda repo, path, **kw: fetched.append(path)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
+    seen = switch_at_import(monkeypatch, "HF_HUB_DISABLE_TELEMETRY", "huggingface_hub")
     voice.download(tmp_path)
     assert len(fetched) == 9
-    assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert seen == {"huggingface_hub": "1"}
 
 
 def test_the_listener_loads_parakeet_int8_from_its_folder(
@@ -1136,15 +1421,21 @@ def test_the_listener_loads_parakeet_int8_from_its_folder(
             calls.append(("recognize", sample_rate))
             return "  Turn off\x1b the   lights. \n"
 
+    def load_model(*args: Any, **kwargs: Any) -> Model:
+        calls.append(("load", args, kwargs))
+        return Model()
+
     asr = types.ModuleType("onnx_asr")
-    asr.load_model = lambda *a, **kw: calls.append(("load", a, kw)) or Model()  # type: ignore[attr-defined]
+    asr.load_model = load_model  # type: ignore[attr-defined]
     runtime = types.ModuleType("onnxruntime")
     runtime.disable_telemetry_events = lambda: calls.append("no telemetry")  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "onnx_asr", asr)
     monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
-    monkeypatch.delenv("ORT_DISABLE_TELEMETRY", raising=False)
+    seen = switch_at_import(
+        monkeypatch, "ORT_DISABLE_TELEMETRY", "onnx_asr", "onnxruntime"
+    )
     listener = voice.Listener.load(tmp_path)
-    assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
+    assert seen == {"onnx_asr": "1", "onnxruntime": "1"}
     assert calls == [
         "no telemetry",
         (

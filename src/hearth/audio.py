@@ -193,7 +193,10 @@ class Player:
         self._chunks.put(None)
 
     def stop(self) -> None:
-        """Stop at once, and let the device go. Safe to call more than once."""
-        self.stream.abort()
-        self.done.set()
-        self.stream.close()
+        """Stop at once, and let the device go, even when Ctrl-C comes while
+        it stops. Safe to call more than once."""
+        try:
+            self.stream.abort()
+        finally:
+            self.done.set()  # the speech thread stops making the rest
+            self.stream.close()

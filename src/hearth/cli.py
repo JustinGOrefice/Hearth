@@ -1410,14 +1410,24 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
     import importlib.util
 
     documents = importlib.util.find_spec("pypdf") is not None
-    talks = voice.problem() is None
+    # Voice can be installed and still not run: on Python 3.15, say.
+    hint = voice.problem()
+    talks = (
+        "installed"
+        if hint is None
+        else "not installed"
+        if hint == voice.INSTALL_HINT
+        else "unavailable"
+    )
     ui.info(
         f"Extras: mcp {'installed' if extra_installed() else 'not installed'}, "
         f"documents {'installed' if documents else 'not installed'}, "
-        f"voice {'installed' if talks else 'not installed'}"
+        f"voice {talks}"
     )
-    if talks:
+    if hint is None:
         ui.info(voice.report(settings.home))
+    elif hint != voice.INSTALL_HINT:
+        ui.info(f"Voice: {hint}.")
     path = settings.mcp_config_path
     config = load_config(path)
     own = schema_tokens(default_tools(settings.search_url).values())

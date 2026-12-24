@@ -1,9 +1,10 @@
 > **Tried in parts, not yet by someone talking to it.** Hearth's voice code
 > ran with both real models on a Ryzen AI laptop in Windows, in December 2026
-> (#168): it heard a recorded command, and made a reply into speech for a
-> stand-in that played nothing. Recording from the microphone, in Windows and
-> in WSL, was tried with the sketch this code grew from. See
-> [Not checked](#not-checked). Please correct the page when you use it.
+> (#168): it heard a command spoken by Windows' own speech voice, and made a
+> reply into speech for a stand-in that played nothing. Before this code, a
+> trial of the same two models on a desktop, in WSL2, heard all 20 commands
+> one person read into its microphone. See [Not checked](#not-checked).
+> Please correct the page when you use it.
 
 Hearth can listen, and read its replies aloud. With voice on, press Enter on an
 empty line, say what you want, and press Enter again. Hearth shows the words it
@@ -24,12 +25,23 @@ uv sync --extra voice    # or --extra all, for every optional extra
 `uv sync` installs only the extras it is given, so `--extra voice` alone
 removes the others you had.
 
-What else each system needs:
+Voice runs where onnxruntime, which the model that listens runs on, has a
+build. What else each system needs:
 
-- **Windows and macOS:** nothing. The sound library, PortAudio, comes with the
-  extra.
-- **Linux:** PortAudio, such as `sudo apt install libportaudio2` on Debian and
-  Ubuntu.
+- **Windows:** nothing. The sound library, PortAudio, comes with the extra.
+- **macOS 14 or later, on Apple silicon:** nothing, as in Windows. On an Intel
+  Mac the extra installs nothing, and `hearth --doctor` says voice is
+  unavailable. On macOS 13 or older, `uv sync --extra voice` fails, and so
+  does `--extra all`.
+- **Linux on x86-64 or ARM:** PortAudio, such as
+  `sudo apt install libportaudio2` on Debian and Ubuntu, and glibc 2.28 or
+  later. With an older glibc, or with musl as in Alpine, there is no build,
+  and `uv sync --extra voice` and `--extra all` fail: use
+  `uv sync --extra documents --extra mcp` for the other extras. On other
+  processors, the extra installs nothing.
+- **An x86-64 processor:** ptts's builds for Windows and Linux, which run
+  Phonon, need AVX2, FMA and F16C, as ptts's own notes say. Some Pentium,
+  Celeron and Atom chips lack them: there, voice says so and stays off.
 - **WSL2:** the microphone and speakers come through WSLg, Windows' own
   sound, which PortAudio reaches through ALSA's PulseAudio plugin:
 
@@ -45,7 +57,8 @@ What else each system needs:
   on, has no build for it. Hearth's own `.python-version` is 3.13.
 
 `hearth --doctor` says whether the extra is installed, which microphone and
-speakers voice would use, and whether the models are downloaded.
+speakers voice would use, and whether the models are downloaded. When voice
+can't run, it says `voice unavailable` and why.
 
 ## The models
 
@@ -87,9 +100,12 @@ quantized to int8 by Ilya Stupakov
   put right and send, where the terminal has a line editor (Linux, macOS and
   WSL do). Spoken file names can come out as words or with a stray space, such
   as `notes. txt`.
-- **The reply:** read aloud without its Markdown, and without code, tables or
-  Hearth's own notes in parentheses. "The rest is on the screen." says when
-  something was left out. A web address is read as its site's name.
+- **The reply:** read aloud without its Markdown, and without code blocks,
+  tables or Hearth's own notes, the ones in parentheses that say what Hearth
+  did, such as stopping at its step limit. "The rest is on the screen." says
+  when something was left out, and "The reply is on the screen." when nothing
+  was left to read. Code within a line is read, such as a file name, and a
+  web address is read as its site's name.
 - **Stopping it:** the next Enter or Ctrl-C at the prompt stops the reply being
   read. You can type while it reads.
 - **Questions:** a tool's question, such as `Allow bash?`, is still typed.
@@ -114,17 +130,20 @@ not counted. Each part was timed on its own, and the parts are added up.
 | Recording stops | not timed | 0.05 s |
 | Hearing it (Parakeet, on the CPU) | 0.07 s | 0.15 s |
 | The model's turn, tool call included | 1.5 s (`bonsai-2:27b`) | 30.3 s (`Qwen3.5-4B-NPU`) |
-| First sound (Phonon, on the CPU) | 0.04 s | 0.04 s |
+| First sound (Phonon, on the CPU) | 0.04 s | 0.05 s |
 | **Sum** | **1.6 s** | **about 30.5 s** |
 
 - **The desktop** (Ryzen 7 9800X3D, in WSL2) was timed on 2026-12-23, in a
   trial of the two models before this code was written (#168). The model's
   turn is the median of 5 runs of the benchmark's `home-lights-off`.
 - **The laptop** (Ryzen AI 9 365, in Windows) ran Hearth's own code on
-  2026-12-23. The speech parts are medians of 10, with the laptop charging.
-  The model's turn is the median of 5 runs of `home-lights-off` in voice mode,
-  on battery; all 5 passed, in 2 steps. "Recording stops" comes from the
-  sketch this code grew from.
+  2026-12-23. Hearing is the median of 10, with the laptop charging. The
+  first sound, from `Speaker.say` to sound reaching a stand-in for the
+  speakers that asks for 2.7 ms at a time, is the median of 10 on 2026-12-24,
+  on battery at 8%: ptts gave its first piece of speech after 0.046 s. The
+  model's turn is the median of 5 runs of `home-lights-off` in voice mode, on
+  battery; all 5 passed, in 2 steps. "Recording stops" comes from the sketch
+  this code grew from.
 - **The NPU misses the aim threefold.** Each of the turn's two steps reads the
   prompt again, about 3,500 tokens, in 7.7 s, and the model writes about 10
   tokens a second: 107 tokens for the tool call, then 31 for the answer.
@@ -139,9 +158,12 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 ## When it doesn't work
 
-- **"The microphone gave only silence."** It is muted, or the system keeps
-  programs from it. In Windows: Settings > Privacy & security > Microphone,
-  and let desktop apps use it.
+- **"The microphone gave only silence."** It is probably muted, or the system
+  keeps programs from it. In Windows: Settings > Privacy & security >
+  Microphone, and let desktop apps use it. Whether a muted or blocked
+  microphone gives silence, rather than noise, was not checked.
+- **"Voice has no build for this system"** or **"Voice's speech needs a
+  processor with AVX2"**: see [Installing](#installing).
 - **"Can't open the microphone"** or **"no microphone found"** in
   `hearth --doctor`: in WSL, see [Installing](#installing). A microphone or
   headset plugged in after Hearth started is found only once Hearth starts
@@ -154,10 +176,13 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 ## Not checked
 
-- Hearth's own recording, with a person talking into a microphone: only the
-  sketch it came from recorded speech, on the laptop's microphone in Windows
-  and in WSL.
+- Hearth's own recording, with a person talking into a microphone. On the
+  laptop, the sketch this code grew from recorded only a quiet room, in
+  Windows and in WSL. The one person who talked to the models did so in the
+  desktop trial before this code (#168).
 - Hearing a reply: playback was tried with a stand-in for the speakers, so
   nothing has been heard through Hearth yet.
-- macOS, and Linux outside WSL.
+- macOS, Linux outside WSL, and Windows on Arm.
+- A processor without AVX2: the check that turns voice off there was tried
+  only with numpy's answer replaced.
 - The delay of the speakers themselves.
