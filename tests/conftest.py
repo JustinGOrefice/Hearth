@@ -12,6 +12,18 @@ def no_python_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("hearth.agent.bash_pythons", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def no_sound_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests off the real microphone and speakers, which `hearth
+    --doctor` would list. A test that needs sounddevice hands in a stand-in."""
+    from hearth import voice
+
+    def refuse() -> Any:
+        raise voice.VoiceError("The tests use no sound devices")
+
+    monkeypatch.setattr(voice, "load_sounddevice", refuse)
+
+
 @pytest.fixture
 def ansi_code_page(monkeypatch: pytest.MonkeyPatch) -> None:
     """Read a file opened without an encoding as Windows does: as cp1252.

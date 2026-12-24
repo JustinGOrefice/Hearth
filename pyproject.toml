@@ -33,9 +33,26 @@ mcp = [
     "mcp>=2.3,<3",
     "keyring>=25",
 ]
+# Push-to-talk voice in the chat (#168): Parakeet to listen and Phonon to
+# speak, both on the CPU. Both packages change often, so they are pinned, and
+# voice.py pins the models' revisions.
+#
+# onnxruntime, which onnx-asr needs, has builds only for 64-bit Windows,
+# Linux on x86-64 or 64-bit ARM (aarch64), and Macs with Apple silicon, so on
+# other systems the extra installs nothing, and `all` still installs.
+# voice.builds_for says the same. A 32-bit Python on a 64-bit system looks
+# like the 64-bit one here, and there `all` fails (wiki/Voice.md). onnxruntime
+# has no build for Python 3.15 yet, so there the extra leaves listening out.
+# In each case `hearth --doctor` says why voice is unavailable.
+voice = [
+    "ptts==0.10.1; (sys_platform == 'win32' and platform_machine != 'x86') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "onnx-asr[cpu,hub]==0.13.0; python_version < '3.15' and ((sys_platform == 'win32' and platform_machine != 'x86') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
+    "sounddevice>=0.5.6; (sys_platform == 'win32' and platform_machine != 'x86') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "numpy>=2; (sys_platform == 'win32' and platform_machine != 'x86') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+]
 # Every optional extra. Later extras join this one; CI installs it.
 all = [
-    "hearth-assistant[documents,mcp]",
+    "hearth-assistant[documents,mcp,voice]",
 ]
 
 [dependency-groups]

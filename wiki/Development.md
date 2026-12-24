@@ -16,6 +16,8 @@ src/hearth/
 ├── reminders.py     # reminders.json, and reading "tomorrow 9am" or "every weekday at 9"
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── times.py         # the dates and times in a call, in words, for the question before it
+├── voice.py         # voice in the chat: a reply made speakable, the models' download, listening and speaking
+├── audio.py         # recording from the microphone and playing to the speakers (voice extra)
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form
@@ -46,6 +48,15 @@ local port, and behind a fake OAuth authorization server. Without the `mcp`
 extra they are skipped. A new optional extra joins `all` in `pyproject.toml`,
 and CI installs `all`. Only `mcp_client.py`, `mcp_auth.py` and the
 benchmark's `fake_mcp.py` import the SDK; the rest of Hearth works without it.
+
+The voice tests (`tests/test_voice.py`) need no microphone, speakers or
+models: they hand in stand-ins for sounddevice, Parakeet, Phonon and the
+download. Only `voice.load_sounddevice` imports sounddevice, and
+`tests/conftest.py` puts a refusal in its place for every test, so no test
+needs PortAudio. Only `audio.py` needs numpy at import, and it takes
+sounddevice as an argument; `voice.py` imports the extra's packages inside the
+functions that use them. Without the voice extra, `tests/test_voice.py` is
+skipped as a whole, since it needs numpy.
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`. That job, `Lint, types,
@@ -123,7 +134,9 @@ same scan before a commit. Pull requests also receive a dependency
 review, and Dependabot checks Python and GitHub Actions dependencies weekly.
 Its minor and patch updates of Python packages turn on auto-merge
 (`.github/workflows/dependabot-auto-merge.yml`), so they merge once the
-required checks pass; major updates wait for a person.
+required checks pass; major updates wait for a person. So do updates to
+voice's `ptts` and `onnx-asr`, security fixes included, which come one per pull
+request: CI tries voice only with stand-ins, so someone has to listen (#168).
 
 Every action in the workflows is pinned to a commit, with its version in a
 comment (`actions/checkout@3d3c42e… # v7.0.1`), so a tag moved by an action's

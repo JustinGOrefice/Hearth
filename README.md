@@ -21,6 +21,9 @@ these:
 [MCP servers](https://github.com/JustinGOrefice/Hearth/wiki/MCP-Servers) you
 connect add tools that reach wherever their servers do. Their tools ask too,
 unless you list them as read-only.
+[Voice](https://github.com/JustinGOrefice/Hearth/wiki/Voice) sends nothing you
+say anywhere: Hearth asks before it downloads its two models, once, from
+Hugging Face.
 
 ## Quick start
 
@@ -44,6 +47,7 @@ The documentation is in the [wiki](https://github.com/JustinGOrefice/Hearth/wiki
 - [MCP servers](https://github.com/JustinGOrefice/Hearth/wiki/MCP-Servers): tools from other programs, and signing in to them
 - [Home Assistant](https://github.com/JustinGOrefice/Hearth/wiki/Home-Assistant): lights, switches and thermostats (tried on a test instance)
 - [Everyday tools](https://github.com/JustinGOrefice/Hearth/wiki/Everyday-Tools): notes, email and calendar
+- [Voice](https://github.com/JustinGOrefice/Hearth/wiki/Voice): talk to Hearth and hear its replies, with both models on your computer
 - [Running on the NPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-the-NPU): Lemonade Server on a Ryzen AI NPU, and the stream fixes it needs
 - [Running on a GPU](https://github.com/JustinGOrefice/Hearth/wiki/Running-on-a-GPU): Ollama on an NVIDIA or AMD graphics card, and its results
 - [Keeping steps few and short](https://github.com/JustinGOrefice/Hearth/wiki/Keeping-Steps-Short): how the agent keeps small models on task

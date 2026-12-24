@@ -19,6 +19,9 @@ these:
   that server, which may be on another computer, as Google's mail server is.
   A tool you listed under `read_only` runs without asking.
 
+[Voice](Voice) sends nothing you say anywhere: its two models run on your
+computer. Hearth asks before it downloads them, once, from Hugging Face.
+
 ## Pages
 
 - [Getting started](Getting-Started): install Hearth and start chatting
@@ -27,6 +30,7 @@ these:
 - [MCP servers](MCP-Servers): tools from other programs, and signing in to them
 - [Home Assistant](Home-Assistant): lights, switches and thermostats (tried on a test instance)
 - [Everyday tools](Everyday-Tools): notes, email and calendar (a draft)
+- [Voice](Voice): talk to Hearth and hear its replies, with both models on your computer (tried in parts)
 - [Running on the NPU](Running-on-the-NPU): Lemonade Server on a Ryzen AI NPU, and the stream fixes it needs
 - [Running on a GPU](Running-on-a-GPU): Ollama on an NVIDIA or AMD graphics card, and its results
 - [Keeping steps few and short](Keeping-Steps-Short): how the agent keeps small models on task

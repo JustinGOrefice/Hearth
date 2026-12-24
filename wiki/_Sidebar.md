@@ -6,6 +6,7 @@
 - [MCP servers](MCP-Servers)
 - [Home Assistant](Home-Assistant)
 - [Everyday tools](Everyday-Tools)
+- [Voice](Voice)
 - [Running on the NPU](Running-on-the-NPU)
 - [Running on a GPU](Running-on-a-GPU)
 - [Keeping steps few and short](Keeping-Steps-Short)

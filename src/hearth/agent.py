@@ -380,6 +380,8 @@ _MISBUILT = re.compile(
 # declined and to ask them how to proceed, a model sent the same bash command
 # three more times, to be asked about each, until the user stopped it (#230).
 DECLINED_NOTE = "(Stopped: you said no to {tool}. Say how you would like to go on.)"
+# The turn's reply when it reached HEARTH_MAX_STEPS.
+STEPS_NOTE = "(Stopped after {steps} steps. Say 'continue' to let me keep going.)"
 # The result of each call in the same reply after the one the user said no to.
 # They are not run, and not asked about.
 NOT_RUN = "Not run: the user said no to an earlier call in this reply."
@@ -1391,10 +1393,7 @@ class Agent:
         except BaseException:
             self._repair_history()
             raise
-        note = (
-            f"(Stopped after {self.settings.max_steps} steps. Say 'continue' to let "
-            "me keep going.)"
-        )
+        note = STEPS_NOTE.format(steps=self.settings.max_steps)
         self.messages.append({"role": "assistant", "content": note})
         self.ui.notice(note)
         return note
@@ -1501,6 +1500,7 @@ class Agent:
             else None,
             mcp_servers=self.mcp_servers,
             mcp_instructions=self.mcp_instructions,
+            voice=self.settings.voice,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)
