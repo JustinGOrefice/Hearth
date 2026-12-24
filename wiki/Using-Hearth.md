@@ -365,8 +365,8 @@ photo of a whiteboard, a chart (#169).
   the button?`. The model decides when to use it. In a test of seven
   follow-ups on the laptop, plugged in, it looked again for three, which
   took 96 to 172 s, and answered the others from the first reading in 19 to
-  48 s. One of those was wrong to: asked to read the text in the picture
-  again, it gave the summary it already had. To be sure of a new look,
+  48 s. One of those needed a new look: asked to read the text in the
+  picture again, it gave the summary it already had. To be sure of a new look,
   attach the image again with your question. Hearth holds the pictures in
   memory for this, up to about 37 MB of a conversation's newest. A resumed
   conversation goes back to the image's file, as it is by then, and has no
