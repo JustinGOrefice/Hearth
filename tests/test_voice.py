@@ -694,6 +694,16 @@ def test_quiet_stops_the_reply_being_read() -> None:
     talk.quiet()  # nothing playing: nothing to do
 
 
+def test_a_new_reply_stops_the_one_still_being_read() -> None:
+    talk, sd, _ = make_voice()
+    talk.speak("The lights are off.")
+    first = talk._speech
+    talk.speak("The door is locked.")
+    assert first is not None and first.player.stream.aborted.is_set()
+    assert talk._speech is not first
+    talk.quiet()
+
+
 def test_a_reply_that_cant_be_made_into_speech_is_said_at_the_next_prompt() -> None:
     talk, _, ui = make_voice(tts=FakeTTS(ValueError("nothing to synthesize")))
     talk.speak("The lights are off.")
@@ -895,6 +905,20 @@ def test_what_was_said_is_a_message_even_with_a_slash(
     at_keyboard(monkeypatch, "", "/exit")
     assert cli.repl(agent, client, ui, voice_on=True) == 0
     assert users(agent) == ["/reset"]
+
+
+def test_an_empty_block_does_not_record(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    voices: Voices,
+) -> None:
+    # Only Enter on an empty line is the key to talk.
+    agent, client = make_agent(settings, tmp_path, ui)
+    at_keyboard(monkeypatch, '"""', '"""', "/exit")
+    assert cli.repl(agent, client, ui, voice_on=True) == 0
+    assert "listen" not in voices.started[0].calls
 
 
 def test_slash_voice_turns_voice_on_and_off(

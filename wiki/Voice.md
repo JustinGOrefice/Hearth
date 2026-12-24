@@ -65,8 +65,7 @@ Face, about 711 MB, into `~/.hearth/voice` (`HEARTH_HOME`'s `voice` folder):
 - **What the download sends:** no Hugging Face token, even if one is saved,
   and with Hugging Face's telemetry off. onnxruntime's usage data, which its
   Linux build sends by default, is turned off too.
-- **In memory:** the two models take about 1 GB once loaded. Loading them
-  took 2.5 s on the laptop.
+- **In memory:** the two models take about 1 GB once loaded.
 - **Phonon:** its makers don't say what it was trained on.
 
 Speech recognition uses Parakeet TDT 0.6B v2 by NVIDIA
@@ -106,7 +105,37 @@ the input is not a terminal. VS Code's chat (`hearth serve`) has no voice.
 
 ## How long it takes
 
-TIMINGS
+The aim was about 10 s from the end of "Turn off the kitchen lights." to the
+first sound of the reply (#168). The time you take to check the words heard is
+not counted. Each part was timed on its own, and the parts are added up.
+
+| Part | Desktop, Ollama on an RTX 4080 SUPER | Laptop, Lemonade on the Ryzen AI NPU |
+|---|---|---|
+| Recording stops | not timed | 0.05 s |
+| Hearing it (Parakeet, on the CPU) | 0.07 s | 0.15 s |
+| The model's turn, tool call included | 1.5 s (`bonsai-2:27b`) | 30.3 s (`Qwen3.5-4B-NPU`) |
+| First sound (Phonon, on the CPU) | 0.04 s | 0.04 s |
+| **Sum** | **1.6 s** | **about 30.5 s** |
+
+- **The desktop** (Ryzen 7 9800X3D, in WSL2) was timed on 2026-12-23, in a
+  trial of the two models before this code was written (#168). The model's
+  turn is the median of 5 runs of the benchmark's `home-lights-off`.
+- **The laptop** (Ryzen AI 9 365, in Windows) ran Hearth's own code on
+  2026-12-23. The speech parts are medians of 10, with the laptop charging.
+  The model's turn is the median of 5 runs of `home-lights-off` in voice mode,
+  on battery; all 5 passed, in 2 steps. "Recording stops" comes from the
+  sketch this code grew from.
+- **The NPU misses the aim threefold.** Each of the turn's two steps reads the
+  prompt again, about 3,500 tokens, in 7.7 s, and the model writes about 10
+  tokens a second: 107 tokens for the tool call, then 31 for the answer.
+- **Voice mode's part of the prompt** adds 78 tokens, about 0.2 s a turn. With
+  it and without it, `home-lights-off` passed 5 of 5. Five other tasks of the
+  house, the calendar, email and reminders passed 7 of 10 both ways, in 2
+  runs each.
+- **Not counted:** opening the speakers for each reply, which was not timed
+  (opening the microphone took about 0.14 s), and the speakers' own delay.
+- **Loading:** both models took 2.75 s to load on the laptop, once, when voice
+  starts.
 
 ## When it doesn't work
 
