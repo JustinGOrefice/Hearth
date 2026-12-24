@@ -12,6 +12,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import platform
+import signal
 import sys
 import threading
 import time
@@ -67,6 +69,7 @@ class FakeInput:
 
     def start(self) -> None:
         self.sd.events.append("start")
+        self.sd.press("start input")
         for block in self.sd.blocks:
             self.callback(block.reshape(-1, 1), block.size, None, None)
 
@@ -107,6 +110,7 @@ class FakeOutput:
         if self.sd.output_start_error is not None:
             raise self.sd.output_start_error
         threading.Thread(target=self._run, daemon=True).start()
+        self.sd.press("start output")
 
     def _run(self) -> None:
         while not self.aborted.is_set():
@@ -158,22 +162,31 @@ class FakeSd:
         self.devices = devices
         self.events: list[str] = []
         self.outputs: list[FakeOutput] = []
-        # What opening, starting or aborting the speakers raises, if anything.
-        self.output_open_error: BaseException | None = None
+        # What starting or aborting the speakers raises, if anything.
         self.output_start_error: BaseException | None = None
         self.abort_error: BaseException | None = None
+        # Where Ctrl-C is pressed: "open input", "start input", "open output"
+        # or "start output".
+        self.ctrl_c_at: str | None = None
+
+    def press(self, at: str) -> None:
+        # As PortAudio's C call returns, which is when Python acts on it.
+        if self.ctrl_c_at == at:
+            signal.raise_signal(signal.SIGINT)
 
     def InputStream(self, **settings: Any) -> FakeInput:  # noqa: N802 - as sounddevice
         if not self.devices:
             raise PortAudioError("Error querying device -1")
-        return FakeInput(self, **settings)
+        stream = FakeInput(self, **settings)
+        self.press("open input")
+        return stream
 
     def OutputStream(self, **settings: Any) -> FakeOutput:  # noqa: N802 - as sounddevice
         if not self.devices:
             raise PortAudioError("Error querying device -1")
-        if self.output_open_error is not None:
-            raise self.output_open_error
-        return FakeOutput(self, **settings)
+        stream = FakeOutput(self, **settings)
+        self.press("open output")
+        return stream
 
     def query_devices(self, kind: str | None = None) -> dict[str, Any]:
         if not self.devices:
@@ -310,6 +323,8 @@ def wait_played(talk: voice.Voice) -> None:
             "Yoga – 6:00 to 7:00 PM, on 2026-12-24.",
         ),
         ("Pages 3 — 5", "Pages 3 to 5."),
+        ("Call: 1:30 PM – 2:30 PM", "Call: 1:30 PM to 2:30 PM."),
+        ("10am–11am, or 10 a.m. — 11 a.m.", "10am to 11am, or 10 a.m. to 11 a.m."),
         # A no-break space parts words, as a space does.
         ("At 2\u202fPM, with Alice\u00a0Chen", "At 2 PM, with Alice Chen."),
         ("Sent by Alice <alice@example.com>.", "Sent by Alice alice@example.com."),
@@ -326,14 +341,17 @@ def wait_played(talk: voice.Voice) -> None:
             "See [Python](https://en.wikipedia.org/wiki/Python_(language)) for more.",
             "See Python for more.",
         ),
+        ("![chart](https://example.com/a_(b).png) Here it is.", "Here it is."),
         ("#\nThe lights are off.", "The lights are off."),
         ("# Lights #\nAll off", "Lights. All off."),
         ("Lights\n======\nAll off", "Lights. All off."),
         ("Lights\n---\nAll off", "Lights. All off."),
         ("- milk\n- \n- eggs", "milk. eggs."),
+        ("- milk\n-\n- eggs", "milk. eggs."),
+        ("Lights\n-\nAll off", "Lights. All off."),
         # A paragraph in parentheses the model wrote is read.
         ("Done.\n\n(I can dim the hall too.)", "Done. I can dim the hall too."),
-        ("(1) Off. (2) On", "(1) Off. (2) On."),
+        ("(1) Off. (2) On (dimmed)", "(1) Off. (2) On (dimmed)."),
     ],
 )
 def test_speakable_takes_the_markdown_out(reply: str, spoken: str) -> None:
@@ -436,6 +454,7 @@ def test_on_python_315_voice_says_listening_has_no_build(
 SYSTEMS = [
     (("win32", "AMD64"), True),
     (("win32", "ARM64"), True),
+    (("win32", "x86"), False),  # 32-bit Windows
     (("linux", "x86_64"), True),
     (("linux", "aarch64"), True),
     (("darwin", "arm64"), True),
@@ -450,9 +469,44 @@ def test_voice_says_where_it_has_no_build(
     monkeypatch: pytest.MonkeyPatch, system: tuple[str, str], builds: bool
 ) -> None:
     finds(monkeypatch, *voice.MODULES)  # there, the extra installs none of them
-    assert voice.problem(system=system) == (
-        voice.INSTALL_HINT if builds else voice.NO_BUILD_HINT
-    )
+    hint = voice.problem(system=system)
+    if builds:
+        assert hint == voice.INSTALL_HINT
+    elif system == ("darwin", "x86_64"):  # an Intel Mac, or Rosetta
+        assert hint == f"{voice.NO_BUILD_HINT}. {voice.ROSETTA_HINT}"
+        assert "arm64 Python" in voice.ROSETTA_HINT
+    else:
+        assert hint == voice.NO_BUILD_HINT
+    # It names the builds exactly, so that no system is told it has one.
+    assert "64-bit Python on Windows" in voice.NO_BUILD_HINT
+    assert "64-bit ARM (aarch64)" in voice.NO_BUILD_HINT
+
+
+@pytest.mark.parametrize(("system", "builds"), SYSTEMS)
+def test_voice_finds_the_system_it_runs_on(
+    monkeypatch: pytest.MonkeyPatch, system: tuple[str, str], builds: bool
+) -> None:
+    finds(monkeypatch, *voice.MODULES)
+    monkeypatch.setattr(sys, "platform", system[0])
+    monkeypatch.setattr(platform, "machine", lambda: system[1])
+    monkeypatch.setattr(sys, "maxsize", 2**63 - 1)
+    hint = voice.problem()
+    assert (hint == voice.INSTALL_HINT) is builds
+    assert hint is not None and (hint.startswith(voice.NO_BUILD_HINT) is not builds)
+
+
+@pytest.mark.parametrize("system", [("win32", "AMD64"), ("linux", "aarch64")])
+def test_a_32_bit_python_has_no_build(
+    monkeypatch: pytest.MonkeyPatch, system: tuple[str, str]
+) -> None:
+    # 32-bit Python on 64-bit Windows, or Raspberry Pi OS's on a 64-bit kernel:
+    # the markers take them for the 64-bit one.
+    finds(monkeypatch, *voice.MODULES)
+    assert voice.problem(system=system, sixty_four_bit=False) == voice.NO_BUILD_HINT
+    monkeypatch.setattr(sys, "platform", system[0])
+    monkeypatch.setattr(platform, "machine", lambda: system[1])
+    monkeypatch.setattr(sys, "maxsize", 2**31 - 1)
+    assert voice.problem() == voice.NO_BUILD_HINT
 
 
 @pytest.mark.parametrize(("system", "builds"), SYSTEMS)
@@ -476,10 +530,32 @@ def test_the_extra_installs_its_packages_where_voice_has_a_build(
         assert marker and markers.Marker(marker).evaluate(where) is builds, requirement
 
 
+def test_on_python_315_the_extra_leaves_only_listening_out() -> None:
+    import tomllib
+
+    markers = pytest.importorskip("packaging.markers")
+    project = tomllib.loads(
+        (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    where = {
+        "sys_platform": "win32",
+        "platform_machine": "AMD64",
+        "python_version": "3.15",
+        "python_full_version": "3.15.0",
+    }
+    kept = {
+        requirement.partition("==")[0].partition(">=")[0].partition("[")[0]
+        for requirement in project["project"]["optional-dependencies"]["voice"]
+        if markers.Marker(requirement.partition(";")[2]).evaluate(where)
+    }
+    assert kept == {"ptts", "sounddevice", "numpy"}  # onnx-asr has no build
+
+
 @pytest.mark.parametrize(
     ("system", "features", "said"),
     [
         (("win32", "AMD64"), {"AVX2": False, "FMA3": True, "F16C": True}, True),
+        (LINUX, {"AVX2": True, "FMA3": False, "F16C": True}, True),
         (LINUX, {"AVX2": True, "FMA3": True, "F16C": False}, True),
         (LINUX, {"AVX2": True, "FMA3": True, "F16C": True}, False),
         (LINUX, {}, False),  # a numpy that doesn't say: ptts is tried
@@ -498,11 +574,23 @@ def test_a_processor_ptts_cant_run_on_is_said_before_it_loads(
     assert (voice.problem(system=system) == voice.OLD_PROCESSOR_HINT) is said
 
 
+def test_a_processor_numpy_cant_run_on_is_said_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def old_processor() -> dict[str, bool]:
+        raise RuntimeError(
+            "NumPy was built with baseline optimizations: (X86_V2) but your "
+            "machine doesn't support: (X86_V2)."
+        )
+
+    finds(monkeypatch)
+    monkeypatch.setattr(voice, "cpu_features", old_processor)
+    assert voice.problem(system=LINUX) == voice.OLD_PROCESSOR_HINT
+
+
 def test_the_processors_features_come_from_numpy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import platform
-
     features = voice.cpu_features()
     assert features and all(isinstance(on, bool) for on in features.values())
     if platform.machine().lower() in ("x86_64", "amd64"):
@@ -808,6 +896,43 @@ def test_listen_without_a_microphone_says_why(
     assert ("wsl --shutdown" in ui.said[-1]) is wsl
 
 
+@pytest.mark.parametrize("at", ["open input", "start input"])
+def test_ctrl_c_as_the_microphone_opens_cancels_and_lets_it_go(at: str) -> None:
+    sd = FakeSd()
+    sd.ctrl_c_at = at
+    talk, _, ui = make_voice(sd)
+    assert talk.listen() is None
+    assert ui.said == ["Cancelled."]
+    assert sd.events == (["close"] if at == "open input" else ["start", "close"])
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_ctrl_c_is_held_only_where_python_takes_it() -> None:
+    errors: list[BaseException] = []
+
+    def off_the_main_thread() -> None:  # which takes no signals
+        try:
+            with audio.ctrl_c_held():
+                pass
+        except BaseException as exc:  # noqa: BLE001 - checked below
+            errors.append(exc)
+
+    thread = threading.Thread(target=off_the_main_thread)
+    thread.start()
+    thread.join()
+    assert errors == []
+
+    def someone_elses(signum: int, frame: Any) -> None: ...
+
+    before = signal.signal(signal.SIGINT, someone_elses)
+    try:
+        with audio.ctrl_c_held():
+            assert signal.getsignal(signal.SIGINT) is someone_elses
+        assert signal.getsignal(signal.SIGINT) is someone_elses
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
 def test_ctrl_c_while_hearing_cancels() -> None:
     talk, _, ui = make_voice(listener=FakeListener(KeyboardInterrupt()))
     assert talk.listen() is None
@@ -902,17 +1027,16 @@ def test_speakers_that_open_but_wont_start_are_let_go() -> None:
     assert talk._speech is None
 
 
-@pytest.mark.parametrize("when", ["open", "start"])
-def test_ctrl_c_as_the_speakers_open_stops_the_reading(when: str) -> None:
+@pytest.mark.parametrize("at", ["open output", "start output"])
+def test_ctrl_c_as_the_speakers_open_stops_the_reading(at: str) -> None:
     sd = FakeSd()
-    if when == "open":
-        sd.output_open_error = KeyboardInterrupt()
-    else:
-        sd.output_start_error = KeyboardInterrupt()
+    sd.ctrl_c_at = at
     talk, _, ui = make_voice(sd)
     talk.speak("The lights are off.")  # and the chat goes on
     assert talk._speech is None and ui.said == []
-    assert sd.events == ([] if when == "open" else ["abort output", "close output"])
+    # The speakers it opened are let go.
+    assert sd.events == ["abort output", "close output"]
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_ctrl_c_while_the_reading_stops_still_lets_the_speakers_go() -> None:
@@ -1382,14 +1506,14 @@ def test_sounddevice_is_imported_when_it_loads(monkeypatch: pytest.MonkeyPatch) 
 def switch_at_import(
     monkeypatch: pytest.MonkeyPatch, switch: str, *modules: str
 ) -> dict[str, str | None]:
-    """The environment variable `switch` as each of `modules` is imported:
-    the libraries read their telemetry switches then, not later."""
+    """The environment variable `switch` as each of `modules` is first
+    imported: the libraries read their telemetry switches then, not later."""
     seen: dict[str, str | None] = {}
     real = builtins.__import__
 
     def fake(name: str, *args: Any, **kwargs: Any) -> Any:
         if name in modules:
-            seen[name] = os.environ.get(switch)
+            seen.setdefault(name, os.environ.get(switch))
         return real(name, *args, **kwargs)
 
     monkeypatch.setenv(switch, "")  # so that it is put back as it was

@@ -7,9 +7,11 @@ it only once they are found. Every function takes the sounddevice module as
 
 from __future__ import annotations
 
+import contextlib
 import queue
+import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
@@ -28,6 +30,29 @@ WAIT = 0.05
 
 class DeviceError(Exception):
     """The microphone or the speakers would not open."""
+
+
+@contextlib.contextmanager
+def ctrl_c_held() -> Iterator[None]:
+    """Ctrl-C held back until the block ends, and raised then. PortAudio opens
+    a stream in one C call, and a KeyboardInterrupt raised as it returns would
+    lose the stream it opened: sounddevice closes one only when told to. Only
+    Python's own handler is replaced, and only on the main thread, the one
+    that takes signals."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+    pressed: list[int] = []
+    signal.signal(signal.SIGINT, lambda signum, frame: pressed.append(signum))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if pressed:
+        raise KeyboardInterrupt
 
 
 def open_stream(
@@ -124,9 +149,11 @@ def record(
     only digital silence, as a muted one does.
     """
     recording = Recording()
-    stream = open_stream(sd, "input", SAMPLE_RATE, recording.callback)
-    recording.limit = int(longest * stream.samplerate)
+    stream: Any = None
     try:
+        with ctrl_c_held():
+            stream = open_stream(sd, "input", SAMPLE_RATE, recording.callback)
+        recording.limit = int(longest * stream.samplerate)
         start_stream(sd, stream, "microphone")
         try:
             for _ in range(max(1, round(warmup / WAIT))):
@@ -140,7 +167,8 @@ def record(
             return None
         stream.stop()  # keeps the blocks already recorded
     finally:
-        stream.close()
+        if stream is not None:
+            stream.close()
     if recording.full.is_set():
         say(f"Only the first {longest:g} seconds were kept.")
     return resample(recording.audio(), stream.samplerate, SAMPLE_RATE)

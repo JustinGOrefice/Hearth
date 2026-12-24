@@ -28,17 +28,25 @@ removes the others you had.
 Voice runs where onnxruntime, which the model that listens runs on, has a
 build. What else each system needs:
 
-- **Windows:** nothing. The sound library, PortAudio, comes with the extra.
-- **macOS 14 or later, on Apple silicon:** nothing, as in Windows. On an Intel
-  Mac the extra installs nothing, and `hearth --doctor` says voice is
-  unavailable. On macOS 13 or older, `uv sync --extra voice` fails, and so
-  does `--extra all`.
-- **Linux on x86-64 or ARM:** PortAudio, such as
+- **64-bit Windows:** nothing. The sound library, PortAudio, comes with the
+  extra. Voice needs a 64-bit Python, as uv installed on the laptop. On
+  32-bit Windows the extra installs nothing. A 32-bit Python on 64-bit
+  Windows has no build either, and there `uv sync --extra voice` and
+  `--extra all` fail: use `uv sync --extra documents --extra mcp` for the
+  other extras.
+- **macOS 14 or later, on Apple silicon:** nothing, as in Windows, with an
+  arm64 Python. An x86-64 Python under Rosetta has no build, and there the
+  extra installs nothing. On an Intel Mac the extra installs nothing too, and
+  `hearth --doctor` says voice is unavailable. On Apple silicon with macOS 13
+  or older, `uv sync --extra voice` and `--extra all` fail: use
+  `uv sync --extra documents --extra mcp` for the other extras.
+- **Linux on x86-64 or 64-bit ARM (aarch64):** PortAudio, such as
   `sudo apt install libportaudio2` on Debian and Ubuntu, and glibc 2.28 or
-  later. With an older glibc, or with musl as in Alpine, there is no build,
-  and `uv sync --extra voice` and `--extra all` fail: use
-  `uv sync --extra documents --extra mcp` for the other extras. On other
-  processors, the extra installs nothing.
+  later. With an older glibc, with musl as in Alpine, or with a 32-bit Python
+  on a 64-bit kernel, there is no build, and `uv sync --extra voice` and
+  `--extra all` fail: use `uv sync --extra documents --extra mcp` for the
+  other extras. On other processors, such as 32-bit ARM, the extra installs
+  nothing.
 - **An x86-64 processor:** ptts's builds for Windows and Linux, which run
   Phonon, need AVX2, FMA and F16C, as ptts's own notes say. Some Pentium,
   Celeron and Atom chips lack them: there, voice says so and stays off.
@@ -57,8 +65,11 @@ build. What else each system needs:
   on, has no build for it. Hearth's own `.python-version` is 3.13.
 
 `hearth --doctor` says whether the extra is installed, which microphone and
-speakers voice would use, and whether the models are downloaded. When voice
-can't run, it says `voice unavailable` and why.
+speakers voice would use, and whether the models are downloaded. Where voice
+has no build, on Python 3.15, or on a processor that lacks what ptts needs,
+it says `voice unavailable` and why. Where the extra could not install, as
+with musl, it says `voice not installed`. Without PortAudio it says
+`voice installed`, and then what to install.
 
 ## The models
 
@@ -183,6 +194,10 @@ not counted. Each part was timed on its own, and the parts are added up.
 - Hearing a reply: playback was tried with a stand-in for the speakers, so
   nothing has been heard through Hearth yet.
 - macOS, Linux outside WSL, and Windows on Arm.
-- A processor without AVX2: the check that turns voice off there was tried
-  only with numpy's answer replaced.
+- A processor without AVX2, or one numpy can't run on: the check that turns
+  voice off there was tried only with numpy's answer replaced.
+- A 32-bit Python: the check for it was tried only with Python's answer
+  replaced. On 32-bit Windows, uv's dry run installs the other extras. That
+  the extra fails for a 32-bit Python on a 64-bit system follows from the
+  markers and onnxruntime's builds, but was not tried.
 - The delay of the speakers themselves.

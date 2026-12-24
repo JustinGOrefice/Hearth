@@ -431,11 +431,11 @@ dependencies = [
 all = [
     { name = "keyring" },
     { name = "mcp" },
-    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "onnx-asr", extra = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or sys_platform == 'win32')" },
-    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
+    { name = "onnx-asr", extra = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86' and sys_platform == 'win32'))" },
+    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
     { name = "pypdf", extra = ["crypto"] },
-    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
 ]
 documents = [
     { name = "pypdf", extra = ["crypto"] },
@@ -445,10 +445,10 @@ mcp = [
     { name = "mcp" },
 ]
 voice = [
-    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "onnx-asr", extra = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or sys_platform == 'win32')" },
-    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
+    { name = "onnx-asr", extra = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86' and sys_platform == 'win32'))" },
+    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
+    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine != 'x86' and sys_platform == 'win32'" },
 ]
 
 [package.dev-dependencies]
@@ -467,11 +467,11 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "keyring", marker = "extra == 'mcp'", specifier = ">=25" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
-    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or sys_platform == 'win32' and extra == 'voice'", specifier = ">=2" },
-    { name = "onnx-asr", extras = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'voice') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'voice') or (sys_platform == 'win32' and extra == 'voice'))", specifier = "==0.13.0" },
-    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or sys_platform == 'win32' and extra == 'voice'", specifier = "==0.10.1" },
+    { name = "numpy", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or platform_machine != 'x86' and sys_platform == 'win32' and extra == 'voice'", specifier = ">=2" },
+    { name = "onnx-asr", extras = ["cpu", "hub"], marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'voice') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'voice') or (platform_machine != 'x86' and sys_platform == 'win32' and extra == 'voice'))", specifier = "==0.13.0" },
+    { name = "ptts", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or platform_machine != 'x86' and sys_platform == 'win32' and extra == 'voice'", specifier = "==0.10.1" },
     { name = "pypdf", extras = ["crypto"], marker = "extra == 'documents'", specifier = ">=5" },
-    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or sys_platform == 'win32' and extra == 'voice'", specifier = ">=0.5.6" },
+    { name = "sounddevice", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'voice' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'voice' or platform_machine != 'x86' and sys_platform == 'win32' and extra == 'voice'", specifier = ">=0.5.6" },
 ]
 provides-extras = ["documents", "mcp", "voice", "all"]
 

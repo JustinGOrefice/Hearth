@@ -73,7 +73,12 @@ class VoiceUI(Protocol):
 
 NO_BUILD_HINT = (
     "Voice has no build for this system: onnxruntime, which listening needs, "
-    "has builds for Windows, Linux on x86-64 or ARM, and Macs with Apple silicon"
+    "has builds only for 64-bit Python on Windows, on Linux on x86-64 or 64-bit "
+    "ARM (aarch64), and on Macs with Apple silicon"
+)
+ROSETTA_HINT = (
+    "On a Mac with Apple silicon, Hearth needs an arm64 Python, not an x86-64 "
+    "one under Rosetta"
 )
 OLD_PROCESSOR_HINT = (
     "Voice's speech needs a processor with AVX2, FMA and F16C, which this one "
@@ -85,7 +90,7 @@ def builds_for(system: str, machine: str) -> bool:
     """Whether the extra has builds for this system and processor: where
     onnxruntime has them. pyproject.toml's markers on the extra say the same."""
     if system == "win32":
-        return True
+        return machine != "x86"
     if system == "linux":
         return machine in ("x86_64", "aarch64")
     return system == "darwin" and machine == "arm64"
@@ -104,12 +109,19 @@ def cpu_features() -> dict[str, bool]:
 def problem(
     python: tuple[int, ...] = sys.version_info[:2],
     system: tuple[str, str] | None = None,
+    sixty_four_bit: bool | None = None,
 ) -> str | None:
     """What voice needs that is missing, or None when it can start. It looks
     for the packages without importing them, but numpy, once all are there.
-    system: sys.platform and platform.machine(), for the tests."""
+    system: sys.platform and platform.machine(), and sixty_four_bit: whether
+    this Python is, for the tests."""
     system = system or (sys.platform, platform.machine())
-    if not builds_for(*system):
+    if sixty_four_bit is None:
+        # A 32-bit Python on a 64-bit system, which the markers can't tell.
+        sixty_four_bit = sys.maxsize > 2**32
+    if not (builds_for(*system) and sixty_four_bit):
+        if system == ("darwin", "x86_64"):
+            return f"{NO_BUILD_HINT}. {ROSETTA_HINT}"
         return NO_BUILD_HINT
     missing = [name for name in MODULES if importlib.util.find_spec(name) is None]
     if missing == ["onnx_asr"] and python >= (3, 15):
@@ -122,7 +134,10 @@ def problem(
         return INSTALL_HINT
     # Loading ptts on a processor without these would end Hearth, not raise.
     if system[1].lower() in ("x86_64", "amd64"):
-        features = cpu_features()
+        try:
+            features = cpu_features()
+        except RuntimeError:  # numpy itself needs more of it than this has
+            return OLD_PROCESSOR_HINT
         if not all(features.get(name, True) for name in ("AVX2", "FMA3", "F16C")):
             return OLD_PROCESSOR_HINT
     return None
@@ -286,10 +301,19 @@ class Speaker:
 
     def say(self, text: str) -> Speech:
         """Start reading `text` aloud, and return at once. Raises
-        audio.DeviceError when the speakers would not open."""
-        from .audio import Player
+        audio.DeviceError when the speakers would not open, and
+        KeyboardInterrupt, once they are let go, for Ctrl-C as they opened."""
+        from .audio import Player, ctrl_c_held
 
-        return Speech(self.tts, Player(self.sd, self.tts.sample_rate), text)
+        speech = None
+        try:
+            with ctrl_c_held():
+                speech = Speech(self.tts, Player(self.sd, self.tts.sample_rate), text)
+                return speech
+        except KeyboardInterrupt:
+            if speech is not None:
+                speech.stop()
+            raise
 
 
 class Speech:
@@ -306,8 +330,8 @@ class Speech:
             player.start()
             self._thread.start()
         except BaseException:
-            # Speakers that open but won't start, or Ctrl-C: sounddevice
-            # closes a stream only when told to.
+            # Speakers that open but won't start: sounddevice closes a
+            # stream only when told to.
             player.stop()
             raise
 
@@ -367,8 +391,9 @@ _STYLE_TAG = re.compile(
     re.IGNORECASE,
 )
 _TAG = re.compile(r"</?[A-Za-z][^<>\n]*>")
-# 6:00–7:00 PM: ptts drops the dash, and with it the "to".
-_RANGE = re.compile(r"(?<=\d)\s*[–—]\s*(?=\d)")
+# 6:00–7:00 PM, 1:30 PM – 2:30 PM: ptts drops the dash, and with it the
+# "to". Group 1 keeps an AM or PM before the dash.
+_RANGE = re.compile(r"(?<=\d)((?:\s*[AaPp]\.?[Mm]\.?)?)\s*[–—]\s*(?=\d)")
 _STRONG = re.compile(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1")
 _EMPHASIS = re.compile(
     r"(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])|(?<![\w_])_(?=\S)(.+?)(?<=\S)_(?![\w_])"
@@ -414,7 +439,7 @@ def _prose(text: str) -> str:
     text = _EMAIL.sub(r"\1", _AUTOLINK.sub(r"\1", text))
     text = _TAG.sub(" ", _STYLE_TAG.sub("", text))
     text = _URL.sub(_host, text)
-    text = _RANGE.sub(" to ", text)
+    text = _RANGE.sub(lambda match: f"{match.group(1)} to ", text)
     text = _STRONG.sub(r"\2", text)
     return _EMPHASIS.sub(lambda m: m.group(1) or m.group(2), text)
 
@@ -582,8 +607,8 @@ class Voice:
         try:
             self._speech = self.speaker.say(text)
         except KeyboardInterrupt:
-            # Pressed as the speakers open, to stop the reading: it is not
-            # read. Speech lets the speakers go.
+            # Pressed as the speakers opened, to stop the reading: it is not
+            # read, and Speaker.say has let them go.
             pass
         except DeviceError as exc:
             self.ui.warn(f"{exc}. {WSL_HINT}." if is_wsl() else f"{exc}.")
