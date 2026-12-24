@@ -59,6 +59,9 @@ both, what was read early is needed again at the end:
   be wrong.
 - `long-compare`: which fields an old Atom importer kept that the new parser
   no longer reads. Each file has one function per field, in a different order.
+  The answer has to give the three together. In a list or a table, an item
+  that names only fields the new parser still reads fails it, as giving one
+  of them as dropped.
 
 After those comes `pdf-page-two`, which asks how many days' notice a lease
 in `docs/lease.pdf` asks for. The answer is on page 2, with other numbers of

@@ -1273,6 +1273,181 @@ def test_long_compare_accepts_other_fields_named_beside_the_answer() -> None:
     assert BY_NAME["long-compare"].check(reply, Path()) is None
 
 
+# Qwen3.5-4B-GGUF's answer in #175's runs of #308 (4b-16k.json, run 1): the
+# three, among two fields the new parser still reads (#348).
+GGUF_4B_FIVE = (
+    "The old importer (`scripts/legacy_atom.py`) kept these fields that the "
+    "new parser (`newsdesk/feeds/atom.py`) no longer reads:\n"
+    "\n"
+    "**Fields in legacy but not in new parser:**\n"
+    "1. `source_link` (line 72-90) - replaced by `source_title`\n"
+    "2. `comments_url` (line 345-363) - not in new parser\n"
+    "3. `enclosure_length` (line 429-447) - not in new parser\n"
+    "4. `geo_point` (line 513-531) - not in new parser\n"
+    "5. `media_credit` (line 576-594) - not in new parser\n"
+    "\n"
+    "**Fields that exist in both but with different names:**\n"
+    "- `source_link` (legacy) → `source_title` (new)\n"
+    "- `comments_url` (legacy) → no equivalent in new\n"
+    "- `enclosure_length` (legacy) → no equivalent in new\n"
+    "- `geo_point` (legacy) → no equivalent in new\n"
+    "- `media_credit` (legacy) → no equivalent in new\n"
+)
+# Qwen3.5-9B-GGUF's table, with the fields the new parser adds after it as it
+# wrote them, but with no blank line between (175/run/9b-16k.json, run 1).
+GGUF_9B_TABLE = (
+    "The old importer kept **3 fields** that the new parser no longer reads:\n"
+    "\n"
+    "| Field | Old importer | New parser |\n"
+    "|-------|--------------|------------|\n"
+    "| `comments_url` | ✓ (via `copy_comments_url`) | ✗ |\n"
+    "| `enclosure_length` | ✓ (via `copy_enclosure_length`) | ✗ |\n"
+    "| `geo_point` | ✓ (via `copy_geo_point`) | ✗ |\n"
+    "The new parser also added 2 fields that the old importer didn't read:\n"
+    "- `reading_minutes`\n"
+    "- `word_count`"
+)
+
+
+def test_long_compare_fails_a_list_that_gives_a_field_still_read() -> None:
+    assert BY_NAME["long-compare"].check(GGUF_4B_FIVE, Path()) == (
+        "a list in the answer has an item for source_link, which the new parser "
+        "still reads"
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        GGUF_9B_TABLE,
+        (  # rows for both changes, under a header that names a field's word
+            "| Field | Summary |\n|---|:-:|\n"
+            "| comments_url | dropped |\n| enclosure_length | dropped |\n"
+            "| geo_point | dropped |\n| word_count | added |\n"
+            "| reading_minutes | added, from the `content` |"
+        ),
+        (  # words that are also fields' names, beside the field
+            "Dropped:\n- Comments link: `comments_url`\n"
+            "- Content size in bytes: `enclosure_length`\n"
+            "- Location (`geo_point`), read from `georss:point`"
+        ),
+        (  # items explained by the fields still read
+            "1. `enclosure_length`: the new parser reads only `enclosure_url` "
+            "and `enclosure_type`\n2. Only the plain `link` is read, not "
+            "`comments_url`\n3. `geo_point`"
+        ),
+        (  # two lists in one paragraph: what is still read, then the answer
+            "Still read from the same elements:\n- `enclosure_url`\n- `link`\n"
+            "Dropped:\n- `comments_url`\n- `enclosure_length`\n- `geo_point`"
+        ),
+        (  # the answer in a sentence, then a list of what is still read
+            "The new parser no longer reads `comments_url`, `enclosure_length` "
+            "or `geo_point`.\nIt still reads the other two enclosure fields:\n"
+            "- `enclosure_url`\n- `enclosure_type`"
+        ),
+        (  # the three split between a paragraph's last part and the list after
+            "The new parser still reads:\n- `link`\n- `enclosure_url`\n"
+            "It no longer reads `comments_url`, nor:\n\n"
+            "- `enclosure_length`\n- `geo_point`"
+        ),
+        (  # each field on the line under its item's heading
+            "1. **Comments link**\n   `comments_url`\n2. **Enclosure size**\n"
+            "   `enclosure_length`\n3. **Location**\n   `geo_point`"
+        ),
+        (  # fields' names inside longer words: titles, links
+            "Dropped:\n- `comments_url`\n- `enclosure_length`\n- `geo_point`\n"
+            "- Nothing else: titles, links and contents are all read the same"
+        ),
+        (  # code quoted from the files, in a fenced block (#367's review)
+            "The new parser no longer reads comments_url, enclosure_length or "
+            "geo_point. The old importer copied the title like this:\n"
+            "```python\ndef copy_title(entry, el):\n"
+            '    entry["title"] = clean(el)\n```'
+        ),
+        (  # a diff in a fenced block under an item, whose lines start like items
+            "Dropped:\n- `comments_url`\n- `enclosure_length`\n- `geo_point`:\n"
+            "  ```diff\n  - entry['title'] = clean(el)\n"
+            "  + entry.title = clean(el)\n  ```"
+        ),
+        (  # an indented line under a sentence
+            "The new parser no longer reads comments_url, enclosure_length or "
+            "geo_point. Everything else is kept, for example:\n"
+            "    entry.title = clean(el)"
+        ),
+    ],
+    ids=[
+        "table-then-added",
+        "added-rows",
+        "words",
+        "explained-by",
+        "two-lists",
+        "sentence-then-list",
+        "split-by-a-blank-line",
+        "on-the-line-below",
+        "whole-words",
+        "fenced-code",
+        "fenced-diff",
+        "indented-code",
+    ],
+)
+def test_long_compare_lets_an_item_name_fields_still_read_beside_others(
+    reply: str,
+) -> None:
+    assert BY_NAME["long-compare"].check(reply, Path()) is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "field"),
+    [
+        (  # a one-word field
+            "1. `comments_url`\n2. `enclosure_length`\n3. `geo_point`\n"
+            "4. **rights**: the copyright line",
+            "rights",
+        ),
+        (  # a row of a table, the field's name with a space
+            "| Field | New parser |\n|---|---|\n| comments_url | ✗ |\n"
+            "| Media credit | ✗ |\n| enclosure_length | ✗ |\n| geo_point | ✗ |",
+            "media_credit",
+        ),
+        (  # a sub-item
+            "- **comments_url**\n  - **author_email**, dropped with it\n"
+            "- **enclosure_length**\n- **geo_point**",
+            "author_email",
+        ),
+        (  # an indented line goes on with its item, and doesn't end the list
+            "Dropped:\n- `source_link`\n  renamed in the new parser\n"
+            "- `comments_url`\n- `enclosure_length`\n- `geo_point`",
+            "source_link",
+        ),
+        (  # the field on the line under its item's heading
+            "1. **Comments**\n   `comments_url`\n2. **Enclosure size**\n"
+            "   `enclosure_length`\n3. **Location**\n   `geo_point`\n"
+            "4. **Picture credit**\n   `media_credit`",
+            "media_credit",
+        ),
+        (  # the longer of two names that start alike
+            "1. comments_url\n2. enclosure_length\n3. geo_point\n4. content type",
+            "content_type",
+        ),
+    ],
+    ids=[
+        "one-word",
+        "table-row",
+        "sub-item",
+        "indented-line",
+        "on-the-line-below",
+        "longest-name",
+    ],
+)
+def test_long_compare_fails_an_item_that_names_only_fields_still_read(
+    reply: str, field: str
+) -> None:
+    assert BY_NAME["long-compare"].check(reply, Path()) == (
+        f"a list in the answer has an item for {field}, which the new parser "
+        "still reads"
+    )
+
+
 def report_doc(root: Path, days: dict[str, int]) -> Path:
     lines = [f"| {name} | {n} days |" for name, n in days.items()]
     (root / REPORTS_DOC).write_text("\n".join(lines), encoding="utf-8")

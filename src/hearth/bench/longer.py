@@ -414,6 +414,12 @@ def _legacy_atom() -> str:
 KEPT_FIELDS = tuple(
     field for field, *_ in _SHARED_FIELDS + _ADDED_FIELDS if "_" in field
 )
+# Every field either file has, and the ones only one has: each item of a list
+# in the answer that names a field has to name one of those (#348).
+ALL_FIELDS = tuple(
+    field for field, *_ in _SHARED_FIELDS + DROPPED_FIELDS + _ADDED_FIELDS
+)
+CHANGED_FIELDS = tuple(field for field, *_ in DROPPED_FIELDS + _ADDED_FIELDS)
 
 LONG_PROJECT_FILES: dict[str, str] = {
     **PROJECT_FILES,
