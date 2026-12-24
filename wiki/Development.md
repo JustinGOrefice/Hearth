@@ -134,7 +134,9 @@ same scan before a commit. Pull requests also receive a dependency
 review, and Dependabot checks Python and GitHub Actions dependencies weekly.
 Its minor and patch updates of Python packages turn on auto-merge
 (`.github/workflows/dependabot-auto-merge.yml`), so they merge once the
-required checks pass; major updates wait for a person.
+required checks pass; major updates wait for a person. So do updates to
+voice's `ptts` and `onnx-asr`, security fixes included, which come one per pull
+request: CI tries voice only with stand-ins, so someone has to listen (#168).
 
 Every action in the workflows is pinned to a commit, with its version in a
 comment (`actions/checkout@3d3c42e… # v7.0.1`), so a tag moved by an action's

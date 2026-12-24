@@ -9,9 +9,9 @@ name: Dependabot auto-merge
 # repository's secrets, such as the Claude review's token. Claude's review
 # skips Dependabot's pull requests, so the owner looks and merges.
 #
-# So are updates to voice's ptts and onnx-asr (#168). dependabot.yml stops
-# their version updates, but not their security updates, and CI tries voice
-# only with stand-ins: a new version needs someone to listen to it.
+# So are updates to voice's ptts and onnx-asr (#168), security updates
+# included, which dependabot.yml sends one per pull request: CI tries voice
+# only with stand-ins, so a new version needs someone to listen to it.
 
 on: pull_request
 

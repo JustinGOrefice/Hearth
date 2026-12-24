@@ -10,24 +10,23 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Voice's packages stay at the versions it was tried with (#168): ptts is
+    # a beta whose speech changes between releases, and onnx-asr was tried
+    # with the Parakeet export voice.py pins. Left out of the groups, a newer
+    # one, or a security fix to one, is a pull request of its own, which
+    # dependabot-auto-merge leaves for review, so that voice is tried again.
+    # Not `ignore`: that would stop their security updates too.
     groups:
       python:
         applies-to: version-updates
         patterns: ["*"]
+        exclude-patterns: [ptts, onnx-asr]
         update-types: [minor, patch]
       python-security:
         applies-to: security-updates
         patterns: ["*"]
+        exclude-patterns: [ptts, onnx-asr]
         update-types: [minor, patch]
-    # Voice's packages stay at the versions it was tried with (#168): ptts is
-    # a beta whose speech changes between releases, and onnx-asr was tried
-    # with the Parakeet export voice.py pins. A newer one is a pull request of
-    # its own, with voice tried again. This stops only version updates: a
-    # security update to either still comes, and dependabot-auto-merge leaves
-    # it for review.
-    ignore:
-      - dependency-name: ptts
-      - dependency-name: onnx-asr
 
   # The hook versions in .pre-commit-config.yaml, so the commit-time ruff and
   # mypy stay in step with the versions in uv.lock.
