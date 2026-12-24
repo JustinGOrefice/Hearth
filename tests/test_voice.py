@@ -504,7 +504,7 @@ def test_start_with_the_models_there_asks_nothing(
     ("error", "said"),
     [
         (OSError("No route to host"), "Couldn't download the voice models: No route"),
-        (KeyboardInterrupt(), "Stopped. /voice goes on with the download."),
+        (KeyboardInterrupt(), "Stopped. The files downloaded are kept"),
     ],
 )
 def test_start_says_when_the_download_stops(
@@ -773,6 +773,22 @@ def test_voice_mode_adds_a_section_at_the_end_of_the_prompt(tmp_path: Path) -> N
     assert "Voice mode" not in typed
 
 
+def test_the_agent_asks_for_spoken_replies_while_voice_is_on(tmp_path: Path) -> None:
+    from hearth.llm import Completion
+
+    from .test_assistant_agent import FakeModel
+    from .test_assistant_agent import make_agent as make_model_agent
+
+    settings = Settings(home=tmp_path / "home", max_steps=5)
+    model = FakeModel(Completion("Off."), Completion("On."))
+    agent = make_model_agent(model, settings, tmp_path)
+    agent.run("hi")
+    settings.voice = True
+    agent.run("hi")
+    typed, spoken = (request[0]["content"] for request in model.requests)
+    assert spoken == f"{typed}\n\n{VOICE_SECTION}"
+
+
 # -- the chat
 
 
@@ -1010,8 +1026,22 @@ def test_the_heard_text_is_sent_on_enter(
         return answer
 
     monkeypatch.setattr("builtins.input", read)
+    history: list[str] = []
+    monkeypatch.setitem(
+        sys.modules, "readline", types.SimpleNamespace(add_history=history.append)
+    )
     assert ui.send_heard("Turn off the \x1b[2Jlights.") is sent
     assert output(ui).startswith("Heard: Turn off the \\x1b[2Jlights.\n")
+    # Words not sent are one Up away at the prompt, to put right.
+    assert history == ([] if sent else ["Turn off the \x1b[2Jlights."])
+
+
+def test_words_not_sent_need_no_line_editor(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    monkeypatch.delitem(sys.modules, "readline", raising=False)
+    assert ui.send_heard("Turn off the lights.") is False
 
 
 @pytest.mark.parametrize(

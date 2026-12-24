@@ -172,7 +172,8 @@ def megabytes(size: int) -> str:
 
 def download(home: Path, fetch: Callable[..., object] | None = None) -> None:
     """Fetch the model files that are missing, with Hugging Face's own
-    progress bars. fetch: huggingface_hub.hf_hub_download, or a stand-in."""
+    progress bars. A file cut off part way is downloaded again from its start.
+    fetch: huggingface_hub.hf_hub_download, or a stand-in."""
     if fetch is None:
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
         from huggingface_hub import hf_hub_download
@@ -517,7 +518,9 @@ def start(
         try:
             download(home, fetch)
         except KeyboardInterrupt:
-            ui.info("Stopped. /voice goes on with the download.")
+            ui.info(
+                "Stopped. The files downloaded are kept, and /voice downloads the rest."
+            )
             return None
         except Exception as exc:  # noqa: BLE001 - no network, a full disk, ...
             ui.error(f"Couldn't download the voice models: {exc}")

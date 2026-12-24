@@ -16,6 +16,8 @@ src/hearth/
 ├── reminders.py     # reminders.json, and reading "tomorrow 9am" or "every weekday at 9"
 ├── notify.py        # desktop notifications for hearth reminders --watch
 ├── times.py         # the dates and times in a call, in words, for the question before it
+├── voice.py         # voice in the chat: a reply made speakable, the models' download, listening and speaking
+├── audio.py         # recording from the microphone and playing to the speakers (voice extra)
 ├── config.py        # settings and server discovery
 ├── mcp_config.py    # mcp.json: MCP servers, ${VAR}, starting them
 ├── mcp_tools.py     # an MCP server's tool as a Tool: names, schemas, results, and a server's question as a form
@@ -46,6 +48,12 @@ local port, and behind a fake OAuth authorization server. Without the `mcp`
 extra they are skipped. A new optional extra joins `all` in `pyproject.toml`,
 and CI installs `all`. Only `mcp_client.py`, `mcp_auth.py` and the
 benchmark's `fake_mcp.py` import the SDK; the rest of Hearth works without it.
+
+The voice tests (`tests/test_voice.py`) need no microphone, speakers or
+models: they hand in stand-ins for sounddevice, Parakeet, Phonon and the
+download. `tests/conftest.py` keeps every test off the real sound devices.
+Only `audio.py` needs the extra's numpy and sounddevice at import; `voice.py`
+imports the extra's packages inside the functions that use them.
 
 GitHub Actions runs linting, formatting, type checks, and tests with an 80%
 coverage minimum on pull requests and pushes to `main`. That job, `Lint, types,

@@ -347,8 +347,13 @@ class TerminalUI(AgentUI):
             answer = input("Send it? [Enter] yes / [n]o: ")
         except (EOFError, KeyboardInterrupt):
             self._write("\n")
-            return False
-        return answer.strip().lower() in ("", "y", "yes")
+            answer = "n"
+        if answer.strip().lower() in ("", "y", "yes"):
+            return True
+        # Up at the prompt then brings the words back, to put them right.
+        if (line_editor := sys.modules.get("readline")) is not None:
+            line_editor.add_history(text)
+        return False
 
     def notice(self, text: str) -> None:
         self.info(text)

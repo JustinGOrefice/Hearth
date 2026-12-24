@@ -11,6 +11,7 @@ window's title.
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/image PATH [question]` | attach an image to your next message, or ask about it now (see [Images](#images)) |
 | `/image clear` | take back the images attached |
+| `/voice` | turn [voice](Voice) on or off: with it on, Enter on an empty line records what you say, and replies are read aloud |
 | `/todos` | show the current checklist |
 | `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |

@@ -19,6 +19,13 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
+    # Voice's packages stay at the versions it was tried with (#168): ptts is
+    # a beta whose speech changes between releases, and onnx-asr was tried
+    # with the Parakeet export voice.py pins. A newer one is a pull request of
+    # its own, with voice tried again.
+    ignore:
+      - dependency-name: ptts
+      - dependency-name: onnx-asr
 
   # The hook versions in .pre-commit-config.yaml, so the commit-time ruff and
   # mypy stay in step with the versions in uv.lock.

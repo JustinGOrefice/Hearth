@@ -1,0 +1,134 @@
+> **Tried in parts, not yet by someone talking to it.** Hearth's voice code
+> ran with both real models on a Ryzen AI laptop in Windows, in December 2026
+> (#168): it heard a recorded command, and made a reply into speech for a
+> stand-in that played nothing. Recording from the microphone, in Windows and
+> in WSL, was tried with the sketch this code grew from. See
+> [Not checked](#not-checked). Please correct the page when you use it.
+
+Hearth can listen, and read its replies aloud. With voice on, press Enter on an
+empty line, say what you want, and press Enter again. Hearth shows the words it
+heard, and sends them when you press Enter once more. The reply is read aloud
+while it shows on the screen.
+
+Both models run on your own computer, on the CPU: nothing you say leaves it.
+They are downloaded once, after Hearth asks.
+
+## Installing
+
+Voice needs an optional extra. In Hearth's folder:
+
+```bash
+uv sync --extra voice    # or --extra all, for every optional extra
+```
+
+`uv sync` installs only the extras it is given, so `--extra voice` alone
+removes the others you had.
+
+What else each system needs:
+
+- **Windows and macOS:** nothing. The sound library, PortAudio, comes with the
+  extra.
+- **Linux:** PortAudio, such as `sudo apt install libportaudio2` on Debian and
+  Ubuntu.
+- **WSL2:** the microphone and speakers come through WSLg, Windows' own
+  sound, which PortAudio reaches through ALSA's PulseAudio plugin:
+
+  ```bash
+  sudo apt install pulseaudio-utils libportaudio2 libasound2-plugins
+  ```
+
+  `pactl info` should then name `RDPSource` as the default source. If Hearth
+  still finds no microphone, run `wsl --shutdown` in PowerShell and open WSL
+  again. WSLg's sound has open problems of its own, such as streams that time
+  out and crackling playback, so if it keeps failing, run Hearth in Windows.
+- **Python 3.15:** not yet. onnxruntime, which the model that listens runs
+  on, has no build for it. Hearth's own `.python-version` is 3.13.
+
+`hearth --doctor` says whether the extra is installed, which microphone and
+speakers voice would use, and whether the models are downloaded.
+
+## The models
+
+The first time voice starts, Hearth asks to download two models from Hugging
+Face, about 711 MB, into `~/.hearth/voice` (`HEARTH_HOME`'s `voice` folder):
+
+| To | Model | Download | Licence |
+|---|---|---|---|
+| listen | [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), English only, int8 | 646 MB | CC BY 4.0 |
+| speak | [Phonon 31m](https://huggingface.co/gradium/phonon-31m-en), q8_0, with the voice Juniper | 65 MB | Apache-2.0 |
+
+- **Pinned:** both repositories change often, so Hearth downloads the commits
+  it was tried with, and the extra pins `ptts` and `onnx-asr`, which run them.
+  A newer commit goes in a folder of its own.
+- **Offline after that:** voice loads the models from that folder and never
+  goes to the network again. Removing the folder downloads them again.
+- **What the download sends:** no Hugging Face token, even if one is saved,
+  and with Hugging Face's telemetry off. onnxruntime's usage data, which its
+  Linux build sends by default, is turned off too.
+- **In memory:** the two models take about 1 GB once loaded. Loading them
+  took 2.5 s on the laptop.
+- **Phonon:** its makers don't say what it was trained on.
+
+Speech recognition uses Parakeet TDT 0.6B v2 by NVIDIA
+(https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/), as converted to ONNX and
+quantized to int8 by Ilya Stupakov
+(https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx).
+
+## Talking to Hearth
+
+- **Turning it on:** `hearth --voice` starts a chat with voice on, and `/voice`
+  turns it on or off in a chat.
+- **Talking:** press Enter on an empty line. "Listening" shows once the
+  microphone gives sound, which takes about half a second in Windows: start
+  talking then, or your first word may be lost. Press Enter when you are done,
+  or Ctrl-C to throw the recording away. Hearth keeps the first 60 seconds.
+- **Before it is sent:** Hearth shows `Heard: ...` and asks `Send it?`. Enter
+  sends it. `n` doesn't, and Up at the prompt then brings the words back, to
+  put right and send, where the terminal has a line editor (Linux, macOS and
+  WSL do). Spoken file names can come out as words or with a stray space, such
+  as `notes. txt`.
+- **The reply:** read aloud without its Markdown, and without code, tables or
+  Hearth's own notes in parentheses. "The rest is on the screen." says when
+  something was left out. A web address is read as its site's name.
+- **Stopping it:** the next Enter or Ctrl-C at the prompt stops the reply being
+  read. You can type while it reads.
+- **Questions:** a tool's question, such as `Allow bash?`, is still typed.
+- **Typed messages:** with voice on, the reply to a typed message is read
+  aloud too.
+
+With voice on, the model is told that replies are read aloud, and asked for
+short ones without Markdown, lists, tables, code or links. That goes at the
+end of its instructions, so turning voice on or off changes nothing before it.
+
+Voice is for the chat in a terminal: `--voice` is refused with `-p`, and when
+the input is not a terminal. VS Code's chat (`hearth serve`) has no voice.
+
+## How long it takes
+
+TIMINGS
+
+## When it doesn't work
+
+- **"The microphone gave only silence."** It is muted, or the system keeps
+  programs from it. In Windows: Settings > Privacy & security > Microphone,
+  and let desktop apps use it.
+- **"Can't open the microphone"** or **"no microphone found"** in
+  `hearth --doctor`: in WSL, see [Installing](#installing). A microphone or
+  headset plugged in after Hearth started is found only once Hearth starts
+  again.
+- **"Couldn't download the voice models"**: Hugging Face could not be reached.
+  `/voice` tries again. It keeps the files already downloaded, and starts the
+  one that was cut off again from its beginning.
+- **"Couldn't load the voice models"**: remove `~/.hearth/voice`, and `/voice`
+  downloads them again.
+
+## Not checked
+
+- Hearth's own recording, with a person talking into a microphone: only the
+  sketch it came from recorded speech, on the laptop's microphone in Windows
+  and in WSL.
+- Hearing a reply: playback was tried with a stand-in for the speakers, so
+  nothing has been heard through Hearth yet.
+- macOS, and Linux outside WSL.
+- The delay of the speakers themselves.
