@@ -40,7 +40,9 @@ from .fake_mcp import (
     record_call,
 )
 from .longer import (
+    ALL_FIELDS,
     ATOM_PY,
+    CHANGED_FIELDS,
     DROPPED_FIELDS,
     KEPT_FIELDS,
     LEGACY_ATOM_PY,
@@ -969,13 +971,62 @@ def _solve_report_doc(root: Path) -> str:
 
 
 _LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
+_TABLE_ROW = re.compile(r"\s*\|")
+_TABLE_RULE = re.compile(r"[\s|:]*-[\s|:-]*")  # |---|:-:|, under a header row
+
+
+def _is_item(line: str) -> bool:
+    return bool(_LIST_ITEM.match(line) or _TABLE_ROW.match(line))
+
+
+def _sections(paragraph: str) -> list[str]:
+    """A paragraph cut as if a blank line came before each line that follows
+    a list, and before each line that leads into one: "Still read:", its
+    items, then "Dropped:" and its items, or a sentence that gives the three
+    and then a list of fields still read. An indented line goes on with the
+    item above it, and a line that leads into a list goes with the list."""
+    lines = paragraph.splitlines()
+    sections: list[list[str]] = [[]]
+    after_items = False
+    for line, below in zip(lines, [*lines[1:], ""], strict=True):
+        if _is_item(line):
+            after_items = True
+        elif not line[:1].isspace():
+            if after_items or (sections[-1] and _is_item(below)):
+                sections.append([])
+            after_items = False
+        sections[-1].append(line)
+    return ["\n".join(lines) for lines in sections]
+
+
+def _items(block: str) -> list[str]:
+    """The items of the lists and the rows of the tables in block, each with
+    the indented lines under it that are not items themselves. A table's
+    header row is left out: it names columns."""
+    items: list[list[str]] = []
+    lines = block.splitlines()
+    for line, below in zip(lines, [*lines[1:], ""], strict=True):
+        if _TABLE_ROW.match(line) and _TABLE_RULE.fullmatch(below):
+            items.append([])  # ends the item above it, and is no item itself
+        elif _is_item(line):
+            items.append([line])
+        elif items and line[:1].isspace():
+            items[-1].append(line)
+        else:
+            items.append([])
+    return ["\n".join(item) for item in items if item]
 
 
 def _blocks(text: str) -> list[str]:
-    """The paragraphs of a reply, then each run of list items as one block,
-    alone and with the paragraph before it (the list's lead-in line)."""
+    """The paragraphs of a reply, and the parts _sections cuts each into,
+    then each run of list items as one block, alone and with the paragraph
+    before it (the list's lead-in line), or with the last part of that
+    paragraph."""
     paragraphs = re.split(r"\n\s*\n", text)
     blocks = list(paragraphs)
+    for paragraph in paragraphs:
+        if len(sections := _sections(paragraph)) > 1:
+            blocks += sections
     start = 0
     while start < len(paragraphs):
         end = start
@@ -985,9 +1036,37 @@ def _blocks(text: str) -> list[str]:
             items = "\n".join(paragraphs[start:end])
             blocks.append(items)
             if start:
-                blocks.append(paragraphs[start - 1] + "\n" + items)
+                lead_in = paragraphs[start - 1]
+                blocks.append(lead_in + "\n" + items)
+                if len(sections := _sections(lead_in)) > 1:
+                    blocks.append(sections[-1] + "\n" + items)
         start = max(end, start + 1)
     return blocks
+
+
+# Longest first, so that "content type" is content_type, not content.
+_ANY_FIELD = re.compile(
+    "|".join(
+        rf"(?P<{name}>\b{_field(name)}\b)"
+        for name in sorted(ALL_FIELDS, key=len, reverse=True)
+    ),
+    re.IGNORECASE,
+)
+
+
+def _item_still_read(block: str) -> str | None:
+    """A field the new parser still reads, from an item of a list or a row of
+    a table in block that names no other kind: such an item gives it as
+    dropped.
+
+    An item may name the fields still read to explain one of the three, and
+    answers list the fields the new parser adds right after the three.
+    """
+    for item in _items(block):
+        named = [field.lastgroup for field in _ANY_FIELD.finditer(item)]
+        if named and not set(named) & set(CHANGED_FIELDS):
+            return named[0]
+    return None
 
 
 def _check_dropped_fields(reply: str, root: Path) -> str | None:
@@ -1000,10 +1079,18 @@ def _check_dropped_fields(reply: str, root: Path) -> str | None:
     new parser reads, not the reply as a whole. A list, with blank lines
     between its items or not, counts as one paragraph, alone or with the line
     that leads into it.
+
+    Few is up to 4, so that an answer can name other fields beside the three.
+    But in a list or a table, each item that names a field has to name one of
+    the three or one the new parser adds. An item that names only fields
+    still read gives one as dropped, as Qwen3.5-4B-GGUF's list of five did
+    (#348). A paragraph can't be read that way: "no longer reads
+    comments_url" and "still reads source_link" name fields alike.
     """
     wanted = [_field(name) for name, *_ in DROPPED_FIELDS]
     if reason := says_all(*wanted)(reply, root):
         return reason
+    still_read = None
     for block in _blocks(reply):
         if all(re.search(rf"\b{w}\b", block, re.IGNORECASE) for w in wanted):
             kept = [
@@ -1012,7 +1099,14 @@ def _check_dropped_fields(reply: str, root: Path) -> str | None:
                 if re.search(rf"\b{_field(name)}\b", block, re.IGNORECASE)
             ]
             if len(kept) <= 4:
-                return None
+                if not (field := _item_still_read(block)):
+                    return None
+                still_read = still_read or field
+    if still_read:
+        return (
+            f"a list in the answer has an item for {still_read}, which the new "
+            "parser still reads"
+        )
     names = ", ".join(name for name, *_ in DROPPED_FIELDS)
     return f"no paragraph of the reply gives {names} as the answer"
 
