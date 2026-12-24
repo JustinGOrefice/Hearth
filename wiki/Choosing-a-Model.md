@@ -502,14 +502,36 @@ one step of ten it took 9–12 s, against about 7 on the NPU.
 **Memory.** On llama.cpp the memory taken grows as Hearth works, by 5–8 GB
 over the 37 tasks, and levels off after about 24 of them: the 9B's peaked
 during the 23rd task and stayed 1–2 GB below that for the last 14. The NPU
-model's memory stopped growing during the first task. The likely cause is
-llama-server's prompt cache, which keeps earlier prompts in RAM, up to 8,192
-MiB unless told otherwise (`--cache-ram`); Lemonade sets no limit. Whether a
-smaller cache keeps the memory down, and what it costs, is not measured. On
-the 32 GB laptop, with about 14 GB already in use before a model was loaded,
-the 9B left 2.5 GB free at the lowest, and the tasks took no longer than
-in the earlier runs. Both GGUF models took more than 12 GB at their peak, so with 16 GB
-of RAM the NPU model is the one likely to fit.
+model's memory stopped growing during the first task. The cause is
+llama-server's prompt cache, which keeps copies of earlier conversations in
+RAM, up to 8,192 MiB unless told otherwise (`--cache-ram`); Lemonade sets no
+limit. On the 32 GB laptop, with about 14 GB already in use before a model was
+loaded, the 9B left 2.5 GB free at the lowest, and the tasks took no longer
+than in the earlier runs. Both GGUF models took more than 12 GB at their peak,
+so with 16 GB of RAM the NPU model is the one likely to fit.
+
+**Turning the prompt cache off** keeps the memory down (#337). It is one
+Lemonade setting, in PowerShell:
+
+```powershell
+lemonade config set llamacpp.args="--cache-ram 0"
+```
+
+It applies to every GGUF model on Lemonade, for other programs too, from the
+next time one is loaded, and the model keeps its other settings. If you have
+set `llamacpp.vulkan_args`, put it there instead: by Lemonade's code
+(2026.49.0), `llamacpp.args` is then ignored. To go back:
+`lemonade config set llamacpp.args=""`.
+
+- **What it saves.** With a window of 36,416 on long tasks, `Qwen3.5-4B-GGUF`
+  reached 15.0 GB after 12 minutes, still rising, with the cache on, and
+  peaked at 8.1 GB with it off. With Hearth's window of 20,422, three short
+  conversations of about 6,100 tokens each took it from 5.9 GB to 7.0 with the
+  cache on, and to 6.1 with it off.
+- **What it costs.** Going back to an earlier conversation, such as one of two
+  editor chats, reads it again from the start: about 110 s for 19,000 tokens on
+  the 9B. A conversation that carries on, and a new one, take as long as
+  before: with the cache off a long task took 217 s, against 211.
 
 **Battery.** Unplugged, while working, the laptop drew 17 W from its battery
 with the NPU model and about 41 W with either GGUF model. The GGUF models
