@@ -336,6 +336,11 @@ def wait_played(talk: voice.Voice) -> None:
         ("Line one<br>Line two.", "Line one Line two."),
         ("It is <b>off</b>.", "It is off."),
         ("On <!-- left out -->now", "On now."),
+        (
+            "Done.<!--\nleft out\n-->The lights are off.",
+            "Done. The lights are off.",
+        ),
+        ("Done. <!-- left out --!> Off.", "Done. Off."),
         ("If x < 5 and y > 3, it is on", "If x < 5 and y > 3, it is on."),
         (
             "See [Python](https://en.wikipedia.org/wiki/Python_(language)) for more.",
@@ -914,7 +919,7 @@ def test_ctrl_c_is_held_only_where_python_takes_it() -> None:
         try:
             with audio.ctrl_c_held():
                 pass
-        except BaseException as exc:  # noqa: BLE001 - checked below
+        except Exception as exc:  # noqa: BLE001 - checked below
             errors.append(exc)
 
     thread = threading.Thread(target=off_the_main_thread)
@@ -922,7 +927,8 @@ def test_ctrl_c_is_held_only_where_python_takes_it() -> None:
     thread.join()
     assert errors == []
 
-    def someone_elses(signum: int, frame: Any) -> None: ...
+    def someone_elses(signum: int, frame: Any) -> None:
+        pass
 
     before = signal.signal(signal.SIGINT, someone_elses)
     try:

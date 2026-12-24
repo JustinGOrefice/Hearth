@@ -60,15 +60,20 @@ class VoiceError(Exception):
 class VoiceUI(Protocol):
     """What voice needs of the terminal (cli.TerminalUI)."""
 
-    def info(self, text: str) -> None: ...
+    def info(self, text: str) -> None:
+        """Say something."""
 
-    def warn(self, text: str) -> None: ...
+    def warn(self, text: str) -> None:
+        """Say what went wrong, while the chat goes on."""
 
-    def error(self, text: str) -> None: ...
+    def error(self, text: str) -> None:
+        """Say why something failed."""
 
-    def agree(self, question: str) -> bool: ...
+    def agree(self, question: str) -> bool:
+        """Ask a yes or no question; a yes needs a y."""
 
-    def send_heard(self, text: str) -> bool: ...
+    def send_heard(self, text: str) -> bool:
+        """Show the words heard, and whether to send them; Enter sends."""
 
 
 NO_BUILD_HINT = (
@@ -305,15 +310,17 @@ class Speaker:
         KeyboardInterrupt, once they are let go, for Ctrl-C as they opened."""
         from .audio import Player, ctrl_c_held
 
-        speech = None
+        made: list[Speech] = []
         try:
             with ctrl_c_held():
-                speech = Speech(self.tts, Player(self.sd, self.tts.sample_rate), text)
-                return speech
+                made.append(
+                    Speech(self.tts, Player(self.sd, self.tts.sample_rate), text)
+                )
         except KeyboardInterrupt:
-            if speech is not None:
+            for speech in made:  # it started before Ctrl-C was acted on
                 speech.stop()
             raise
+        return made[0]
 
 
 class Speech:
@@ -353,7 +360,7 @@ class Speech:
         try:
             self._thread.join(0.5)  # it ends at the next chunk, within ms
         except KeyboardInterrupt:
-            pass
+            pass  # pressed again: the player has stopped, so the thread ends
         return self.error
 
 
@@ -378,7 +385,8 @@ _URL = re.compile(
     r"(?:/[^\s<>()\"']*[^\s<>()\"'.,;:!?]|/)?",
     re.IGNORECASE,
 )
-_COMMENT = re.compile(r"<!--.*?-->")
+# An HTML comment, on one line or over several, as Markdown hides it.
+_COMMENT = re.compile(r"<!--.*?--!?>", re.DOTALL)
 # In angle brackets, an autolink or an email address is read. Any other tag
 # goes, such as a </think> the model left in its reply.
 _AUTOLINK = re.compile(r"<((?:https?://|www\.)[^\s<>]+)>", re.IGNORECASE)
@@ -432,10 +440,14 @@ def _host(match: re.Match[str]) -> str:
     return host[4:] if host.lower().startswith("www.") else host
 
 
+def _uncommented(match: re.Match[str]) -> str:
+    # One over several lines still ends its line, as it did.
+    return "\n" if "\n" in match.group() else ""
+
+
 def _prose(text: str) -> str:
     text = _IMAGE.sub("", text)
     text = _LINK.sub(r"\1", text)
-    text = _COMMENT.sub("", text)
     text = _EMAIL.sub(r"\1", _AUTOLINK.sub(r"\1", text))
     text = _TAG.sub(" ", _STYLE_TAG.sub("", text))
     text = _URL.sub(_host, text)
@@ -480,7 +492,8 @@ def speakable(reply: str) -> str:
     kept: list[str] = []
     fence: str | None = None
     left_out = False
-    for line in reply.replace("\r\n", "\n").split("\n"):
+    reply = _COMMENT.sub(_uncommented, reply.replace("\r\n", "\n"))
+    for line in reply.split("\n"):
         if match := _FENCE.match(line):
             if fence is None:
                 fence = match.group(1)[0]
@@ -552,7 +565,7 @@ class Voice:
         listener: Listener,
         speaker: Speaker,
         ui: VoiceUI,
-        wait_for_enter: Callable[[], object] = lambda: input(),
+        wait_for_enter: Callable[[], object] = input,
     ) -> None:
         self.sd = sd
         self.listener = listener

@@ -117,8 +117,10 @@ quantized to int8 by Ilya Stupakov
   when something was left out, and "The reply is on the screen." when nothing
   was left to read. Code within a line is read, such as a file name, and a
   web address is read as its site's name.
-- **Stopping it:** the next Enter or Ctrl-C at the prompt stops the reply being
-  read. You can type while it reads.
+- **Stopping it:** Ctrl-C at the prompt stops the reply being read. Enter on an
+  empty line stops it too, and starts recording at once, so that you can
+  answer without waiting for its end: Ctrl-C then throws the recording away.
+  You can type while it reads, and sending what you typed stops it as well.
 - **Questions:** a tool's question, such as `Allow bash?`, is still typed.
 - **Typed messages:** with voice on, the reply to a typed message is read
   aloud too.
