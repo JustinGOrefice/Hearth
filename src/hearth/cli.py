@@ -2267,30 +2267,29 @@ def type_into_console(keys: str) -> bool:
     """
     if sys.platform != "win32":
         return False
-    import ctypes
+    import ctypes.wintypes
     import msvcrt
-    from ctypes import wintypes
 
     try:
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        handle = ctypes.wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
     except (OSError, ValueError, AttributeError):  # closed, or not a real file
         return False
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    if not kernel32.GetConsoleMode(handle, ctypes.byref(wintypes.DWORD())):
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.wintypes.DWORD())):
         return False  # a pipe or a file
 
     class Key(ctypes.Structure):  # KEY_EVENT_RECORD
         _fields_ = [
-            ("down", wintypes.BOOL),
-            ("repeat", wintypes.WORD),
-            ("key", wintypes.WORD),
-            ("scan", wintypes.WORD),
-            ("char", wintypes.WORD),  # one UTF-16 unit
-            ("state", wintypes.DWORD),
+            ("down", ctypes.wintypes.BOOL),
+            ("repeat", ctypes.wintypes.WORD),
+            ("key", ctypes.wintypes.WORD),
+            ("scan", ctypes.wintypes.WORD),
+            ("char", ctypes.wintypes.WORD),  # one UTF-16 unit
+            ("state", ctypes.wintypes.DWORD),
         ]
 
     class Record(ctypes.Structure):  # INPUT_RECORD, holding a key
-        _fields_ = [("kind", wintypes.WORD), ("key", Key)]
+        _fields_ = [("kind", ctypes.wintypes.WORD), ("key", Key)]
 
     presses = [
         Record(1, Key(down, 1, 0x0D if unit == 13 else 0, 0, unit, 0))  # 1: a key
@@ -2298,7 +2297,7 @@ def type_into_console(keys: str) -> bool:
         for down in (True, False)
     ]
     records = (Record * len(presses))(*presses)
-    written = wintypes.DWORD()
+    written = ctypes.wintypes.DWORD()
     typed = kernel32.WriteConsoleInputW(
         handle, records, len(presses), ctypes.byref(written)
     )
@@ -2311,12 +2310,11 @@ def clear_console_input() -> None:
     happens."""
     if sys.platform != "win32":
         return
-    import ctypes
+    import ctypes.wintypes
     import msvcrt
-    from ctypes import wintypes
 
     try:
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        handle = ctypes.wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
     except (OSError, ValueError, AttributeError):  # closed, or not a real file
         return
     ctypes.WinDLL("kernel32").FlushConsoleInputBuffer(handle)  # fails off a console
