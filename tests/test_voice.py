@@ -341,6 +341,16 @@ def wait_played(talk: voice.Voice) -> None:
             "Done. The lights are off.",
         ),
         ("Done. <!-- left out --!> Off.", "Done. Off."),
+        # A comment's marks the reply talks about are read.
+        (
+            "In Markdown, wrap a note in `<!--` and `-->` to hide it.",
+            "In Markdown, wrap a note in <!-- and --> to hide it.",
+        ),
+        ("Add `<!-- more -->` where it ends.", "Add <!-- more --> where it ends."),
+        (
+            "Type <!-- to open one.\n\nThen A --> B is an arrow.",
+            "Type <!-- to open one. Then A --> B is an arrow.",
+        ),
         ("If x < 5 and y > 3, it is on", "If x < 5 and y > 3, it is on."),
         (
             "See [Python](https://en.wikipedia.org/wiki/Python_(language)) for more.",
@@ -401,6 +411,16 @@ def test_hearths_notes_are_told_by_their_text() -> None:
         ("~~~\n```\nstill code\n~~~\nAfter.", "After. "),
         ("| Room | Light |\n|---|---|\n| hall | on |", ""),
         ("The rooms:\n\n| Room |\n|---|\n| hall |", "The rooms: "),
+        # A "<!--" in code doesn't pair with a "-->" after it.
+        (
+            "Add this:\n```html\n<!-- TODO\n```\nThen close it with `-->`.\n"
+            "```bash\nnpm run build\n```\nThat builds it.",
+            "Add this: Then close it with -->. That builds it. ",
+        ),
+        (
+            "| `<!--` | opens |\n|---|---|\nThen login --> home.",
+            "Then login --> home. ",
+        ),
     ],
 )
 def test_speakable_says_where_code_and_tables_are(reply: str, spoken: str) -> None:

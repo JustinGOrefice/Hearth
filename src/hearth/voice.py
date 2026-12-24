@@ -385,8 +385,10 @@ _URL = re.compile(
     r"(?:/[^\s<>()\"']*[^\s<>()\"'.,;:!?]|/)?",
     re.IGNORECASE,
 )
-# An HTML comment, on one line or over several, as Markdown hides it.
-_COMMENT = re.compile(r"<!--.*?--!?>", re.DOTALL)
+# An HTML comment, on one line or over several of a paragraph, as Markdown
+# hides it. Group 1 is code within a line, which is kept as it is: a "<!--"
+# there is a comment's mark that the reply talks about.
+_COMMENT = re.compile(r"(`+)[^\n]+?\1|<!--(?:(?!\n[ \t]*\n)[\s\S])*?--!?>")
 # In angle brackets, an autolink or an email address is read. Any other tag
 # goes, such as a </think> the model left in its reply.
 _AUTOLINK = re.compile(r"<((?:https?://|www\.)[^\s<>]+)>", re.IGNORECASE)
@@ -441,6 +443,8 @@ def _host(match: re.Match[str]) -> str:
 
 
 def _uncommented(match: re.Match[str]) -> str:
+    if match.group(1):  # code
+        return match.group()
     # One over several lines still ends its line, as it did.
     return "\n" if "\n" in match.group() else ""
 
@@ -492,8 +496,7 @@ def speakable(reply: str) -> str:
     kept: list[str] = []
     fence: str | None = None
     left_out = False
-    reply = _COMMENT.sub(_uncommented, reply.replace("\r\n", "\n"))
-    for line in reply.split("\n"):
+    for line in reply.replace("\r\n", "\n").split("\n"):
         if match := _FENCE.match(line):
             if fence is None:
                 fence = match.group(1)[0]
@@ -513,7 +516,10 @@ def speakable(reply: str) -> str:
             sentences.append(sentence)
         return []
 
-    for paragraph in re.split(r"\n\s*\n", "\n".join(kept)):
+    # Comments only once code blocks and tables are left out, so that one
+    # can't pair with an arrow ("-->") in them.
+    prose = _COMMENT.sub(_uncommented, "\n".join(kept))
+    for paragraph in re.split(r"\n\s*\n", prose):
         paragraph = paragraph.strip()
         if paragraph.startswith(_note_starts()):
             left_out = True
