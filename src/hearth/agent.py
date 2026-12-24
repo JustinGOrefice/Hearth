@@ -16,13 +16,20 @@ from .images import KEY as ATTACHED
 from .images import (
     LOOPED,
     READ_APART,
+    ImageError,
     apart_notice,
     apart_request,
+    attached_images,
+    can_look_again,
     cut_off_notice,
     drop_images,
+    limit_kept,
     notes_chars,
     part_tokens,
+    set_aside,
     shown_tokens,
+    to_look_at,
+    what_it_saw,
     what_was_read,
     with_images,
     without_data,
@@ -58,6 +65,7 @@ from .tools import (
     Tool,
     ToolContext,
     ToolError,
+    ViewImageTool,
     bash_pythons,
     default_tools,
     find_test_files,
@@ -1036,11 +1044,10 @@ class Agent:
         return self.reads_images and self.settings.model in READ_APART
 
     def _read_apart(self, image: dict[str, Any], text: str) -> dict[str, Any]:
-        """The image as the conversation keeps it once the model has read it
-        on its own: what it read, and not the image's data. The reading
-        streams as thinking does, so the user sees it."""
+        """The image once the model has read it on its own: what it read, and
+        not the image's data. The reading streams as thinking does, so the
+        user sees it."""
         model = self.settings.model
-        self.ui.notice(apart_notice(image, model))
         try:
             read = read_apart(
                 self.client, self.settings, model, image, text, self.ui.reasoning
@@ -1050,6 +1057,31 @@ class Agent:
         if read.get("cut_off"):
             self.ui.notice(cut_off_notice(read, self.settings.max_tokens))
         return read
+
+    def _take_in(self, image: dict[str, Any], text: str) -> dict[str, Any]:
+        """A new message's image as the conversation keeps it: read, with its
+        data set aside for view_image."""
+        self.ui.notice(apart_notice(image, self.settings.model))
+        return set_aside(self._read_apart(image, text), image["data"])
+
+    def _offer_view_image(self) -> None:
+        """Offer view_image while the conversation has an image to look at
+        again, to a model that reads them apart. Called before the new message
+        is added: its own images have just been read for it."""
+        name = ViewImageTool.name
+        self.tools = {k: t for k, t in self.tools.items() if k != name}
+        if self.reads_apart and any(
+            map(can_look_again, attached_images(self.messages))
+        ):
+            self.tools[name] = ViewImageTool(self._look_again)
+
+    def _look_again(self, name: str, question: str) -> str:
+        """What the model sees in the image of that name, asked the question."""
+        try:
+            image = to_look_at(attached_images(self.messages), name)
+        except ImageError as exc:
+            raise ToolError(str(exc)) from None
+        return what_it_saw(self._read_apart(image, question))
 
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:
@@ -1061,7 +1093,9 @@ class Agent:
             return
         self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
-        self.tools = {**own, **self.mcp.list_tools(own)}
+        # view_image comes and goes, so its name is kept for it.
+        taken = [*own, ViewImageTool.name]
+        self.tools = {**own, **self.mcp.list_tools(taken)}
         self._pass_on_notices()
 
     def _pass_on_notices(self) -> None:
@@ -1102,11 +1136,13 @@ class Agent:
             for earlier in self.messages:
                 drop_images(earlier)
             if images:
-                images = [self._read_apart(image, user_text) for image in images]
+                images = [self._take_in(image, user_text) for image in images]
+        self._offer_view_image()
         message: dict[str, Any] = {"role": "user", "content": user_text}
         if images:
             message[ATTACHED] = list(images)
         self.messages.append(message)
+        limit_kept(self.messages)
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
         self._repeats.clear()

@@ -31,7 +31,7 @@ from hearth.images import (
 from hearth.llm import REPETITION, Completion, LemonadeClient, ServerError
 from hearth.permissions import PermissionPolicy
 
-from .test_assistant_agent import FakeModel, RecordingUI
+from .test_assistant_agent import FakeModel, RecordingUI, call
 from .test_assistant_cli import fake_lemonade
 from .test_ollama import client_for, fake_ollama, sent
 
@@ -457,7 +457,8 @@ def test_the_npu_model_reads_each_image_on_its_own_first(
     ) in agent.ui.events
     kept = agent.messages[0]["attached"][0]
     assert "data" not in kept and kept["read"] == READING
-    assert images.as_saved(agent.messages[0])["attached"][0]["read"] == READING
+    saved = images.as_saved(agent.messages[0])["attached"][0]
+    assert saved["read"] == READING and "QUJD" not in json.dumps(saved)
 
 
 def test_an_image_shown_to_another_model_goes_as_its_name_after_a_switch(
@@ -584,6 +585,225 @@ def test_a_reading_that_repeats_itself_is_not_taken_as_done(
         "(The reading of chart.png was stopped before it was done, as the model "
         "began to repeat itself.)",
     ) in agent.ui.events
+
+
+class OfferedModel(FakeModel):
+    """Also keeps which tools each request offered."""
+
+    def __init__(self, *replies: Completion | BaseException) -> None:
+        super().__init__(*replies)
+        self.offered: list[list[str]] = []
+
+    def chat(self, messages, *, tools=None, **kwargs):
+        self.offered.append([tool["function"]["name"] for tool in tools or []])
+        return super().chat(messages, tools=tools, **kwargs)
+
+
+def look(image: Any, question: str = "How many bars are there?") -> Completion:
+    return Completion(
+        content="",
+        tool_calls=[call("view_image", image=image, question=question)],
+        finish_reason="tool_calls",
+    )
+
+
+def test_the_npu_model_can_look_again_at_an_earlier_image(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Asked more about a picture, it said it could not see images (#306)."""
+    settings.model = "Qwen3.5-4B-NPU"
+    model = OfferedModel(
+        reply(f"Thinking.</think>\n\n{READING}"),
+        reply("Sales rose in May."),
+        look("chart.png"),
+        reply("Counting.</think>\n\nThere are five bars."),
+        reply("Five."),
+    )
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what does it show?", [picture()])
+    before = estimate_tokens(agent.messages)
+    assert before < 1000, "the picture that is kept is not counted"
+    assert agent.run("and how many bars?") == "Five."
+    first, answer, asks, again, last = model.requests
+    # Not for the message the image came with: it was just read for that.
+    assert ["view_image" in tools for tools in model.offered] == [
+        False, False, True, False, True,
+    ]  # fmt: skip
+    assert again == [
+        {"role": "system", "content": images.READ_APART_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                images.image_part(picture()),
+                {"type": "text", "text": "The message: How many bars are there?"},
+            ],
+        },
+    ], "the picture itself, in a short request of its own"
+    assert last[-1]["role"] == "tool"
+    assert last[-1]["content"] == "There are five bars.", "without the thinking"
+    assert "QUJD" not in json.dumps([answer, asks, last]), "never in the conversation"
+    assert (
+        "start",
+        "view_image",
+        "chart.png: How many bars are there?",
+    ) in agent.ui.events
+    assert "QUJD" not in json.dumps([images.as_saved(m) for m in agent.messages])
+
+
+def test_view_image_is_offered_only_while_there_is_an_image_to_look_at(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    model = OfferedModel(
+        reply("Hello."), reply(READING), *(reply("Fine.") for _ in range(5))
+    )
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("hi")
+    agent.run("what is this?", [picture()])
+    assert not any("view_image" in tools for tools in model.offered)
+    agent.run("and now?")
+    assert "view_image" in model.offered[-1]
+    # A model that is shown the image itself needs no tool for it.
+    settings.model = "Qwen3.5-4B-GGUF"
+    agent.run("and now?")
+    assert "view_image" not in model.offered[-1]
+    settings.model = "Qwen3.5-4B-NPU"
+    agent.run("and now?")
+    assert "view_image" in model.offered[-1]
+    agent.reset()
+    agent.run("hi")
+    assert "view_image" not in model.offered[-1]
+
+
+def test_a_resumed_conversation_looks_at_the_images_file(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """A saved conversation has the image's path and not its data."""
+    settings.model = "Qwen3.5-4B-NPU"
+    file = tmp_path / "chart.png"
+    file.write_bytes(png(40, 30))
+    message = {"role": "user", "content": "?", "attached": [read_image(file)]}
+    model = OfferedModel(
+        look("chart.png"), reply("Grey."), reply("Grey."), reply("Gone.")
+    )
+    agent = agent_for(model, settings, tmp_path)
+    agent.messages = [images.as_saved(message), {"role": "assistant", "content": "A."}]
+    agent.run("what colour is it?")
+    assert first_question(model.requests[1])[0] == images.image_part(read_image(file))
+    # With the file gone, there is nothing left to look at.
+    file.unlink()
+    agent.run("and now?")
+    assert "view_image" not in model.offered[-1]
+
+
+SHOTS = [
+    {"name": "image 1", "kept": "one"},
+    {"name": "image 2"},
+    {"name": "image 3", "kept": "three"},
+]
+FILES = [
+    {"name": "shot.png", "kept": "old"},
+    {"name": "Chart.png", "kept": "chart"},
+    {"name": "shot.png", "kept": "new"},
+]
+
+
+@pytest.mark.parametrize(
+    ("held", "asked", "data"),
+    [
+        (SHOTS, "image 1", "one"),
+        (SHOTS, "1", "one"),
+        (SHOTS, "Image 3", "three"),
+        (SHOTS, "[image: image 3]", "three"),
+        (FILES, "chart.png", "chart"),
+        (FILES, "C:\\pics\\Chart.png", "chart"),
+        (FILES, "shot.png", "new"),  # the later of two with one name
+        (FILES, "image 1", "old"),  # its place
+        (FILES, "#2", "chart"),
+    ],
+)
+def test_the_image_the_model_asks_for(
+    held: list[dict[str, Any]], asked: str, data: str
+) -> None:
+    """Shown "image 1", Qwen3.5-4B-NPU asked for "1" as often (#306)."""
+    assert images.to_look_at(held, asked)["data"] == data
+
+
+@pytest.mark.parametrize(
+    ("asked", "error"),
+    [
+        (
+            "image 4",
+            "Error: there is no image 'image 4' in this conversation. It has: "
+            "image 1, image 2, image 3.",
+        ),
+        (
+            "2",
+            "Error: image 2 is no longer kept, so it cannot be looked at again. "
+            "Ask the user to attach it again.",
+        ),
+    ],
+)
+def test_an_image_that_cannot_be_looked_at_says_why(
+    settings: Settings, tmp_path: Path, asked: str, error: str
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    model = FakeModel(look(asked), reply("I can't."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.messages = [
+        {"role": "user", "content": "?", "attached": [dict(shot) for shot in SHOTS]},
+        {"role": "assistant", "content": "Three pictures."},
+    ]
+    agent.run("what is in it?")
+    assert len(model.requests) == 2, "no picture is read"
+    assert model.requests[1][-1]["content"] == error
+
+
+def test_a_second_look_cut_off_at_the_token_limit_says_so(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    cut = Completion(content="Thinking.</think>\n\nFive", finish_reason="length")
+    model = FakeModel(reply(READING), reply("Sales."), look("1"), cut, reply("Five?"))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what does it show?", [picture()])
+    agent.run("how many bars?")
+    assert model.requests[-1][-1]["content"] == (
+        "Five\n(The reading stopped there, at the token limit.)"
+    )
+    assert (
+        "notice",
+        "(The reading of chart.png stopped at the limit of 2,048 tokens, "
+        "before it was done.)",
+    ) in agent.ui.events
+
+
+def test_a_whole_second_look_after_a_reading_that_was_cut_off(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.model = "Qwen3.5-4B-NPU"
+    cut = Completion(content="Thinking.</think>\n\nBars", finish_reason="length")
+    model = FakeModel(cut, reply("Bars."), look("1"), reply("Five."), reply("Five."))
+    agent = agent_for(model, settings, tmp_path)
+    agent.run("what does it show?", [picture()])
+    agent.run("how many bars?")
+    assert model.requests[-1][-1]["content"] == "Five."
+
+
+def test_only_so_much_of_the_images_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The newest: hearth serve holds four chats for half an hour."""
+    monkeypatch.setattr(images, "MOST_KEPT", 10)
+    messages = [
+        {"role": "user", "attached": [{"name": "a", "kept": "x"}]},
+        {"role": "assistant", "content": "Yes."},
+        {
+            "role": "user",
+            "attached": [{"name": name, "kept": "x" * 5} for name in "bcd"],
+        },
+    ]
+    images.limit_kept(messages)
+    held = images.attached_images(messages)
+    assert [image["name"] for image in held if "kept" in image] == ["c", "d"]
 
 
 def test_what_was_read() -> None:

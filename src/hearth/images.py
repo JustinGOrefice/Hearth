@@ -17,8 +17,9 @@ No library reads the images: their size comes from the file's header, and
 Ollama scales a large one down for the model itself.
 
 A model in READ_APART reads each image in a request of its own before the
-turn. The image then keeps what it read under "read", and not its data, and
-the model sees that reading in the image's note.
+turn. The image then has what it read under "read", and the model sees that
+reading in the image's note. Its data moves from "data" to "kept", where
+nothing sends or counts it, for the view_image tool to look at again (#306).
 """
 
 from __future__ import annotations
@@ -73,6 +74,11 @@ READ_APART_CHARS = 2000
 LOOPED = "looped"
 
 KEY = "attached"
+# Where an image that was read apart has its data. The most a conversation
+# keeps there, in characters of base64, is about two of the largest images,
+# or dozens of screenshots.
+KEPT = "kept"
+MOST_KEPT = 50 * 1024 * 1024
 SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 KINDS = "PNG, JPEG, GIF, WebP or BMP"
 
@@ -81,6 +87,8 @@ KINDS = "PNG, JPEG, GIF, WebP or BMP"
 # writes a dropped file's path).
 _WORD = re.compile(r"'([^']+)'|\"([^\"]+)\"|((?:\\ |\S)+)")
 _WINDOWS_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+# An image asked for by its place in the conversation: "2", "#2", "image 2".
+_PLACE = re.compile(r"(?:image\s*)?#?(\d+)")
 
 
 class ImageError(ValueError):
@@ -403,6 +411,13 @@ def name_note(image: dict[str, Any]) -> str:
     name = image.get("name", "image")
     if "read" not in image:
         return f"[image: {name}]"
+    saw = what_it_saw(image)
+    return f"[image: {name}. You read it on its own first, and saw:\n{saw}\n]"
+
+
+def what_it_saw(image: dict[str, Any]) -> str:
+    """What the model read in an image, with why it stopped if it was cut off,
+    or why there is nothing."""
     read, cut_off = image["read"], image.get("cut_off")
     if read and cut_off:
         why = (
@@ -410,14 +425,12 @@ def name_note(image: dict[str, Any]) -> str:
             if cut_off == LOOPED
             else "at the token limit"
         )
-        seen = f"{read}\n(The reading stopped there, {why}.)"
-    elif cut_off == LOOPED:
-        seen = "(nothing: you began to repeat yourself before the reading began)"
-    elif cut_off:
-        seen = "(nothing: the reading stopped at the token limit before it began)"
-    else:
-        seen = read or "(nothing: the reading came back empty)"
-    return f"[image: {name}. You read it on its own first, and saw:\n{seen}\n]"
+        return f"{read}\n(The reading stopped there, {why}.)"
+    if cut_off == LOOPED:
+        return "(nothing: you began to repeat yourself before the reading began)"
+    if cut_off:
+        return "(nothing: the reading stopped at the token limit before it began)"
+    return read or "(nothing: the reading came back empty)"
 
 
 def apart_request(image: dict[str, Any], text: str) -> list[dict[str, Any]]:
@@ -480,7 +493,78 @@ def what_was_read(reply: str) -> str:
 
 def without_data(image: dict[str, Any]) -> dict[str, Any]:
     """The image as a saved conversation keeps it, or a dropped one: no data."""
-    return {key: value for key, value in image.items() if key != "data"}
+    return {key: value for key, value in image.items() if key not in ("data", KEPT)}
+
+
+def set_aside(image: dict[str, Any], data: str) -> dict[str, Any]:
+    """The image with its data kept to be looked at again, and not sent."""
+    return {**without_data(image), KEPT: data}
+
+
+def attached_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """All the images of a conversation, in the order they came."""
+    return [image for message in messages for image in message.get(KEY) or []]
+
+
+def limit_kept(messages: list[dict[str, Any]]) -> None:
+    """Let go of the oldest images' kept data, past MOST_KEPT in all."""
+    room = MOST_KEPT
+    for image in reversed(attached_images(messages)):
+        room -= len(image.get(KEPT, ""))
+        if room < 0:
+            image.pop(KEPT, None)
+
+
+def can_look_again(image: dict[str, Any]) -> bool:
+    """Whether there is a picture to look at: its data, or its file. A resumed
+    conversation has only the file, and an editor's image has none."""
+    if "data" in image or KEPT in image:
+        return True
+    try:
+        return "path" in image and Path(image["path"]).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def to_look_at(images: list[dict[str, Any]], asked: str) -> dict[str, Any]:
+    """The image the model asks for, with its data, to be read again.
+
+    asked: its name, as in its `[image: ...]` note, or its place in the
+    conversation. Shown `image 1`, Qwen3.5-4B-NPU asked for "1" as often
+    (#306). Of two files with one name, the later one. ImageError tells the
+    model what it can ask for instead.
+    """
+    name = asked.strip().strip("[]").removeprefix("image:").strip().lower()
+    names = [str(image.get("name", "image")) for image in images]
+    place = _PLACE.fullmatch(name)
+    wanted = [name, re.split(r"[\\/]", name)[-1]]
+    if place:
+        wanted.append(f"image {place[1]}")
+    found = next(
+        (
+            image
+            for image, its_name in zip(reversed(images), reversed(names), strict=True)
+            if its_name.lower() in wanted
+        ),
+        None,
+    )
+    if found is None and place and 1 <= int(place[1]) <= len(images):
+        found = images[int(place[1]) - 1]
+    if found is None:
+        raise ImageError(
+            f"there is no image {asked!r} in this conversation. It has: "
+            f"{', '.join(dict.fromkeys(names))}."
+        )
+    if data := found.get("data") or found.get(KEPT):
+        # Without the first reading, or whether that was cut off.
+        bare = {k: v for k, v in found.items() if k not in ("read", "cut_off", KEPT)}
+        return {**bare, "data": data}
+    if can_look_again(found):
+        return {**read_image(Path(found["path"])), "name": found["name"]}
+    raise ImageError(
+        f"{found.get('name', 'the image')} is no longer kept, so it cannot be looked "
+        "at again. Ask the user to attach it again."
+    )
 
 
 def drop_images(message: dict[str, Any]) -> bool:

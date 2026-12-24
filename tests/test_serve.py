@@ -1339,11 +1339,14 @@ def test_images_are_named_by_their_place_in_the_conversation() -> None:
             asked("And these?", image_part(jpeg(640, 480)), image_part()),
         ]
     )
-    assert history[0] == {
-        "role": "user",
-        "content": "",
-        "attached": [{"name": "image 1"}, {"name": "image 2"}],
-    }
+    # Its data is where nothing sends it, for view_image to look at again.
+    first, second = history[0].pop("attached")
+    assert history[0] == {"role": "user", "content": ""}
+    assert "data" not in first and images.name_note(first) == "[image: image 1]"
+    assert images.to_look_at([first], "image 1")["data"] == (
+        base64.b64encode(png(64, 48)).decode()
+    )
+    assert second == {"name": "image 2"}
     assert request == "And these?"
     assert [image["name"] for image in attached] == ["image 3", "image 4"]
     assert attached[0]["type"] == "image/jpeg"
@@ -1642,6 +1645,47 @@ def test_the_npu_model_reads_an_editors_image_on_its_own_first(
     assert len(seen) == 3
     assert agent_log(log)[-1].endswith("carrying on the conversation")
     assert seen[2]["messages"][1] == answer["messages"][1]
+
+
+def test_the_npu_model_looks_again_at_an_editors_earlier_image(
+    serve, tmp_path: Path
+) -> None:
+    """In a run that carries on, and in a new one made from the chat's text,
+    such as after `hearth serve` was started again."""
+    seen: list[dict] = []
+    log: list[str] = []
+    settings = agent_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU"
+    look = step(
+        call=("view_image", {"image": "1", "question": "What is under the text?"})
+    )
+    again = [look, step("Under it.</think>\n\nA blue line."), step("A line.")]
+    replies = in_turn(read_on_its_own(), step("Buy milk."), *again, *again)
+    client = serve(lemonade(replies, seen), log, settings)
+    question = asked("What does the note say?", image_part())
+    first = said(ask_agent(client, messages=[question]))
+    answered = {"role": "assistant", "content": first}
+    follow_up = {"role": "user", "content": "What else is in it?"}
+    chat = [question, answered, follow_up]
+    for carried_on in (True, False):
+        seen.clear()
+        chunks = events(ask_agent(client, messages=chat))
+        assert agent_log(log)[-1].endswith("carrying on the conversation") is carried_on
+        asks, reading, answer = seen
+        assert "view_image" in {tool["function"]["name"] for tool in asks["tools"]}
+        assert reading["messages"][1]["content"] == [
+            image_part(),
+            {"type": "text", "text": "The message: What is under the text?"},
+        ]
+        assert not reading.get("tools")
+        assert answer["messages"][-1]["content"] == "A blue line."
+        assert "image_url" not in json.dumps([asks, answer])
+        # The look shows as a step, and what was read as thinking.
+        assert "".join(deltas(chunks, "content")) == (
+            "> ● **view_image** `1: What is under the text?`  \n"
+            "> ⎿ `A blue line.`  \n\nA line."
+        )
+        assert "A blue line." in "".join(deltas(chunks, "reasoning_content"))
 
 
 def test_an_answer_left_in_the_thinking_after_a_reading_still_shows(
