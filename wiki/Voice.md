@@ -1,10 +1,9 @@
-> **Tried in parts, not yet by someone talking to it.** Hearth's voice code
-> ran with both real models on a Ryzen AI laptop in Windows, in December 2026
-> (#168): it heard a command spoken by Windows' own speech voice, and made a
-> reply into speech for a stand-in that played nothing. Before this code, a
-> trial of the same two models on a desktop, in WSL2, heard all 20 commands
-> one person read into its microphone. See [Not checked](#not-checked).
-> Please correct the page when you use it.
+> **Tried by one person, on one laptop.** On 2026-12-24 someone talked to
+> Hearth through a Ryzen AI laptop's own microphone and speakers, in Windows
+> (#168). It heard what they said, once "Listening" showed, and read the
+> replies aloud. Before this code, a trial of the same two models on a desktop,
+> in WSL2, heard all 20 commands one person read into its microphone. See
+> [Not checked](#not-checked). Please correct the page when you use it.
 
 Hearth can listen, and read its replies aloud. With voice on, press Enter on an
 empty line, say what you want, and press Enter again. Hearth shows the words it
@@ -108,9 +107,11 @@ quantized to int8 by Ilya Stupakov
   or Ctrl-C to throw the recording away. Hearth keeps the first 60 seconds.
 - **Before it is sent:** Hearth shows `Heard: ...` and asks `Send it?`. Enter
   sends it. `n` doesn't, and Up at the prompt then brings the words back, to
-  put right and send, where the terminal has a line editor (Linux, macOS and
-  WSL do). Spoken file names can come out as words or with a stray space, such
-  as `notes. txt`.
+  put right and send. In Windows, Hearth shows them once more as it hands them
+  to the console, which keeps the lines it reads for Up. It doesn't when you
+  have already typed more after `n`, which the console would read first.
+  Spoken file names can come out as words or with a stray space, such as
+  `notes. txt`.
 - **The reply:** read aloud without its Markdown, and without code blocks,
   tables or Hearth's own notes, the ones in parentheses that say what Hearth
   did, such as stopping at its step limit. "The rest is on the screen." says
@@ -164,8 +165,10 @@ not counted. Each part was timed on its own, and the parts are added up.
   it and without it, `home-lights-off` passed 5 of 5. Five other tasks of the
   house, the calendar, email and reminders passed 7 of 10 both ways, in 2
   runs each.
-- **Not counted:** opening the speakers for each reply, which was not timed
-  (opening the microphone took about 0.14 s), and the speakers' own delay.
+- **Not counted:** opening the speakers for each reply, 0.16 s on the laptop
+  (the median of 10, with MME and the laptop's own speakers, on battery), and
+  the speakers' own delay, which was not measured. Opening the microphone
+  took about 0.14 s.
 - **Loading:** both models took 2.75 s to load on the laptop, once, when voice
   starts.
 
@@ -173,8 +176,12 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 - **"The microphone gave only silence."** It is probably muted, or the system
   keeps programs from it. In Windows: Settings > Privacy & security >
-  Microphone, and let desktop apps use it. Whether a muted or blocked
-  microphone gives silence, rather than noise, was not checked.
+  Microphone, and let desktop apps use it. On the laptop, the keyboard's
+  microphone key turned on Windows' own mute, and Hearth then got silence
+  and said so. Whether the privacy switch gives silence too was not checked.
+- **Hearth hears you though the microphone is muted:** Win+Alt+K mutes only
+  apps that support Windows' call mute, and Hearth doesn't. Use the keyboard's
+  microphone key, which turns on Windows' own mute, as it did on the laptop.
 - **"Voice has no build for this system"** or **"Voice's speech needs a
   processor with AVX2"**: see [Installing](#installing).
 - **"Can't open the microphone"** or **"no microphone found"** in
@@ -189,12 +196,11 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 ## Not checked
 
-- Hearth's own recording, with a person talking into a microphone. On the
-  laptop, the sketch this code grew from recorded only a quiet room, in
-  Windows and in WSL. The one person who talked to the models did so in the
-  desktop trial before this code (#168).
-- Hearing a reply: playback was tried with a stand-in for the speakers, so
-  nothing has been heard through Hearth yet.
+- More than one person, a noisy room, and microphones other than the
+  laptop's own: the trial through Hearth had one person, in Windows (#168).
+- Up after `n` in Windows outside Windows Terminal, such as in VS Code's
+  terminal, and Ctrl-C in the moment Hearth hands the words to the console.
+  In Windows Terminal, Up brought them back.
 - macOS, Linux outside WSL, and Windows on Arm.
 - A processor without AVX2, or one numpy can't run on: the check that turns
   voice off there was tried only with numpy's answer replaced.
