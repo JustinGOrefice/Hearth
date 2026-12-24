@@ -24,21 +24,37 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
       "url": "http://localhost:13315/v1/chat/completions",
       "toolCalling": true,
       "vision": true,
-      "maxInputTokens": 30720,
+      "maxInputTokens": 42000,
       "maxOutputTokens": 2048
     }
     ```
 4. Pick the model in the chat's model picker.
 
 `id` is the Lemonade model name. On Ollama it is the Ollama name, such as
-`bonsai-2:27b`, and the window is always Hearth's (36,416 at Ollama's
-defaults), so set `maxInputTokens` to 34368. The two token limits must add up to no more
-than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
-Lemonade does not report one. If the terminal assistant or `hearth --doctor`
-has loaded the model on Lemonade, its window is 20,416 at the defaults (see
-[Keeping steps few and short](Keeping-Steps-Short)), so lower
-`maxInputTokens` to 18368; `hearth --doctor` reports the window. A request that sets no temperature
-or token limit gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
+`bonsai-2:27b`. A request that sets no temperature or token limit gets
+`HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
+
+`maxInputTokens` decides two things, and with a small window they pull apart
+(#306):
+
+- **Whether an image is sent.** VS Code gives everything attached to a message
+  about a sixth of the room that is left after its own prompt and tools. It
+  leaves out an image that needs more, and crosses out its name in the chat.
+  Of six test images in **Ask**, none was sent at 18368. A wide, low strip
+  needed about 42000, and the other five 30720 or less.
+- **Whether a long chat still fits the model.** For that, the two token limits
+  must add up to no more than the model's context window, which
+  `hearth --doctor` reports. At the defaults it is 20,416 for a model that
+  Hearth loaded on Lemonade (see
+  [Keeping steps few and short](Keeping-Steps-Short)), which makes
+  `maxInputTokens` 18368, and 36,416 on Ollama, which makes it 34368. If
+  Lemonade reports none, Hearth assumes 32,768.
+
+The 42000 above is for images. With it VS Code lets a chat grow past the
+model's window, and what happens then hasn't been tried, so start a new chat
+before one gets long. If you attach no images, use 18368 on the NPU. For images,
+[`hearth-agent`](#agent-work-in-the-editor) is the better choice: Hearth
+shortens a long chat itself.
 
 `"vision": true` lets you attach an image to a message. With an image,
 `Qwen3.5-4B-NPU`'s server takes at most 4,096 tokens of prompt, less than an
@@ -60,8 +76,9 @@ With this entry the editor runs its own agent loop and tools, so Hearth's
 tools, permissions, memory and nudges are not used, and the benchmark results
 above do not carry over. Plain chat (VS Code's **Ask**) works. VS Code's own
 **Agent** mode mostly does not: its prompt and tool list are much larger than
-Hearth's, and VS Code stops with "static system messages and tool definitions
-exceed this model's context budget" before it sends anything.
+Hearth's. With a limit that fits the model's window, VS Code stops with "static
+system messages and tool definitions exceed this model's context budget" before
+it sends anything. With 42000 it hasn't been tried, so stay in **Ask**.
 
 `--port` and `--host` change where it listens (default `127.0.0.1:13315`). It
 checks no API key, so anything that can reach that address can use the model.
@@ -82,7 +99,7 @@ text into the chat, with two quoted lines for each tool call.
   "url": "http://localhost:13315/v1/chat/completions",
   "toolCalling": false,
   "vision": true,
-  "maxInputTokens": 30720,
+  "maxInputTokens": 60000,
   "maxOutputTokens": 2048
 }
 ```
@@ -90,6 +107,10 @@ text into the chat, with two quoted lines for each tool call.
 Pick it in the model picker and stay in **Ask**: the tools run in Hearth, so
 the editor needs none (hence `"toolCalling": false`). It uses `HEARTH_MODEL`,
 or the `--model` that `hearth serve` was started with.
+
+`maxInputTokens` is far above the model's window here, so that VS Code sends
+the images you attach. It needn't fit the window: Hearth leaves out the
+editor's prompt and trims the chat itself.
 
 ```bash
 uv run hearth serve --cwd ~/code/my-project               # reads and searches only
