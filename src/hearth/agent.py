@@ -1501,6 +1501,7 @@ class Agent:
             else None,
             mcp_servers=self.mcp_servers,
             mcp_instructions=self.mcp_instructions,
+            voice=self.settings.voice,
         )
         whole = [{"role": "system", "content": system}, *self.messages]
         messages = self._fit_context(whole)

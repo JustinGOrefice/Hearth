@@ -76,6 +76,9 @@ class Settings:
     save_sessions: bool = True
     # A SearXNG instance for web_search (#163). None: the tool is not offered.
     search_url: str | None = None
+    # Whether replies are read aloud (#168), so the prompt asks for spoken
+    # ones. The chat turns it on with --voice or /voice, once voice starts.
+    voice: bool = False
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
     # Estimated tokens of every tool schema sent with each request: None for
     # Hearth's own tools only. Set when MCP servers add theirs. See

@@ -50,6 +50,16 @@ make up a URL. Search for what is not on this computer, not instead of \
 reading local files. A search query leaves the machine, so keep private \
 details out of it."""
 
+# Only in voice mode (#168). It goes last, after the memory, so that turning
+# voice on or off leaves the rest of the prompt as it was (#29).
+VOICE_SECTION = """\
+Voice mode: the user may speak instead of typing, and your replies are read \
+aloud.
+- Keep replies short, as you would say them: no Markdown, lists, tables, code \
+or links.
+- Speech can be misheard, such as a file name heard as words ("notes dot txt" \
+for notes.txt). If what you got is unclear, ask."""
+
 
 NEXT_DAYS = 7
 
@@ -91,6 +101,7 @@ def build_system_prompt(
     mcp_servers: Sequence[str] = (),
     web_search: bool = False,
     mcp_instructions: Mapping[str, str] | None = None,
+    voice: bool = False,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -103,6 +114,7 @@ def build_system_prompt(
     it, and that its query leaves the machine (#163).
     mcp_instructions: by server, the `instructions` of its entry in mcp.json.
     Those of a server in mcp_servers are given (#302).
+    voice: whether replies are read aloud (#168).
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -159,6 +171,8 @@ def build_system_prompt(
     remembered, _ = memory.for_prompt(memory_path)
     if remembered:
         sections.append(f"What you remember about the user:\n{remembered}")
+    if voice:
+        sections.append(VOICE_SECTION)
     return "\n\n".join(sections)
 
 

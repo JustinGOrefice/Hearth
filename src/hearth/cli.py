@@ -24,7 +24,7 @@ from typing import Any, NamedTuple, TextIO
 
 import httpx
 
-from . import __version__, memory, notify, reminders, sessions, times
+from . import __version__, memory, notify, reminders, sessions, times, voice
 from .agent import (
     Agent,
     AgentUI,
@@ -87,6 +87,8 @@ Commands:
   /image PATH [question]  attach an image to your next message, or ask
                    about it now (a path dragged into a message is attached too)
   /image clear     take back the images attached
+  /voice           talk instead of typing: Enter on an empty line records,
+                   and replies are read aloud (/voice again turns it off)
   /todos           show the current checklist
   /mcp             show the MCP servers and their tools
   /memory          show what the assistant remembers about you
@@ -326,6 +328,27 @@ class TerminalUI(AgentUI):
                 return answer, True
             self._write("  " + self.style.dim(_FORM_HINTS[field.kind]) + "\n")
         return _DECLINED, False
+
+    def agree(self, question: str) -> bool:
+        """A yes-or-no question of Hearth's own. Ctrl-C, or the end of
+        input, is a no."""
+        try:
+            answer = input(f"{question} [y]es / [n]o: ")
+        except (EOFError, KeyboardInterrupt):
+            self._write("\n")
+            return False
+        return answer.strip().lower() in ("y", "yes")
+
+    def send_heard(self, text: str) -> bool:
+        """Show the words heard in voice mode (#168), and whether the user
+        says to send them. Enter does; Ctrl-C, or the end of input, does not."""
+        self._write(self.style.dim("Heard: ") + _plain(text) + "\n")
+        try:
+            answer = input("Send it? [Enter] yes / [n]o: ")
+        except (EOFError, KeyboardInterrupt):
+            self._write("\n")
+            return False
+        return answer.strip().lower() in ("", "y", "yes")
 
     def notice(self, text: str) -> None:
         self.info(text)
@@ -905,6 +928,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="list the saved conversations and go on with the one you pick",
     )
     parser.add_argument("--mode", choices=PERMISSION_MODES, help="permission mode")
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="start the chat with voice on: Enter on an empty line records what "
+        "you say, and replies are read aloud (needs the voice extra)",
+    )
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
     parser.add_argument(
         "--doctor", action="store_true", help="check the setup and exit"
@@ -1376,10 +1405,14 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
     import importlib.util
 
     documents = importlib.util.find_spec("pypdf") is not None
+    talks = voice.problem() is None
     ui.info(
         f"Extras: mcp {'installed' if extra_installed() else 'not installed'}, "
-        f"documents {'installed' if documents else 'not installed'}"
+        f"documents {'installed' if documents else 'not installed'}, "
+        f"voice {'installed' if talks else 'not installed'}"
     )
+    if talks:
+        ui.info(voice.report(settings.home))
     path = settings.mcp_config_path
     config = load_config(path)
     own = schema_tokens(default_tools(settings.search_url).values())
@@ -2330,11 +2363,43 @@ def repl_prompts(style: Style, marks: bool) -> tuple[str, str]:
     return for_line_editor(prompts[0]), for_line_editor(prompts[1])
 
 
+def start_voice(agent: Agent, ui: TerminalUI) -> voice.Voice | None:
+    """Voice for the chat (#168), with replies read aloud; None, having said
+    why, when it can't start."""
+    if not stdin_is_terminal():
+        ui.error("Voice needs a terminal: Enter starts and stops recording.")
+        return None
+    talk = voice.start(agent.settings.home, ui)
+    if talk is not None:
+        agent.settings.voice = True
+        ui.info(
+            "Voice is on: press Enter on an empty line to talk, and Enter again "
+            "when you are done. Replies are read aloud. /voice turns it off."
+        )
+    return talk
+
+
+def toggle_voice(
+    arg: str, talk: voice.Voice | None, agent: Agent, ui: TerminalUI
+) -> voice.Voice | None:
+    """/voice: voice on if it is off, and off if it is on."""
+    if arg:
+        ui.error("/voice turns voice on, or off again: it takes nothing after it.")
+        return talk
+    if talk is None:
+        return start_voice(agent, ui)
+    talk.close()
+    agent.settings.voice = False
+    ui.info("Voice is off.")
+    return None
+
+
 def repl(
     agent: Agent,
     client: ChatClient,
     ui: TerminalUI,
     recorder: Recorder | None = None,
+    voice_on: bool = False,
 ) -> int:
     marks = _setup_readline(agent.settings.history_path)
     ui.info(
@@ -2349,52 +2414,73 @@ def repl(
     prompt, more = repl_prompts(ui.style, marks)
     # Images attached with /image, which go with the next message.
     pending: list[dict[str, Any]] = []
-    while True:
-        ui.blank_line()
-        try:
-            line, as_typed = read_message(prompt, more)
-        except EOFError:
-            ui.info("")
-            return 0
-        except KeyboardInterrupt:
-            ui.info("")
-            continue
-        line = line.strip()
-        if not line:
-            continue
-        # A command is one line on its own: a block or a paste that begins
-        # with a slash, such as a path, is a message. So is a line that
-        # begins with a file's path, as a file dropped on the prompt does.
-        if (
-            as_typed
-            and line.startswith("/")
-            and not starts_with_a_file(line, agent.ctx.cwd, wsl=is_wsl())
-        ):
-            command, _, arg = line[1:].partition(" ")
-            if command != "image":
-                if not handle_command(line, agent, client, ui, recorder):
-                    return 0
-                if command in {"reset", "resume"}:
-                    pending.clear()
+    talk = start_voice(agent, ui) if voice_on else None
+    try:
+        while True:
+            ui.blank_line()
+            try:
+                line, as_typed = read_message(prompt, more)
+            except EOFError:
+                ui.info("")
+                return 0
+            except KeyboardInterrupt:
+                ui.info("")
                 continue
-            question = image_command(arg.strip(), agent, client, ui, pending)
-            if question is None:
-                continue
-            line = question
-        else:
-            attach_named(line, agent, client, ui, pending)
-        images, pending = pending, []
-        run_turn(agent, line, ui, images=images)
-        show_due(agent.settings.reminders_path, ui)
-        if recorder:
-            recorder.save()
-        stats = agent.last_stats
-        if stats.completion_tokens:
-            ui.info(
-                f"[{stats.steps} step{'s' if stats.steps != 1 else ''}, "
-                f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
-                f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens]"
-            )
+            finally:
+                # Whatever was pressed, the last reply has been heard enough.
+                if talk:
+                    talk.quiet()
+            line = line.strip()
+            if not line:
+                # With voice on, Enter on an empty line is the key to talk.
+                if talk is None or not as_typed:
+                    continue
+                heard = talk.listen()
+                if heard is None:
+                    continue
+                # What was said is a message, never a command.
+                line, as_typed = heard, False
+            # A command is one line on its own: a block or a paste that begins
+            # with a slash, such as a path, is a message. So is a line that
+            # begins with a file's path, as a file dropped on the prompt does.
+            if (
+                as_typed
+                and line.startswith("/")
+                and not starts_with_a_file(line, agent.ctx.cwd, wsl=is_wsl())
+            ):
+                command, _, arg = line[1:].partition(" ")
+                if command == "voice":
+                    talk = toggle_voice(arg.strip(), talk, agent, ui)
+                    continue
+                if command != "image":
+                    if not handle_command(line, agent, client, ui, recorder):
+                        return 0
+                    if command in {"reset", "resume"}:
+                        pending.clear()
+                    continue
+                question = image_command(arg.strip(), agent, client, ui, pending)
+                if question is None:
+                    continue
+                line = question
+            else:
+                attach_named(line, agent, client, ui, pending)
+            images, pending = pending, []
+            reply = run_turn(agent, line, ui, images=images)
+            show_due(agent.settings.reminders_path, ui)
+            if recorder:
+                recorder.save()
+            stats = agent.last_stats
+            if stats.completion_tokens:
+                ui.info(
+                    f"[{stats.steps} step{'s' if stats.steps != 1 else ''}, "
+                    f"{stats.tool_calls} tool call{'s' if stats.tool_calls != 1 else ''}, "
+                    f"{stats.prompt_tokens} in / {stats.completion_tokens} out tokens]"
+                )
+            if talk and reply is not None:
+                talk.speak(reply)
+    finally:
+        if talk:
+            talk.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2450,6 +2536,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--resume asks which conversation to go on with. For a script, -c "
             "with -p goes on with the newest one saved in this folder."
         )
+        return 2
+    if args.voice and args.prompt:
+        ui.error(
+            "--voice is for the chat, where Enter starts and stops recording. "
+            "-p answers one prompt."
+        )
+        return 2
+    if args.voice and not stdin_is_terminal():
+        ui.error("--voice needs a terminal: Enter starts and stops recording.")
         return 2
     cwd = args.cwd or Path.cwd()
     chosen: sessions.Session | None = None
@@ -2507,7 +2602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if recorder:
                 recorder.save()
             return 0 if reply is not None else 1
-        return repl(agent, client, ui, recorder)
+        return repl(agent, client, ui, recorder, voice_on=args.voice)
 
 
 if __name__ == "__main__":
