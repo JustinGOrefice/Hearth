@@ -2977,6 +2977,39 @@ def list_reminders(found: list[reminders.Reminder], at: datetime) -> str:
     return "\n".join(lines)
 
 
+class ViewImageTool(Tool):
+    """Look again at an image from earlier in the conversation, for a model
+    that reads each in a request of its own (images.READ_APART).
+
+    The conversation has only what the model read in it, for the message it
+    came with. Asked more, Qwen3.5-4B-NPU said that it could not see
+    images (#306). Not in DEFAULT_TOOLS: the agent offers it while there is
+    such an image (Agent._offer_view_image).
+    """
+
+    name = "view_image"
+    description = (
+        "Look at an image the user attached to this conversation, and get what "
+        "it shows. This is how you see images: use it for anything about an "
+        "image that is not already in the conversation."
+    )
+    parameters = _obj(
+        ["image", "question"],
+        image=_str("The image's name, as in its [image: ...] note, such as image 1"),
+        question=_str("What to look for, in full"),
+    )
+
+    def __init__(self, look: Callable[[str, str], str]) -> None:
+        self._look = look
+
+    def summary(self, args: dict[str, Any]) -> str:
+        return f"{args.get('image', '')}: {args.get('question', '')}"
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        seen = self._look(str(args["image"]), str(args["question"]))
+        return truncate(seen, ctx.output_limit)
+
+
 DEFAULT_TOOLS: tuple[Callable[[], Tool], ...] = (
     BashTool,
     ReadFileTool,

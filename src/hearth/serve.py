@@ -61,6 +61,7 @@ from .images import (
     name_note,
     over_half,
     refuse_webp,
+    set_aside,
     without_data,
 )
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
@@ -548,8 +549,9 @@ def agent_turns(
     The images of the request go to the agent in the form of images attached
     in the terminal, each named by its place in the conversation: "image 1",
     "image 2". An earlier message keeps only their names, as the agent's own
-    old images do. A conversation that carries on keeps them as the terminal
-    does: the image for the next message, or what the model read in it.
+    old images do, with their data set aside for view_image. A conversation
+    that carries on keeps them as the terminal does: the image for the next
+    message, or what the model read in it.
     """
     turns: list[dict[str, Any]] = []
     pictures: list[list[Any]] = []  # each turn's image parts
@@ -573,7 +575,7 @@ def agent_turns(
     names = (f"image {number}" for number in itertools.count(1))
     for turn, parts in zip(turns[:-1], pictures[:-1], strict=True):
         if parts:
-            turn[ATTACHED] = [{"name": next(names)} for _ in parts]
+            turn[ATTACHED] = [_earlier_image(part, next(names)) for part in parts]
     images = [_editor_image(part, next(names)) for part in pictures[-1]]
     return turns[:-1], turns[-1]["content"], images
 
@@ -594,6 +596,17 @@ def _editor_image(part: dict[str, Any], name: str) -> dict[str, Any]:
         return from_data_url(url, name)
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
+
+
+def _earlier_image(part: dict[str, Any], name: str) -> dict[str, Any]:
+    """An earlier message's image: not shown, and kept to be looked at again.
+    One that cannot be read has only its name, as the user cannot take it
+    back."""
+    try:
+        image = _editor_image(part, name)
+    except BadRequest:
+        return {"name": name}
+    return set_aside(image, image["data"])
 
 
 def answered_messages(messages: list[dict[str, Any]]) -> int:

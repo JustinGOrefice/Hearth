@@ -138,7 +138,9 @@ How it differs from the editor's own agent:
   other images carries on from there. A chat that carries on keeps an
   earlier image for the next message only, as the terminal does, and on the
   NPU keeps what was read in it; a new run has only its name, such as
-  `[image: image 1]`. If `hearth serve` runs a model that reads no images,
+  `[image: image 1]`. On the NPU the model can look at an earlier image
+  again with its `view_image` tool, in a new run too if the editor sends the
+  image back with the chat. If `hearth serve` runs a model that reads no images,
   set `"vision": false`. With `true`, that model gets only an image's name,
   and Hearth doesn't say so in the chat. It goes by the server's list of
   models here: where the list doesn't say, or can't be read, the image is
