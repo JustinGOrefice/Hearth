@@ -66,6 +66,12 @@ whole chat again with each message, so Hearth keeps what was read in the 64
 images used most recently while it runs, and an image already asked about is
 not read again. It is for a new question with the same image attached.
 
+With this entry the model can't look at an earlier image again: the
+`view_image` tool is Hearth's own, and here the editor supplies the tools. A
+follow-up is answered from the reading. In 2 of 6 in a test, the model first
+said that it can't view images, and then described the picture from the
+reading. `hearth-agent` has the tool, so use that to ask more about a picture.
+
 An image must come in the request, as a `data:` URL, which is how VS Code
 sends one, and be a PNG, JPEG, GIF, WebP or BMP. Anything else gets an error
 that says why. When you carry on in the same chat, the model gets only that
