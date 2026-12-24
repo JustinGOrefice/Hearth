@@ -1021,6 +1021,7 @@ def test_a_sign_in_another_run_has_renewed_is_not_said_to_have_ended(
         time.sleep(1.5)
         # What another run does: it renews, and saves what it got.
         auth.end_sign_ins()
+        auth.expire_all()
         auth.token_lifetime = 3600
         renewed = auth._issue("hearth-desktop", [], server.url)
         TokenStore(server, settings.home).save_tokens(renewed)
@@ -1038,6 +1039,7 @@ def test_a_sign_in_that_ends_during_a_session_is_said_at_the_next_call(
         assert bridge.not_renewed() == [] and auth.refreshed
         auth.end_sign_ins()
         time.sleep(1.5)
+        auth.expire_all()
         with pytest.raises(ToolError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
         assert ENDED in str(failed.value)
