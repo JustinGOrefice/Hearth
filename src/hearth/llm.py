@@ -34,6 +34,13 @@ smooths over:
   ``predicted_n`` written. It reads the arguments of every call in the
   history as JSON and refuses the request at any it cannot read, such as a
   cut-off call's, so those go as an object (``lemonade_messages``, #312).
+  Two things there made each new user message, a follow-up or a nudge, read
+  the turn again (#349). Qwen3.5's template drops the empty thinking block
+  from earlier replies, so the model is loaded with Hearth's copy of it
+  (``chat_templates``). And Lemonade's ``enable_thinking: false`` changes the
+  request around the last user message, so with that copy thinking goes off
+  by the chat template's own ``chat_template_kwargs``; the NPU models ignore
+  that and keep ``enable_thinking``, as do GGUF models without the copy.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
   ending in ``</think>``; that part is moved to ``reasoning``, and goes to
   ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
@@ -65,9 +72,11 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import httpx
 
+from . import chat_templates
 from .images import short_data
 
 TextCallback = Callable[[str], None]
@@ -129,6 +138,9 @@ _HARMONY_RECIPIENT = re.compile(r"\bto=(?:functions\.)?([\w.-]+)")
 
 class ServerError(RuntimeError):
     """The model server could not be reached or answered with an error."""
+
+    # The HTTP status of the answer, when there was one.
+    status: int | None = None
 
 
 @dataclass
@@ -1376,6 +1388,12 @@ class ChatClient:
         """Load model with a context window of ctx_size tokens."""
         raise NotImplementedError
 
+    def loaded_as_hearth_loads(self, model: str) -> bool:
+        """Whether model, if loaded, has the load options Hearth asks for
+        besides its window; False means load it again. True unless known
+        otherwise, and when it is not loaded."""
+        return True
+
     def unload(self) -> None:
         """Unload every model, so the next load has the most memory to work with."""
         raise NotImplementedError
@@ -1394,9 +1412,11 @@ class ChatClient:
                 f"Cannot reach {self.name} at {self.base_url}: {exc}"
             ) from exc
         if response.status_code >= 400:
-            raise ServerError(
+            error = ServerError(
                 _error_message(response.status_code, response.text, self.name)
             )
+            error.status = response.status_code
+            raise error
         return response
 
     def _post(self, path: str, body: dict[str, Any]) -> None:
@@ -1528,6 +1548,23 @@ class LemonadeClient(ChatClient):
     name = "Lemonade"
     backend = "lemonade"
     default_model = "Qwen3.5-4B-NPU"
+    # Where Hearth writes its copies of GGUF models' chat templates
+    # (chat_templates.py); None makes none.
+    template_dir: Path | None = None
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 600.0,
+        transport: httpx.BaseTransport | None = None,
+        debug_log: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__(base_url, timeout, transport, debug_log, clock)
+        # By model, once each: /models/{model}/options, and Hearth's copy of
+        # the chat template or None.
+        self._options: dict[str, dict[str, Any]] = {}
+        self._templates: dict[str, Path | None] = {}
 
     def health(self) -> dict[str, Any]:
         return self._get_json("/health")
@@ -1559,11 +1596,120 @@ class LemonadeClient(ChatClient):
     def load(self, model: str, ctx_size: int) -> None:
         """Load model with a context window of ctx_size tokens.
 
-        Lemonade does nothing if the model is already loaded with that window,
-        and loads it again if the window differs. Recipes that take no window
-        ignore ctx_size; the NPU models' recipe, ryzenai-llm, takes it.
+        Lemonade does nothing if the model is already loaded with those
+        options, and loads it again if they differ. Recipes that take no
+        window ignore ctx_size; the NPU models' recipe, ryzenai-llm, takes it.
+
+        A GGUF model Hearth has a copy of the chat template for is loaded with
+        it: Lemonade's own arguments for the model, which a load's arguments
+        replace, and ``--chat-template-file``. If Lemonade refuses that load
+        and one without the copy works, the copy is not tried again until its
+        :func:`~hearth.chat_templates.failed_mark` is deleted. A load that got
+        no answer, such as one that timed out, fails as any load does.
         """
-        self._post("/load", {"model_name": model, "ctx_size": ctx_size})
+        body: dict[str, Any] = {"model_name": model, "ctx_size": ctx_size}
+        if (args := self._template_args(model)) is None:
+            self._post("/load", body)
+            return
+        try:
+            self._post("/load", {**body, "llamacpp_args": args})
+            return
+        except ServerError as exc:
+            if exc.status is None:  # no answer, as on a timeout: not the copy's
+                raise
+            failure = exc
+        self._post("/load", body)  # failing too, it is not the copy's fault
+        self._debug(f"loading {model} with Hearth's chat template failed: {failure}")
+        if (copy := self._templates.get(model)) is not None:
+            try:
+                chat_templates.failed_mark(copy).write_text(
+                    f"{model}: {failure}\n", encoding="utf-8"
+                )
+            except OSError:
+                pass  # tried again next run
+        self._templates[model] = None
+
+    def loaded_as_hearth_loads(self, model: str) -> bool:
+        """False when model is loaded without the chat template Hearth has a
+        copy for, as when something else loaded it. Loaded with a template
+        someone chose, it is theirs and stays."""
+        if (copy := self._template(model)) is None:
+            return True
+        for loaded in self.health().get("all_models_loaded") or []:
+            if isinstance(loaded, dict) and loaded.get("model_name") == model:
+                args = (loaded.get("recipe_options") or {}).get("llamacpp_args")
+                if not isinstance(args, str):
+                    return False
+                return copy.as_posix() in args or bool(CHOSEN_TEMPLATE.search(args))
+        return True
+
+    def _model_options(self, model: str) -> dict[str, Any]:
+        """The options a load of model would use, by layer
+        (``/models/{model}/options``); {} from a Lemonade without them. Any
+        other error is raised, and asked again next time."""
+        if model not in self._options:
+            try:
+                self._options[model] = self._get_json(f"/models/{model}/options")
+            except ServerError as exc:
+                if exc.status != 404:
+                    raise
+                self._options[model] = {}
+        return self._options[model]
+
+    def _template_args(self, model: str) -> str | None:
+        """The llamacpp_args that load model with Hearth's copy of its chat
+        template, or None when it gets none."""
+        if (copy := self._template(model)) is None:
+            return None
+        args = self._model_options(model)["effective"]["llamacpp_args"]
+        path = copy.as_posix()
+        if re.search(r"\s", path):
+            path = f"'{path}'"
+        return f"{args} --chat-template-file {path}".strip()
+
+    def _template(self, model: str) -> Path | None:
+        """Hearth's copy of model's chat template, written once, or None.
+
+        When Lemonade can't answer, there is none this time, and it is asked
+        again next time."""
+        if model not in self._templates:
+            try:
+                self._templates[model] = self._write_template(model)
+            except ServerError as exc:
+                self._debug(f"no copy of {model}'s chat template yet: {exc}")
+                return None
+            except OSError as exc:
+                self._debug(f"no copy of {model}'s chat template: {exc}")
+                self._templates[model] = None
+        return self._templates[model]
+
+    def _write_template(self, model: str) -> Path | None:
+        # llama-server reads the copy from this machine's disk.
+        local = urlsplit(self.base_url).hostname in ("localhost", "127.0.0.1", "::1")
+        if self.template_dir is None or not local or "'" in str(self.template_dir):
+            return None
+        info = self.model_info(model)
+        # Of a model not downloaded, Lemonade's arguments lack those it gives
+        # the model's architecture, which a load with the copy would drop.
+        if info.get("recipe") != "llamacpp" or info.get("downloaded") is not True:
+            return None
+        args = (self._model_options(model).get("effective") or {}).get("llamacpp_args")
+        # Without the model's own arguments a load would drop them; and a
+        # template someone chose is theirs (--chat-template-kwargs is not one).
+        if not isinstance(args, str) or CHOSEN_TEMPLATE.search(args):
+            return None
+        checkpoint = (info.get("checkpoints") or {}).get("main") or info.get(
+            "checkpoint"
+        )
+        if not isinstance(checkpoint, str):
+            return None
+        gguf = chat_templates.checkpoint_file(checkpoint, chat_templates.hub_folder())
+        stock = chat_templates.gguf_chat_template(gguf) if gguf else None
+        copy = chat_templates.keep_empty_thinking(stock) if stock else None
+        if copy is None:
+            return None
+        path = chat_templates.write_copy(copy, self.template_dir)
+        return None if chat_templates.failed_mark(path).exists() else path
 
     def unload(self) -> None:
         self._post("/unload", {})
@@ -1580,6 +1726,11 @@ class LemonadeClient(ChatClient):
         temperature: float,
         options: dict[str, Any],
     ) -> tuple[str, dict[str, Any]]:
+        thinking = options.get("enable_thinking", options.get("thinking"))
+        # Only with Hearth's template does the switch keep the cache, and it
+        # was measured only there (#349).
+        if thinking is False and self._template(model) is not None:
+            options = thinking_off_by_template(options)
         body: dict[str, Any] = {
             **options,
             "model": model,
@@ -1958,6 +2109,32 @@ def aborted_reply(error: str) -> Completion | None:
         return None
     reason = REPETITION if match["looped"] else "length"
     return Completion(content="", finish_reason=reason, aborted=True)
+
+
+# llama-server's flags that pick a chat template, in llamacpp_args.
+CHOSEN_TEMPLATE = re.compile(r"(?:^|\s)--chat-template(?:-file)?(?:[\s=]|$)")
+
+
+def thinking_off_by_template(options: dict[str, Any]) -> dict[str, Any]:
+    """options with thinking turned off by the chat template's own
+    ``enable_thinking``, in ``chat_template_kwargs``, in place of Lemonade's.
+
+    For a llama.cpp model, Lemonade's ``enable_thinking: false`` changes the
+    request around the last user message, so each new user message read the
+    turn again on Qwen3.5-9B-GGUF: 4,245 tokens and 21 s for a follow-up, and
+    97 tokens and 1.2 s this way with Hearth's copy of the template (#349).
+    Hearth sends it only with that copy: the stock template rewrites the turn
+    either way, and the NPU models ignore ``chat_template_kwargs``.
+    """
+    kept = {
+        k: v for k, v in options.items() if k not in ("enable_thinking", "thinking")
+    }
+    given = kept.get("chat_template_kwargs")
+    kept["chat_template_kwargs"] = {
+        **(given if isinstance(given, dict) else {}),
+        "enable_thinking": False,
+    }
+    return kept
 
 
 def lemonade_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

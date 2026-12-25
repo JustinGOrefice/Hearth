@@ -1039,12 +1039,14 @@ def make_client(
             num_ctx=context_window(settings),
             keep_alive=settings.keep_alive,
         )
-    return LemonadeClient(
+    client = LemonadeClient(
         url,
         timeout=settings.request_timeout,
         transport=transport,
         debug_log=settings.debug_log,
     )
+    client.template_dir = settings.home / "chat-templates"
+    return client
 
 
 def connect(
@@ -1179,10 +1181,13 @@ def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
     Left to choose, Lemonade fits the window to the memory free at load time:
     31,535 tokens one day and 9,007 the next on the same machine. A model
     already loaded with enough room is left alone, as loading it again takes a
-    while.
+    while, unless it lacks the other options Hearth loads it with (a GGUF
+    model's chat template, #349); then it keeps the bigger window.
     """
     needed = context_window(settings)
-    if client.loaded_window(settings.model) < needed:
+    window = client.loaded_window(settings.model)
+    if window < needed or not client.loaded_as_hearth_loads(settings.model):
+        needed = max(needed, window)
         ui.info(f"Loading {settings.model} with a context window of {needed:,} tokens…")
         client.load(settings.model, needed)
 

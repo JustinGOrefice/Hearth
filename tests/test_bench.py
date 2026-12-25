@@ -1661,6 +1661,9 @@ class Server(ScriptedModel):
     def loaded_window(self, model: str) -> int:
         return 20096
 
+    def loaded_as_hearth_loads(self, model: str) -> bool:
+        return True
+
     def model_info(self, model: str) -> dict[str, Any]:
         return {"context_length": 20096}
 
