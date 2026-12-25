@@ -353,6 +353,21 @@ class TerminalUI(AgentUI):
         # Up at the prompt then brings the words back, to put them right.
         if (line_editor := sys.modules.get("readline")) is not None:
             line_editor.add_history(text)
+        elif (line := console_line(text)) and not console_key_waiting():
+            # The Windows console has no history to add to, but keeps each
+            # line it reads: the words are typed in and read back, showing
+            # them again. Keys already waiting, such as a next message typed
+            # ahead, would be read in their place, and the words left for the
+            # prompt.
+            try:
+                if type_into_console(line + "\r"):
+                    self._write(self.style.dim("Up brings it back: "))
+                    input()
+            except (EOFError, KeyboardInterrupt):
+                # Words typed in and not read yet would be read at the prompt,
+                # or by the shell once Hearth ends.
+                clear_console_input()
+                self._write("\n")
         return False
 
     def notice(self, text: str) -> None:
@@ -2230,6 +2245,79 @@ def console_key_waiting() -> bool:
     import msvcrt
 
     return msvcrt.kbhit()
+
+
+def console_line(text: str) -> str:
+    """Text as one line to type into the console. Each run of white space,
+    newlines and tabs too, is one space, and what can't be shown, such as an
+    escape, is left out: typed, those would be keys."""
+    return "".join(c for c in " ".join(text.split()) if c.isprintable())
+
+
+def type_into_console(keys: str) -> bool:
+    """Put keys in the Windows console's input, as if typed, for the next
+    line read to take; \\r is Enter. Whether they all went in: off Windows,
+    or with standard input a pipe or a file, nothing is typed.
+
+    The console keeps each line it reads in a history that Up goes through,
+    and has no call to add one, so the words heard and not sent are typed in
+    and read (#168). Tried in a console window, in one with no window, in
+    Windows Terminal and through Windows' own pseudo console, with emoji
+    (two UTF-16 units each) and lines of 30,000 characters.
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes.wintypes
+    import msvcrt
+
+    try:
+        handle = ctypes.wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError, AttributeError):  # closed, or not a real file
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.wintypes.DWORD())):
+        return False  # a pipe or a file
+
+    class Key(ctypes.Structure):  # KEY_EVENT_RECORD
+        _fields_ = [
+            ("down", ctypes.wintypes.BOOL),
+            ("repeat", ctypes.wintypes.WORD),
+            ("key", ctypes.wintypes.WORD),
+            ("scan", ctypes.wintypes.WORD),
+            ("char", ctypes.wintypes.WORD),  # one UTF-16 unit
+            ("state", ctypes.wintypes.DWORD),
+        ]
+
+    class Record(ctypes.Structure):  # INPUT_RECORD, holding a key
+        _fields_ = [("kind", ctypes.wintypes.WORD), ("key", Key)]
+
+    presses = [
+        Record(1, Key(down, 1, 0x0D if unit == 13 else 0, 0, unit, 0))  # 1: a key
+        for unit in memoryview(keys.encode("utf-16-le")).cast("H")
+        for down in (True, False)
+    ]
+    records = (Record * len(presses))(*presses)
+    written = ctypes.wintypes.DWORD()
+    typed = kernel32.WriteConsoleInputW(
+        handle, records, len(presses), ctypes.byref(written)
+    )
+    return bool(typed) and written.value == len(presses)
+
+
+def clear_console_input() -> None:
+    """Throw away the keys in the Windows console's input that no read has
+    taken yet. Off Windows, or with standard input not a console, nothing
+    happens."""
+    if sys.platform != "win32":
+        return
+    import ctypes.wintypes
+    import msvcrt
+
+    try:
+        handle = ctypes.wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError, AttributeError):  # closed, or not a real file
+        return
+    ctypes.WinDLL("kernel32").FlushConsoleInputBuffer(handle)  # fails off a console
 
 
 def stdin_is_terminal() -> bool:
