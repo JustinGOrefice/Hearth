@@ -1,9 +1,10 @@
 > **Tried by one person, on one laptop.** On 2026-12-24 someone talked to
 > Hearth through a Ryzen AI laptop's own microphone and speakers, in Windows
 > (#168). It heard what they said, once "Listening" showed, and read the
-> replies aloud. Before this code, a trial of the same two models on a desktop,
-> in WSL2, heard all 20 commands one person read into its microphone. See
-> [Not checked](#not-checked). Please correct the page when you use it.
+> replies aloud. Other microphones were tried too. Before this code, a trial
+> of the same two models on a desktop, in WSL2, heard all 20 commands one
+> person read into its microphone. See [Not checked](#not-checked). Please
+> correct the page when you use it.
 
 Hearth can listen, and read its replies aloud. With voice on, press Enter on an
 empty line, say what you want, and press Enter again. Hearth shows the words it
@@ -196,8 +197,8 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 ## Not checked
 
-- More than one person, a noisy room, and microphones other than the
-  laptop's own: the trial through Hearth had one person, in Windows (#168).
+- More than one person, and a noisy room: the trial through Hearth had one
+  person, in Windows (#168).
 - Up after `n` in Windows outside Windows Terminal, such as in VS Code's
   terminal, and Ctrl-C in the moment Hearth hands the words to the console.
   In Windows Terminal, Up brought them back.
