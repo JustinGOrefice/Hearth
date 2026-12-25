@@ -199,9 +199,8 @@ not counted. Each part was timed on its own, and the parts are added up.
 
 - More than one person, and a noisy room: the trial through Hearth had one
   person, in Windows (#168).
-- Up after `n` in Windows outside Windows Terminal, such as in VS Code's
-  terminal, and Ctrl-C in the moment Hearth hands the words to the console.
-  In Windows Terminal, Up brought them back.
+- A Ctrl-C pressed in the moment Hearth hands the words not sent to the
+  console. Up brought them back in Windows Terminal and in VS Code's terminal.
 - macOS, Linux outside WSL, and Windows on Arm.
 - A processor without AVX2, or one numpy can't run on: the check that turns
   voice off there was tried only with numpy's answer replaced.
