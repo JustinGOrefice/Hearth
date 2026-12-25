@@ -218,6 +218,7 @@ class FakeLemonade:
         self.chats: list[dict[str, Any]] = []
         self.refuse_args = False
         self.refuse_all = False
+        self.time_out_args = False
         self.asked: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -250,6 +251,8 @@ class FakeLemonade:
             })  # fmt: skip
         if path == "/load":
             body = json.loads(request.content)
+            if self.time_out_args and "llamacpp_args" in body:
+                raise httpx.ReadTimeout("timed out", request=request)
             if self.refuse_all or (self.refuse_args and "llamacpp_args" in body):
                 return httpx.Response(500, json={"error": "llama-server exited"})
             self.loads.append(body)
@@ -428,6 +431,25 @@ def test_a_load_that_fails_either_way_keeps_the_copy(hub: Path, tmp_path: Path) 
         client.load(GGUF, 20422)
     assert not list((tmp_path / "templates").glob("*.failed"))
     server.refuse_all = False
+    client.load(GGUF, 20422)
+    assert "llamacpp_args" in server.loads[-1]
+
+
+def test_a_load_with_the_copy_that_gets_no_answer_fails_as_any_load(
+    hub: Path, tmp_path: Path
+) -> None:
+    from hearth.llm import ServerError
+
+    # A big model's load that runs past the timeout, or a dropped connection:
+    # Lemonade said nothing against the copy, so it stays.
+    server = lemonade()
+    server.time_out_args = True
+    client = server.client(templates=tmp_path / "templates")
+    with pytest.raises(ServerError):
+        client.load(GGUF, 20422)
+    assert server.asked.count("POST /load") == 1  # no load without the copy
+    assert not list((tmp_path / "templates").glob("*.failed"))
+    server.time_out_args = False
     client.load(GGUF, 20422)
     assert "llamacpp_args" in server.loads[-1]
 

@@ -1602,9 +1602,10 @@ class LemonadeClient(ChatClient):
 
         A GGUF model Hearth has a copy of the chat template for is loaded with
         it: Lemonade's own arguments for the model, which a load's arguments
-        replace, and ``--chat-template-file``. If that load fails and one
-        without the copy works, the copy is not tried again until its
-        :func:`~hearth.chat_templates.failed_mark` is deleted.
+        replace, and ``--chat-template-file``. If Lemonade refuses that load
+        and one without the copy works, the copy is not tried again until its
+        :func:`~hearth.chat_templates.failed_mark` is deleted. A load that got
+        no answer, such as one that timed out, fails as any load does.
         """
         body: dict[str, Any] = {"model_name": model, "ctx_size": ctx_size}
         if (args := self._template_args(model)) is None:
@@ -1614,6 +1615,8 @@ class LemonadeClient(ChatClient):
             self._post("/load", {**body, "llamacpp_args": args})
             return
         except ServerError as exc:
+            if exc.status is None:  # no answer, as on a timeout: not the copy's
+                raise
             failure = exc
         self._post("/load", body)  # failing too, it is not the copy's fault
         self._debug(f"loading {model} with Hearth's chat template failed: {failure}")
