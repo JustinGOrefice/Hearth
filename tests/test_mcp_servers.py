@@ -953,6 +953,60 @@ def test_a_token_refused_before_its_time_is_renewed_and_the_call_goes_on(
     assert kept["access_token"] != refused["access_token"]
 
 
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("why", [ENDED, WRONG_SECRET])
+def test_a_token_refused_before_its_time_and_not_renewed_says_why(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    why: str,
+) -> None:
+    """The renewal of a token refused before its time is refused too. The
+    token is still good by the clock, and reading it back once counted as
+    renewed: the reason was lost, for "is not signed in", whose advice to log
+    in again can't help with a wrong secret."""
+    auth, server, _ = signed_in
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(0.5)  # what it asks for after its tools has been answered
+        if why == ENDED:
+            auth.end_sign_ins()
+        else:  # what the service answers once the secret is changed there
+            auth.renewal_answer = (401, b'{"error": "invalid_client"}')
+        auth.expire_all()  # to Hearth, a token it has just renewed is still good
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert why in str(failed.value)
+        assert bridge.take_notices() == [
+            f"MCP server mail is not running: {why}. Its tools are left out."
+        ]
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_a_token_refused_before_its_time_that_another_run_renewed_is_taken(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Another run of Hearth renewed the sign-in, and the service took this
+    run's tokens back. Its own renewal is refused, and what that run saved
+    is good."""
+    auth, server, opened = signed_in
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(0.5)  # what it asks for after its tools has been answered
+        auth.end_sign_ins()
+        auth.expire_all()  # to Hearth, a token it has just renewed is still good
+        renewed = auth._issue("hearth-desktop", [], server.url)
+        TokenStore(server, settings.home).save_tokens(renewed)
+        assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+    assert len(opened) == 1
+
+
 def test_a_server_that_stopped_is_not_told_of_before_its_reason_is_known(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
@@ -1056,6 +1110,31 @@ def test_a_sign_in_another_run_has_renewed_is_not_said_to_have_ended(
         auth.token_lifetime = 3600
         renewed = auth._issue("hearth-desktop", [], server.url)
         TokenStore(server, settings.home).save_tokens(renewed)
+        assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+    assert len(opened) == 1
+
+
+def test_a_sign_in_another_run_renewed_to_the_same_access_token_is_taken(
+    settings: Settings, signed_in: tuple[OAuthServer, ServerConfig, list[str]]
+) -> None:
+    """Some services renew a sign-in by giving the same access token back, with
+    a new life and a new refresh token. The token read back is then the one
+    this run had, but no longer run out."""
+    auth, server, opened = signed_in
+    auth.token_lifetime = 1
+    path = settings.home / "mcp-auth" / "mail.json"
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(1.5)
+        # What another run does: it renews, gets the same access token, and
+        # saves it with the new refresh token.
+        auth.end_sign_ins()
+        mine = json.loads(path.read_text(encoding="utf-8"))["tokens"]["tokens"]
+        auth.access[mine["access_token"]].expires_at = int(time.time()) + 3600
+        auth.token_lifetime = 3600
+        renewed = auth._issue("hearth-desktop", [], server.url)
+        same = renewed.model_copy(update={"access_token": mine["access_token"]})
+        TokenStore(server, settings.home).save_tokens(same)
         assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
         assert bridge.not_renewed() == [] and bridge.take_notices() == []
     assert len(opened) == 1
