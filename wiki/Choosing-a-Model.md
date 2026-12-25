@@ -502,6 +502,46 @@ llama.cpp too (a median of 1.1–2.1 s against 5.5–6), but later when a
 conversation starts or its beginning changes, as when it is cut to fit: in
 one step of ten it took 9–12 s, against about 7 on the NPU.
 
+**Follow-ups and nudges keep what was read (#349).** A message you send
+after a task, and a reminder Hearth adds within one (a nudge), used to make
+llama.cpp read the task's whole turn again. A one-sentence follow-up after a
+13-step task waited 21–25 s on the 9B with thinking off, and 53 s after an
+18-step one. Two things caused it, and each alone breaks the cache at about
+the same token:
+
+- Qwen3.5's chat template leaves out the empty thinking block of each reply
+  before the last user message, so a new message rewrites every reply above
+  it.
+- Lemonade's `enable_thinking: false` changes the request around the last
+  user message.
+
+So Hearth loads a GGUF Qwen3.5 model with its own copy of the template, which
+keeps the block. It also turns thinking off with the template's own setting,
+`chat_template_kwargs`, instead of Lemonade's. With both, that follow-up
+waited 1.2 s.
+
+The NPU models are not changed. They read the whole conversation again on
+every step anyway, and they ignore `chat_template_kwargs`.
+
+- **How the copy is made.** Hearth reads the template from the model's GGUF
+  file in Hugging Face's cache, changes one line of it, and writes the copy
+  to `~/.hearth/chat-templates`. It loads the model with Lemonade's own
+  arguments for it, since a load's arguments replace them, and adds
+  `--chat-template-file`.
+- **When the model is loaded without it.** A model Lemonade's web page or
+  another program loaded is loaded again when Hearth starts.
+- **When there is no copy.** The model loads as before in these cases:
+  - Lemonade runs on another machine.
+  - The template is not Qwen3.5's as Hearth knows it.
+  - You set a template yourself in `llamacpp.args`.
+  - The Lemonade is older and has no `/models/{id}/options`.
+
+  If the load with the copy fails, Hearth loads the model without it for the
+  rest of that run.
+- **Not measured.** Thinking on: the nudge Hearth sends when a reply is all
+  thinking read 2,165–2,296 tokens again (15–17 s). The copy should keep
+  those too.
+
 **Memory.** On llama.cpp the memory taken grows as Hearth works, by 5–8 GB
 over the 37 tasks, and levels off after about 24 of them: the 9B's peaked
 during the 23rd task and stayed 1–2 GB below that for the last 14. The NPU

@@ -344,6 +344,8 @@ def test_a_call_cut_off_on_llamacpp_is_asked_for_again(
     sent: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the model's recipe: not known here
+            return httpx.Response(404)
         sent.append(json.loads(request.content))
         body = replies[len(sent) - 1]
         return httpx.Response(
@@ -418,6 +420,8 @@ def test_a_call_cut_off_on_llamacpp_without_room_does_not_stop_the_turn(
         return None
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the model's recipe: not known here
+            return httpx.Response(404)
         body = json.loads(request.content)
         sent.append(body)
         answer = refusal(body["messages"]) or replies.pop(0)
@@ -483,6 +487,8 @@ def test_an_empty_reply_at_the_limit_is_not_asked_for_again_on_lemonade(
     sent: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the model's recipe: not known here
+            return httpx.Response(404)
         sent.append(json.loads(request.content))
         body = replies[len(sent) - 1]
         return httpx.Response(

@@ -463,8 +463,10 @@ def warm_up(client: ChatClient, model: str, window: int) -> float:
     Any other loaded model is unloaded first: Lemonade checks free memory
     before it evicts the current model, so a big model can be refused while a
     small one is still loaded. A model already loaded with room enough stays
-    loaded. Left to choose, Lemonade fits the window to the memory free at the
-    time, 4,501 tokens one day, and the tasks fail for want of room (#97).
+    loaded, unless it lacks the other options Hearth loads it with, as Hearth
+    itself does (``cli.load_model``). Left to choose, Lemonade fits the window
+    to the memory free at the time, 4,501 tokens one day, and the tasks fail
+    for want of room (#97).
     """
     loaded = client.loaded_models()
     if loaded and loaded != [model]:
@@ -474,8 +476,10 @@ def warm_up(client: ChatClient, model: str, window: int) -> float:
         current: int | None = client.loaded_window(model)
     except ServerError:
         current = None  # the server can't say: the request below loads it
-    if current is not None and current < window:
-        client.load(model, window)
+    if current is not None and (
+        current < window or not client.loaded_as_hearth_loads(model)
+    ):
+        client.load(model, max(window, current))
     client.chat(
         [{"role": "user", "content": "Reply with OK."}], model=model, max_tokens=5
     )
