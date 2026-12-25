@@ -30,7 +30,7 @@ documents = [
 # Tools from MCP servers (#159). `keyring` keeps OAuth tokens in the operating
 # system's keyring where there is one.
 mcp = [
-    "mcp>=2.3,<3",
+    "mcp>=2.4,<3",
     "keyring>=25",
 ]
 # Push-to-talk voice in the chat (#168): Parakeet to listen and Phonon to

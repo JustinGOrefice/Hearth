@@ -899,22 +899,19 @@ def test_a_call_without_a_renewed_sign_in_says_why(
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
-@pytest.mark.parametrize("why", ["no refresh token", "revoked"])
 def test_a_call_that_needs_a_new_sign_in_says_so_at_once(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
-    why: str,
 ) -> None:
     """With tokens saved but no renewal refused, the call and its notice said
     only that the server stopped: the error comes as the connection closes."""
     auth, server, _ = signed_in
-    if why == "no refresh token":
-        path = settings.home / "mcp-auth" / "mail.json"
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        del saved["tokens"]["tokens"]["refresh_token"]
-        path.write_text(json.dumps(saved), encoding="utf-8")
+    path = settings.home / "mcp-auth" / "mail.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    del saved["tokens"]["tokens"]["refresh_token"]
+    path.write_text(json.dumps(saved), encoding="utf-8")
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
     said = "is not signed in: run `hearth mcp login mail`"
     with bridge_for(server, home=settings.home) as bridge:
@@ -927,6 +924,33 @@ def test_a_call_that_needs_a_new_sign_in_says_so_at_once(
         assert bridge.take_notices() == [
             f"MCP server mail is not running: {said}. Its tools are left out."
         ]
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_a_token_refused_before_its_time_is_renewed_and_the_call_goes_on(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """A server can refuse an access token that hasn't run out, as when it is
+    revoked or the server's keys change. With the refresh token still good,
+    the SDK renews it and the call is made, with nothing to tell the user
+    (mcp 2.4 does; 2.3 asked for a new sign-in)."""
+    auth, server, _ = signed_in
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    path = settings.home / "mcp-auth" / "mail.json"
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(0.5)  # what it asks for after its tools has been answered
+        renewals = auth.refreshed
+        refused = json.loads(path.read_text(encoding="utf-8"))["tokens"]["tokens"]
+        auth.expire_all()  # to Hearth, a token it has just renewed is still good
+        assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        assert auth.refreshed == renewals + 1
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+    # The renewed token is the one kept, for the next start.
+    kept = json.loads(path.read_text(encoding="utf-8"))["tokens"]["tokens"]
+    assert kept["access_token"] != refused["access_token"]
 
 
 def test_a_server_that_stopped_is_not_told_of_before_its_reason_is_known(

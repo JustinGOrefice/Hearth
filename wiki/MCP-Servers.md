@@ -507,8 +507,10 @@ server may work where `web_fetch` fails.
 ### When a sign-in is not renewed
 
 An access token runs out, often after an hour, and Hearth asks the sign-in
-service for a new one. If the service gives none, Hearth says why, with the
-HTTP status and the service's error code:
+service for a new one. It asks too when a server refuses a token before then,
+as when the token was revoked, and makes the call again with the new one. If
+the service gives none, Hearth says why, with the HTTP status and the
+service's error code:
 
 - when it starts, also for a server that runs all the same because it lists
   its tools to anyone;
