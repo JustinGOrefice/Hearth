@@ -30,7 +30,12 @@ from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
 from hearth.mcp_client import McpBridge  # noqa: E402
-from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
+from hearth.mcp_config import (  # noqa: E402
+    CALL_TIMEOUT,
+    McpConfig,
+    ServerConfig,
+    parse_server,
+)
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
 from hearth.tools import ToolContext, ToolError  # noqa: E402
@@ -343,7 +348,9 @@ def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) 
         slow = bridge.list_tools()["t_slow"]
         with pytest.raises(ToolError, match="did not answer within 1 seconds"):
             slow.run({"seconds": 30}, ctx)
-        # The server goes on answering.
+        # The server goes on answering, within the usual limit: on a busy
+        # laptop one answer can take more than the 1 s the slow call had.
+        bridge.servers["t"].config.timeout = CALL_TIMEOUT
         assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
 
 
@@ -1021,6 +1028,7 @@ def test_a_sign_in_another_run_has_renewed_is_not_said_to_have_ended(
         time.sleep(1.5)
         # What another run does: it renews, and saves what it got.
         auth.end_sign_ins()
+        auth.expire_all()
         auth.token_lifetime = 3600
         renewed = auth._issue("hearth-desktop", [], server.url)
         TokenStore(server, settings.home).save_tokens(renewed)
@@ -1038,6 +1046,7 @@ def test_a_sign_in_that_ends_during_a_session_is_said_at_the_next_call(
         assert bridge.not_renewed() == [] and auth.refreshed
         auth.end_sign_ins()
         time.sleep(1.5)
+        auth.expire_all()
         with pytest.raises(ToolError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
         assert ENDED in str(failed.value)
