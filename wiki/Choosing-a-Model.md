@@ -516,9 +516,10 @@ the same token:
   user message.
 
 So Hearth loads a GGUF Qwen3.5 model with its own copy of the template, which
-keeps the block. It also turns thinking off with the template's own setting,
-`chat_template_kwargs`, instead of Lemonade's. With both, that follow-up
-waited 1.2 s.
+keeps the block. With the copy, it also turns thinking off with the
+template's own setting, `chat_template_kwargs`, instead of Lemonade's. With
+both, that follow-up waited 1.2 s. Either one alone keeps nothing, so a model
+without the copy keeps Lemonade's switch.
 
 The NPU models are not changed. They read the whole conversation again on
 every step anyway, and they ignore `chat_template_kwargs`.
@@ -529,15 +530,23 @@ every step anyway, and they ignore `chat_template_kwargs`.
   arguments for it, since a load's arguments replace them, and adds
   `--chat-template-file`.
 - **When the model is loaded without it.** A model Lemonade's web page or
-  another program loaded is loaded again when Hearth starts.
+  another program loaded is loaded again when Hearth starts, unless it was
+  loaded with a template someone chose.
 - **When there is no copy.** The model loads as before in these cases:
   - Lemonade runs on another machine.
+  - The model isn't downloaded yet. Lemonade's arguments for it then lack
+    those for its architecture, which the load would drop.
+  - Hearth can't find the model's file in Hugging Face's cache, for example
+    when Lemonade's `models_dir` is set to another folder, or when more than
+    one file has the variant's name.
   - The template is not Qwen3.5's as Hearth knows it.
   - You set a template yourself in `llamacpp.args`.
   - The Lemonade is older and has no `/models/{id}/options`.
-
-  If the load with the copy fails, Hearth loads the model without it for the
-  rest of that run.
+- **When the load with the copy fails.** Hearth loads the model without it.
+  It also writes the error to a `.failed` file beside the copy, and loads
+  without the copy until you delete that file. One cause: Lemonade's own
+  documentation says a load's arguments need its admin key when one is set
+  (`LEMONADE_ADMIN_API_KEY`), and Hearth doesn't send it.
 - **Not measured.** Thinking on: the nudge Hearth sends when a reply is all
   thinking read 2,165–2,296 tokens again (15–17 s). The copy should keep
   those too.

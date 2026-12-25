@@ -824,12 +824,11 @@ def test_an_unwritable_debug_log_does_not_end_the_session(
     # folder fails the turn; reporting that must not fail again.
     log = tmp_path / "missing" / "debug.log"
     monkeypatch.setenv("HEARTH_DEBUG_LOG", str(log))
-    url = settings.base_url or ""
     settings = Settings.from_env()
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
-    # A URL that works: the client asks the server for the model's recipe
-    # before a chat with thinking off.
-    client = LemonadeClient(url, transport=fake_lemonade(), debug_log=log)
+    client = LemonadeClient(
+        settings.base_url or "", transport=fake_lemonade(), debug_log=log
+    )
     agent = Agent(
         client=client,
         settings=settings,

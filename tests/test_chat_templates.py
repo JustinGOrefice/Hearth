@@ -2,6 +2,7 @@
 
 import io
 import json
+import shlex
 import struct
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from hearth.chat_templates import (
     KEPT_LINE,
     STOCK_LINE,
     checkpoint_file,
+    failed_mark,
     gguf_chat_template,
     hub_folder,
     keep_empty_thinking,
@@ -48,6 +50,8 @@ def gguf(path: Path, template: str | None, version: int = 3) -> Path:
         + struct.pack("<IIQ", 9, 8, 2) + string("a") + string("bb"),
         string("tokenizer.ggml.scores")
         + struct.pack("<IIQ", 9, 6, 2) + struct.pack("<ff", 0.5, 1.5),
+        string("x.nested")
+        + struct.pack("<IIQ", 9, 9, 1) + struct.pack("<IQ", 8, 1) + string("z"),
     ]  # fmt: skip
     if template is not None:
         keys.append(
@@ -111,6 +115,16 @@ def test_the_copy_is_named_by_its_contents_and_kept_byte_for_byte(
     )
 
 
+def test_the_copys_path_is_whole_for_llama_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # llama-server runs in its own folder: a relative path would not be found.
+    monkeypatch.chdir(tmp_path)
+    copy = write_copy("a", Path(".hearth") / "chat-templates")
+    assert copy.is_absolute()
+    assert copy.parent == (tmp_path / ".hearth" / "chat-templates").resolve()
+
+
 def test_a_checkpoint_is_found_where_hugging_face_keeps_it(tmp_path: Path) -> None:
     repo = tmp_path / "models--unsloth--Qwen3.5-9B-GGUF"
     (repo / "refs").mkdir(parents=True)
@@ -125,8 +139,37 @@ def test_a_checkpoint_is_found_where_hugging_face_keeps_it(tmp_path: Path) -> No
     assert found == repo / "snapshots" / "abc123" / "Qwen3.5-9B-UD-Q4_K_XL.gguf"
     assert checkpoint_file("unsloth/Qwen3.5-9B-GGUF:other.gguf", tmp_path) is None
     assert checkpoint_file("nomic-ai/nomic-embed-text-v1-GGUF:Q4_K_S", tmp_path) is None
+    assert checkpoint_file("unsloth/Qwen3.5-9B-GGUF:..\\x.gguf", tmp_path) is None
     assert checkpoint_file("unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B.gguf", tmp_path) is None
     assert checkpoint_file("no-org:m.gguf", tmp_path) is None
+
+
+def test_a_checkpoint_named_by_its_variant_finds_its_one_file(tmp_path: Path) -> None:
+    def repo(name: str, *files: str) -> Path:
+        snapshot = tmp_path / f"models--unsloth--{name}" / "snapshots" / "r1"
+        (snapshot.parent.parent / "refs").mkdir(parents=True)
+        (snapshot.parent.parent / "refs" / "main").write_text("r1")
+        for file in files:
+            (snapshot / file).parent.mkdir(parents=True, exist_ok=True)
+            (snapshot / file).write_bytes(b"GGUF")
+        return snapshot
+
+    one = repo("A-GGUF", "A-UD-Q4_K_XL.gguf", "A-Q8_0.gguf", "mmproj-UD-Q4_K_XL.gguf")
+    assert (
+        checkpoint_file("unsloth/A-GGUF:UD-Q4_K_XL", tmp_path)
+        == one / "A-UD-Q4_K_XL.gguf"
+    )
+    # A file in parts: the first holds the template.
+    parts = repo(
+        "B-GGUF", *(f"UD-Q4_K_XL/B-UD-Q4_K_XL-0000{i}-of-00003.gguf" for i in (1, 2, 3))
+    )
+    found = checkpoint_file("unsloth/B-GGUF:UD-Q4_K_XL", tmp_path)
+    assert found == parts / "UD-Q4_K_XL" / "B-UD-Q4_K_XL-00001-of-00003.gguf"
+    # Two files hold the variant's name: Hearth can't tell which Lemonade runs.
+    repo("C-GGUF", "C-Q4_K_M.gguf", "C-Q4_K_S.gguf")
+    assert checkpoint_file("unsloth/C-GGUF:Q4_K", tmp_path) is None
+    assert checkpoint_file("unsloth/A-GGUF:Q2_K", tmp_path) is None
+    assert checkpoint_file("unsloth/A-GGUF:", tmp_path) is None  # fmt: skip
 
 
 def test_the_hub_folder_follows_hugging_faces_variables(tmp_path: Path) -> None:
@@ -139,24 +182,42 @@ def test_the_hub_folder_follows_hugging_faces_variables(tmp_path: Path) -> None:
 
 LOCAL = "http://localhost:13305/api/v1"
 ARGS = "--cache-ram 0 --chat-template-kwargs '{\"preserve_thinking\":true}' --temp 1.0 --parallel 1"
+GGUF = "Qwen3.5-9B-GGUF"
+
+
+def as_lemonade_keeps(args: str) -> str:
+    """llamacpp_args as Lemonade's /health gives them back: each flag with its
+    value, sorted by flag, and --parallel last; quoted values as sent."""
+    words = shlex.split(args, posix=False)
+    pairs: list[tuple[str, ...]] = []
+    for word in words:
+        if word.startswith("--") or not pairs:
+            pairs.append((word,))
+        else:
+            pairs[-1] = (*pairs[-1], word)
+    pairs.sort(key=lambda pair: (pair[0] == "--parallel", pair[0]))
+    return " ".join(" ".join(pair) for pair in pairs)
 
 
 class FakeLemonade:
     """Enough of Lemonade for a GGUF model's load and chats.
 
     recipes maps each model to its recipe; options is what
-    /models/{model}/options answers (None: a Lemonade without it). loaded maps
-    a loaded model to its recipe_options, and command to its launch_command.
+    /models/{model}/options answers (None: a Lemonade without it), failing
+    with a 500 the first options_errors times. loaded maps a loaded model to
+    its recipe_options.
     """
 
     def __init__(self, recipes: dict[str, str], options: dict[str, Any] | None) -> None:
         self.recipes = recipes
         self.options = options
+        self.options_errors = 0
+        self.downloaded = True
         self.loaded: dict[str, dict[str, Any]] = {}
-        self.command: list[str] | None = None
         self.loads: list[dict[str, Any]] = []
         self.chats: list[dict[str, Any]] = []
         self.refuse_args = False
+        self.refuse_all = False
         self.asked: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -164,13 +225,15 @@ class FakeLemonade:
         self.asked.append(f"{request.method} {path}")
         if path == "/health":
             running = [
-                {"model_name": name, "recipe_options": options,
-                 **({"launch_command": self.command} if self.command else {})}
+                {"model_name": name, "recipe_options": options}
                 for name, options in self.loaded.items()
-            ]  # fmt: skip
+            ]
             return httpx.Response(200, json={"all_models_loaded": running})
         if path.endswith("/options"):
             name = path.split("/")[2]
+            if self.options_errors:
+                self.options_errors -= 1
+                return httpx.Response(500, json={"error": "busy"})
             if self.options is None or name not in self.recipes:
                 return httpx.Response(404, json={"error": "not found"})
             return httpx.Response(
@@ -181,16 +244,19 @@ class FakeLemonade:
             if name not in self.recipes:
                 return httpx.Response(404, json={"error": "not found"})
             main = f"unsloth/{name}:{name}.gguf"
-            return httpx.Response(
-                200, json={"recipe": self.recipes[name], "checkpoints": {"main": main}}
-            )
+            return httpx.Response(200, json={
+                "recipe": self.recipes[name], "downloaded": self.downloaded,
+                "checkpoints": {"main": main},
+            })  # fmt: skip
         if path == "/load":
             body = json.loads(request.content)
-            if self.refuse_args and "llamacpp_args" in body:
+            if self.refuse_all or (self.refuse_args and "llamacpp_args" in body):
                 return httpx.Response(500, json={"error": "llama-server exited"})
             self.loads.append(body)
-            self.loaded = {body["model_name"]: {"ctx_size": body["ctx_size"],
-                           **({"llamacpp_args": body["llamacpp_args"]} if "llamacpp_args" in body else {})}}  # fmt: skip
+            options: dict[str, Any] = {"ctx_size": body["ctx_size"]}
+            if "llamacpp_args" in body:
+                options["llamacpp_args"] = as_lemonade_keeps(body["llamacpp_args"])
+            self.loaded = {body["model_name"]: options}
             return httpx.Response(200, json={"status": "success"})
         if path == "/chat/completions":
             self.chats.append(json.loads(request.content))
@@ -221,7 +287,7 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def lemonade() -> FakeLemonade:
     return FakeLemonade(
-        {"Qwen3.5-9B-GGUF": "llamacpp", "Qwen3.5-4B-NPU": "ryzenai-llm"},
+        {GGUF: "llamacpp", "Qwen3.5-4B-NPU": "ryzenai-llm"},
         {"effective": {"llamacpp_args": ARGS, "ctx_size": -1}},
     )
 
@@ -231,46 +297,57 @@ def test_a_gguf_model_loads_with_hearths_copy_of_its_template(
 ) -> None:
     server = lemonade()
     client = server.client(templates=tmp_path / "templates")
-    client.load("Qwen3.5-9B-GGUF", 20422)
+    client.load(GGUF, 20422)
     [copy] = (tmp_path / "templates").iterdir()
     assert copy.read_text(encoding="utf-8") == keep_empty_thinking(QWEN35)
     # Lemonade's own arguments for the model go too: a load's replace them.
     assert server.loads == [{
-        "model_name": "Qwen3.5-9B-GGUF",
+        "model_name": GGUF,
         "ctx_size": 20422,
         "llamacpp_args": f"{ARGS} --chat-template-file {copy.as_posix()}",
     }]  # fmt: skip
-    assert client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
+    # Lemonade keeps them in its own order.
+    kept = server.loaded[GGUF]["llamacpp_args"]
+    assert kept.startswith("--cache-ram 0 --chat-template-file ")
+    assert kept.endswith(" --parallel 1")
+    assert client.loaded_as_hearth_loads(GGUF)
 
     # Loaded by something else, without the copy, it is to be loaded again.
-    server.loaded = {"Qwen3.5-9B-GGUF": {"ctx_size": 20422, "llamacpp_args": ARGS}}
-    assert not client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
+    server.loaded = {GGUF: {"ctx_size": 20422, "llamacpp_args": ARGS}}
+    assert not client.loaded_as_hearth_loads(GGUF)
+    server.loaded = {GGUF: {"ctx_size": 20422}}
+    assert not client.loaded_as_hearth_loads(GGUF)
+    # Loaded with a template someone chose, it is theirs.
+    theirs = f"{ARGS} --chat-template-file C:/mine/qwen.jinja"
+    server.loaded = {GGUF: {"ctx_size": 20422, "llamacpp_args": theirs}}
+    assert client.loaded_as_hearth_loads(GGUF)
     server.loaded = {}
-    assert client.loaded_as_hearth_loads(
-        "Qwen3.5-9B-GGUF"
-    )  # not loaded: the window says
+    assert client.loaded_as_hearth_loads(GGUF)  # not loaded: the window says
+
+
+def test_hearth_makes_its_copies_in_its_own_folder(tmp_path: Path) -> None:
+    from hearth import cli
+    from hearth.config import Settings
+
+    settings = Settings(home=tmp_path)
+    client = cli.make_client("lemonade", LOCAL, settings)
+    assert isinstance(client, LemonadeClient)
+    assert client.template_dir == tmp_path / "chat-templates"
 
 
 def test_the_npu_models_load_as_before(hub: Path, tmp_path: Path) -> None:
+    # Even with a file the template could be read from: its recipe says no.
+    snapshot = hub / "models--unsloth--Qwen3.5-4B-NPU" / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    (snapshot.parent.parent / "refs").mkdir()
+    (snapshot.parent.parent / "refs" / "main").write_text("abc123")
+    gguf(snapshot / "Qwen3.5-4B-NPU.gguf", QWEN35)
     server = lemonade()
     client = server.client(templates=tmp_path / "templates")
     client.load("Qwen3.5-4B-NPU", 20422)
     assert server.loads == [{"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20422}]
     assert client.loaded_as_hearth_loads("Qwen3.5-4B-NPU")
     assert not (tmp_path / "templates").exists()
-
-
-def test_the_template_comes_from_the_file_llama_server_runs(tmp_path: Path) -> None:
-    # Loaded already, the model's file is the one in its launch command, even
-    # outside Hugging Face's cache.
-    server = lemonade()
-    model = gguf(tmp_path / "elsewhere.gguf", QWEN35)
-    server.loaded = {"Qwen3.5-9B-GGUF": {"ctx_size": 20422, "llamacpp_args": ARGS}}
-    server.command = ["llama-server", "-m", str(model), "--port", "8001"]
-    client = server.client(templates=tmp_path / "templates")
-    assert not client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
-    client.load("Qwen3.5-9B-GGUF", 20422)
-    assert "--chat-template-file" in server.loads[0]["llamacpp_args"]
 
 
 @pytest.mark.parametrize(
@@ -282,6 +359,7 @@ def test_the_template_comes_from_the_file_llama_server_runs(tmp_path: Path) -> N
         "template chosen",
         "unknown template",
         "no file",
+        "not downloaded",
     ],
 )
 def test_no_copy_without_everything_it_needs(
@@ -303,10 +381,12 @@ def test_no_copy_without_everything_it_needs(
         gguf(next(hub.rglob("*.gguf")), "{{- messages[0].content }}")
     elif case == "no file":
         next(hub.rglob("*.gguf")).unlink()
+    elif case == "not downloaded":  # its arguments lack the architecture's
+        server.downloaded = False
     client = server.client(url, templates)
-    client.load("Qwen3.5-9B-GGUF", 20422)
-    assert server.loads == [{"model_name": "Qwen3.5-9B-GGUF", "ctx_size": 20422}]
-    assert client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
+    client.load(GGUF, 20422)
+    assert server.loads == [{"model_name": GGUF, "ctx_size": 20422}]
+    assert client.loaded_as_hearth_loads(GGUF)
 
 
 def test_a_load_that_fails_with_the_copy_is_done_without_it(
@@ -314,63 +394,112 @@ def test_a_load_that_fails_with_the_copy_is_done_without_it(
 ) -> None:
     server = lemonade()
     server.refuse_args = True
-    client = server.client(templates=tmp_path / "templates")
-    client.load("Qwen3.5-9B-GGUF", 20422)
-    assert server.loads == [{"model_name": "Qwen3.5-9B-GGUF", "ctx_size": 20422}]
-    # Not tried again in this run, and the model is not loaded again for it.
-    assert client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
-    client.load("Qwen3.5-9B-GGUF", 20422)
-    # The first load tried the copy once, then went without; the second went
-    # straight without.
+    templates = tmp_path / "templates"
+    client = server.client(templates=templates)
+    client.load(GGUF, 20422)
+    assert server.loads == [{"model_name": GGUF, "ctx_size": 20422}]
+    [copy] = templates.glob("*.jinja")
+    mark = failed_mark(copy)
+    assert "llama-server exited" in mark.read_text(encoding="utf-8")
+    # Not tried again, and the model is not loaded again for it: in this run,
+    assert client.loaded_as_hearth_loads(GGUF)
+    client.load(GGUF, 20422)
     assert server.asked.count("POST /load") == 3
-    assert server.loads == [{"model_name": "Qwen3.5-9B-GGUF", "ctx_size": 20422}] * 2
+    # nor in the next.
+    again = server.client(templates=templates)
+    assert again.loaded_as_hearth_loads(GGUF)
+    again.load(GGUF, 20422)
+    assert server.asked.count("POST /load") == 4
+    assert server.loads == [{"model_name": GGUF, "ctx_size": 20422}] * 3
+    # Deleting the mark tries the copy again.
+    mark.unlink()
+    server.refuse_args = False
+    server.client(templates=templates).load(GGUF, 20422)
+    assert "llamacpp_args" in server.loads[-1]
+
+
+def test_a_load_that_fails_either_way_keeps_the_copy(hub: Path, tmp_path: Path) -> None:
+    from hearth.llm import ServerError
+
+    server = lemonade()
+    server.refuse_all = True  # such as too little memory: not the copy's fault
+    client = server.client(templates=tmp_path / "templates")
+    with pytest.raises(ServerError):
+        client.load(GGUF, 20422)
+    assert not list((tmp_path / "templates").glob("*.failed"))
+    server.refuse_all = False
+    client.load(GGUF, 20422)
+    assert "llamacpp_args" in server.loads[-1]
+
+
+def test_a_server_error_on_the_way_is_asked_again(hub: Path, tmp_path: Path) -> None:
+    server = lemonade()
+    server.options_errors = 1
+    client = server.client(templates=tmp_path / "templates")
+    client.load(GGUF, 20422)
+    client.load(GGUF, 30000)
+    assert ["llamacpp_args" in body for body in server.loads] == [False, True]
+    # A Lemonade without /options is not asked again.
+    server.options = None
+    older = server.client(templates=tmp_path / "older")
+    older.load(GGUF, 20422)
+    older.load(GGUF, 30000)
+    # Asked twice above, for the 500 and then the answer, and once here.
+    assert server.asked.count(f"GET /models/{GGUF}/options") == 3
 
 
 def test_a_folder_with_a_space_is_quoted(hub: Path, tmp_path: Path) -> None:
     server = lemonade()
     client = server.client(templates=tmp_path / "Jo Smith" / "templates")
-    client.load("Qwen3.5-9B-GGUF", 20422)
+    client.load(GGUF, 20422)
     [copy] = (tmp_path / "Jo Smith" / "templates").iterdir()
     assert server.loads[0]["llamacpp_args"].endswith(
         f" --chat-template-file '{copy.as_posix()}'"
     )
-    assert client.loaded_as_hearth_loads("Qwen3.5-9B-GGUF")
+    assert client.loaded_as_hearth_loads(GGUF)
 
 
-def test_thinking_off_goes_to_a_gguf_model_as_the_templates_setting() -> None:
+def test_thinking_off_goes_with_the_copy_as_the_templates_setting(
+    hub: Path, tmp_path: Path
+) -> None:
     server = lemonade()
-    client = server.client()
-    client.chat([{"role": "user", "content": "hi"}], model="Qwen3.5-9B-GGUF",
+    client = server.client(templates=tmp_path / "templates")
+    client.chat([{"role": "user", "content": "hi"}], model=GGUF,
                 options={"enable_thinking": False})  # fmt: skip
     # An editor's request through hearth serve may say "thinking", and may
     # carry other settings for the template.
-    client.chat([{"role": "user", "content": "hi"}], model="Qwen3.5-9B-GGUF",
+    client.chat([{"role": "user", "content": "hi"}], model=GGUF,
                 options={"thinking": False, "chat_template_kwargs": {"x": 1}})  # fmt: skip
-    client.chat([{"role": "user", "content": "hi"}], model="Qwen3.5-9B-GGUF")
+    client.chat([{"role": "user", "content": "hi"}], model=GGUF)
     first, second, on = server.chats
     assert "enable_thinking" not in first
     assert first["chat_template_kwargs"] == {"enable_thinking": False}
     assert "thinking" not in second
     assert second["chat_template_kwargs"] == {"x": 1, "enable_thinking": False}
     assert "chat_template_kwargs" not in on and "enable_thinking" not in on
-    assert server.asked.count("GET /models/Qwen3.5-9B-GGUF") == 1  # asked once
+    assert server.asked.count(f"GET /models/{GGUF}") == 1  # asked once
 
 
-def test_the_npu_models_keep_lemonades_thinking_switch() -> None:
-    # They ignore chat_template_kwargs: with tools, Qwen3.5-4B-NPU then thinks
-    # as long as with no switch at all (#349).
+@pytest.mark.parametrize("model", ["Qwen3.5-4B-NPU", GGUF, "unknown"])
+def test_without_the_copy_thinking_goes_off_as_before(
+    model: str, hub: Path, tmp_path: Path
+) -> None:
+    # The NPU models ignore chat_template_kwargs: with tools, Qwen3.5-4B-NPU
+    # then thinks as long as with no switch at all. A GGUF model without the
+    # copy gains nothing by it, and it was measured only with the copy (#349).
     server = lemonade()
-    client = server.client()
-    client.chat([{"role": "user", "content": "hi"}], model="Qwen3.5-4B-NPU",
-                options={"enable_thinking": False})  # fmt: skip
-    # A model Lemonade says nothing about is asked about again next time.
-    client.chat([{"role": "user", "content": "hi"}], model="unknown",
-                options={"enable_thinking": False})  # fmt: skip
-    client.chat([{"role": "user", "content": "hi"}], model="unknown",
-                options={"enable_thinking": False})  # fmt: skip
+    if model == GGUF:
+        gguf(next(hub.rglob("*.gguf")), "{{- messages[0].content }}")
+    client = server.client(templates=tmp_path / "templates")
+    for _ in range(2):
+        client.chat([{"role": "user", "content": "hi"}], model=model,
+                    options={"enable_thinking": False})  # fmt: skip
     for body in server.chats:
         assert body["enable_thinking"] is False and "chat_template_kwargs" not in body
-    assert server.asked.count("GET /models/unknown") == 2
+    # A model Lemonade says nothing about is asked about again next time.
+    assert server.asked.count(f"GET /models/{model}") == (
+        2 if model == "unknown" else 1
+    )
 
 
 # -- loading as Hearth does --------------------------------------------------------------
