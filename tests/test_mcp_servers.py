@@ -954,27 +954,33 @@ def test_a_token_refused_before_its_time_is_renewed_and_the_call_goes_on(
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
-def test_a_sign_in_revoked_before_its_time_is_said_to_have_ended(
+@pytest.mark.parametrize("why", [ENDED, WRONG_SECRET])
+def test_a_token_refused_before_its_time_and_not_renewed_says_why(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    why: str,
 ) -> None:
     """The renewal of a token refused before its time is refused too. The
     token is still good by the clock, and reading it back once counted as
-    renewed: the reason was lost, for "is not signed in"."""
+    renewed: the reason was lost, for "is not signed in", whose advice to log
+    in again can't help with a wrong secret."""
     auth, server, _ = signed_in
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
     with bridge_for(server, home=settings.home) as bridge:
         time.sleep(0.5)  # what it asks for after its tools has been answered
-        auth.end_sign_ins()
+        if why == ENDED:
+            auth.end_sign_ins()
+        else:  # what the service answers once the secret is changed there
+            auth.renewal_answer = (401, b'{"error": "invalid_client"}')
         auth.expire_all()  # to Hearth, a token it has just renewed is still good
         assert bridge.not_renewed() == [] and bridge.take_notices() == []
         with pytest.raises(ToolError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
-        assert ENDED in str(failed.value)
+        assert why in str(failed.value)
         assert bridge.take_notices() == [
-            f"MCP server mail is not running: {ENDED}. Its tools are left out."
+            f"MCP server mail is not running: {why}. Its tools are left out."
         ]
 
 
