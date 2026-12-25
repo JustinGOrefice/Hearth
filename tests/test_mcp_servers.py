@@ -1115,6 +1115,31 @@ def test_a_sign_in_another_run_has_renewed_is_not_said_to_have_ended(
     assert len(opened) == 1
 
 
+def test_a_sign_in_another_run_renewed_to_the_same_access_token_is_taken(
+    settings: Settings, signed_in: tuple[OAuthServer, ServerConfig, list[str]]
+) -> None:
+    """Some services renew a sign-in by giving the same access token back, with
+    a new life and a new refresh token. The token read back is then the one
+    this run had, but no longer run out."""
+    auth, server, opened = signed_in
+    auth.token_lifetime = 1
+    path = settings.home / "mcp-auth" / "mail.json"
+    with bridge_for(server, home=settings.home) as bridge:
+        time.sleep(1.5)
+        # What another run does: it renews, gets the same access token, and
+        # saves it with the new refresh token.
+        auth.end_sign_ins()
+        mine = json.loads(path.read_text(encoding="utf-8"))["tokens"]["tokens"]
+        auth.access[mine["access_token"]].expires_at = int(time.time()) + 3600
+        auth.token_lifetime = 3600
+        renewed = auth._issue("hearth-desktop", [], server.url)
+        same = renewed.model_copy(update={"access_token": mine["access_token"]})
+        TokenStore(server, settings.home).save_tokens(same)
+        assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
+        assert bridge.not_renewed() == [] and bridge.take_notices() == []
+    assert len(opened) == 1
+
+
 def test_a_sign_in_that_ends_during_a_session_is_said_at_the_next_call(
     settings: Settings, signed_in: tuple[OAuthServer, ServerConfig, list[str]]
 ) -> None:

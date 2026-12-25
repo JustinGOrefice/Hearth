@@ -747,18 +747,22 @@ class _Provider(OAuthClientProvider):
     async def _handle_refresh_response(self, response: httpx2.Response) -> bool:
         tokens = self.context.current_tokens
         sent = tokens.access_token if tokens else None
+        # The SDK renews a token that has run out by the clock, before sending
+        # it, and one the server refused before then.
+        refused = self.context.is_token_valid()
         if await super()._handle_refresh_response(response):
             self.store.failed_renewal = None
             return True
         failed = self.store.failed_renewal = await what_failed(response)
         # Some services take a refresh token once, and give another with the
         # new access token. If another run of Hearth was first, or signed in
-        # again, this one's was refused, and what that run saved is good. The
-        # token just refused can be what is saved and still good by the clock:
-        # the SDK renews one a server refuses before then.
+        # again, this one's was refused, and what that run saved is good. A
+        # token the server refused can still be the one saved, good by the
+        # clock; one that had run out is good again only if renewed.
         await self._initialize()
         tokens = self.context.current_tokens
-        if self.context.is_token_valid() and tokens and tokens.access_token != sent:
+        again = refused and tokens is not None and tokens.access_token == sent
+        if self.context.is_token_valid() and not again:
             return True
         self.store.failed_renewal = failed
         self.context.clear_tokens()
