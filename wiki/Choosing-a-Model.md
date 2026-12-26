@@ -547,9 +547,17 @@ every step anyway, and they ignore `chat_template_kwargs`.
   without the copy until you delete that file. One cause: Lemonade's own
   documentation says a load's arguments need its admin key when one is set
   (`LEMONADE_ADMIN_API_KEY`), and Hearth doesn't send it.
-- **Not measured.** Thinking on: the nudge Hearth sends when a reply is all
-  thinking read 2,165–2,296 tokens again (15–17 s). The copy should keep
-  those too.
+- **On the whole bench.** This ran on the 37 tasks with one follow-up each,
+  on 2026-12-25, against the code before the copy. Follow-ups and nudges
+  broke the cache in this way 40 times with thinking off and 42 times with it
+  on; with the copy, they broke it none at all. That includes the nudge Hearth
+  sends when a reply is all thinking, which used to read 2,165–2,296 tokens
+  again. The bench took 25.2 min instead of 26.8 with thinking off, and 39.2
+  min instead of 47.6 with it on. It passed the same: 34 tasks instead of 33
+  with thinking off, which is within how much reruns differ, and 35 either way
+  with it on. Hearth still reads some steps again 16–19 times a run, where it
+  replaces an earlier read of a long file with a short note. The copy doesn't
+  change that.
 
 **Memory.** On llama.cpp the memory taken grows as Hearth works, by 5–8 GB
 over the 37 tasks, and levels off after about 24 of them: the 9B's peaked
