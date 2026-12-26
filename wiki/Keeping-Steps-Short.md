@@ -490,12 +490,15 @@ Less text in the conversation means less to read on every step:
   at the NPU's default of 16,000; on Ollama it is 32,000), not only when the
   model's window is full. Long tool results
   are dropped first, and a result shorter than the note that would replace it
-  is never dropped.
+  is never dropped. On the NPU, what came before your latest message is cut
+  much sooner: the server reads only the last 4,096 tokens of a prompt with
+  `Qwen3.5-4B-NPU`, which leaves about 1,500 for the conversation (see
+  [Notes on the NPU](Running-on-the-NPU), #380).
 - One long request can fill the budget alone, and most of what it sends is
   in its calls, not their results: `write_file` holds a whole file. Twelve
   files written in one request came to 23,000 tokens with a window of 20,096.
-  When a request is still too big after its older results are dropped, the
-  long text in its older calls is replaced by a note, oldest first, and the
+  When a request is still too big for the window after its older results are
+  dropped, the long text in its older calls is replaced by a note, oldest first, and the
   path stays. The calls that the two newest results answer are kept whole. A
   call that sends that note as its text is refused, so no file is overwritten
   with it.

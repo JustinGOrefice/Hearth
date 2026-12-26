@@ -323,7 +323,7 @@ def refuse_webp(
 
 def over_half(images: list[dict[str, Any]], budget: int) -> str | None:
     """What the images of one message cost, in words, where that is more than
-    half of the budget (Agent.budget), the most they may take. The latest
+    half of the budget (Agent.image_budget), the most they may take. The latest
     message's images are never dropped to fit, so the rest needs its room."""
     total = sum(image["tokens"] for image in images)
     if total <= budget // 2:
@@ -587,11 +587,12 @@ def shown_tokens(message: dict[str, Any]) -> int:
 
 def notes_chars(message: dict[str, Any]) -> int:
     """The characters of the notes that stand for a message's dropped images."""
-    return sum(
-        len(name_note(image)) + 1
-        for image in message.get(KEY) or []
-        if "data" not in image
-    )
+    return sum(len(note) + 1 for note in image_notes(message))
+
+
+def image_notes(message: dict[str, Any]) -> list[str]:
+    """The notes that stand for a message's images that are not sent."""
+    return [name_note(image) for image in message.get(KEY) or [] if "data" not in image]
 
 
 def with_images(

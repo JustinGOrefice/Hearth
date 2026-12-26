@@ -1667,6 +1667,9 @@ class Server(ScriptedModel):
     def model_info(self, model: str) -> dict[str, Any]:
         return {"context_length": 20096}
 
+    def prompt_limit(self, model: str) -> int | None:
+        return None
+
 
 def test_main_runs_the_tasks_with_the_limits_it_is_given(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1905,10 +1908,30 @@ def test_main_saves_after_every_run_and_records_what_it_ran_on(
     }
     about = record["models"]["m"]
     assert (about["window"], about["context_tokens"]) == (20096, 20096)
+    assert about["prompt_limit"] is None
     assert isinstance(about["load_seconds"], float)
     assert set(record["machine"]) == {"cpu", "gpus", "os"}
     assert isinstance(record["commit"], str)
     assert not out.with_name(out.name + ".part").exists()
+
+
+def test_main_records_how_much_of_a_prompt_the_server_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Lemonade's NPU server reads only the end of a long prompt (#380): the
+    # steps whose prompt_tokens are over the limit were cut.
+    out = tmp_path / "results.json"
+
+    class Npu(Server):
+        def prompt_limit(self, model: str) -> int | None:
+            return 4096
+
+    server = Npu(Completion("OK"), Completion("There are 4 test files."))
+    monkeypatch.setattr("hearth.bench.run.connect", lambda settings: server)
+    assert main(["-m", "m", "-t", "count-tests", "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["models"]["m"]["prompt_limit"] == 4096
+    printed = capsys.readouterr().out
+    assert "its server reads only the last 4,096 tokens of a prompt (#380)" in printed
 
 
 def test_main_loads_the_model_with_hearths_window(

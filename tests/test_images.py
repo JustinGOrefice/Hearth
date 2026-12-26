@@ -1054,6 +1054,29 @@ def test_images_past_half_the_budget_are_refused(
     assert "about 4,084 tokens, more than half of the 6,000" in said(ui)
 
 
+def test_images_read_apart_are_measured_against_the_window(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # Qwen3.5-4B-NPU reads each image in a request of its own, and sends only
+    # what it read in the conversation: the prompt limit, which the
+    # conversation is kept under, is not the images' (#380).
+    settings.model = "Qwen3.5-4B-NPU"
+    agent = agent_for(FakeModel(), settings, tmp_path)
+    agent.context_tokens, agent.prompt_limit = 20416, 4096
+    assert agent.limit_budget is not None
+    (tmp_path / "shot.png").write_bytes(png(1920, 1080))
+    pending: list[dict[str, Any]] = []
+    cli.image_command("shot.png", agent, SERVER, ui, pending)  # type: ignore[arg-type]
+    assert len(pending) == 1
+    assert agent.limit_budget // 2 < pending[0]["tokens"] <= agent.window_budget // 2
+    # A model that reads them in the conversation measures them against it.
+    settings.model = "Qwen3-4B-Instruct-2507-NPU"
+    again: list[dict[str, Any]] = []
+    cli.image_command("shot.png", agent, SERVER, ui, again)  # type: ignore[arg-type]
+    assert again == []
+    assert f"more than half of the {agent.limit_budget:,}" in said(ui)
+
+
 def test_an_image_named_two_ways_is_attached_once(
     settings: Settings, tmp_path: Path, ui: cli.TerminalUI
 ) -> None:

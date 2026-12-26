@@ -370,6 +370,14 @@ limit. Times vary with whatever else the machine is doing, so treat them as
 rough. Run on 2026-12-07 with the code at cd09ecb, before the `project-*`
 tasks were added.
 
+These ran before #380 found that the NPU's server reads only the last 4,096
+tokens of a prompt with the Qwen models and 2,048 with `gpt-oss-20b-NPU`, so
+long steps lost the start of their request: the tool list and Hearth's
+instructions. Hearth now keeps requests under the limit where they can fit.
+With `gpt-oss-20b-NPU` it doesn't, as Hearth's tools and instructions take
+most of the 2,048, so its longer requests still lose their start (see [Notes
+on the NPU](Running-on-the-NPU)).
+
 `Phi-4-NPU` can't be used: its chat template has no tool support. Run the
 benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
 picks models, `--report` compares saved runs), and switch models with

@@ -40,21 +40,24 @@ def fake_lemonade(
     window: int | None = None,
     load_error: str | None = None,
     asked: list[str] | None = None,
+    npu: bool = False,
 ) -> httpx.MockTransport:
     """A Lemonade that loads models with the window asked for.
 
     loaded maps the models already loaded to their windows, and loads collects
     the load requests. With window set, every load gets that window whatever
     was asked, as when Lemonade ignores ctx_size. asked collects the last
-    message of each chat request.
+    message of each chat request. With npu, its models are of the NPU's
+    recipe, whose server reads only the end of a long prompt (#380).
     """
     loaded = {} if loaded is None else loaded
+    recipe = {"recipe": "ryzenai-llm"} if npu else {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/health"):
             running = [
-                {"model_name": name, "recipe_options": {"ctx_size": size}}
+                {"model_name": name, "recipe_options": {"ctx_size": size}, **recipe}
                 for name, size in loaded.items()
             ]
             return httpx.Response(
@@ -78,7 +81,8 @@ def fake_lemonade(
             return httpx.Response(200, json=MODELS)
         if "/models/" in path:
             name = path.rsplit("/", 1)[-1]
-            return httpx.Response(200, json={"context_length": loaded.get(name, 32768)})
+            info = {"context_length": loaded.get(name, 32768), **recipe}
+            return httpx.Response(200, json=info)
         if path.endswith("/chat/completions"):
             if asked is not None:
                 asked.append(json.loads(request.content)["messages"][-1]["content"])
@@ -188,6 +192,37 @@ def test_doctor(settings: Settings, ui: cli.TerminalUI) -> None:
     assert cli.doctor(settings, ui, fake_lemonade()) == 1
     assert "lemonade pull Missing-NPU" in output(ui)
     assert cli.doctor(settings, ui, down()) == 1
+
+
+def test_doctor_says_how_much_of_a_request_the_npu_server_reads(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    # Lemonade is on another computer here, so the limit is the one measured
+    # for the model, not its server's answer (#380).
+    assert cli.doctor(settings, ui, fake_lemonade(npu=True)) == 0
+    text = " ".join(output(ui).split())
+    assert (
+        "Prompt limit: Qwen3.5-4B-NPU's server reads only the last 4,096 tokens "
+        "of a request, so Hearth keeps about"
+    ) in text
+    assert "of them for its instructions and the conversation (#380)" in text
+    # A model's server that reads no more than Hearth's tools and instructions
+    # take gets a warning: the model still answers.
+    settings.model = "Phi-4-NPU"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, fake_lemonade(npu=True)) == 0
+    text = " ".join(output(ui).split())
+    assert (
+        "Note: Phi-4-NPU's server reads only the last 2,048 tokens of each request, "
+        "and Hearth's tools and instructions take most or all of them, so "
+        "requests can lose their start, where those are (#380)."
+    ) in text
+    assert "Prompt limit" not in text
+    # Other recipes read all that fits in the window.
+    settings.model = "Qwen3.5-4B-NPU"
+    plain = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, plain, fake_lemonade()) == 0
+    assert "Prompt limit" not in output(plain)
 
 
 def test_doctor_says_how_to_fix_a_small_window(
@@ -635,6 +670,39 @@ def test_repl_says_when_the_model_was_loaded_with_a_small_window(
     assert cli.small_window_note(agent) is None
 
 
+def test_repl_says_when_the_prompt_limit_leaves_no_room_for_hearth(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Phi-4-NPU's server reads 2,048 tokens of a prompt: less than Hearth's
+    # tools and instructions (#380).
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    settings.model = "Phi-4-NPU"
+    client = LemonadeClient(settings.base_url or "", transport=fake_lemonade(npu=True))
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy("ask"),
+        cwd=tmp_path,
+        ui=ui,
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+    assert cli.repl(agent, client, ui) == 0
+    text = " ".join(output(ui).split())
+    assert "Phi-4-NPU's server reads only the last 2,048 tokens of each request" in text
+    assert "so requests can lose their start, where those are (#380)" in text
+    # The window is not what is short: that note stays out.
+    assert "context window" not in text
+    # A limit that leaves room is kept to without a word.
+    shown = len(output(ui))
+    assert cli.handle_command("/model Qwen3.5-4B-NPU", agent, client, ui)
+    assert agent.prompt_limit == 4096 and agent.limit_budget
+    assert "reads only the last" not in output(ui)[shown:]
+    assert cli.small_window_note(agent) is None
+    # Switching back says it again.
+    assert cli.handle_command("/model Phi-4-NPU", agent, client, ui)
+    assert "reads only the last 2,048 tokens" in " ".join(output(ui)[shown:].split())
+
+
 def test_repl_exits_on_eof(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -827,7 +895,7 @@ def test_an_unwritable_debug_log_does_not_end_the_session(
     settings = Settings.from_env()
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     client = LemonadeClient(
-        settings.base_url or "", transport=fake_lemonade(), debug_log=log
+        "http://localhost:13305/api/v1", transport=fake_lemonade(), debug_log=log
     )
     agent = Agent(
         client=client,

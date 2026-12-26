@@ -26,6 +26,7 @@ import httpx
 
 from . import __version__, memory, notify, reminders, sessions, times, voice
 from .agent import (
+    LEAST_ROOM,
     Agent,
     AgentUI,
     McpSource,
@@ -33,6 +34,9 @@ from .agent import (
     context_window,
     is_turn_start,
     outside_source,
+    prompt_limit_budget,
+    read_schema_tokens,
+    read_tokens,
     schema_tokens,
     tool_tokens,
 )
@@ -1121,7 +1125,10 @@ def check_server(
             )
             return 1
         ui.info(f"Model {settings.model}: ready")
-        return check_window(client, settings, ui)
+        failed = check_window(client, settings, ui)
+        if not failed:
+            check_prompt_limit(client, settings, ui)
+        return failed
 
 
 def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
@@ -1173,6 +1180,33 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
             )
     ui.error(fix)
     return 1
+
+
+def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
+    """Say how much of a request the loaded model's server reads, where it
+    reads only the end of a long one (#380). A warning, not a failure, when
+    that is little more than Hearth's tools and instructions: the model still
+    answers, as gpt-oss-20b-NPU does on the benchmark. The MCP servers' tools
+    are counted once doctor_mcp ran."""
+    agent = Agent(
+        client=client,
+        settings=settings,
+        policy=PermissionPolicy(mode=settings.permission_mode),
+        cwd=Path.cwd(),
+    )
+    if not (limit := agent.read_prompt_limit()):
+        return
+    system = read_tokens([{"role": "system", "content": agent.system_prompt()}])
+    tools = settings.read_schema_tokens or read_schema_tokens(agent.tools.values())
+    budget = prompt_limit_budget(limit, tools, system)
+    if note := little_room_note(settings.model, limit, budget, system):
+        ui.warn(note)
+        return
+    ui.info(
+        f"Prompt limit: {settings.model}'s server reads only the last {limit:,} "
+        f"tokens of a request, so Hearth keeps about {budget:,} of them for its "
+        "instructions and the conversation (#380)"
+    )
 
 
 def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
@@ -1514,6 +1548,9 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
         added = schema_tokens(tools.values()) if tools else 0
     # The window checked next is the one a real run asks for, with these.
     settings.schema_tokens = own + added
+    settings.read_schema_tokens = read_schema_tokens(
+        [*default_tools(settings.search_url).values(), *tools.values()]
+    )
     ui.info(
         f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
         f"{added:,} from MCP servers)"
@@ -1771,7 +1808,7 @@ def attach_image(
     if image["type"] == "image/webp":  # for no other is the server asked
         model = agent.settings.model
         refuse_webp(image, model, _entry(client, model))
-    if over := over_half([*pending, image], agent.budget):
+    if over := over_half([*pending, image], agent.image_budget):
         raise ImageError(
             f"{describe(image)} was not attached: with the images already "
             f"attached that is {over}. Send those first."
@@ -1885,6 +1922,8 @@ def handle_command(
             agent.reads_images = reads_images(client, arg) is not False
             ui.info(f"Switched to {arg}.")
             if note := small_window_note(agent):
+                ui.info(note)
+            if note := prompt_limit_note(agent):
                 ui.info(note)
     elif command == "mode":
         try:
@@ -2452,13 +2491,38 @@ def run_turn(
 
 def small_window_note(agent: Agent) -> str | None:
     """A warning when the model was loaded with less room than Hearth uses."""
-    if agent.budget >= agent.settings.context_budget:
+    if (budget := agent.window_budget) >= agent.settings.context_budget:
         return None
     return (
         f"Note: {agent.settings.model} was loaded with a context window of "
-        f"{agent.context_tokens:,} tokens. That leaves about {max(agent.budget, 0):,} "
+        f"{agent.context_tokens:,} tokens. That leaves about {max(budget, 0):,} "
         "for the conversation, so earlier tool results will be dropped sooner "
         "than usual. `hearth --doctor` says how to fix it."
+    )
+
+
+def prompt_limit_note(agent: Agent) -> str | None:
+    """A warning when the model's server reads little more of a request than
+    Hearth's tools and instructions take (#380). A limit with room for a
+    conversation is kept to without a word."""
+    if not (limit := agent.read_prompt_limit()):
+        return None
+    system = agent.system_tokens
+    return little_room_note(agent.settings.model, limit, agent.limit_budget, system)
+
+
+def little_room_note(
+    model: str, limit: int, budget: int | None, system: int
+) -> str | None:
+    """What a prompt limit costs where Hearth's tools and instructions leave a
+    conversation less than LEAST_ROOM of it: budget is prompt_limit_budget's,
+    and system the system prompt's tokens."""
+    if budget is not None and budget - system > LEAST_ROOM:
+        return None
+    return (
+        f"Note: {model}'s server reads only the last {limit:,} tokens of each "
+        "request, and Hearth's tools and instructions take most or all of them, "
+        "so requests can lose their start, where those are (#380)."
     )
 
 
@@ -2515,6 +2579,9 @@ def repl(
         f"Working in {agent.ctx.cwd} · permissions: {agent.policy.mode} · /help for commands"
     )
     if note := small_window_note(agent):
+        ui.info(note)
+    agent.sync_mcp_tools()  # their schemas count towards the prompt limit
+    if note := prompt_limit_note(agent):
         ui.info(note)
     if note := past_limit_note(agent.settings.memory_path):
         ui.info(f"Note: {note} /memory lists them.")

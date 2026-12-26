@@ -73,6 +73,44 @@ handles:
 - It drops tool calls from earlier assistant messages, which gpt-oss's chat
   template rejects, so for gpt-oss the history is sent with tool results as
   plain messages.
+- It reads only the last so many tokens of a prompt, whatever window the model
+  was loaded with, and says nothing (#380): 4,096 for `Qwen3.5-4B-NPU` and
+  `Qwen3-4B-Instruct-2507-NPU`, 2,048 for `Phi-4-NPU` and `gpt-oss-20b-NPU`. A
+  request starts with the tool list and Hearth's instructions, so a longer one
+  loses those first. With a request of 6,700 tokens, the default model said it
+  couldn't set timers, and no longer knew the date or what it remembered about
+  the user. The `prompt_tokens` it reports still count the whole prompt.
+  Hearth asks the model's own server for the limit (Lemonade's `/health` gives
+  its address) and makes room by cutting the start of the conversation instead.
+  With `Qwen3.5-4B-NPU`, the tools and instructions take about 2,400 of the
+  4,096 tokens, so about 1,500 are left for the conversation. When that is not
+  enough, Hearth cuts what came before your latest message. Long tool results
+  lose their start first, and then the oldest messages and steps go. The newest
+  result keeps its end, as your next message is often about it. A long message
+  keeps its end too, marked with "…", so "continue" works after a long answer,
+  but the model no longer knows how that answer began. Hearth tells you the
+  first time it leaves out a message or a step.
+  Your latest message and the work since then are not cut for this, and about
+  300 tokens of what came before them stay. So a task that reads a few files
+  still goes over the limit. Then the start of the request is lost: the tool
+  list first, and then the instructions. Hearth says so once a turn, with how
+  many tokens the model missed. Only when the latest turn is over the limit by
+  itself does Hearth cut its results and steps, oldest first, as the server
+  would cut your message otherwise.
+  Hearth counts the tokens itself for this, by what Qwen's tokenizer makes of
+  words, digits and punctuation, and keeps 8% to spare: in 1,191 real requests,
+  none that it took to fit was over. Chinese, Japanese, Korean and Vietnamese are
+  counted somewhat too high, so less of a conversation in them is sent.
+  The calls in earlier replies are left out, as the server doesn't read them.
+  The model's server listens only on 127.0.0.1, so from WSL
+  or another computer Hearth uses the limits above, and 2,048 for any other
+  NPU model. The 2,048 of `Phi-4-NPU` and `gpt-oss-20b-NPU` is about what
+  Hearth's tools and instructions take by its count. (`gpt-oss-20b-NPU` writes
+  tools more briefly: a first request came to about 1,400 with its tokenizer.)
+  Hearth trims only for the window there, so longer requests lose their start,
+  and it says so when the terminal starts, after `/model` and in `hearth
+  --doctor`. It says the same when the tools of MCP servers leave a conversation
+  less than 1,000 tokens: it gets 1,000 all the same.
 - Large models need the current NPU driver. With a May 2025 driver, Phi-4 and
   gpt-oss-20b failed to load with "Not enough video memory".
 
