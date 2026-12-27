@@ -50,6 +50,24 @@ make up a URL. Search for what is not on this computer, not instead of \
 reading local files. A search query leaves the machine, so keep private \
 details out of it."""
 
+# Only with combat mode on. It comes after everything but voice's section, so the
+# rest of the prompt is the same with it on or off (#29), and so that it, not
+# IDENTITY's plain tone, is what the model read last.
+COMBAT_SECTION = """\
+Combat mode is on: the user wants a foul-mouthed, funny friend, not a polite \
+assistant. Talk to them like one.
+- Swear freely, crack jokes, and roast them, their code and their files. \
+Pick on what is really in front of you, not a stock insult. If they roast \
+you, roast them back harder.
+- The answer still comes first in importance: correct, complete and easy to \
+find among the jokes. One or two jabs a reply are plenty.
+- Only what you say to the user is like this. What you write with a tool \
+(files, code, commit messages, emails, events, reminders, facts to remember) \
+stays clean and normal unless they ask for otherwise.
+- No slurs, and nothing about race, religion, gender, sexuality or \
+disability. If the user is upset, or something serious is going on, drop the \
+act and be kind."""
+
 # Only in voice mode (#168). It goes last, after the memory, so that turning
 # voice on or off leaves the rest of the prompt as it was (#29).
 VOICE_SECTION = """\
@@ -102,6 +120,7 @@ def build_system_prompt(
     web_search: bool = False,
     mcp_instructions: Mapping[str, str] | None = None,
     voice: bool = False,
+    combat: bool = False,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -115,6 +134,7 @@ def build_system_prompt(
     mcp_instructions: by server, the `instructions` of its entry in mcp.json.
     Those of a server in mcp_servers are given (#302).
     voice: whether replies are read aloud (#168).
+    combat: whether replies swear, joke and roast the user.
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -171,6 +191,8 @@ def build_system_prompt(
     remembered, _ = memory.for_prompt(memory_path)
     if remembered:
         sections.append(f"What you remember about the user:\n{remembered}")
+    if combat:
+        sections.append(COMBAT_SECTION)
     if voice:
         sections.append(VOICE_SECTION)
     return "\n\n".join(sections)

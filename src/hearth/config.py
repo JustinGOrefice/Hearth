@@ -79,6 +79,9 @@ class Settings:
     # Whether replies are read aloud (#168), so the prompt asks for spoken
     # ones. The chat turns it on with --voice or /voice, once voice starts.
     voice: bool = False
+    # Whether replies swear, joke and roast the user. HEARTH_COMBAT, --combat
+    # and /combat turn it on; what the tools write is asked to stay clean.
+    combat: bool = False
     home: Path = field(default_factory=lambda: Path.home() / ".hearth")
     # Estimated tokens of every tool schema sent with each request: None for
     # Hearth's own tools only. Set when MCP servers add theirs. See
@@ -139,6 +142,8 @@ class Settings:
             settings.thinking = thinking.strip().lower() not in OFF
         if save := env.get("HEARTH_SAVE_SESSIONS"):
             settings.save_sessions = save.strip().lower() not in OFF
+        if combat := env.get("HEARTH_COMBAT"):
+            settings.combat = combat.strip().lower() not in OFF
         if search_url := env.get("HEARTH_SEARCH_URL", "").strip():
             settings.search_url = parse_search_url(search_url)
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):

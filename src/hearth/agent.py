@@ -1633,6 +1633,7 @@ class Agent:
             mcp_servers=self.mcp_servers,
             mcp_instructions=self.mcp_instructions,
             voice=self.settings.voice,
+            combat=self.settings.combat,
         )
 
     def _complete(

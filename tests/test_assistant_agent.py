@@ -104,7 +104,14 @@ from hearth.llm import (
     parse_text_tool_calls,
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
-from hearth.prompt import build_system_prompt, next_days, read_limited, time_zone
+from hearth.prompt import (
+    COMBAT_SECTION,
+    VOICE_SECTION,
+    build_system_prompt,
+    next_days,
+    read_limited,
+    time_zone,
+)
 from hearth.tokens import text_tokens
 from hearth.tools import (
     EditFileTool,
@@ -4055,6 +4062,29 @@ def test_remember_keeps_a_new_wording_when_a_forget_takes_out_the_old(
     )
 
 
+def test_combat_mode_adds_a_section_after_all_but_voices(tmp_path: Path) -> None:
+    memory = tmp_path / "memory.md"
+    memory.write_text("- likes tea\n")
+
+    def prompt(**on: bool) -> str:
+        return build_system_prompt(tmp_path, memory, "m", datetime(2026, 1, 2), **on)
+
+    plain = prompt()
+    assert "Combat mode" not in plain
+    # The rest is the same, so turning it on keeps a cached prompt's start (#29).
+    assert prompt(combat=True) == f"{plain}\n\n{COMBAT_SECTION}"
+    # Voice's "keep replies short" has the last word when both are on.
+    both = prompt(combat=True, voice=True)
+    assert both == f"{plain}\n\n{COMBAT_SECTION}\n\n{VOICE_SECTION}"
+
+
+def test_combat_mode_keeps_what_the_tools_write_clean(tmp_path: Path) -> None:
+    for kept in ("files", "commit messages", "emails", "facts to remember"):
+        assert kept in COMBAT_SECTION
+    assert "stays clean" in COMBAT_SECTION
+    assert "No slurs" in COMBAT_SECTION and "upset" in COMBAT_SECTION
+
+
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
     # A backend that reuses a repeated prompt prefix loses it all when the
     # system prompt changes, so it must not change from minute to minute.
@@ -4193,6 +4223,9 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.thinking is True
     assert Settings.from_env({}).thinking is False
     assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False
+    assert Settings.from_env({}).combat is False
+    assert Settings.from_env({"HEARTH_COMBAT": "On"}).combat is True
+    assert Settings.from_env({"HEARTH_COMBAT": "off"}).combat is False
     assert settings.temperature == 0.2
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None

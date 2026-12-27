@@ -93,6 +93,8 @@ Commands:
   /image clear     take back the images attached
   /voice           talk instead of typing: Enter on an empty line records,
                    and replies are read aloud (/voice again turns it off)
+  /combat          swearing, jokes and roasts in replies (/combat again
+                   turns it off)
   /todos           show the current checklist
   /mcp             show the MCP servers and their tools
   /memory          show what the assistant remembers about you
@@ -958,6 +960,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="start the chat with voice on: Enter on an empty line records what "
         "you say, and replies are read aloud (needs the voice extra)",
     )
+    parser.add_argument(
+        "--combat",
+        action="store_true",
+        help="have replies swear, joke and roast you; what Hearth writes to files "
+        "or sends is asked to stay clean",
+    )
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
     parser.add_argument(
         "--doctor", action="store_true", help="check the setup and exit"
@@ -988,6 +996,8 @@ def build_settings(args: argparse.Namespace) -> Settings:
         settings.model = args.model
     if args.mode:
         settings.permission_mode = args.mode
+    if args.combat:
+        settings.combat = True
     return settings
 
 
@@ -1932,6 +1942,8 @@ def handle_command(
             ui.info(f"Permission mode: {arg}")
         except ValueError as exc:
             ui.error(str(exc))
+    elif command == "combat":
+        toggle_combat(arg, agent, ui)
     elif command == "mcp":
         show_mcp(agent, ui)
     elif command == "todos":
@@ -1947,6 +1959,20 @@ def handle_command(
     else:
         ui.error(f"Unknown command /{command}. Type /help.")
     return True
+
+
+def toggle_combat(arg: str, agent: Agent, ui: TerminalUI) -> None:
+    """/combat: combat mode on if it is off, and off if it is on."""
+    if arg:
+        ui.error(
+            "/combat turns combat mode on, or off again: it takes nothing after it."
+        )
+        return
+    agent.settings.combat = not agent.settings.combat
+    if agent.settings.combat:
+        ui.info("Combat mode is on: expect swearing and roasts. /combat turns it off.")
+    else:
+        ui.info("Combat mode is off.")
 
 
 def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
