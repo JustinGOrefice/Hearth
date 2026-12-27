@@ -4081,7 +4081,8 @@ def test_combat_mode_adds_a_section_after_all_but_voices(tmp_path: Path) -> None
 def test_combat_mode_keeps_what_the_tools_write_clean(tmp_path: Path) -> None:
     for kept in ("files", "commit messages", "emails", "facts to remember"):
         assert kept in COMBAT_SECTION
-    assert "stays clean" in COMBAT_SECTION
+    # A commit message or an email can also be asked for in the reply.
+    assert "stays clean and normal, in a tool call or in your reply" in COMBAT_SECTION
     assert "No slurs" in COMBAT_SECTION and "upset" in COMBAT_SECTION
 
 
@@ -4256,6 +4257,10 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("The test failed. Now I need to inspect calc.py", True),
         ("I fixed the bug in calc.py. The test now passes.", False),
         ("Done. Let me know if you need anything else.", False),
+        # Combat mode's: nudged, Qwen3.5-4B-NPU gave its answer three times.
+        ("Rent is due on Friday, and it's $1,240. Don't let me down, man.", False),
+        ("Rent is due on Friday. Do not let me catch you paying late.", False),
+        ("I don't see it yet. Let me check the config.", True),
         ("Understood. I'll use uv from now on. Let me know what's next!", False),
         ("Should I also update the README? I'll wait for you.", False),
         ("Shall I go ahead and delete it?", False),
