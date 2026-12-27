@@ -26,6 +26,7 @@ PERMISSION_MODES = ("ask", "auto", "readonly")
 # own take about 1,600, and each MCP server adds its tools'.
 CONTEXT_MARGIN = 768
 OFF = ("off", "0", "false", "no")
+ON = ("on", "1", "true", "yes")
 
 
 @dataclass
@@ -143,7 +144,8 @@ class Settings:
         if save := env.get("HEARTH_SAVE_SESSIONS"):
             settings.save_sessions = save.strip().lower() not in OFF
         if combat := env.get("HEARTH_COMBAT"):
-            settings.combat = combat.strip().lower() not in OFF
+            # Only for a word that means on: a mistake should not swear at anyone.
+            settings.combat = combat.strip().lower() in ON
         if search_url := env.get("HEARTH_SEARCH_URL", "").strip():
             settings.search_url = parse_search_url(search_url)
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):

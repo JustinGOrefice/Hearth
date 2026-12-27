@@ -13,8 +13,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   first: "Run `hearth mcp login calendar` to reconnect, and I'll pull up
   tomorrow's schedule", "once you've signed in, I'll …". Nudged after that
   one, `bonsai-2:27b` made calls that could not help, then gave the same
-  advice again (#295). "Let me check the file, and I'll fix it" is still
-  nudged. A curly apostrophe counts as a straight one:
+  advice again (#295). "Don't let me down" is said to the user too: nudged
+  after it in combat mode, `Qwen3.5-4B-NPU` gave its answer three times.
+  "Let me check the file, and I'll fix it" is still nudged. A curly apostrophe counts as a straight one:
   `Qwen3.5-4B-NPU` sometimes writes "I’ll", and one such reply, "I’ll use
   the mail_send_email function…", ended its turn with nothing sent (#288).
 - **Commands written as text.** Told to make the call, the model often writes

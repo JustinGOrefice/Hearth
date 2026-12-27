@@ -4226,7 +4226,8 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False
     assert Settings.from_env({}).combat is False
     assert Settings.from_env({"HEARTH_COMBAT": "On"}).combat is True
-    assert Settings.from_env({"HEARTH_COMBAT": "off"}).combat is False
+    for off in ("off", "0", " ", "n", "disabled"):
+        assert Settings.from_env({"HEARTH_COMBAT": off}).combat is False
     assert settings.temperature == 0.2
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None

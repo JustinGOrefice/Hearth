@@ -571,7 +571,8 @@ _COMMANDS = {
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
     # Not "Don't let me down", which is said to the user.
-    r"\b((?<!don't )(?<!do not )let me(?! know)|let's|i'll|i will|i am going to|i'm going to|i need to|"
+    r"\b((?<!don't )(?<!do not )let me(?! know)|"
+    r"let's|i'll|i will|i am going to|i'm going to|i need to|"
     r"next,? i|now i|i should|i can now)\b[^?]*$|"
     # "Need to rename the function definition itself in users.py"
     r"^((now|next|so),? )?(still )?need to\b[^?]*$|"
