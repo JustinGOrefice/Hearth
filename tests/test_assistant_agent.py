@@ -2468,6 +2468,14 @@ def limited_agent(settings: Settings, tmp_path: Path, *replies: Completion) -> A
     return agent
 
 
+def fix_instructions(agent: Agent, tokens: int) -> None:
+    """Give the agent instructions of a set length. The real ones have the
+    path of the working folder and the date, so what fits beside them differs
+    from one computer to the next (#382)."""
+    text = "word " * tokens
+    agent.system_prompt = lambda: text  # type: ignore[method-assign]
+
+
 def test_the_budget_keeps_requests_under_the_servers_prompt_limit(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -2549,6 +2557,7 @@ def test_older_turns_go_to_keep_a_request_under_the_prompt_limit(
     replies = [Completion(f"Answer {n}. " + "word " * 700) for n in range(4)]
     model = LimitedModel(4096, *replies)
     agent = make_agent(model, settings, tmp_path)
+    fix_instructions(agent, 300)
     for n in range(4):
         agent.run(f"question {n}")
     # Each turn is about 720 tokens: the window would hold them all.
@@ -3235,6 +3244,7 @@ def test_a_request_over_the_prompt_limit_is_said_once_a_turn(
         ratio=2.0,
     )
     agent = make_agent(model, settings, tmp_path)
+    fix_instructions(agent, 700)
     agent.run("read a.txt")
     notices = [e[1] for e in agent.ui.events if e[0] == "notice"]
     assert notices == [over_limit_notice(settings.model, model.counts[0], 4096)]
@@ -3259,6 +3269,7 @@ def test_a_limit_the_instructions_fill_trims_nothing(
     # is left to the server then, which keeps the end of each request.
     model = LimitedModel(None, Completion("Hi."))
     agent = make_agent(model, settings, tmp_path)
+    fix_instructions(agent, 700)
     agent.run("hello")
     system = agent.system_tokens
     filled = agent_module.read_schema_tokens(agent.tools.values()) + system
