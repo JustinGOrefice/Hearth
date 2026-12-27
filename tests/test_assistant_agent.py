@@ -4078,12 +4078,15 @@ def test_combat_mode_adds_a_section_after_all_but_voices(tmp_path: Path) -> None
     assert both == f"{plain}\n\n{COMBAT_SECTION}\n\n{VOICE_SECTION}"
 
 
-def test_combat_mode_keeps_what_the_tools_write_clean(tmp_path: Path) -> None:
-    for kept in ("files", "commit messages", "emails", "facts to remember"):
-        assert kept in COMBAT_SECTION
-    # A commit message or an email can also be asked for in the reply.
-    assert "stays clean and normal, in a tool call or in your reply" in COMBAT_SECTION
-    assert "No slurs" in COMBAT_SECTION and "upset" in COMBAT_SECTION
+def test_combat_mode_puts_the_tools_first_and_keeps_what_they_write_clean() -> None:
+    # Without this the model said a file was saved that it never wrote.
+    tools = COMBAT_SECTION.index("Call the tools the task needs first")
+    assert tools < COMBAT_SECTION.index("foul-mouthed")
+    assert "Nothing is saved, sent or remembered until a tool does it" in COMBAT_SECTION
+    clean = COMBAT_SECTION.split("Files, ")[1].split("stay clean")[0]
+    for kept in ("code", "commit messages", "emails", "drafts", "saved facts"):
+        assert kept in clean
+    assert "No slurs" in COMBAT_SECTION and "upset, just be kind" in COMBAT_SECTION
 
 
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:

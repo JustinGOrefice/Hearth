@@ -102,10 +102,9 @@ code and your files; `/combat` again turns it off. It is off unless you ask
 for it: `hearth --combat` starts with it on, and `HEARTH_COMBAT=on` keeps it
 on, for `hearth serve`'s agent and `hearth -p` too.
 
-- **What stays clean.** The model is told to keep the act to what it says to
-  you, and to write files, code, commit messages, emails, events, reminders
-  and facts to remember as it otherwise would. It is also told to use no
-  slurs, and to drop the act when you are upset or something is serious.
+- **What stays clean.** The model is told to keep files, code, commit
+  messages, emails, drafts, reminders and saved facts clean, to use no slurs,
+  and to drop the act and be kind when you are upset.
 - **It is only an instruction.** Nothing checks the words, and a small model
   can slip. Read what it wrote before you send it to anyone, and leave
   `HEARTH_COMBAT` off where a script passes a reply on.
