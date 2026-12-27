@@ -56,9 +56,16 @@ before one gets long. If you attach no images, use 18368 on the NPU. For images,
 [`hearth-agent`](#agent-work-in-the-editor) is the better choice: Hearth
 shortens a long chat itself.
 
-`"vision": true` lets you attach an image to a message. With an image,
-`Qwen3.5-4B-NPU`'s server takes at most 4,096 tokens of prompt, less than an
-editor's own prompt may need. So the model reads each image on its own first,
+On the NPU a chat stops fitting much sooner than the window says: the
+model's server reads only the last 4,096 tokens of a prompt (`Qwen3.5-4B-NPU`),
+and says nothing (#380). Past that the model misses the start of the request,
+where VS Code's own prompt is. Hearth passes this entry's requests on as the
+editor sent them, so it can't shorten them. `hearth-agent` cuts the start of
+the conversation to stay under the limit, and says when a request is still over.
+
+`"vision": true` lets you attach an image to a message.
+`Qwen3.5-4B-NPU`'s server reads at most 4,096 tokens of a prompt, less than an
+editor's own prompt may need with an image. So the model reads each image on its own first,
 with your message, as in the terminal (see [Images](Using-Hearth#images)). The
 reading shows as thinking, and the request goes on with it in the image's
 place (#306). That can take a minute or two on the NPU. VS Code sends the
@@ -145,7 +152,9 @@ How it differs from the editor's own agent:
   for again, or the chat is a new one, the request starts a new run. Hearth
   keeps the 4 most recently used chats, each for 30 minutes after its last
   message, and trims their history at `HEARTH_CONTEXT_BUDGET` as the terminal
-  does. The server log says when a request carried on a conversation.
+  does, or sooner, to keep under the NPU server's prompt limit (see [Notes on
+  the NPU](Running-on-the-NPU)). The chat says when a request was over it
+  anyway. The server log says when a request carried on a conversation.
 - **The editor's prompt, tools, temperature and token limit are left out.**
   So are the notes VS Code writes around each message: the time, and reminders
   for its own agent with a listing of the workspace. They cost about 500

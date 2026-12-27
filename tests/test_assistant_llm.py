@@ -20,6 +20,7 @@ from hearth.llm import (
     REPETITION,
     UNCLEAR_XML,
     LemonadeClient,
+    OllamaClient,
     ServerError,
     ThinkingFilter,
     Timing,
@@ -1769,6 +1770,147 @@ def test_loaded_window_reads_health() -> None:
     assert client.loaded_window("not-loaded") == 0
     older = make_client(lambda r: httpx.Response(200, json={"status": "ok"}))
     assert older.loaded_window("a") == 0
+
+
+def npu_lemonade(
+    seen: list[str],
+    loaded: list[dict[str, Any]],
+    *,
+    served: Any = 3000,
+    recipe: str = "ryzenai-llm",
+) -> httpx.MockTransport:
+    """A Lemonade with these models loaded, each of whose entries in /health
+    may name its server's address; the NPU server at 127.0.0.1:8001 gives
+    served as its max_prompt_length. seen collects the URLs asked for."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "127.0.0.1" and request.url.port == 8001:
+            if request.url.path != "/health":
+                return httpx.Response(404)
+            return httpx.Response(
+                200, json={"status": "ok", "max_prompt_length": served}
+            )
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"all_models_loaded": loaded})
+        name = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={"id": name, "recipe": recipe})
+
+    return httpx.MockTransport(handler)
+
+
+NPU_ENTRY = {
+    "model_name": "Qwen3.5-4B-NPU",
+    "recipe": "ryzenai-llm",
+    "backend_url": "http://127.0.0.1:8001/v1",
+}
+
+
+def test_prompt_limit_is_what_the_loaded_npu_models_server_says() -> None:
+    # ryzenai-server keeps only the last max_prompt_length tokens of a prompt,
+    # and Lemonade's /health gives the address of the server to ask (#380).
+    seen: list[str] = []
+    client = LemonadeClient(
+        "http://localhost:13305/api/v1", transport=npu_lemonade(seen, [NPU_ENTRY])
+    )
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 3000
+    assert seen == [
+        "http://localhost:13305/api/v1/health",
+        "http://127.0.0.1:8001/health",
+    ]
+    # Known once, it is not asked again.
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 3000
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("served", [None, 0, "4096", "not JSON"])
+def test_prompt_limit_is_the_measured_one_where_the_server_gives_none(
+    served: Any,
+) -> None:
+    seen: list[str] = []
+    phi = {**NPU_ENTRY, "model_name": "Phi-4-NPU"}
+    transport = npu_lemonade(seen, [NPU_ENTRY, phi], served=served)
+    if served == "not JSON":
+        real = transport
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.port == 8001:
+                return httpx.Response(200, text="<html>")
+            return real.handle_request(request)
+
+        transport = httpx.MockTransport(handler)
+    client = LemonadeClient("http://localhost:13305/api/v1", transport=transport)
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 4096
+    # A model not measured gets the server's own default.
+    assert client.prompt_limit("Phi-4-NPU") == 2048
+
+
+def test_prompt_limit_is_not_asked_of_an_npu_server_on_another_computer() -> None:
+    # The NPU server listens on 127.0.0.1 of Lemonade's computer: from WSL or
+    # another computer it can't be reached, so the measured limit is used.
+    seen: list[str] = []
+    client = LemonadeClient(
+        "http://192.168.1.20:13305/api/v1", transport=npu_lemonade(seen, [NPU_ENTRY])
+    )
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 4096
+    assert seen == ["http://192.168.1.20:13305/api/v1/health"]
+
+
+def test_prompt_limit_of_an_npu_server_that_is_not_up_is_the_measured_one() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8001:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json={"all_models_loaded": [NPU_ENTRY]})
+
+    client = LemonadeClient(
+        "http://localhost:13305/api/v1", transport=httpx.MockTransport(handler)
+    )
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 4096
+
+
+@pytest.mark.parametrize("url", ["http://[::1/v1", "not a url", 8001])
+def test_prompt_limit_of_an_npu_server_at_an_odd_address_is_the_measured_one(
+    url: Any,
+) -> None:
+    seen: list[str] = []
+    entry = {**NPU_ENTRY, "backend_url": url}
+    client = LemonadeClient(
+        "http://localhost:13305/api/v1", transport=npu_lemonade(seen, [entry])
+    )
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 4096
+
+
+def test_prompt_limit_of_an_npu_model_not_loaded_is_asked_again_once_it_is() -> None:
+    seen: list[str] = []
+    loaded: list[dict[str, Any]] = []
+    client = LemonadeClient(
+        "http://localhost:13305/api/v1", transport=npu_lemonade(seen, loaded)
+    )
+    # By its recipe in /models/{model}, it is an NPU model: the measured
+    # limit holds until its own server can say.
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 4096
+    assert seen[-1] == "http://localhost:13305/api/v1/models/Qwen3.5-4B-NPU"
+    loaded.append(NPU_ENTRY)
+    assert client.prompt_limit("Qwen3.5-4B-NPU") == 3000
+
+
+def test_prompt_limit_is_none_for_other_recipes_and_unknown_answers() -> None:
+    seen: list[str] = []
+    gguf = {"model_name": "Qwen3.5-4B-GGUF", "recipe": "llamacpp"}
+    client = LemonadeClient(
+        "http://localhost:13305/api/v1",
+        transport=npu_lemonade(seen, [gguf], recipe="llamacpp"),
+    )
+    assert client.prompt_limit("Qwen3.5-4B-GGUF") is None
+    assert client.prompt_limit("Qwen3.5-9B-GGUF") is None  # not loaded
+    asked = len(seen)
+    assert client.prompt_limit("Qwen3.5-4B-GGUF") is None
+    assert len(seen) == asked  # the recipe does not change
+    # Lemonade can't say: none, and asked again next time.
+    down = make_client(lambda r: httpx.Response(500, text="no"))
+    assert down.prompt_limit("Qwen3.5-4B-NPU") is None
+    # Ollama's models read all of a prompt that fits.
+    assert OllamaClient("http://localhost:11434").prompt_limit("bonsai-2:27b") is None
 
 
 def test_flatten_tool_history_for_harmony_models() -> None:

@@ -22,6 +22,7 @@ from hearth.agent import (
     THINKING_NOTE,
     Agent,
     AgentUI,
+    over_limit_notice,
 )
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ToolCall
@@ -690,6 +691,35 @@ def ask_agent(
 
 def said(response: httpx.Response) -> str:
     return "".join(deltas(events(response), "content"))
+
+
+def test_the_chat_says_when_a_request_was_over_the_npu_servers_limit(
+    serve, tmp_path: Path
+) -> None:
+    # Lemonade's NPU server reads only the last 4,096 tokens of a prompt, and
+    # says nothing (#380): the chat says it, as the terminal does.
+    over = sse(
+        delta(content="It says hello."),
+        {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 10},
+        },
+        "[DONE]",
+    )
+    fake = lemonade(in_turn(over))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/health"):
+            loaded = [{"model_name": AGENT, "recipe": "ryzenai-llm"}]
+            return httpx.Response(
+                200, json={"status": "ok", "all_models_loaded": loaded}
+            )
+        return fake(request)
+
+    client = serve(handler, settings=agent_settings(tmp_path), cwd=tmp_path)
+    assert said(ask_agent(client)) == (
+        "It says hello.\n\n" + over_limit_notice(AGENT, 5000, 4096)
+    )
 
 
 def test_the_agent_runs_its_own_loop_and_tools(serve, tmp_path: Path) -> None:
@@ -2571,6 +2601,15 @@ def test_transcript_adds_what_did_not_stream() -> None:
     page.notice("(The model gave an empty reply.)")
     page.finish("(The model gave an empty reply.)")
     assert "".join(out) == "(The model gave an empty reply.)"
+
+    # The note that a request was over the server's prompt limit is not part
+    # of the reply either. It stood there alone, with no answer (#380).
+    page, out = transcript()
+    page.end_message()
+    note = over_limit_notice("m", 5000, 4096)
+    page.notice(note)
+    page.finish("The answer is 4.")
+    assert "".join(out) == f"{note}\n\nThe answer is 4."
 
     # A note from before the model's last message is not in the reply `run`
     # returns, such as the one before an image is read on its own (#306).

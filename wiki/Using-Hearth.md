@@ -351,9 +351,10 @@ photo of a whiteboard, a chart (#169).
   but takes at most 2,048 tokens, less than Hearth's prompt. For a model
   that does not, `/image` says so and names the models that do, and a
   path in a message stays text.
-- **On the NPU, each image is read on its own first.** With an image,
-  `Qwen3.5-4B-NPU`'s server takes at most 4,096 tokens of prompt, and
-  Hearth's own is about 2,400, so a 1920×1080 screenshot would not fit.
+- **On the NPU, each image is read on its own first.** `Qwen3.5-4B-NPU`'s
+  server reads at most 4,096 tokens of a prompt, with an image or without
+  (#380), and Hearth's own is about 2,400, so a 1920×1080 screenshot would
+  not fit.
   So the model reads each image in a short request of its own, with your
   message, and writes down what it sees and any text in it. That reading
   shows dimmed, as thinking does, and the conversation keeps it in place

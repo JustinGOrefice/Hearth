@@ -25,7 +25,12 @@ from keyring.backend import KeyringBackend  # noqa: E402
 from mcp.client.auth import OAuthClientProvider  # noqa: E402
 
 from hearth import cli, mcp_auth, mcp_client  # noqa: E402
-from hearth.agent import Agent, context_window, tool_tokens  # noqa: E402
+from hearth.agent import (  # noqa: E402
+    Agent,
+    context_window,
+    read_schema_tokens,
+    tool_tokens,
+)
 from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
@@ -38,7 +43,7 @@ from hearth.mcp_config import (  # noqa: E402
 )
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
-from hearth.tools import ToolContext, ToolError  # noqa: E402
+from hearth.tools import ToolContext, ToolError, default_tools  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
 
@@ -2316,6 +2321,9 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "t_comment: asks in ask mode, drafts, ~" in text
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
+    # And counted for a prompt limit (#380), more than Hearth's own alone.
+    own = read_schema_tokens(default_tools(settings.search_url).values())
+    assert (settings.read_schema_tokens or 0) > own
 
 
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(

@@ -51,7 +51,8 @@ def ansi_code_page(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def fixed_schema_tokens(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
-    """Count Hearth's own tool schemas as a fixed 2,048 tokens with the margin.
+    """Count Hearth's own tool schemas as a fixed 2,048 tokens with the margin,
+    and as 1,650 towards a prompt limit.
 
     They are measured (#159), so every change to a tool's description would
     move the window that many tests check to the token. MCP tools are still
@@ -72,3 +73,10 @@ def fixed_schema_tokens(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
         return own + (real(mcp) if mcp else 0)
 
     monkeypatch.setattr(agent, "schema_tokens", fixed)
+    counted = agent.read_schema_tokens
+
+    def fixed_read(tools: Any) -> int:
+        mcp = [tool for tool in tools if isinstance(tool, McpTool)]
+        return 1650 + (counted(mcp) - agent.TOOL_LIST_TOKENS if mcp else 0)
+
+    monkeypatch.setattr(agent, "read_schema_tokens", fixed_read)

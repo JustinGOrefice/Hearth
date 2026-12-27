@@ -978,6 +978,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 context = context_length(client, model)
                 about["context_tokens"] = context
+                # Steps whose prompt_tokens are over it were cut by the server.
+                about["prompt_limit"] = client.prompt_limit(model)
+                if about["prompt_limit"]:
+                    print(
+                        f"  its server reads only the last {about['prompt_limit']:,} "
+                        "tokens of a prompt (#380)"
+                    )
                 for task in tasks:
                     if task.images and cli.reads_images(client, model) is False:
                         about.setdefault("skipped", {})[task.name] = NO_IMAGES

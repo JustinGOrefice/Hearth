@@ -22,6 +22,7 @@ from hearth.agent import (
     FAILING_NOTE,
     FAILING_NUDGE_END,
     FAILURES_BEFORE_NUDGE,
+    LEAST_ROOM,
     LOOK_ABOVE,
     LOOK_FIRST,
     LOOKED_INSTEAD,
@@ -37,6 +38,7 @@ from hearth.agent import (
     is_turn_start,
     mark_outside,
     note_tag,
+    prompt_limit_budget,
     schema_tokens,
     tool_tokens,
 )
@@ -2852,6 +2854,73 @@ def test_the_budget_falls_by_the_schemas_size(
     assert before < settings.context_budget
     assert agent.budget == before - schema_tokens(tools)
     assert schema_tokens(tools) > 1000
+
+
+class LimitedServer(Model):
+    """A server that reads only the last 4,096 tokens of a prompt (#380)."""
+
+    name = "Lemonade"
+    base_url = "http://localhost:13305/api/v1"
+
+    def prompt_limit(self, model: str) -> int:
+        return 4096
+
+
+def test_the_doctor_counts_the_servers_tools_towards_the_prompt_limit(
+    settings: Settings,
+) -> None:
+    def said() -> str:
+        out = io.StringIO()
+        ui = cli.TerminalUI(out=out, color=False)
+        cli.check_prompt_limit(LimitedServer(), settings, ui)
+        return " ".join(out.getvalue().split())
+
+    assert "Prompt limit: " in said()
+    # As doctor_mcp leaves it once it has asked the servers for their tools.
+    settings.read_schema_tokens = 4000
+    assert "tools and instructions take most or all of them" in said()
+
+
+def test_a_limit_the_servers_tools_nearly_fill_is_said(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The conversation gets its least room all the same, so requests can be
+    # over the limit, and nothing said so (#380).
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(LimitedServer(), settings, PermissionPolicy("ask"), tmp_path,
+                  mcp=FakeBridge([]), context_tokens=40000)  # fmt: skip
+    agent.read_prompt_limit()
+    assert cli.prompt_limit_note(agent) is None
+    system = agent.system_tokens
+    settings.read_schema_tokens = 4000 - system
+    budget = prompt_limit_budget(4096, 4000 - system, system)
+    assert budget == system + LEAST_ROOM
+    out = io.StringIO()
+    ui = cli.TerminalUI(out=out, color=False)
+    cli.check_prompt_limit(LimitedServer(), settings, ui)
+    said = " ".join(out.getvalue().split())
+    assert "so requests can lose their start, where those are (#380)" in said
+    assert "Prompt limit: " not in said
+    assert cli.little_room_note("m", 4096, budget, system)
+    assert cli.little_room_note("m", 4096, budget + 1, system) is None
+
+
+def test_the_note_at_the_start_counts_the_servers_tools(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def said(tools: list[McpTool]) -> str:
+        out = io.StringIO()
+        ui = cli.TerminalUI(out=out, color=False)
+        client = LimitedServer()
+        agent = Agent(client, settings, PermissionPolicy("ask"), tmp_path, ui=ui,
+                      mcp=FakeBridge(tools), context_tokens=40000)  # fmt: skip
+        monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+        assert cli.repl(agent, client, ui) == 0
+        return " ".join(out.getvalue().split())
+
+    note = "server reads only the last 4,096 tokens of each request"
+    assert note not in said([])
+    assert note in said([mcp_tool(tool=f"tool{n}") for n in range(60)])
 
 
 @pytest.mark.real_schema_tokens

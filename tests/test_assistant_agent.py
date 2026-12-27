@@ -1,5 +1,6 @@
 """Tests for the agent loop, system prompt and settings."""
 
+import copy
 import json
 import os
 import re
@@ -10,9 +11,11 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
+from hearth import agent as agent_module
 from hearth import reminders
 from hearth.agent import (
     ARGUMENT_REMOVED,
+    CHARS_PER_TOKEN,
     COMPACT_OVER,
     COPIED_NOTE,
     CUT_OFF_ADVICE,
@@ -27,18 +30,24 @@ from hearth.agent import (
     EMPTY_NUDGE,
     FAILED_REPEAT_NUDGE,
     KEEP_RECENT_TOOL_RESULTS,
+    LEAST_BEFORE,
+    LEAST_PART,
+    LEAST_ROOM,
     LOOP_NOTE,
     LOOP_NUDGE,
     LOOPED_CALL_ADVICE,
     MAX_NUDGES,
+    MESSAGE_TOKENS,
     NOT_RUN,
     NUDGE,
+    PROMPT_LIMIT_MARGIN,
     REPEAT_NOTE,
     REPEAT_NUDGE,
     REPEATED_FAILURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
     SEARCHES_BEFORE_NUDGE,
+    START_REMOVED,
     SUPERSEDED,
     TEST_EDIT_REFUSED,
     TEST_NUDGE_START,
@@ -55,14 +64,20 @@ from hearth.agent import (
     announces_step,
     context_length,
     context_window,
+    end_of_turn,
     estimate_tokens,
+    fit_turn,
     holds_edit,
     is_turn_start,
     json_reply,
+    left_out_notice,
     mark_outside,
+    over_limit_notice,
     page_removed,
+    read_tokens,
     run_tests_nudge,
     runs_tests,
+    split_replies,
     unfound_nudge,
     writes_files,
     written_call,
@@ -90,6 +105,7 @@ from hearth.llm import (
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import build_system_prompt, next_days, read_limited, time_zone
+from hearth.tokens import text_tokens
 from hearth.tools import (
     EditFileTool,
     ReadFileTool,
@@ -344,6 +360,8 @@ def test_a_call_cut_off_on_llamacpp_is_asked_for_again(
     sent: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the prompt limit: none here
+            return httpx.Response(200, json={})
         sent.append(json.loads(request.content))
         body = replies[len(sent) - 1]
         return httpx.Response(
@@ -418,6 +436,8 @@ def test_a_call_cut_off_on_llamacpp_without_room_does_not_stop_the_turn(
         return None
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the prompt limit: none here
+            return httpx.Response(200, json={})
         body = json.loads(request.content)
         sent.append(body)
         answer = refusal(body["messages"]) or replies.pop(0)
@@ -483,6 +503,8 @@ def test_an_empty_reply_at_the_limit_is_not_asked_for_again_on_lemonade(
     sent: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":  # the prompt limit: none here
+            return httpx.Response(200, json={})
         sent.append(json.loads(request.content))
         body = replies[len(sent) - 1]
         return httpx.Response(
@@ -2386,6 +2408,918 @@ def test_context_budget_trims_before_the_window_is_full(
         DROPPED_OUTPUT,
         big,
     ]
+
+
+class LimitedModel(FakeModel):
+    """A model whose server reads only the last `limit` tokens of a prompt, as
+    Lemonade's NPU server does (#380). Its count of a prompt is `ratio` times
+    Hearth's."""
+
+    def __init__(self, limit: int | None, *replies: Completion, ratio: float = 1.0):
+        super().__init__(*replies)
+        self.limit, self.ratio, self.asked = limit, ratio, 0
+        self.counts: list[int] = []
+
+    def prompt_limit(self, model: str) -> int | None:
+        self.asked += 1
+        return self.limit
+
+    def chat(self, messages, *, model, tools=None, on_text=None, **kwargs):
+        reply = super().chat(
+            messages, model=model, tools=tools, on_text=on_text, **kwargs
+        )
+        schemas = agent_module.read_schema_tokens(default_tools(None).values())
+        self.counts.append(int((read_tokens(messages) + schemas) * self.ratio))
+        reply.usage = {"prompt_tokens": self.counts[-1]}
+        return reply
+
+
+def asked_in(request: list[dict]) -> list[str]:
+    """The user's messages of a request."""
+    return [m["content"] for m in request if m["role"] == "user"]
+
+
+def results_in(request: list[dict]) -> list[str]:
+    """The tool results of a request."""
+    return [m["content"] for m in request if m["role"] == "tool"]
+
+
+def step(*results: str) -> list[dict]:
+    """A reply that calls a tool for each of the results, and the results."""
+    calls = [
+        {"id": str(n), "function": {"name": "read_file", "arguments": "{}"}}
+        for n in range(len(results))
+    ]
+    return [
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *(
+            {"role": "tool", "tool_call_id": str(n), "content": result}
+            for n, result in enumerate(results)
+        ),
+    ]
+
+
+def limited_agent(settings: Settings, tmp_path: Path, *replies: Completion) -> Agent:
+    """An agent whose server reads only the last 4,096 tokens, with room for
+    about 2,100 of conversation in these tests."""
+    model = LimitedModel(4096, *replies)
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens, agent.prompt_limit = 20416, 4096
+    return agent
+
+
+def test_the_budget_keeps_requests_under_the_servers_prompt_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Qwen3.5-4B-NPU's server reads only the last 4,096 tokens of a prompt,
+    # whatever the window it was loaded with (#380).
+    model = LimitedModel(4096, Completion("Hi."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20416
+    window = agent.window_budget
+    assert agent.budget == window  # not known before the first request
+    agent.run("hello")
+    assert model.asked == 1 and agent.prompt_limit == 4096
+    tools = agent_module.read_schema_tokens(agent.tools.values())
+    assert agent.limit_budget == int(4096 / PROMPT_LIMIT_MARGIN) - tools
+    assert agent.budget == agent.limit_budget < window
+    # The reply is not part of the prompt, so its room is not taken from it.
+    before = agent.limit_budget
+    settings.max_tokens = 4000
+    assert agent.limit_budget == before
+
+
+def test_calls_the_server_does_not_read_do_not_count_towards_its_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Lemonade's NPU server leaves out the calls of earlier replies. Counted,
+    # one written file made the next message go out alone, and the model could
+    # not know what "it" was (#380).
+    text = "total = 0\n" * 900
+    model = LimitedModel(
+        4096,
+        Completion(
+            "", tool_calls=[call("write_file", "c1", path="r.py", content=text)]
+        ),
+        Completion("Wrote r.py."),
+        Completion("Renamed."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20416
+    agent.run("write r.py")
+    assert estimate_tokens(agent.messages) > agent.budget, "too much, were they read"
+    agent.run("rename total in it")
+    assert asked_in(model.requests[-1]) == ["write r.py", "rename total in it"]
+    sent = [m for m in model.requests[-1] if m.get("tool_calls")]
+    assert (
+        text in json.loads(sent[0]["tool_calls"][0]["function"]["arguments"])["content"]
+    )
+    assert agent.last_stats.trimmed == 0
+
+
+def test_a_file_of_numbers_does_not_cost_the_turns_after_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Each digit is a token to Qwen, so a CSV comes to over twice Hearth's
+    # estimate for the window. Taken as what all text costs, that sent every
+    # later message without the ones before it, though all of them fitted (#380).
+    rows = "".join(
+        f"2026-03-{n % 28 + 1:02},{n * 7.13:.2f},{n * n}\n" for n in range(400)
+    )
+    (tmp_path / "prices.csv").write_text(rows)
+    model = LimitedModel(
+        4096,
+        Completion("", tool_calls=[call("read_file", "c1", path="prices.csv")]),
+        *(Completion(f"Answer {n}.") for n in range(4)),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.context_tokens = 20416
+    asked = ["My flight is on Friday. What is in prices.csv?", "What should I pack?"]
+    asked += ["Make that a checklist.", "What day is my flight?"]
+    for question in asked:
+        agent.run(question)
+    assert model.counts[1] > 4096, "the file alone is too much"
+    assert asked_in(model.requests[-1]) == asked
+    assert all(count < 4096 for count in model.counts[2:])
+
+
+def test_older_turns_go_to_keep_a_request_under_the_prompt_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    replies = [Completion(f"Answer {n}. " + "word " * 700) for n in range(4)]
+    model = LimitedModel(4096, *replies)
+    agent = make_agent(model, settings, tmp_path)
+    for n in range(4):
+        agent.run(f"question {n}")
+    # Each turn is about 720 tokens: the window would hold them all.
+    assert read_tokens(model.requests[-1]) <= agent.budget
+    assert agent.last_stats.trimmed == 1 and max(model.counts) <= 4096
+    asked = asked_in(model.requests[-1])
+    # Of the oldest turn only the end of the answer goes with its question.
+    assert asked == ["question 0", "question 1", "question 2", "question 3"]
+    assert model.requests[-1][2]["content"].startswith("…word")
+    assert model.requests[-1][0]["role"] == "system"
+    told = [e[1] for e in agent.ui.events if e[0] == "notice"]
+    assert told == [left_out_notice(settings.model, 4096)]
+
+
+def test_the_latest_turn_goes_out_as_it_is_with_the_words_before_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Three files to compare, each read after the other: with the first taken
+    # out to stay under the limit, the model read it again, which pushed out the
+    # second, up to the step limit. main answered at once (#380).
+    agent = limited_agent(settings, tmp_path)
+    pages = [f"page {n} " + "word " * 700 for n in range(4)]
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "an old question"},
+        {"role": "assistant", "content": "word " * 700},
+        {"role": "user", "content": "rename value to amount"},
+        {"role": "assistant", "content": "In which files?"},
+        {"role": "user", "content": "do that in each"},
+        *(message for page in pages for message in step(page)),
+    ]
+    trimmed = agent._fit_context(history)
+    # "Do that" means nothing without the turn before.
+    assert trimmed[-11:] == history[-11:]
+    assert asked_in(trimmed)[0] == "an old question"
+    assert trimmed[2]["content"].startswith("…word")
+    assert read_tokens(trimmed[1:-9]) <= LEAST_BEFORE
+    assert history[2]["content"] == "word " * 700, "the stored history is not changed"
+
+
+def test_a_turn_over_the_limit_keeps_its_question(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The server cuts the start of the turn, where the question is. The start
+    # of the oldest long result goes instead.
+    agent = limited_agent(settings, tmp_path)
+    pages = [f"page {n} " + "word " * 1900 + f"end {n}" for n in range(3)]
+    short = "No matches in 1 file."
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "compare a, b and c"},
+        *(message for text in [short, *pages] for message in step(text)),
+    ]
+    trimmed = agent._fit_context(history)
+    assert asked_in(trimmed) == ["compare a, b and c"]
+    kept = results_in(trimmed)
+    # The first had to go whole, and the second only its start.
+    assert kept[:2] == [short, DROPPED_OUTPUT] and kept[3] == pages[2]
+    assert kept[2].startswith(START_REMOVED + "word") and kept[2].endswith("end 1")
+    room = int(4096 / PROMPT_LIMIT_MARGIN)
+    assert 0.97 * room < read_tokens(trimmed[1:]) <= room
+    # Its oldest steps go before the newest long result, which is often the one
+    # that the model has not read yet.
+    found = [f"{n}.py: " + "match " * 75 for n in range(30)]
+    steps = [message for text in [*found, pages[0]] for message in step(text)]
+    kept = results_in(agent._fit_context([*history[:2], *steps]))
+    assert kept[-1] == pages[0] and kept[0] in found[5:]
+    # A message that fills the room is not saved by cutting the rest, and nor is
+    # one that leaves no part of it: the model asked for the file and never saw it.
+    for words in (4000, 3700):
+        log = {"role": "user", "content": "log " * words}
+        asked = [history[0], log, *step(pages[0])]
+        assert agent._fit_context(asked) is asked
+    log["content"] = "log " * 3600
+    [cut] = results_in(agent._fit_context(asked))
+    assert cut.startswith(START_REMOVED) and cut.endswith("word end 0")
+    assert text_tokens(cut) >= LEAST_PART
+    # One of numbers, too long by itself, keeps its end as the server's cut does.
+    numbers = "12.34,5\n" * 900
+    [cut] = results_in(agent._fit_context([*history[:2], *step(numbers)]))
+    assert cut.startswith(START_REMOVED) and numbers.endswith(cut[-2000:])
+    # Under the limit, not a word of the turn is touched, though with the
+    # tools and the instructions the request is over.
+    history = [*history[:2], *step(*pages[:2])]
+    assert 4096 - 600 < read_tokens(history[1:]) <= 4096
+    assert agent._fit_context(history) is history
+
+
+def test_continue_goes_out_with_the_end_of_the_answer_it_continues(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Hearth asks for "continue" after an answer cut off at 2,048 tokens, more
+    # than there is room for. Left out whole, there was nothing to continue.
+    story = " ".join(f"word{n % 7}" for n in range(1100)) + " and then the door"
+    request = "Tell me a story, " + "and make it long, " * 25 + "please."
+    agent = limited_agent(
+        settings,
+        tmp_path,
+        Completion(story, finish_reason="length"),
+        Completion("", tool_calls=[call("glob", "c1", pattern="*.md")]),
+        Completion("It opened."),
+        Completion("You're welcome."),
+    )
+    model = agent.client
+    agent.run(request)
+    agent.run("continue")
+    sent = model.requests[-1]
+    # Not cut: the request says what to continue with, and is short.
+    assert 100 < text_tokens(request) and asked_in(sent) == [request, "continue"]
+    answer = sent[2]["content"]
+    assert answer.startswith("…word") and "and then the door" in answer
+    assert text_tokens(answer) > 1000 and model.counts[-1] < 4096
+    # The stored conversation keeps the whole answer. The user is told once.
+    assert agent.messages[1]["content"].startswith(story)
+    agent.run("thanks")
+    assert asked_in(model.requests[-1]) == [request, "continue", "thanks"]
+    told = left_out_notice(settings.model, 4096)
+    assert [e[1] for e in agent.ui.events if e[0] == "notice"].count(told) == 1
+    agent.reset()
+    model.replies = [Completion(story), Completion("Bye.")]
+    agent.run(request)
+    agent.run("bye")
+    assert [e[1] for e in agent.ui.events if e[0] == "notice"].count(told) == 2
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        # Stopped before it was answered, and typed again.
+        [{"role": "user", "content": "continue"}],
+        [
+            {"role": "user", "content": "Great, thanks!"},
+            {"role": "assistant", "content": "You're welcome."},
+        ],
+    ],
+)
+def test_a_long_answer_keeps_its_end_when_more_was_said_since(
+    settings: Settings, tmp_path: Path, between: list[dict]
+) -> None:
+    # It went out whole, with 1,500 tokens to spare for it (#380).
+    agent = limited_agent(settings, tmp_path)
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Plan the trip."},
+        {"role": "assistant", "content": "word " * 3000 + "On day 9, fly home."},
+        *between,
+        {"role": "user", "content": "What was the last day?"},
+    ]
+    trimmed = agent._fit_context(history)
+    assert [m["role"] for m in trimmed] == [m["role"] for m in history]
+    assert trimmed[2]["content"].endswith("On day 9, fly home.")
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+
+
+def test_a_long_message_does_not_push_out_the_words_before_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # "Yes, do that" went to the model without the plan once a page was read,
+    # to save 70 tokens of a request that stayed over all the same (#380).
+    agent = limited_agent(settings, tmp_path)
+    before = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "How do I speed up load()?"},
+        {"role": "assistant", "content": "Cache what it reads. Shall I?"},
+    ]
+    page = "word " * 2500
+    history = [*before, {"role": "user", "content": "Yes, do that"}, *step(page)]
+    assert read_tokens(history) > agent.limit_budget
+    assert agent._fit_context(history) == history
+    # The same for a long paste. A long answer before it keeps its end.
+    paste = {"role": "user", "content": page}
+    assert agent._fit_context([*before, paste]) == [*before, paste]
+    before[2]["content"] = "word " * 900 + "Shall I?"
+    trimmed = agent._fit_context([*before, paste])
+    assert trimmed[1] == before[1] and trimmed[2]["content"].endswith("Shall I?")
+    kept = read_tokens(trimmed[1:-1])
+    assert 0.9 * LEAST_BEFORE < kept <= LEAST_BEFORE and trimmed[-1] == paste
+
+
+def test_old_results_and_images_go_before_anything_that_was_said(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = limited_agent(settings, tmp_path)
+    page = "word " * 1500
+    image = {"name": "a.png", "type": "image/png", "tokens": 900, "data": "aGk="}
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "what is this?", "attached": [image]},
+        {"role": "assistant", "content": "A door."},
+        {"role": "user", "content": "read notes.txt"},
+        *step(page),
+        {"role": "assistant", "content": "It is about doors."},
+        {"role": "user", "content": "which is older?"},
+    ]
+    said = [m["content"] for m in history if m["role"] != "tool"]
+    # Without the image all fits.
+    trimmed = agent._fit_context(history)
+    assert "data" not in trimmed[1]["attached"][0] and results_in(trimmed) == [page]
+    # With more to say, the page is cut too, and not a word of what was said.
+    history[-1]["content"] = said[-1] = "which is older? " * 200
+    trimmed = agent._fit_context(history)
+    [cut] = results_in(trimmed)
+    assert cut.startswith(START_REMOVED + "word") and len(cut) < len(page)
+    assert [m["content"] for m in trimmed if m["role"] != "tool"] == said
+    assert read_tokens(trimmed) <= agent.limit_budget
+    # The user is not told of these, which go in long chats on any server.
+    assert not [e for e in agent.ui.events if e[0] == "notice"]
+
+
+def test_no_scrap_of_an_older_turn_is_sent(settings: Settings, tmp_path: Path) -> None:
+    agent = limited_agent(settings, tmp_path)
+    latest = {"role": "user", "content": "thanks"}
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "an old question"},
+        {"role": "assistant", "content": "old " * 900},
+        {"role": "user", "content": "a new question"},
+        {"role": "assistant", "content": ""},
+        latest,
+    ]
+    used = read_tokens(history[:1] + history[3:])
+    for left, asked in (
+        (LEAST_PART - 1, ["a new question", "thanks"]),
+        (LEAST_PART, ["an old question", "a new question", "thanks"]),
+    ):
+        history[4]["content"] = "word " * (agent.limit_budget - used - left)
+        assert asked_in(agent._fit_context(history)) == asked
+
+
+def test_a_turn_of_many_short_results_keeps_its_newest_steps(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # "continue" after "Stopped after 25 steps" went out alone (#380).
+    agent = limited_agent(settings, tmp_path)
+    found = [f"{n}.py: " + "match " * 75 for n in range(40)]
+    assert max(map(len, found)) < 500
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Find every use of it."},
+        *(message for text in found for message in step(text)),
+        {"role": "assistant", "content": "Stopped after 40 steps."},
+        {"role": "user", "content": "continue"},
+    ]
+    trimmed = agent._fit_context(history)
+    assert asked_in(trimmed) == ["Find every use of it.", "continue"]
+    assert trimmed[-2]["content"] == "Stopped after 40 steps."
+    kept = results_in(trimmed)
+    assert len(kept) > 15 and kept == found[-len(kept) :]
+    # Each result goes with the call it answers.
+    assert trimmed[2]["role"] == "assistant" and trimmed[2]["tool_calls"]
+    assert read_tokens(trimmed) <= agent.limit_budget
+
+
+def test_a_long_reading_of_an_image_is_cut_and_not_left_out(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Only a message's own text could be cut, so the question, the answer and
+    # the image's name all went (#380).
+    agent = limited_agent(settings, tmp_path)
+    image = {"name": "menu.png", "type": "image/png", "tokens": 900}
+    asked = {"role": "user", "content": "What is on the menu?"}
+    images = [image | {"read": "soup " * 2100 + "last: cake"}, {"name": "b.png"}]
+    history = [
+        {"role": "system", "content": "sys"},
+        asked | {"attached": images},
+        {"role": "assistant", "content": "Mostly soup."},
+        {"role": "user", "content": "and at the end?"},
+    ]
+    trimmed = agent._fit_context(history)
+    assert asked_in(trimmed) == asked_in(history)
+    assert trimmed[2:] == history[2:]
+    [menu, other] = trimmed[1]["attached"]
+    assert menu["name"] == "menu.png" and other == {"name": "b.png"}
+    assert menu["read"].startswith("…soup") and menu["read"].endswith("last: cake")
+    assert 0.9 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+    assert images[0]["read"].startswith("soup"), "the stored one is not changed"
+
+
+def test_a_prompt_limit_does_not_let_a_request_past_the_window(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The server doesn't read the calls of earlier replies, so by its count
+    # there was room for a turn that wrote more than the window holds (#380).
+    agent = limited_agent(settings, tmp_path)
+    [write, result] = step("Created big.py")
+    text = json.dumps({"path": "big.py", "content": "y = 1\n" * 12000})
+    write["tool_calls"][0]["function"]["arguments"] = text
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "write big.py"},
+        write,
+        result,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "thanks"},
+    ]
+    assert read_tokens(history) < agent.limit_budget
+    trimmed = agent._fit_context(history)
+    assert estimate_tokens(trimmed) <= agent.window_budget
+    agent.prompt_limit = None
+    assert agent._fit_context(history) == trimmed
+
+
+def test_a_turn_too_long_keeps_its_request_and_its_end() -> None:
+    turn = [
+        {"role": "user", "content": "paste " * 900},
+        *step("short"),
+        {"role": "assistant", "content": "answer " * 900},
+    ]
+    # The answer fits, so only the paste is cut.
+    cut = end_of_turn(turn, 1500)
+    assert 1400 < read_tokens(cut) <= 1500
+    assert cut[1:] == turn[1:] and cut[0]["content"].startswith("…paste")
+    # Neither fits: a quarter is the user's, and the rest the end's.
+    cut = end_of_turn(turn, 400)
+    assert [m["role"] for m in cut] == ["user", "assistant"]
+    assert 350 < read_tokens(cut) <= 400 and read_tokens(cut[:1]) == 100
+    assert cut[1]["content"].startswith("…answer")
+    # A step that doesn't fit leaves its room to the user's message.
+    turn = [turn[0], *step("row " * 120, "row " * 120), turn[-1] | {"content": "ok"}]
+    cut = end_of_turn(turn, 300)
+    assert [m["role"] for m in cut] == ["user", "assistant"]
+    assert 280 < read_tokens(cut) <= 300
+    # Nor does the newest result, where that would leave too little for the end.
+    assert end_of_turn(turn, 300, turn[2]) == cut
+    turn[-1] = turn[-1] | {"content": "answer " * 900}
+    cut = end_of_turn(turn, 700, turn[2])
+    assert cut[1:-1] == turn[1:-1] and cut[-1]["content"].startswith("…answer")
+    assert 680 < read_tokens(cut) <= 700
+    assert turn[0]["content"] == "paste " * 900, "the turn given is not changed"
+
+
+def test_the_newest_result_of_the_turn_before_goes_last(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # "What was the deployment id?" went out without the output that said it,
+    # and told the model to run the command again. So did "continue" after 24
+    # edits and a failing test run: the edits stayed (#380).
+    agent = limited_agent(settings, tmp_path)
+    edits = [f"Edited {n}.py: " + "changed " * 40 for n in range(24)]
+    assert len(DROPPED_OUTPUT) < len(edits[0]) < 500
+    output = "Deployment id: dpl_7f3a\n" + "Copied a file.\n" * 200
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "We close at 17:45."},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "rename it and run deploy.sh"},
+        *step("word " * 600),
+        *(message for text in edits for message in step(text)),
+        *step(output),
+        {"role": "assistant", "content": "The site is online."},
+        {"role": "user", "content": "What was the deployment id?"},
+    ]
+    stored = copy.deepcopy(history)
+    trimmed = agent._fit_context(history)
+    assert history == stored, "the stored history is not changed"
+    results = results_in(trimmed)
+    assert results[-1] == output and 5 < len(results) < 24
+    assert results[:-1] == edits[-len(results) + 1 :]
+    assert asked_in(trimmed) == asked_in(history)
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+    # The user is told, as steps are left out.
+    told = left_out_notice(settings.model, 4096)
+    assert [e[1] for e in agent.ui.events if e[0] == "notice"] == [told]
+    # Too long by itself, it keeps its end.
+    history[-3]["content"] = output * 3
+    cut = results_in(agent._fit_context(history))[-1]
+    assert cut.startswith(START_REMOVED) and text_tokens(cut) > 1500
+    # After a long answer it has half of the room.
+    history[2]["content"] = "old " * 1800
+    trimmed = agent._fit_context(history)
+    assert trimmed[2]["content"].startswith("…old")
+    assert text_tokens(results_in(trimmed)[-1]) > 900
+
+
+@pytest.mark.parametrize("since", [0, 2])
+@pytest.mark.parametrize("size", [300, 700, 1300])
+@pytest.mark.parametrize(
+    ("chat", "request_size", "answer", "least"),
+    [
+        # A long answer, a long request, both, and either too long by itself:
+        # the text of the turn filled its half of the room, and the result went
+        # whole while the older chat stayed.
+        (900, 10, 900, 300),
+        (900, 700, 10, 300),
+        (900, 1050, 10, 200),
+        (0, 800, 900, LEAST_PART),
+        (900, 2300, 10, LEAST_PART),
+        (900, 10, 2300, LEAST_PART),
+        (900, 2300, 2300, LEAST_PART),
+    ],
+)
+def test_the_end_of_the_newest_result_stays_whatever_the_text_around_it(
+    settings: Settings,
+    tmp_path: Path,
+    chat: int,
+    request_size: int,
+    answer: int,
+    least: int,
+    size: int,
+    since: int,
+) -> None:
+    agent = limited_agent(settings, tmp_path)
+    thanks = [
+        {"role": "user", "content": "thanks"},
+        {"role": "assistant", "content": "You're welcome."},
+    ]
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Make a meal plan."},
+        {"role": "assistant", "content": "soup " * chat},
+        {"role": "user", "content": "line " * request_size + "Run deploy.sh."},
+        *step("part " * size + "id: dpl_7f3a"),
+        {"role": "assistant", "content": "page " * answer + "The site is online."},
+        *thanks * since,
+        {"role": "user", "content": "What was the deployment id?"},
+    ]
+    trimmed = agent._fit_context(history)
+    [result] = results_in(trimmed)
+    assert result.endswith("id: dpl_7f3a")
+    assert text_tokens(result) >= min(size, least)
+    # What was asked and answered keeps its end too, and no room is left over.
+    asked = asked_in(trimmed)
+    assert asked[-2 - since].endswith("Run deploy.sh.")
+    said = [m["content"] for m in trimmed if m["role"] == "assistant"]
+    assert said[-1 - since].endswith("The site is online.")
+    if trimmed != history:
+        assert 0.95 * agent.limit_budget < read_tokens(trimmed)
+    assert read_tokens(trimmed) <= agent.limit_budget
+
+
+def test_an_older_result_goes_before_what_was_said(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The newest result has its room, and what was said in the turn before too.
+    agent = limited_agent(settings, tmp_path)
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "How is the weather?"},
+        *step("cloud " * 1500),
+        {"role": "assistant", "content": "It rains until four."},
+        {"role": "user", "content": "Run the tests."},
+        *step("dot " * 1200 + "FAILED test_total"),
+        *step("Edited shop.py"),
+        {"role": "assistant", "content": "word " * 1500},
+        {"role": "user", "content": "continue"},
+    ]
+    trimmed = agent._fit_context(history)
+    assert asked_in(trimmed) == asked_in(history)
+    assert trimmed[4] == history[4]
+    # With room for the rest, only it goes, out of a reply that stays one.
+    little = copy.deepcopy(history)
+    little[2:4] = step("cloud " * 1500, "sun " * 40)
+    little[-2]["content"] = "word"
+    little[6]["content"] = "FAILED test_total"
+    cut = agent._fit_context(little)
+    assert results_in(cut)[0].startswith(START_REMOVED)
+    little[3]["content"] = cut[3]["content"]
+    assert cut == little
+    [weather, tests, edited] = results_in(trimmed)
+    assert weather == DROPPED_OUTPUT and edited == "Edited shop.py"
+    assert tests.startswith(START_REMOVED) and tests.endswith("FAILED test_total")
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+    # The long one is the newest that counts, and not the note after it.
+    history[-2]["content"] = "word " * 4000
+    [tests, *_] = results_in(agent._fit_context(history))
+    assert tests.startswith(START_REMOVED) and tests.endswith("FAILED test_total")
+
+
+def test_a_reply_that_does_not_fit_goes_part_by_part(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Eight files read in one reply went whole, where five would have fitted,
+    # and with them the port that was asked for (#380).
+    agent = limited_agent(settings, tmp_path)
+    ports = [f"port_{n} = 8{n}1\n" * 37 for n in range(8)]
+    assert max(map(len, ports)) <= 500 and text_tokens(ports[0]) > 2 * LEAST_PART
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Check that no two share a port."},
+        *step(*ports),
+        {"role": "assistant", "content": "They are all different."},
+        {"role": "user", "content": "Which port does the last one use?"},
+    ]
+    trimmed = agent._fit_context(history)
+    # It is one reply still, and a note stands for each file that went.
+    assert [m["role"] for m in trimmed] == [m["role"] for m in history]
+    assert trimmed[2] == history[2] and trimmed[-2:] == history[-2:]
+    kept = results_in(trimmed)
+    assert kept[0] == DROPPED_OUTPUT and kept[-4:] == ports[-4:]
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+    # Of short ones the newest stay, each with its call.
+    found = [f"{n}.py: " + "match " * 60 for n in range(40)]
+    trimmed = agent._fit_context([*history[:2], *step(*found), *history[-2:]])
+    kept = results_in(trimmed)
+    assert 20 < len(kept) < 40 and kept == found[-len(kept) :]
+    asked = [asked["id"] for asked in trimmed[2]["tool_calls"]]
+    assert asked == [m["tool_call_id"] for m in trimmed if m["role"] == "tool"]
+    assert read_tokens(trimmed) <= agent.limit_budget
+    # Where it all fits in the least room, it is not cut for its parts' sake.
+    history[2:-2] = step(*["ok " * 12] * 12)
+    history[-1]["content"] = "why " * 2500
+    before = read_tokens(history[1:-1])
+    assert before <= LEAST_BEFORE < before + 11 * MESSAGE_TOKENS
+    assert agent._fit_context(history) is history
+    # A reply whose calls did not all get a result stays in one.
+    [reply, first, *_] = step(ports[0] * 3, *ports[1:])
+    reply["content"] = "Let me look."
+    stopped = [*history[:2], reply, first, {"role": "user", "content": "go on " * 900}]
+    trimmed = agent._fit_context(stopped)
+    assert trimmed != stopped and trimmed[2] == reply
+    assert results_in(trimmed)[0].startswith(START_REMOVED)
+
+
+@pytest.mark.parametrize(
+    ("words", "after", "least"), [(3000, 0, 1500), (1500, 1, 700), (1500, 9, 300)]
+)
+def test_a_long_text_beside_a_call_keeps_its_end(
+    settings: Settings, tmp_path: Path, words: int, after: int, least: int
+) -> None:
+    # A plan with a reminder set in the same reply went whole, with 1,500 tokens
+    # to spare for it (#380).
+    agent = limited_agent(settings, tmp_path)
+    [reply, *results] = step("Reminder set.", "Saved plan.md.")
+    reply["content"] = "eat " * words + "On Friday, soup."
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Plan my week and remind me."},
+        reply,
+        *results,
+        *step(*["Done. " + "row " * 90] * 9) * bool(after),
+        {"role": "assistant", "content": "Your reminder is set."},
+        {"role": "user", "content": "Make Friday vegetarian. " + "please " * 700},
+    ]
+    if after == 1:
+        history[5:-2] = step("Done.")
+    trimmed = agent._fit_context(history)
+    assert [m["role"] for m in trimmed] == [m["role"] for m in history]
+    cut = trimmed[2]
+    assert cut["content"].startswith("…eat")
+    assert cut["content"].endswith("On Friday, soup.")
+    assert text_tokens(cut["content"]) > least or not after
+    # It is the same reply: its calls are there, and nothing else is in it.
+    assert cut | {"content": ""} == reply | {"content": ""}
+    assert trimmed[3:] == history[3:]
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+
+
+def test_a_reply_stopped_with_ctrl_c_goes_part_by_part_too(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The result of the call that was stopped is stored before the others, so
+    # the reply was taken for one block, and the plan in it went whole (#380).
+    plan = "eat " * 2500 + "On Friday, soup."
+    calls = [call("glob", "c1", pattern="*.md"), call("glob", "c2", pattern="*.py")]
+    agent = limited_agent(
+        settings, tmp_path, Completion(plan, tool_calls=calls), Completion("Done.")
+    )
+    glob = agent.tools["glob"]
+    ran: list[dict] = []
+
+    def stopped(args: dict, ctx: ToolContext) -> str:
+        ran.append(args)
+        if len(ran) == 2:
+            raise KeyboardInterrupt
+        return "No matches."
+
+    glob.run = stopped  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        agent.run("Plan my week and look for old plans.")
+    assert [m["tool_call_id"] for m in agent.messages[2:]] == ["c2", "c1"]
+    agent.run("Make Friday vegetarian.")
+    [_, request, reply, *results, latest] = agent.client.requests[-1]
+    assert request["content"].startswith("Plan my week")
+    assert reply["content"].startswith("…eat")
+    assert reply["content"].endswith("On Friday, soup.")
+    assert [asked["id"] for asked in reply["tool_calls"]] == ["c1", "c2"]
+    assert [m["tool_call_id"] for m in results] == ["c1", "c2"]
+    assert latest["content"] == "Make Friday vegetarian."
+    # A reply whose results can't be told apart is left in one.
+    [reply, *results] = step("one", "two")
+    for odd in (results[:1], [*results, results[1]], [results[1], results[1]]):
+        assert split_replies([reply, *odd]) == [reply, *odd]
+
+
+def test_a_text_that_would_leave_a_scrap_goes_whole() -> None:
+    turn = [
+        {"role": "user", "content": "Plan my week."},
+        {"role": "assistant", "content": "eat " * 500},
+        *step("Saved."),
+        {"role": "assistant", "content": "Done."},
+    ]
+    text = read_tokens(turn[1:2])
+    for left, roles in (
+        (LEAST_PART, ["user", "assistant", "assistant", "tool", "assistant"]),
+        (LEAST_PART - 1, ["user", "assistant", "tool", "assistant"]),
+    ):
+        cut, whole = fit_turn(turn, read_tokens(turn) - text + left)
+        assert [m["role"] for m in cut] == roles and not whole
+    assert turn[1]["content"] == "eat " * 500
+
+
+def test_a_result_with_nothing_to_spare_is_left_as_it_is(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Long by its characters, and short in tokens: the note in place of its
+    # start would only make it longer.
+    agent = limited_agent(settings, tmp_path)
+    found = "directory " * 60 + "id: 7"
+    assert len(found) > 500 and text_tokens(found) < LEAST_PART
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Put it online."},
+        *step(found),
+        {"role": "assistant", "content": "page " * 4000},
+        {"role": "user", "content": "What was the id?"},
+    ]
+    assert results_in(agent._fit_context(history)) == [found]
+
+
+def test_a_short_newest_result_stays_too(settings: Settings, tmp_path: Path) -> None:
+    # After the oldest steps, and beside an answer that fills the room.
+    agent = limited_agent(settings, tmp_path)
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Put it online."},
+        *(message for n in range(9) for message in step(f"Edited {n}.html")),
+        *step("Deployment id: dpl_7f3a"),
+        {"role": "assistant", "content": "page " * 4000},
+        {"role": "user", "content": "What was the deployment id?"},
+    ]
+    trimmed = agent._fit_context(history)
+    assert results_in(trimmed) == ["Deployment id: dpl_7f3a"]
+    assert trimmed[-2]["content"].startswith("…page")
+    assert 0.95 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+
+
+def test_only_the_start_of_an_older_result_is_cut_without_a_word(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = limited_agent(settings, tmp_path)
+    short = "host = 'localhost'\nport = 8080\nworkers = 4\n" * 3
+    assert len(DROPPED_OUTPUT) < len(short) < 500
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "read notes.txt"},
+        *step("note " * 1400 + "the end"),
+        *step(short),
+        {"role": "assistant", "content": "It is about doors."},
+        {"role": "user", "content": "good morning " * 5},
+        {"role": "assistant", "content": "word " * 700},
+        {"role": "user", "content": "what did it end with?"},
+    ]
+    trimmed = agent._fit_context(history)
+    [notes, kept] = results_in(trimmed)
+    assert notes.startswith(START_REMOVED + "note") and notes.endswith("the end")
+    # A short one stays: it saves nothing.
+    assert kept == short
+    assert 0.98 * agent.limit_budget < read_tokens(trimmed) <= agent.limit_budget
+    assert not [e for e in agent.ui.events if e[0] == "notice"]
+
+
+def test_what_was_read_in_an_image_is_counted_as_text() -> None:
+    # A screenshot of numbers: 3.5 characters a token is far too few (#380).
+    rows = "".join(
+        f"2026-03-{n:02} {n * 713.77:.2f} {n * 91.3:.2f}\n" for n in range(35)
+    )
+    message = {"role": "user", "content": "what is this?"}
+    image = {"name": "bank.png", "type": "image/png", "tokens": 900, "read": rows}
+    read = read_tokens([message | {"attached": [image]}]) - read_tokens([message])
+    assert read > text_tokens(rows) > 2 * len(rows) / CHARS_PER_TOKEN
+
+
+def test_a_request_over_the_prompt_limit_is_said_once_a_turn(
+    settings: Settings, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("alpha")
+    # The server counts twice what Hearth does, so what Hearth takes to fit
+    # is over the limit.
+    model = LimitedModel(
+        4096,
+        Completion("", tool_calls=[call("read_file", "c1", path="a.txt")]),
+        Completion("It says alpha."),
+        Completion("Yes."),
+        ratio=2.0,
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("read a.txt")
+    notices = [e[1] for e in agent.ui.events if e[0] == "notice"]
+    assert notices == [over_limit_notice(settings.model, model.counts[0], 4096)]
+    assert agent.last_stats.trimmed == 0
+    agent.run("are you sure?")
+    assert len([e for e in agent.ui.events if e[0] == "notice"]) == 2
+
+
+def test_over_limit_notice_says_how_much_was_missed() -> None:
+    assert over_limit_notice("Qwen3.5-4B-NPU", 6284, 4096) == (
+        "(Qwen3.5-4B-NPU's server reads only the last 4,096 tokens of a request, "
+        "and this one came to 6,284: the model missed its first 2,188, where its "
+        "tools and Hearth's instructions are.)"
+    )
+
+
+def test_a_limit_the_instructions_fill_trims_nothing(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The 2,048 tokens of Phi-4-NPU's and gpt-oss-20b-NPU's servers are about
+    # what Hearth's tools and instructions take by its count. The conversation
+    # is left to the server then, which keeps the end of each request.
+    model = LimitedModel(None, Completion("Hi."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.run("hello")
+    system = agent.system_tokens
+    filled = agent_module.read_schema_tokens(agent.tools.values()) + system
+    assert system > 0
+    agent.prompt_limit = filled
+    assert agent.limit_budget is None
+    assert agent.budget == agent.window_budget
+    chat = [{"role": "system", "content": "sys"}]
+    chat += [{"role": "user", "content": f"{n} " + "word " * 700} for n in range(5)]
+    assert agent._fit_context(chat) is chat
+    # Little more than them, as with an MCP server's tools: a conversation has
+    # LEAST_ROOM all the same. With no room, each message went out alone.
+    agent.prompt_limit = filled + 1
+    assert agent.limit_budget == system + LEAST_ROOM
+    sent = agent._fit_context(chat)
+    assert asked_in(sent)[-2:] == asked_in(chat)[-2:]
+    assert LEAST_ROOM < read_tokens(sent) <= agent.limit_budget
+    agent.prompt_limit = int((filled + LEAST_ROOM + 200) * PROMPT_LIMIT_MARGIN) + 1
+    assert agent.limit_budget == system + LEAST_ROOM + 200
+
+
+def test_long_call_arguments_stay_when_only_the_prompt_limit_is_short(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The server doesn't read them, so taking them out makes no room (#380).
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens, agent.prompt_limit = 20416, 4096
+    text = json.dumps({"path": "a.py", "content": "y" * 3000})
+    call = {"id": "0", "function": {"name": "write_file", "arguments": text}}
+    results = ["Created a.py", "word " * 1200, "word " * 1200]
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "change it"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        *(
+            {"role": "tool", "tool_call_id": str(n), "content": content}
+            for n, content in enumerate(results)
+        ),
+    ]
+    assert read_tokens(history) > agent.budget, "over it all the same"
+    assert agent._fit_context(history) == history
+    # They do take room in the window.
+    settings.context_budget = 4000
+    [shortened] = agent._fit_context(history)[2]["tool_calls"]
+    assert "y" * 3000 not in shortened["function"]["arguments"]
+
+
+def test_no_prompt_limit_leaves_the_budget_to_the_window(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = LimitedModel(None, Completion("Hi."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.prompt_limit = 4096  # a stale one is replaced by the server's answer
+    agent.run("hello")
+    assert model.asked == 1 and agent.prompt_limit is None
+    assert agent.limit_budget is None and agent.budget == agent.window_budget
+    # A model that can't say leaves it as it was.
+    plain = make_agent(FakeModel(Completion("Hi.")), settings, tmp_path)
+    plain.prompt_limit = 4096
+    plain.run("hello")
+    assert plain.prompt_limit == 4096
 
 
 def test_context_trimming(settings: Settings, tmp_path: Path) -> None:

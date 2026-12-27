@@ -333,8 +333,8 @@ class Transcript(AgentUI):
         self._ends_with = ""  # "text" or "steps", once something has been said
         self._in_message = False  # the model's current message has shown text
         self._last_shown = False  # the message before this point showed text
-        # The agent has added a note of its own since the model's last message.
-        self._noticed = False
+        # The last note the agent has added since the model's last message.
+        self._noticed = ""
         self._thinking = False  # the current message has shown thinking
         self._part_thinking = False  # an earlier message has
         self.refused = False  # a call was refused in read-only mode
@@ -360,7 +360,8 @@ class Transcript(AgentUI):
     def end_message(self) -> None:
         self._last_shown = self._in_message
         self._part_thinking = self._part_thinking or self._thinking
-        self._in_message = self._thinking = self._noticed = False
+        self._in_message = self._thinking = False
+        self._noticed = ""
 
     def tool_start(self, tool: str, summary: str) -> None:
         # The tool before this one may have run for minutes, so look again
@@ -389,7 +390,7 @@ class Transcript(AgentUI):
 
     def notice(self, text: str) -> None:
         # Such as the agent's note that it stopped at the step limit.
-        self._noticed = True
+        self._noticed = text
         self._paragraph(text)
 
     def finish(self, reply: str) -> None:
@@ -399,9 +400,11 @@ class Transcript(AgentUI):
         the chat would show no answer at all. A note the agent added after
         the model's last message is in the reply `run` returns, and has shown.
         One from before it, such as the note that an image is read on its own
-        first, is not.
+        first, is not, nor is the note that the request was over the server's
+        prompt limit.
         """
-        if not (self._last_shown or self._noticed):
+        noted = self._noticed and self._noticed in reply
+        if not (self._last_shown or noted):
             self._paragraph(reply.strip())
         if self.refused:
             self._begin("steps")
@@ -692,7 +695,7 @@ def images_for(
         return [without_data(image) for image in images]
     for image in images:
         refuse_webp(image, agent.settings.model, entry)
-    if over := over_half(images, agent.budget):
+    if over := over_half(images, agent.image_budget):
         raise ImageError(
             f"The images of this message come to {over}. Send fewer in one "
             "message, or smaller ones."

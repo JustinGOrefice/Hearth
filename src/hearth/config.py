@@ -84,6 +84,8 @@ class Settings:
     # Hearth's own tools only. Set when MCP servers add theirs. See
     # agent.tool_tokens and agent.context_window.
     schema_tokens: int | None = None
+    # The same for a prompt limit: agent.read_schema_tokens, for the doctor.
+    read_schema_tokens: int | None = None
 
     @property
     def mcp_config_path(self) -> Path:

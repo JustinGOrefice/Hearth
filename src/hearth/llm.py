@@ -1394,6 +1394,12 @@ class ChatClient:
         otherwise, and when it is not loaded."""
         return True
 
+    def prompt_limit(self, model: str) -> int | None:
+        """The most tokens of a prompt the server reads for model, keeping
+        the end of a longer one; None when it reads all that fits in the
+        window."""
+        return None
+
     def unload(self) -> None:
         """Unload every model, so the next load has the most memory to work with."""
         raise NotImplementedError
@@ -1542,6 +1548,18 @@ class ChatClient:
             yield line
 
 
+# The recipe of Lemonade's NPU models, which its NPU server, ryzenai-server,
+# runs. That server keeps only the end of a long prompt (#380): as many tokens
+# as the model's folder sets, or NPU_PROMPT_LIMIT where it sets none. These
+# limits were measured with ryzenai-server 1.9.0 (Lemonade 2026.49.0), for
+# when the server can't be asked.
+NPU_RECIPE = "ryzenai-llm"
+NPU_PROMPT_LIMITS = {"Qwen3.5-4B-NPU": 4096, "Qwen3-4B-Instruct-2507-NPU": 4096}
+NPU_PROMPT_LIMIT = 2048  # as for Phi-4-NPU and gpt-oss-20b-NPU
+# Seconds to wait for the NPU server's /health, which answers at once.
+BACKEND_TIMEOUT = 2.0
+
+
 class LemonadeClient(ChatClient):
     """Lemonade Server's OpenAI-compatible API, as its NPU backend serves it."""
 
@@ -1565,6 +1583,8 @@ class LemonadeClient(ChatClient):
         # the chat template or None.
         self._options: dict[str, dict[str, Any]] = {}
         self._templates: dict[str, Path | None] = {}
+        # By model, once it is known: its prompt limit, or None (prompt_limit).
+        self._prompt_limits: dict[str, int | None] = {}
 
     def health(self) -> dict[str, Any]:
         return self._get_json("/health")
@@ -1586,12 +1606,68 @@ class LemonadeClient(ChatClient):
         ]
 
     def loaded_window(self, model: str) -> int:
+        if (loaded := self._loaded(model)) is None:
+            return 0
+        # An automatic window shows here as the number Lemonade chose.
+        size = (loaded.get("recipe_options") or {}).get("ctx_size")
+        return size if isinstance(size, int) and size > 0 else 0
+
+    def _loaded(self, model: str) -> dict[str, Any] | None:
+        """model's entry among the loaded models in /health, or None."""
         for loaded in self.health().get("all_models_loaded") or []:
             if isinstance(loaded, dict) and loaded.get("model_name") == model:
-                # An automatic window shows here as the number Lemonade chose.
-                size = (loaded.get("recipe_options") or {}).get("ctx_size")
-                return size if isinstance(size, int) and size > 0 else 0
-        return 0
+                return loaded
+        return None
+
+    def prompt_limit(self, model: str) -> int | None:
+        """The NPU server keeps only the last max_prompt_length tokens of a
+        prompt, and says nothing (#380). This is that limit as the server
+        gives it, or where it can't be asked, the one measured for the model,
+        or else the server's default. None for a model of another recipe, and
+        when Lemonade can't say which recipe it is.
+
+        Known once for a loaded model, it is not asked again. Of an NPU model
+        not loaded yet, it is asked again next time, as only a loaded model's
+        server can say."""
+        if model in self._prompt_limits:
+            return self._prompt_limits[model]
+        try:
+            loaded = self._loaded(model)
+            recipe = (loaded or {}).get("recipe") or self.model_info(model).get(
+                "recipe"
+            )
+        except ServerError:
+            return None
+        if recipe != NPU_RECIPE:
+            limit = None
+        elif loaded is None:
+            return NPU_PROMPT_LIMITS.get(model, NPU_PROMPT_LIMIT)
+        else:
+            limit = self._served_limit(loaded) or NPU_PROMPT_LIMITS.get(
+                model, NPU_PROMPT_LIMIT
+            )
+        self._prompt_limits[model] = limit
+        return limit
+
+    def _served_limit(self, loaded: dict[str, Any]) -> int | None:
+        """max_prompt_length from the /health of the loaded model's own server,
+        or None. That server listens only on Lemonade's computer, on
+        127.0.0.1, so it is asked only when Lemonade runs on this one."""
+        url = loaded.get("backend_url")
+        if not isinstance(url, str) or not self._on_this_computer():
+            return None
+        try:
+            parts = urlsplit(url)
+            response = self._http.get(
+                f"{parts.scheme}://{parts.netloc}/health", timeout=BACKEND_TIMEOUT
+            )
+            value = response.json().get("max_prompt_length")
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
+            return None  # an address it can't be asked at, or an odd answer
+        return value if isinstance(value, int) and value > 0 else None
+
+    def _on_this_computer(self) -> bool:
+        return urlsplit(self.base_url).hostname in ("localhost", "127.0.0.1", "::1")
 
     def load(self, model: str, ctx_size: int) -> None:
         """Load model with a context window of ctx_size tokens.
@@ -1685,7 +1761,7 @@ class LemonadeClient(ChatClient):
 
     def _write_template(self, model: str) -> Path | None:
         # llama-server reads the copy from this machine's disk.
-        local = urlsplit(self.base_url).hostname in ("localhost", "127.0.0.1", "::1")
+        local = self._on_this_computer()
         if self.template_dir is None or not local or "'" in str(self.template_dir):
             return None
         info = self.model_info(model)

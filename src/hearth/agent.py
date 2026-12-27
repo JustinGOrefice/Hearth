@@ -23,6 +23,7 @@ from .images import (
     can_look_again,
     cut_off_notice,
     drop_images,
+    image_notes,
     limit_kept,
     notes_chars,
     part_tokens,
@@ -61,6 +62,7 @@ from .mcp_tools import (
 )
 from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
+from .tokens import last_tokens, text_tokens
 from .tools import (
     Tool,
     ToolContext,
@@ -74,6 +76,42 @@ from .tools import (
 )
 
 CHARS_PER_TOKEN = 3.5
+# What the chat template of Qwen3.5-4B-NPU adds to the text of a prompt, in
+# tokens: to each message, and to the list of tools.
+MESSAGE_TOKENS = 6
+TOOL_LIST_TOKENS = 190
+# A request is kept to a server's prompt limit over this. The NPU's own count
+# was 1.004 to 1.083 times read_tokens and read_schema_tokens in 1,191 real
+# requests; with this margin, none that Hearth took to fit was over (#380).
+PROMPT_LIMIT_MARGIN = 1.08
+# The least room the conversation gets, whatever Hearth's tools and instructions
+# take: a request then goes over the limit, and loses the start of the tool list.
+LEAST_ROOM = 1000
+# Of that, the least for what came before the latest message, however long the
+# turn it starts is: "Yes, do that" means nothing without it (#380).
+LEAST_BEFORE = 300
+# A part of an older turn or result smaller than this is not worth sending.
+LEAST_PART = 100
+# The key that says which reply a part of one is of (split_replies).
+PART_OF = "part_of"
+
+
+def prompt_limit_budget(limit: int, tools: int, system: int) -> int | None:
+    """The budget that keeps a request under a server's prompt limit (see
+    Agent.limit_budget): the conversation, the system prompt included, in
+    read_tokens. tools is read_schema_tokens of the tools, and system the
+    system prompt's read_tokens.
+
+    The conversation gets LEAST_ROOM at least. None when the tools and the
+    system prompt alone come to the limit by this estimate: then the server
+    keeps the end of each request, the most recent conversation, as it would
+    without Hearth trimming.
+    """
+    if tools + system >= limit:
+        return None
+    return max(int(limit / PROMPT_LIMIT_MARGIN) - tools, system + LEAST_ROOM)
+
+
 DROPPED_OUTPUT = (
     "[older tool output removed to save context; call the tool again if you need it]"
 )
@@ -93,6 +131,9 @@ def page_removed(first: int, last: int, name: str) -> str:
 
 
 STUBS = (DROPPED_OUTPUT, SUPERSEDED)
+# What the start of a result is replaced by where its end still fits under a
+# server's prompt limit.
+START_REMOVED = "[the start of this tool output was removed to save context]\n"
 # What long text in the arguments of an earlier call is replaced by when one
 # task fills the context. It says that the call sent text, so that the model
 # does not take the note for what it sent, and not that the call ran: one
@@ -173,6 +214,29 @@ CUT_OFF_NOTE = (
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
 )
+
+
+def over_limit_notice(model: str, count: int, limit: int) -> str:
+    """What the user is told when a request was over the server's prompt limit.
+
+    Its start is the tool schemas and Hearth's instructions, in the order of
+    the model's chat template."""
+    return (
+        f"({model}'s server reads only the last {limit:,} tokens of a request, "
+        f"and this one came to {count:,}: the model missed its first "
+        f"{count - limit:,}, where its tools and Hearth's instructions are.)"
+    )
+
+
+def left_out_notice(model: str, limit: int) -> str:
+    """What the user is told when the start of the conversation is left out, or
+    the start of a long message, to keep a request under the server's limit."""
+    return (
+        f"({model}'s server reads only {limit:,} tokens of a request. To stay "
+        "under that, Hearth now sends only the end of this conversation.)"
+    )
+
+
 # Said after llm.CUT_OFF. Sent again as it was, the call would stop at the
 # same place.
 CUT_OFF_ADVICE = (
@@ -934,6 +998,12 @@ class Agent:
     # benchmark sets it for tasks about a calendar, so that "tomorrow" is the
     # same day on every run (#167).
     now: datetime | None = None
+    # The most tokens of a request that the model's server reads, or None
+    # when it reads all of one that fits in the window. Lemonade's NPU server
+    # keeps the end of a longer request without a word, and the model loses
+    # Hearth's instructions at its start (#380). Asked of the server before
+    # each request (read_prompt_limit).
+    prompt_limit: int | None = None
     # The MCP tool whose result first brought text someone else wrote into
     # the conversation (one its entry lists in from_others, such as a tool
     # that reads an email), or None. From then on every MCP call that acts
@@ -1008,6 +1078,12 @@ class Agent:
     # Hearth's own estimate of the last request's prompt, the tools' schemas
     # included, in tokens.
     _sent_tokens: int = field(default=0, init=False, repr=False)
+    # The system prompt's read_tokens, for limit_budget.
+    _system_tokens: int = field(default=0, init=False, repr=False)
+    # Whether the user was told this turn that a request was over prompt_limit.
+    _told_over_limit: bool = field(default=False, init=False, repr=False)
+    # Whether the user was told that some of this conversation is left out for it.
+    _told_left_out: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.tools:
@@ -1023,7 +1099,18 @@ class Agent:
 
     @property
     def budget(self) -> int:
-        """How many tokens of conversation are sent to the model at most.
+        """How many tokens of conversation are sent to the model at most, by
+        Hearth's estimate, the system prompt included: window_budget, or
+        limit_budget where that is less. A request is measured for each on
+        its own (estimate_tokens, read_tokens)."""
+        budget = self.window_budget
+        if (fits := self.limit_budget) is not None:
+            budget = min(budget, fits)
+        return budget
+
+    @property
+    def window_budget(self) -> int:
+        """The budget that the context window leaves.
 
         The tool schemas go out with every request, so their size is taken
         from the window; the margin covers estimation error. Hearth asks the
@@ -1038,6 +1125,51 @@ class Agent:
             - CONTEXT_MARGIN
         )
         return min(room, self.settings.context_budget)
+
+    @property
+    def limit_budget(self) -> int | None:
+        """The budget that keeps a request under prompt_limit, or None with
+        no limit (prompt_limit_budget). The reply is not part of the limit,
+        so its tokens are not taken from it.
+
+        None also when Hearth's tools and instructions alone come to the
+        limit by its count, as with the 2,048 tokens of Phi-4-NPU and gpt-oss-20b-NPU:
+        the conversation is not trimmed for it then.
+        """
+        if not self.prompt_limit:
+            return None
+        return prompt_limit_budget(
+            self.prompt_limit,
+            read_schema_tokens(self.tools.values()),
+            self._system_tokens,
+        )
+
+    @property
+    def system_tokens(self) -> int:
+        """The system prompt's read_tokens, as last measured."""
+        return self._system_tokens
+
+    @property
+    def image_budget(self) -> int:
+        """The budget the images of a message are measured against
+        (images.over_half). A model that reads each image in a request of
+        its own (reads_apart) sends only what it read in the conversation,
+        so the prompt limit, which is for the conversation, is not theirs."""
+        return self.window_budget if self.reads_apart else self.budget
+
+    def read_prompt_limit(self) -> int | None:
+        """Ask the server for the model's prompt limit, and keep it in
+        prompt_limit. A client that can't say leaves it as it was.
+
+        Before the first request, the system prompt that has to fit under the
+        limit is measured too (limit_budget); each request measures its own.
+        """
+        if (read := getattr(self.client, "prompt_limit", None)) is not None:
+            self.prompt_limit = read(self.settings.model)
+        if self.prompt_limit and not self._system_tokens:
+            system = {"role": "system", "content": self.system_prompt()}
+            self._system_tokens = read_tokens([system])
+        return self.prompt_limit
 
     @property
     def reads_apart(self) -> bool:
@@ -1123,7 +1255,7 @@ class Agent:
         self.ctx.todos.clear()
         self.ctx.short_ids.clear()
         self._latest.clear()
-        self._sent_note = False
+        self._sent_note = self._told_left_out = False
         self.outside_from = None
 
     def run(self, user_text: str, images: list[dict[str, Any]] | None = None) -> str:
@@ -1163,6 +1295,7 @@ class Agent:
         self._guarded_tests.clear()
         self._refused_tests.clear()
         self._pages.clear()
+        self._told_over_limit = False
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
@@ -1484,10 +1617,9 @@ class Agent:
         written = int(completion.usage.get("completion_tokens", 0))
         return arrived < written * DROPPED_CALL_BYTES
 
-    def _complete(
-        self, schemas: list[dict[str, Any]], max_tokens: int | None = None
-    ) -> Completion:
-        system = build_system_prompt(
+    def system_prompt(self) -> str:
+        """The system prompt of the next request."""
+        return build_system_prompt(
             self.ctx.cwd,
             self.settings.memory_path,
             self.settings.model,
@@ -1502,15 +1634,20 @@ class Agent:
             mcp_instructions=self.mcp_instructions,
             voice=self.settings.voice,
         )
-        whole = [{"role": "system", "content": system}, *self.messages]
+
+    def _complete(
+        self, schemas: list[dict[str, Any]], max_tokens: int | None = None
+    ) -> Completion:
+        whole = [{"role": "system", "content": self.system_prompt()}, *self.messages]
+        self._system_tokens = read_tokens(whole[:1])
+        self.read_prompt_limit()
         messages = self._fit_context(whole)
         if messages is not whole:
             self.last_stats.trimmed += 1
-        self._sent_tokens = estimate_tokens(messages) + schema_tokens(
-            self.tools.values()
-        )
+        tools = schema_tokens(self.tools.values())
+        self._sent_tokens = estimate_tokens(messages) + tools
         try:
-            return self.client.chat(
+            completion = self.client.chat(
                 with_images(messages, self.reads_images),
                 model=self.settings.model,
                 tools=schemas,
@@ -1539,6 +1676,16 @@ class Agent:
             raise
         finally:
             self.ui.end_message()
+        self._check_count(completion)
+        return completion
+
+    def _check_count(self, completion: Completion) -> None:
+        """Say once a turn when the server counted a request over prompt_limit."""
+        count = int(completion.usage.get("prompt_tokens") or 0)
+        limit = self.prompt_limit
+        if limit and count > limit and not self._told_over_limit:
+            self._told_over_limit = True
+            self.ui.notice(over_limit_notice(self.settings.model, count, limit))
 
     def _run_tool(self, call: ToolCall, message: dict[str, Any]) -> str:
         """Run one tool call; returns the text for `message`, its tool message."""
@@ -2173,6 +2320,22 @@ class Agent:
             drop_images(message)
 
     def _fit_context(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The messages trimmed to the context window, and then to the prompt
+        limit of a server that has one. The user is told once a conversation
+        when the model stops getting all of it for that limit."""
+        messages = self._fit_window(messages)
+        limit = self.limit_budget
+        if limit is None or read_tokens(messages) <= limit:
+            return messages
+        reads = self.prompt_limit or 0
+        fitted, whole = fit_prompt_limit(messages, limit, reads)
+        if not whole and not self._told_left_out:
+            self._told_left_out = True
+            self.ui.notice(left_out_notice(self.settings.model, reads))
+        # The same list where nothing was cut: _complete counts the steps cut.
+        return messages if fitted == messages else fitted
+
+    def _fit_window(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Trim history to the context budget, and to the model's context window.
 
         First old images and tool output are dropped, then the oldest whole
@@ -2180,7 +2343,7 @@ class Agent:
         latest turn that is too big alone, the older tool output goes, and then
         the long text in the calls that it answered.
         """
-        budget = self.budget
+        budget = self.window_budget
         if estimate_tokens(messages) <= budget:
             return messages
 
@@ -2508,6 +2671,14 @@ def schema_tokens(tools: Iterable[Tool]) -> int:
     return int(len(json.dumps([t.schema() for t in tools])) / CHARS_PER_TOKEN)
 
 
+def read_schema_tokens(tools: Iterable[Tool]) -> int:
+    """How many tokens of a prompt the tools take, for a prompt limit: closer
+    than schema_tokens (tokens.text_tokens), and the template's text about
+    them included."""
+    schemas = json.dumps([t.schema() for t in tools], ensure_ascii=False)
+    return text_tokens(schemas) + TOOL_LIST_TOKENS
+
+
 def tool_tokens(settings: Settings) -> int:
     """About how many tokens the schemas of the tools in use take: Hearth's
     own, and the MCP servers' once they are counted."""
@@ -2544,6 +2715,305 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
         if calls := message.get("tool_calls"):
             chars += len(json.dumps(calls))
     return int(chars / CHARS_PER_TOKEN) + images
+
+
+def read_tokens(messages: list[dict[str, Any]]) -> int:
+    """How many tokens of a prompt the messages take, for a prompt limit: closer
+    than estimate_tokens (tokens.text_tokens), and without the calls of earlier
+    replies, which Qwen3.5-4B-NPU's server leaves out of the prompt. Counted,
+    one written file took the place of the conversation before it (#380)."""
+    total = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            chars, shown = part_tokens(content)
+            total += int(chars / CHARS_PER_TOKEN) + shown
+        else:
+            total += text_tokens(str(content or ""))
+        total += sum(map(text_tokens, image_notes(message))) + shown_tokens(message)
+    return total + MESSAGE_TOKENS * len(messages)
+
+
+def fit_prompt_limit(
+    messages: list[dict[str, Any]], budget: int, limit: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """The messages for a server that reads only the last limit tokens of a
+    prompt (#380), trimmed to budget read_tokens where that takes nothing from
+    the latest turn; and whether all that was said and done is still there,
+    but for old images and the start of long results.
+
+    The server would keep the end of the conversation and lose the tools and
+    the instructions. This cuts what came before the latest turn instead
+    (fit_before). It keeps LEAST_BEFORE at least, so a request can still be
+    over, where the latest turn is long.
+
+    The latest turn goes out as it is: with an older result taken out, a model
+    that compared three files read them again and again, as each one read
+    pushed out another. Only where that turn alone is over the limit is it cut
+    (fit_turn), as the server would cut its start: the user's message. And only
+    where that saves the message: else the work would be cut for nothing.
+    """
+    messages = [dict(message) for message in messages]
+    system, rest = messages[:1], messages[1:]
+    starts = [i for i, message in enumerate(rest) if is_turn_start(message)]
+    latest = starts[-1] if starts else 0
+    before, turn, whole = rest[:latest], rest[latest:], True
+    target = int(limit / PROMPT_LIMIT_MARGIN)
+    if read_tokens(turn) > limit and least_tokens(turn) <= target:
+        turn, whole = fit_turn(turn, target)
+    room = max(budget - read_tokens([*system, *turn]), LEAST_BEFORE)
+    before, all_before = fit_before(before, room)
+    return [*system, *before, *turn], whole and all_before
+
+
+def fit_before(
+    messages: list[dict[str, Any]], room: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """The turns before the latest one, cut to room read_tokens, and whether
+    they are whole as fit_prompt_limit means it.
+
+    The turn of the newest result, and those after it, count as recent. Images
+    and the long results from before them go first. Then the work of the recent
+    turns gives way (fit_turn), to half of what their text leaves: what was
+    said earlier can't be looked up again. Then the oldest messages go. The end
+    of the newest result stays all the while, as end_of_turn has it.
+
+    A reply goes part by part (split_replies): one that read eight files went
+    whole where five would have fitted, and so did a plan with a call beside it.
+    """
+    if read_tokens(messages) <= room:
+        return messages, True
+    messages = split_replies(messages)
+    newest = newest_result(messages)
+    end = next((i for i, m in enumerate(messages) if m is newest), len(messages))
+    starts = [i for i, m in enumerate(messages[:end]) if is_turn_start(m)]
+    first = starts[-1] if starts else 0
+    older, recent = messages[:first], messages[first:]
+    for message in messages:
+        if read_tokens(messages) > room:
+            drop_images(message)
+    for message in older:
+        if (over := read_tokens(messages) - room) > 0:
+            shorten_result(message, over)
+    if read_tokens(messages) <= room:
+        return join_replies(messages), True
+    half = (room + least_tokens(recent)) // 2
+    recent, whole = fit_turn(recent, max(room - read_tokens(older), half))
+    messages = [*older, *recent]
+    if read_tokens(messages) > room:
+        messages, whole = end_of_conversation(messages, room, newest), False
+    return join_replies(messages), whole
+
+
+def split_replies(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with each call of a reply by itself, before its result, and
+    the text beside the calls before them. PART_OF says which reply each is of,
+    for join_replies. After Ctrl+C the results are not in the order of the
+    calls (_repair_history); here they are."""
+    parts: list[dict[str, Any]] = []
+    for number, (reply, *results) in enumerate(steps_of(messages)):
+        calls = reply.get("tool_calls") or []
+        result_of = {result["tool_call_id"]: result for result in results}
+        matched = sorted(result_of) == sorted(call["id"] for call in calls)
+        if not results or not matched or len(results) > len(calls):
+            parts += [reply, *results]
+            continue
+        if reply.get("content"):
+            text = {key: reply[key] for key in reply if key != "tool_calls"}
+            parts.append(text | {PART_OF: number})
+        for call in calls:
+            part = {"content": "", "tool_calls": [call], PART_OF: number}
+            parts += [reply | part, result_of[call["id"]]]
+    return parts
+
+
+def join_replies(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with what is left of each reply in one again."""
+    joined: list[dict[str, Any]] = []
+    replies: dict[int, dict[str, Any]] = {}
+    for message in messages:
+        number = message.get(PART_OF)
+        if number is None:
+            joined.append(message)
+        elif number in replies:
+            calls = replies[number].get("tool_calls") or []
+            replies[number]["tool_calls"] = [*calls, *message["tool_calls"]]
+        else:
+            message = {key: message[key] for key in message if key != PART_OF}
+            replies[number] = message
+            joined.append(message)
+    return joined
+
+
+def newest_result(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The result that "continue" goes on from, and that the next question is
+    about: the newest long one, or the newest where all are short."""
+    results = [message for message in messages if message["role"] == "tool"]
+    results = [message for message in results if is_long_result(message)] or results
+    return results[-1] if results else None
+
+
+def fit_turn(
+    turn: list[dict[str, Any]], room: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """A turn with less of its work, to fit in room read_tokens if that can be,
+    and whether all its steps are there. The user's message stays.
+
+    Its older long results go first, then its oldest steps, of which a long text
+    loses its start only, and last the start of the newest result: that went
+    while 24 old edits stayed (#380). Its end always stays, as do the steps
+    after it.
+    """
+    newest = newest_result(turn)
+    for message in turn:
+        if message is not newest and (over := read_tokens(turn) - room) > 0:
+            shorten_result(message, over)
+    steps, whole = steps_of(turn[1:]), True
+    while len(steps) > 1 and read_tokens(turn) > room:
+        if any(message is newest for message in steps[0]):
+            break
+        whole = False
+        left = read_tokens(steps[0]) - (read_tokens(turn) - room)
+        if len(steps[0]) == 1 and left >= LEAST_PART:
+            turn = [turn[0], shortened(turn[1], left), *turn[2:]]
+            break
+        turn = [turn[0], *turn[1 + len(steps.pop(0)) :]]
+    if newest and (over := read_tokens(turn) - room) > 0:
+        shorten_result(newest, min(over, spare_tokens(newest["content"])))
+    return turn, whole
+
+
+def least_tokens(turn: list[dict[str, Any]]) -> int:
+    """The read_tokens of the turn with all taken out that fit_turn can take."""
+    return read_tokens(fit_turn([dict(message) for message in turn], 0)[0])
+
+
+def steps_of(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The messages, the results of a reply's calls together with it."""
+    steps: list[list[dict[str, Any]]] = []
+    for message in messages:
+        if message["role"] == "tool" and steps:
+            steps[-1].append(message)
+        else:
+            steps.append([message])
+    return steps
+
+
+def is_long_result(message: dict[str, Any]) -> bool:
+    """Whether the message is a tool result that shorten_result takes from: it
+    has more than LEAST_PART, and more than the note takes. In tokens, as 480
+    characters of numbers take 240, and "match " 80 times takes 80. Shorter
+    ones save little, and Qwen3.5-4B-NPU searched again for what "No matches"
+    had told it was not there (#380)."""
+    return message["role"] == "tool" and spare_tokens(message["content"]) > 0
+
+
+def spare_tokens(result: str) -> int:
+    """How many tokens a tool result can lose from its start and still have
+    LEAST_PART beside the note about it."""
+    return text_tokens(result) - text_tokens(START_REMOVED) - LEAST_PART
+
+
+def shorten_result(message: dict[str, Any], over: int) -> None:
+    """Take over read_tokens from the start of a long tool result, or all of
+    one that would have less than LEAST_PART left."""
+    if not is_long_result(message):
+        return
+    text = message["content"]
+    left = spare_tokens(text) - over
+    message["content"] = (
+        START_REMOVED + last_tokens(text, LEAST_PART + left)
+        if left >= 0
+        else DROPPED_OUTPUT
+    )
+
+
+def end_of_conversation(
+    messages: list[dict[str, Any]], room: int, newest: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """The newest turns that fit in room read_tokens, and of the one before
+    them its request and its end (end_of_turn)."""
+    kept: list[dict[str, Any]] = []
+    while messages:
+        starts = [i for i, message in enumerate(messages) if is_turn_start(message)]
+        start = starts[-1] if starts else 0
+        turn = messages[start:]
+        if read_tokens(turn) > room:
+            if room >= LEAST_PART:
+                kept = [*end_of_turn(turn, room, newest), *kept]
+            break
+        messages, kept, room = (
+            messages[:start],
+            [*turn, *kept],
+            room - read_tokens(turn),
+        )
+    return kept
+
+
+def end_of_turn(
+    turn: list[dict[str, Any]], room: int, newest: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """A turn too long for room read_tokens: the user's message, and the newest
+    of the steps after it. A long message keeps its end. The user's has a
+    quarter of the room at least, so that a short one stays whole. The step of
+    the newest result has its room too, unless that leaves the steps after it
+    less than a quarter."""
+    whole, least = room, room // 4
+    room -= read_tokens([shortened(turn[0], least)])
+    steps = steps_of(turn[1:])
+    held = next((s for s in steps if any(message is newest for message in s)), [])
+    if read_tokens(held) > room - least:
+        held = []
+    kept: list[dict[str, Any]] = []
+    for step in reversed(steps):
+        if step is held:
+            held = []
+        free = room - read_tokens(held)
+        if read_tokens(step) > free:
+            if len(step) == 1 and free > MESSAGE_TOKENS + 1:
+                kept = [shortened(step[0], free), *kept]
+            break
+        kept = [*step, *kept]
+        room -= read_tokens(step)
+    kept = [*held, *kept]
+    # What the steps left goes to the user's message.
+    return [shortened(turn[0], max(least, whole - read_tokens(kept))), *kept]
+
+
+def shortened(message: dict[str, Any], room: int) -> dict[str, Any]:
+    """The message with only the end of its text, and of what was read in its
+    images, so that it takes about room read_tokens. The text gets a quarter
+    of that at least, so that a short question about images stays whole."""
+    text = message["content"]
+    if read_tokens([message]) <= room or not isinstance(text, str):
+        return message
+    message = dict(message)
+    room -= MESSAGE_TOKENS
+    least = min(text_tokens(text), room // 4)
+    images = message.get(ATTACHED) or []
+    if reads := [image["read"] for image in images if image.get("read")]:
+        # The notes also have words of their own, which stay.
+        notes = sum(map(text_tokens, image_notes(message)))
+        words = notes - sum(map(text_tokens, reads))
+        share = (room - least - words) // len(reads)
+        message[ATTACHED] = [
+            image | {"read": end_of_text(image["read"], share)}
+            if image.get("read")
+            else image
+            for image in images
+        ]
+    room -= sum(map(text_tokens, image_notes(message)))
+    message["content"] = end_of_text(text, max(room, least))
+    return message
+
+
+def end_of_text(text: str, room: int) -> str:
+    """The end of a text too long for room tokens. An ellipsis marks the cut,
+    and not a note in words: the model takes its own earlier replies for a
+    pattern to follow."""
+    if text_tokens(text) <= room:
+        return text
+    return "…" + last_tokens(text, room - 1)
 
 
 def read_apart(
