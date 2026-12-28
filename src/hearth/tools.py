@@ -283,19 +283,20 @@ class ToolContext:
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     # The names the model has for long ids in MCP servers' results (#251).
     short_ids: ShortIds = field(default_factory=ShortIds)
-    # The other computers whose files a call was allowed to use.
-    computers: set[str] = field(default_factory=set)
+    # The other computer whose files the call that is running was allowed to use.
+    computer: str | None = None
 
     @property
     def reminders_file(self) -> Path:
         return self.reminders_path or self.memory_path.with_name(reminders.FILE_NAME)
 
     def resolve(self, path: str) -> Path:
-        """The whole path. OtherComputerError for one on another computer, until
-        a call that uses it was allowed: resolving it connects to that computer,
-        and paths are looked at before the user is asked and after a no."""
+        """The whole path. OtherComputerError for one on another computer, unless
+        the call that is running was allowed to use it: resolving it connects to
+        that computer, and paths are looked at before the user is asked and
+        after a no."""
         computer = other_computer(path, self.cwd)
-        if computer and computer not in self.computers:
+        if computer and computer != self.computer:
             raise OtherComputerError(f"{path} is on another computer, {computer}")
         candidate = Path(os.path.expanduser(path))
         if not candidate.is_absolute():

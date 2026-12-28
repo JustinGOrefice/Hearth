@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from hearth import tools
-from hearth.agent import Agent, AgentUI
+from hearth.agent import PAGES_KEPT, Agent, AgentUI, page_removed
 from hearth.cli import TerminalUI
 from hearth.config import Settings
 from hearth.llm import Completion, ToolCall
@@ -230,6 +230,60 @@ def test_a_yes_lets_the_tool_look(tmp_path: Path, name: str) -> None:
     assert asked == [name]
 
 
+@pytest.mark.parametrize("refused", ["n", "readonly"])
+@pytest.mark.parametrize("name", [*CALLS, "bash"])
+def test_a_yes_is_for_one_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, refused: str
+) -> None:
+    looks: list[str] = []
+
+    def look(what: str) -> Exception:
+        looks.append(what)
+        return FileNotFoundError(what)
+
+    monkeypatch.setattr(sys.modules[__name__], "Contact", look)
+    policy, asked = asking("y", "n")
+    after_the_first: list[int] = []
+
+    class Model(ScriptedModel):
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            if asked and not after_the_first:
+                after_the_first.append(len(looks))
+                policy.set_mode("readonly" if refused == "readonly" else "ask")
+            return super().chat(messages, **kwargs)
+
+    second = CALLS.get(name, {"command": f"rm {SHARE}/note."})
+    model = Model(("read_file", {"path": f"{SHARE}/a.txt"}), (name, second))
+    agent = Agent(
+        client=model,  # type: ignore[arg-type]
+        settings=Settings(home=tmp_path / "home", max_steps=9),
+        policy=policy,
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    agent.run("go")
+    assert asked == ["read_file", name][: 1 if refused == "readonly" else 2]
+    assert after_the_first == [len(looks)] and looks  # it looked, then never again
+
+
+def test_older_pages_of_a_file_there_are_found_by_its_path_alone(
+    tmp_path: Path,
+) -> None:
+    agent = Agent(
+        client=ScriptedModel(),  # type: ignore[arg-type]
+        settings=Settings(home=tmp_path / "home"),
+        policy=PermissionPolicy("ask"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    path = f"{SHARE}/long.txt"
+    first, second = [{"content": f"{n}  {'x' * PAGES_KEPT}"} for n in (1, 2)]
+    agent._drop_older_pages(path, first["content"], first)
+    agent._drop_older_pages(path, second["content"], second)
+    assert first["content"] == page_removed(1, 1, "long.txt")
+    assert second["content"].startswith("2  x")
+
+
 def test_a_name_the_project_has_does_not_stand_in_for_it(tmp_path: Path) -> None:
     # A path that does not exist is read as the project's one file of that
     # name, but whether this one exists is not known.
@@ -252,7 +306,7 @@ def test_a_document_there_is_not_written_over(tmp_path: Path) -> None:
 def test_a_path_is_resolved_only_once_its_computer_is_allowed(ctx: ToolContext) -> None:
     with pytest.raises(OtherComputerError, match="on another computer, nas"):
         ctx.resolve(f"{SHARE}/x")
-    ctx.computers.add("nas")
+    ctx.computer = "nas"
     with pytest.raises(Contact):
         ctx.resolve(f"{SHARE}/x")
     with pytest.raises(OtherComputerError):

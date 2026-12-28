@@ -64,6 +64,7 @@ from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tokens import last_tokens, text_tokens
 from .tools import (
+    OtherComputerError,
     Tool,
     ToolContext,
     ToolError,
@@ -1801,9 +1802,13 @@ class Agent:
                 if decision.declined:
                     self._declined = tool.name
                 return self._fail(call, "denied", decision.reason, tool)
-            if computer := tool.computer(args, cwd):
-                self.ctx.computers.add(computer)
-            result = tool.run(args, self.ctx)
+            # For this call alone: the steps before the next question, such as
+            # correcting a mistyped name, look at paths too.
+            self.ctx.computer = tool.computer(args, cwd)
+            try:
+                result = tool.run(args, self.ctx)
+            finally:
+                self.ctx.computer = None
         except ToolError as exc:
             # An error can hold the server's own text, which for such a tool
             # can be someone else's: mcp-server-fetch quotes a site's whole
@@ -1888,6 +1893,8 @@ class Agent:
             return
         try:
             key = str(self.ctx.resolve(path))
+        except OtherComputerError:
+            key = path  # it is not to be looked at once the call is over
         except (OSError, ValueError):
             return
         # The new page's message is filled in from result once this returns.

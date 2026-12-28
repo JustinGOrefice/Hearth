@@ -147,14 +147,13 @@ On Windows, reading a file on another computer asks as well, such as
 `\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
 tools: Windows connects to that computer, and may sign in there with your
 account. Hearth does not open such a path, or check that it is there, before you
-have allowed a call that uses that computer. In a file tool, `a` covers that tool
-and that computer only; in `bash` each such command asks. Files on the computer
-that your home folder is on, or the folder Hearth is working in (`cd` changes it),
-are read without a question, and `\\wsl.localhost` is your own computer. So are
-those on a mapped drive (`Z:`) or behind a link: only the path's text tells. In
-Git Bash a search for `//TODO` looks like such a path and asks too; `// TODO` does
-not. An option that reads the names of files from a list, such as
-`wc --files0-from`, asks as well.
+have allowed the call. In a file tool, `a` covers that tool and that computer
+only; in `bash` each such command asks. `\\wsl.localhost` is your own computer.
+Files on the computer that your home folder is on, or the folder Hearth is working
+in (`cd` changes it), are read without a question. So are those on a mapped drive
+(`Z:`) or behind a link: only the path's text tells. In Git Bash a search for
+`//TODO` looks like such a path and asks too; `// TODO` does not. An option that
+reads the names of files from a list, such as `wc --files0-from`, asks as well.
 File writes, commands that can change things, web requests and saving
 to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
