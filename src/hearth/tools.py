@@ -137,6 +137,21 @@ _HARMLESS_REDIRECT = re.compile(
     r"(?:(?<![^ \t;|&()])[0-9])?(?:&>>?|>>?|>\|)[ \t]*/dev/null(?=$|[ \t;|&)])"
     r"|(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
+# A whole command in which each `$` is plain text: in single quotes, after a
+# backslash, or before one of the characters named here, as in `grep "foo$"`.
+# Before anything else it starts an expansion, or might.
+_PLAIN_DOLLARS = re.compile(
+    r"""(?:[^\\'"$]|\\.|'[^']*'|\$(?=[ \t;|&]|\Z)"""
+    r"""|"(?:[^\\"$]|\\.|\$(?=["\\/) \t]))*+")*+""",
+    re.DOTALL,
+)
+# Quoted text, in which bash expands no braces and a space ends no word.
+_QUOTED = re.compile(r"""\\.|'[^']*'|"(?:[^\\"]|\\.)*+\"""", re.DOTALL)
+# Characters that are syntax to bash and plain letters to shlex. With a
+# parenthesis a command can define a function, whose name then runs any program.
+# A `<` ends the word before it, so the option in `--comp</dev/null` is `--comp`.
+# After a space it hides nothing, as in `wc -l < a.txt`.
+_SPLITS_WORDS = re.compile(r"[()]|[^ \t<]<")
 _CWD_MARKER = "__HEARTH_CWD__"
 _CWD_END = "__HEARTH_CWD_END__"
 _CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
@@ -1241,11 +1256,39 @@ def _signal(pids: Iterable[int], signum: int) -> None:
             pass  # it has ended, or its number is another user's by now
 
 
+def _bash_reads_otherwise(command: str) -> bool:
+    """Whether bash may make other words of the command than those it shows.
+
+    An option that bash puts together itself, from a variable or from braces,
+    is not in the words that `is_read_only_command` looks at. Wildcards and `~`
+    are not looked for.
+    """
+    # Git Bash gets the command as a Windows argument, in which it reads `\\`
+    # as `\`. So what it runs is not quoted the way the command shows.
+    if "\\\\" in command or not _PLAIN_DOLLARS.fullmatch(command):
+        return True
+    unquoted = _QUOTED.sub("_", command)
+    if _SPLITS_WORDS.search(unquoted):
+        return True
+    for word in re.split(r"[ \t]", unquoted):
+        # Braces are expanded for a list or a range, so `{}` and `HEAD@{1}`
+        # stay as they are. From the first { to the last }, because bash may
+        # pass over a } before the comma: `{a},b}` is `a}` and `b`.
+        inside = word.partition("{")[2].rpartition("}")[0]
+        if "," in inside or ".." in inside:
+            return True
+    return False
+
+
 def is_read_only_command(command: str) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
     # A space in place of each, so that removing one never joins two words.
     command = _HARMLESS_REDIRECT.sub(" ", command)
-    if not command.strip() or _UNSAFE_SHELL.search(command):
+    if (
+        not command.strip()
+        or _UNSAFE_SHELL.search(command)
+        or _bash_reads_otherwise(command)
+    ):
         return False
     for segment in re.split(r"&&|\|\||;|\|", command):
         try:

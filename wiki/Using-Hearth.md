@@ -130,8 +130,13 @@ nothing to go on with. With `hearth -c -p "request"` it is saved, and
 **Permissions.** In `ask` mode (the default), reads run freely. That includes a
 `bash` command whose programs only read (such as `ls`, `grep`, `find` or
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
-`> file` is not. File writes, commands that can change things, web requests
-and saving to memory ask first: answer `y`, `n`, or `a` to allow that tool for
+`> file` is not. Nor is one with a variable or a list in braces, such as
+`ls $HOME` or `ls {a,b}`, because bash fills those in, and what runs can be
+something else than what the command shows. The same goes for two backslashes in
+a row, and outside quotes for a parenthesis or a `<` with no space before it.
+`ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine.
+File writes, commands that can change things, web requests and saving
+to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
 `always`, ends the turn: nothing else the model asked for in that reply runs,
 and you get the prompt back to say what to do instead. The prompt shows characters a terminal would not, such
