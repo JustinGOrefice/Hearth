@@ -545,6 +545,7 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "watch rm -rf x ~", "flock /tmp/l rm -rf x ~", "parallel rm -rf ::: x ~",
      "someprogram rm -rf x ~", "sh -c rm\\ -rf\\ x\\ ~", "sh -c 'setsid rm -rf x ~'",
      'bash -lc "rm -rf x "$HOME""', "bash <<'EOF'\nrm -rf x ~\nEOF", "cat <<EOF | sh\nsudo rm -rf x ~\nEOF",
+     "$'rm' -rf x ~", 'echo hi;$"rm" -rf x /', "rm -rf x $'/'", "r'm' -rf x \\/",
      # Everything in the folder, by its hidden names too.
      "rm -rf ~/{*,.*}", "rm -rf $HOME/.*", 'rm -rf "${HOME:?}"/*',
      # A redirect or a substitution does not end the command.

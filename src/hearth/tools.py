@@ -122,7 +122,9 @@ _WORD = re.compile(
     r"""(?<!\S)\#[^\n]* | ( (?: '[^']*'? | "(?:\\.|[^"\\])*"? | \\. | [^\s\\'";|&()<>] )+ )""",
     re.DOTALL | re.VERBOSE,
 )
-_QUOTES = re.compile(r"""'([^']*)'?|"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL)
+_QUOTES = re.compile(
+    r"""\$?'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL
+)
 _HEREDOC = re.compile(r"<<(?!<)[^\n]*\n")
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
