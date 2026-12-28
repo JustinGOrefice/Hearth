@@ -2340,6 +2340,15 @@ def test_only_the_latest_readings_are_kept() -> None:
     assert readings.find("another-NPU", cat, "what?", new=False) is None
 
 
+def test_a_reading_is_kept_for_a_message_with_half_an_emoji() -> None:
+    # An editor that cuts a text short can cut an emoji in two. The message is
+    # in every later request, and each of them failed (#395).
+    readings, cat = Readings(), {"data": "Y2F0"}
+    readings.keep(NPU, cat, "what? \ud83d", {"read": "a cat"})
+    assert readings.find(NPU, cat, "what? \ud83d", new=True) == {"read": "a cat"}
+    assert readings.find(NPU, cat, "what?", new=True) is None
+
+
 def test_stopping_the_agent_stops_lemonade(serve, tmp_path: Path) -> None:
     sent = {"chunks": 0}
 

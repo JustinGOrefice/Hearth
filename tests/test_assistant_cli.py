@@ -920,6 +920,22 @@ def test_one_shot_reports_an_unexpected_error_and_logs_where(
     assert "Traceback" in log.read_text() and "in breaks" in log.read_text()
 
 
+def test_the_debug_log_takes_an_error_with_any_character(
+    tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # An error while the turn's own error was written ended the session (#395).
+    class Raises:
+        settings = Settings(debug_log=tmp_path / "debug.log")
+
+        def run(self, text: str) -> str:
+            raise RuntimeError("cannot open caf\udce9.txt")
+
+    assert cli.run_turn(Raises(), "x", ui) is None  # type: ignore[arg-type]
+    assert "Where it happened is in" in output(ui)
+    log = (tmp_path / "debug.log").read_text(encoding="utf-8")
+    assert "RuntimeError: cannot open caf\\udce9.txt" in log
+
+
 def test_an_unwritable_debug_log_does_not_end_the_session(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1174,6 +1190,44 @@ def test_output_is_utf8_when_redirected(monkeypatch: pytest.MonkeyPatch) -> None
     print("✗", file=sys.stderr, flush=True)
     assert out.getvalue().endswith("● read_file ⎿ ✗\n".encode())
     assert err.getvalue() == "✗\n".encode()
+
+
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_output_takes_what_utf8_has_no_bytes_for(
+    monkeypatch: pytest.MonkeyPatch, errors: str
+) -> None:
+    # On Linux standard output is UTF-8 already, and strict or, in some
+    # locales, nearly so. Hearth ended at once in a folder whose name is not
+    # UTF-8, and half an emoji in a reply ended the turn (#395).
+    out, err = io.BytesIO(), io.BytesIO()
+    for name, buffer, how in (
+        ("stdout", out, errors),
+        ("stderr", err, "backslashreplace"),
+    ):
+        stream = io.TextIOWrapper(buffer, encoding="utf-8", errors=how, newline="\n")
+        monkeypatch.setattr(f"sys.{name}", stream)
+    cli.write_utf8()
+    cli.TerminalUI(color=False).info("Working in caf\udce9 \ud83d 😀")
+    print("caf\udce9", file=sys.stderr, flush=True)
+    assert out.getvalue() == "Working in caf? ? 😀\n".encode()
+    assert err.getvalue() == b"caf\\udce9\n"
+
+
+def test_a_typed_byte_that_is_not_utf8_does_not_end_the_session(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient(
+            "http://lemonade.test/v1", transport=fake_lemonade(asked=asked)
+        ),
+    )
+    typed = io.BytesIO(b"read caf\xe9.txt\nthanks\n")
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(typed, encoding="utf-8"))
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    assert asked == ["read caf\ufffd.txt", "thanks"]
 
 
 # Messages of several lines (#162)

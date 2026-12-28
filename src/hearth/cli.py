@@ -1009,12 +1009,18 @@ def write_utf8() -> None:
     has no ●, ⎿ or ✗: the first one stopped the program with
     UnicodeEncodeError, after the work but before anything was saved. A
     console already gets UTF-8, as does everything on Python 3.15 and later.
+
+    Neither may refuse a character that UTF-8 has no bytes for, as one in a
+    file's name (#395): standard output shows a ? for it. Standard error, when
+    it is UTF-8 already, writes it as an escape.
     """
     for stream in (sys.stdout, sys.stderr):
         encoding = (getattr(stream, "encoding", None) or "").lower()
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure and encoding.replace("-", "").replace("_", "") != "utf8":
             reconfigure(encoding="utf-8", errors="replace")
+        elif reconfigure and stream is sys.stdout:
+            reconfigure(errors="replace")
 
 
 PORTS = {"lemonade": DEFAULT_PORT, "ollama": OLLAMA_PORT}
@@ -2519,7 +2525,9 @@ def run_turn(
         if log := agent.settings.debug_log:
             # The log itself can be what failed, such as a folder that's gone.
             try:
-                with log.open("a", encoding="utf-8") as handle:
+                with log.open(
+                    "a", encoding="utf-8", errors="backslashreplace"
+                ) as handle:
                     handle.write(f"!!! ERROR\n{traceback.format_exc()}")
             except OSError as error:
                 message += f"\nCould not write to {log}: {error}"
@@ -2702,6 +2710,10 @@ def repl(
 
 def main(argv: Sequence[str] | None = None) -> int:
     write_utf8()
+    # A byte that is not UTF-8, as in `ls | hearth`, comes in as Python gives it
+    # in a file's name; on most Linux systems it ended the session (#395).
+    if reconfigure := getattr(sys.stdin, "reconfigure", None):
+        reconfigure(errors="surrogateescape")
     args = parse_args(argv)
     ui = TerminalUI()
     try:

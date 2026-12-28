@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import reminders
+from .config import encode_text
 from .images import as_saved
 
 # Saved conversations kept; older ones are deleted when a newer one is saved.
@@ -151,7 +152,7 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
             session.id = secrets.token_hex(3)
             path = folder / session.file_name
         text = json.dumps(session.to_json(), ensure_ascii=False, indent=1)
-        data = text.encode("utf-8")
+        data = encode_text(text)  # a file's name can hold what UTF-8 can't (#395)
         handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
         try:
             # mkstemp makes the file 0600 already.

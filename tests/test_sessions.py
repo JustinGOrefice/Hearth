@@ -895,3 +895,73 @@ def test_a_file_that_cannot_be_deleted_does_not_fail_the_save(
     path = sessions.save(new, folder, keep=1)
     assert user_texts(sessions.load(path).messages) == ["hi"]
     assert held.exists()
+
+
+# Characters UTF-8 has no bytes for, as in a file name that is not UTF-8 (#395)
+
+
+def test_what_utf8_has_no_bytes_for_is_saved_as_a_stand_in(tmp_path: Path) -> None:
+    folder = tmp_path / "s"
+    text = "read caf\udce9.txt \ud83d, \ud83d\ude00 and 😀"
+    shown = "read caf\ufffd.txt \ufffd, 😀 and 😀"
+    session = sessions.Session(
+        cwd=tmp_path / "odd\udce9",
+        messages=[{"role": "user", "content": text}],
+        todos=[{"content": text, "status": "pending"}],
+    )
+    path = sessions.save(session, folder)
+    # Saved again, it is this Hearth's own file, not one that another changed.
+    assert sessions.save(session, folder) == path
+    loaded = sessions.load(path)
+    assert loaded.messages == [{"role": "user", "content": shown}]
+    assert loaded.todos[0]["content"] == loaded.title == shown
+    assert session.messages[0]["content"] == text
+
+
+def test_a_file_name_that_is_not_utf8_does_not_end_the_session(
+    settings: Settings, project: Path, ui: cli.TerminalUI
+) -> None:
+    # On Linux the file is really named b"caf\xe9.txt", as in an old archive.
+    # NTFS takes the character itself.
+    try:
+        (project / "caf\udce9.txt").write_text("x", encoding="utf-8")
+    except OSError:
+        pytest.skip("this file system takes only names that are UTF-8")
+    sent: list[list[dict[str, Any]]] = []
+    plain = lemonade(sent)
+    glob = {
+        "index": 0,
+        "id": "c1",
+        "function": {"name": "glob", "arguments": '{"pattern": "*.txt"}'},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = plain.handle_request(request)
+        if len(sent) != 1:
+            return answer
+        chunk = {"choices": [{"index": 0, "delta": {"tool_calls": [glob]}}]}
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n")
+
+    agent = Agent(
+        client=LemonadeClient(
+            "http://lemonade.test/v1", transport=httpx.MockTransport(handler)
+        ),
+        settings=settings,
+        policy=PermissionPolicy("ask"),
+        cwd=project,
+        ui=ui,
+    )
+    recorder = cli.Recorder(agent, ui)
+    for text in ("Which files are there?", "Thanks."):
+        assert cli.run_turn(agent, text, ui) == "Hello from the NPU"
+        recorder.save()
+    assert len(sent) == 3
+    [path] = saved(settings)
+    loaded = sessions.load(path).messages
+    assert user_texts(loaded) == ["Which files are there?", "Thanks."]
+    for messages in (*sent[1:], loaded):
+        [listed] = [m["content"] for m in messages if m["role"] == "tool"]
+        assert listed.startswith("caf\ufffd.txt\n")
+    # In memory the name is as the file has it, so it still opens the file.
+    [listed] = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert listed.startswith("caf\udce9.txt\n")
