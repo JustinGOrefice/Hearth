@@ -381,6 +381,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   read `*.{json,toml}` as a choice, as a shell does, where they used to match
   nothing. A `grep` that finds
   nothing says how many files it searched and that it was case-sensitive.
+  Files it did not search are not in that count: large ones and PDF and Office
+  files are named instead.
   What `glob` finds ends with how many files there are, such as `(4 files)`:
   gpt-oss counted a list of four files as three, every time. `grep` gives no
   such count: with one, gpt-oss got calls and feeds counted right in 6 of 12
