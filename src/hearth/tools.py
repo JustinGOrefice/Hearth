@@ -419,6 +419,8 @@ class Tool(ABC):
         missing = [k for k in self.parameters.get("required", []) if k not in args]
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
+        if ctx and self.kind(args) == "write":
+            _refuse_document(str(args.get("path") or "."), ctx)
 
     def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Rename arguments a model gives under other names this tool can read.
@@ -574,6 +576,28 @@ def suggest_tool(name: str, available: Iterable[str]) -> str | None:
         return guess
     close = difflib.get_close_matches(name.lower(), available, n=1, cutoff=0.6)
     return close[0] if close else None
+
+
+def _refuse_document(given: str, ctx: ToolContext) -> None:
+    """Raise ToolError for a PDF or Office file, there or not, as one to write.
+
+    read_file reads these formats (#165) and no tool writes them: write_file
+    put bare text in place of a Word file and said "Replaced" (#385). Part of
+    check_args, so the user is not asked to allow what cannot be done.
+    """
+    try:
+        # Windows drops dots and spaces from the end of a name, so writing
+        # "new.docx." makes new.docx. resolve keeps them on a file that is not
+        # there yet, and abspath gives the name Windows will use.
+        path = Path(os.path.abspath(ctx.resolve(given)))
+    except (OSError, ValueError):  # a broken path, for run to report
+        return
+    if is_document(path) and not path.is_dir():
+        raise ToolError(
+            f"Hearth can read {path.suffix.lower()} files but not write them, so "
+            f"nothing was written to {path.name}. Tell the user so; to save text, "
+            "write a .md, .txt or .csv file"
+        )
 
 
 def _is_kind(path: Path, kind: PathKind) -> bool:
@@ -1695,9 +1719,13 @@ def _whole_word(text: str) -> re.Pattern[str]:
 def _whole_text(path: Path) -> str | None:
     """A file's text as it is on disk, or None for one that should not be rewritten.
 
-    That is a link, a file over 2 MB, a binary file, and one that is not
-    UTF-8. Line endings are kept as they are.
+    That is a link, a file over 2 MB, a binary file, one that is not UTF-8,
+    and a PDF or Office file: a PDF can be all ASCII, and holds the length of
+    its text and where each part starts (#385). Line endings are kept as they
+    are.
     """
+    if is_document(path):
+        return None
     try:
         if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
             return None

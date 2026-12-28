@@ -222,6 +222,12 @@ be up to 50 MB.
   found: this PDF may be scanned images"). `read_file` does not read text
   from images, but a model that reads images can be shown a picture of the
   page (see [Images](#images)).
+- **Only read.** Hearth's tools cannot change these files or make new ones.
+  If the model tries, the call is refused before you are asked about it, and
+  a file that is there stays as it was. The model is told to say so to you,
+  and that it can save text as a `.md`, `.txt` or `.csv` file. Renaming
+  something across a folder with `replace_in_files` passes over these files.
+  Shell commands are not checked for this.
 - **Not searched.** `glob` finds these files by name, but `grep` does not
   look inside them.
 - Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
