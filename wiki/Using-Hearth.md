@@ -204,6 +204,13 @@ Windows allows no colon in a file name, so a call to write `Recipe: Lentil soup.
 there is refused before you are asked about it, and the model is told why. The
 text used to go into a hidden part of an empty file named `Recipe` (#387).
 
+A file's name can hold bytes that are not UTF-8, as on old disks and in old
+archives on Linux. The model and the saved conversation get `�` for each, and
+the terminal shows `?`. Such a name used to end the session (#395). The model
+can't open the file by the name it was given, so rename the file first. In a
+folder with such a name, `hearth --continue` and `--resume` don't find the
+conversations you had there (#422).
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has
