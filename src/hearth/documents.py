@@ -544,23 +544,24 @@ def _shown_time(section: _Section, first_day: int, number: float) -> str:
     if seconds or section.seconds:
         after += f":{seconds:02}"
     kind = section.kind
+    amount = number < 366  # less than a year of days
     # A day without a month or year mostly counts days, as in d" days "h:mm, or
     # names what WEEKDAY() gives, as in dddd. So less than a year of them is no
     # date in 1900: 12 stays 12, and with a time they are given in hours, as
     # below.
-    if number < 366 and kind == "day":
+    if amount and kind == "day":
         return ""
-    if number < 366 and kind == "day and time":
+    if amount and kind == "day and time":
         kind = "time"
+    clock = f"{hours:02}{after}"
+    if kind == "time" and number < 1:
+        return clock
     # A time of day (h:mm) leaves out whole days without a sign of it, and a
     # reader should know of them. Less than a year of them is taken for hours
     # added up, and all are given: 37:30, where the cell shows 13:30. More is a
     # moment, given with the date the cell leaves out.
-    if kind == "duration" or (kind == "time" and 1 <= number < 366):
+    if kind == "duration" or (amount and kind == "time"):
         return f"{day * 24 + hours}{after}"
-    clock = f"{hours:02}{after}"
-    if kind == "time" and number < 1:
-        return clock
     day += first_day
     if day > _LAST_DAY:
         return ""
