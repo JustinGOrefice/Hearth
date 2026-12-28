@@ -2572,30 +2572,72 @@ class GlobTool(Tool):
     path_kind = "folder"
     shows_state = True
 
+    def summary(self, args: dict[str, Any]) -> str:
+        """With the folder, which repair may have taken out of the pattern."""
+        pattern, path = super().summary(args), args.get("path")
+        return f"{pattern} in {path}" if path else pattern
+
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
         return result == NO_FILES
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        """Search the folder that a pattern leads to: .. for ../*.pdf (#388).
+
+        Patterns are matched inside the folder searched, so that one and a whole
+        path found nothing. The folder becomes the path here, for the permission
+        check and the user to see, and is corrected if wrong as any path is.
+        """
+        folder, rest = self._leads_to(args, ctx)
+        if folder and not _is_root(folder, ctx.cwd):
+            args = {**args, "path": folder.rstrip("/"), "pattern": rest}
+        return super().repair(args, ctx)
+
+    def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
+        """Refuse a pattern such as /**/*.py as well, which repair leaves alone:
+        a search of the whole disk can take minutes (#388)."""
+        super().check_args(args, ctx)
+        if ctx is None:
+            return
+        try:
+            folder, _ = self._leads_to(args, ctx)
+        except (OSError, ValueError):  # a broken path, for run to report
+            return
+        if folder and _is_root(folder, ctx.cwd):
+            pattern = str(args["pattern"])
+            start, _ = _split_pattern(pattern, os.name == "nt")
+            raise ToolError(
+                f"{pattern} would search the whole disk. Give the folder to search "
+                f"in path, or leave out the {start} at the start of the pattern"
+            )
+
+    def _leads_to(self, args: dict[str, Any], ctx: ToolContext) -> tuple[str, str]:
+        """The folder the pattern leads to, from the path given, and what is
+        left of the pattern. Two empty strings when it leads nowhere else."""
+        pattern, given = str(args.get("pattern")), str(args.get("path") or "")
+        windows = os.name == "nt"
+        folder, rest = _split_pattern(pattern, windows)
+        if folder.startswith("~/") or _is_whole(folder, windows):
+            if given and not _TWO_SLASHES.match(given):
+                # Beside a path outside the working directory, it may begin as
+                # the names found there do. run matches such a one (#355).
+                fixed, _ = super().repair(args, ctx)
+                shown = _folder_shown(ctx.resolve(str(fixed["path"])), ctx)
+                if shown and any(q.startswith(shown) for q in _patterns(pattern)):
+                    return "", ""
+        elif folder:
+            folder = posixpath.join(given, folder)
+            if _TWO_SLASHES.match(folder):  # see _split_pattern
+                return "", ""
+        return folder, rest
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.is_dir():
             raise ctx.missing("folder", root)
-        patterns = _expand_braces(str(args["pattern"]))
-        files = list(_walk_files(root))
-
-        def matching(name_of: Callable[[Path], str], patterns: list[str]) -> list[Path]:
-            return [
-                p for p in files if any(_glob_match(name_of(p), q) for q in patterns)
-            ]
-
         name_of = ctx.names_in(root)
-        matches = matching(lambda p: p.relative_to(root).as_posix(), patterns)
-        if not matches:
-            # A pattern taken from the names given below begins with the folder
-            # searched: src/app/*.py, with src as the folder. Only such a one,
-            # as */*.py would find src/top.py, which is in no folder of src.
-            folder = name_of(root / "x")[:-1]
-            named = [q for q in patterns if q.startswith(folder)]
-            matches = matching(name_of, named)
+        matches = list(_matching(root, _patterns(str(args["pattern"])), ctx))
         if not matches:
             return NO_FILES
         matches.sort(key=_mtime, reverse=True)
@@ -2639,6 +2681,102 @@ def _expand_braces(pattern: str, most: int = 64) -> list[str]:
             break
         patterns = expanded
     return patterns
+
+
+# The ./ a model writes before a pattern, once or more.
+_THIS_FOLDER = re.compile(r"\A(?:\./+)+")
+_PATTERN_WILDCARD = re.compile(r"[*?\[{]")
+# How a path to a folder on another computer begins: //server/share.
+_TWO_SLASHES = re.compile(r"[\\/]{2}")
+
+
+def _patterns(text: str) -> list[str]:
+    """The patterns to match files against, for one as a model writes it."""
+    return [_clean_pattern(q, os.name == "nt") for q in _expand_braces(text)]
+
+
+def _clean_pattern(pattern: str, windows: bool) -> str:
+    """A pattern written as the names it is matched against are (#388).
+
+    ./src/*.py is src/*.py, and so is src\\*.py on Windows. Elsewhere a file's
+    name can have a backslash in it.
+    """
+    if windows:
+        pattern = pattern.replace("\\", "/")
+    return _THIS_FOLDER.sub("", pattern)
+
+
+def _is_whole(path: str, windows: bool) -> bool:
+    """Whether a path or a pattern begins at the top of a disk."""
+    return path.startswith("/") or (
+        windows and re.match(r"[A-Za-z]:/", path) is not None
+    )
+
+
+def _split_pattern(pattern: str, windows: bool) -> tuple[str, str]:
+    """The folder a pattern leads to, ending in a slash, and the pattern in it.
+
+    That is what stands before the first wildcard, when it is a whole path,
+    begins with ~/ or has a `..` in it. For any other pattern, such as
+    src/*.py, the folder is empty. So it is for //server/share/*.py: a folder
+    on another computer has to be named in path. Goes by the text alone.
+    """
+    text = _clean_pattern(pattern, windows)
+    wildcard = _PATTERN_WILDCARD.search(text)
+    end = text.rfind("/", 0, wildcard.start() if wildcard else len(text)) + 1
+    folder = text[:end]
+    leads_out = (
+        _is_whole(folder, windows)
+        or folder.startswith("~/")
+        or ".." in folder.split("/")
+    )
+    if not leads_out or _TWO_SLASHES.match(text):
+        return "", pattern
+    return folder, text[end:]
+
+
+def _is_root(folder: str, cwd: Path) -> bool:
+    """Whether a folder is the top of a disk, by its text alone."""
+    path = os.path.normpath(os.path.join(cwd, os.path.expanduser(folder)))
+    return not os.path.splitdrive(path)[1].strip(os.sep)
+
+
+def _folder_shown(folder: Path, ctx: ToolContext) -> str:
+    """How the names begin that a search of a folder gives: src/, or nothing
+    for the working directory."""
+    return ctx.names_in(folder)(folder / "x")[:-1]
+
+
+def _matching(root: Path, patterns: list[str], ctx: ToolContext) -> Iterator[Path]:
+    """The files under root, or root itself if it is a file, that match a pattern.
+
+    A pattern is matched against the path inside the folder searched, or against
+    the file's whole path if it is one itself. When no file matches so, one
+    taken from the names that glob and grep give may: src/app/*.py, with src as
+    the folder. Only one that begins with that folder, as */*.py would find
+    src/top.py, which is in no folder of src (#355). For a file given alone any
+    may, since there is no other file to find by mistake.
+    """
+    alone = root.is_file()
+    folder = root.parent if alone else root
+    name_of = ctx.names_in(folder)
+    begins = _folder_shown(folder, ctx)
+    named = [q for q in patterns if alone or (begins and q.startswith(begins))]
+    whole = [q for q in patterns if _is_whole(q, os.name == "nt")]
+    by_path = any("/" in q for q in patterns)  # else the name alone decides
+    found = False
+    by_name: list[Path] = []
+    for file in [root] if alone else _walk_files(root):
+        inside = file.relative_to(folder).as_posix() if by_path else file.name
+        if any(_glob_match(inside, q) for q in patterns) or any(
+            _glob_match(file.as_posix(), q) for q in whole
+        ):
+            found = True
+            yield file
+        elif not found and any(_glob_match(name_of(file), q) for q in named):
+            by_name.append(file)
+    if not found:
+        yield from by_name
 
 
 def _glob_match(relative: str, pattern: str) -> bool:
@@ -2694,11 +2832,14 @@ class GrepTool(Tool):
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.exists():
             raise ctx.missing("file or folder", root)
-        # *.{py,md} is a choice, as glob reads it: fnmatch alone has no braces
-        # and matched no file at all (#82).
-        include = args.get("include")
-        includes = _expand_braces(str(include)) if include else []
-        files = [root] if root.is_file() else _walk_files(root)
+        # Read as glob reads its pattern: fnmatch alone has no braces, and
+        # *.{py,md} matched no file at all (#82). Nor did src/*.py, compared with
+        # the file's name (#388).
+        files: Iterable[Path]
+        if include := args.get("include"):
+            files = _matching(root, _patterns(str(include)), ctx)
+        else:
+            files = [root] if root.is_file() else _walk_files(root)
         searched = 0
         name_of = ctx.names_in(root.parent if root.is_file() else root)
         more = "... (more matches not shown; narrow the search)"
@@ -2709,8 +2850,6 @@ class GrepTool(Tool):
         results: list[str] = []
         size = 0
         for file in files:
-            if includes and not any(fnmatch.fnmatch(file.name, q) for q in includes):
-                continue
             name = name_of(file)
             searched += 1
             used = left_out = 0
