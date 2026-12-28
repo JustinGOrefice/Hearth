@@ -3474,6 +3474,9 @@ def test_an_agent_made_again_knows_the_tools_of_a_stopped_mail_server() -> None:
     assert outside_in_steps(replies, {}, {OUTSIDE}) == OUTSIDE
     other = [{"role": "assistant", "content": step.replace("read_email", "list")}]
     assert outside_in_steps(other, {}, {OUTSIDE}) is None
+    # Another server's tool that has the name now does not hide it.
+    taken = McpTool(Host(), "mail_read", "email", "", {}, name=OUTSIDE)
+    assert outside_in_steps(replies, {OUTSIDE: taken}, {OUTSIDE}) == OUTSIDE
 
 
 def test_a_forward_in_the_same_reply_as_the_read_is_checked_after_it(
