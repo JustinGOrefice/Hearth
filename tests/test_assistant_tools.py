@@ -4011,6 +4011,8 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("npm create vite a", "npm create vite b"),
         ("npm.cmd test", "npm.cmd test -- --watch"),
         ("npx eslint@9 .", "npx eslint@9 src"),
+        ("pnpm exec eslint", "pnpm exec eslint src"),
+        ("yarn exec eslint .", "yarn exec eslint"),
         ("make", "make"),
         ("go run .", "go run . -v"),
         ("bun run start", "bun run start"),

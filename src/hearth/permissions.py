@@ -207,7 +207,8 @@ def _covered(words: list[str], runners: int = 0) -> int | None:
     if {(program, *words[1:2]), (program, *words[1:3])} & RUN_ANYTHING:
         return None
     if program in ANY_PROGRAM and words[1:2]:
-        if _program_name(words[1]) in WRAPPER_PROGRAMS - SCRIPT_NAMES:
+        no_program = SCRIPT_NAMES | RUNNER_SUBCOMMANDS  # `pnpm exec eslint`
+        if _program_name(words[1]) in WRAPPER_PROGRAMS - no_program:
             return None
     if words[1:2] and words[1] in CREATES.get(program, ()):
         return 3 if len(words) > 2 else None
