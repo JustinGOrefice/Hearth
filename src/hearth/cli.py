@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -482,13 +483,32 @@ def _visible(text: str) -> str:
     Control characters (newlines and tabs too), invisible format characters
     (such as bidirectional overrides and zero-width spaces) and spaces other
     than the plain one can move the cursor, recolour, reorder or hide text, so
-    the terminal would not show what is really there (#90). They are written
-    as Python writes them, as in repr. When anything is escaped, a backslash is
-    doubled too, so that a shown \\n can only mean a newline.
+    the terminal would not show what is really there (#90). So can letters that
+    are drawn as nothing (_BLANK). They are written as Python writes them, as in
+    repr. When anything is escaped, a backslash is doubled too, so that a shown
+    \\n can only mean a newline.
     """
-    if text.isprintable():
+    hidden = [not c.isprintable() for c in text]
+    for found in _BLANK.finditer(text):
+        at = found.start()
+        # One after a symbol asks for its picture, as in many an emoji.
+        picture = found[0] == "\ufe0f" and unicodedata.category(text[at - 1]) == "So"
+        hidden[at] = not (at and picture)
+    if not any(hidden):
         return text
-    return "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in text)
+    return "".join(
+        ascii(c)[1:-1] if hide else "\\\\" if c == "\\" else c
+        for c, hide in zip(text, hidden, strict=True)
+    )
+
+
+# Characters that Python calls printable and a terminal draws as nothing or as a
+# space: fillers of Hangul, Khmer, Mongolian and Braille, and the marks that pick
+# a variant of the letter before them. Ten of those can spell ten letters.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f"
+    "\uffa0\U000e0100-\U000e01ef]"
+)
 
 
 # Control characters: C0 but for tab and newline, DEL, and C1, where \x9b
@@ -531,7 +551,33 @@ def _describe_call(tool: Tool, args: dict[str, Any]) -> str:
     when = _describe_times(tool, args)
     if isinstance(tool, McpTool) and (send := _describe_send(args, when)):
         return send
+    if not isinstance(tool, McpTool):
+        shown = {k: _cut(v) if k in _FILE_TEXT else v for k, v in _edit(args).items()}
+        return "\n  ".join([*when, _as_json(shown)])
     return "\n  ".join([*when, _describe_args(args)])
+
+
+# The arguments of Hearth's own tools that hold a file's text. Only these are
+# cut in a question: a path, an address, a search or a fact can have the part
+# that matters at its end.
+_FILE_TEXT = {"content", "old_text", "new_text"}
+
+
+def _edit(args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments, where an edit's two texts begin alike for so long that a
+    cut would hide the change: then from shortly before it."""
+    old, new = args.get("old_text"), args.get("new_text")
+    if not isinstance(old, str) or not isinstance(new, str):
+        return args
+    skip = len(os.path.commonprefix([old, new])) - 40
+    if skip < 100:
+        return args
+    alike = f"({skip:,} characters that stay as they are) ..."
+    return {**args, "old_text": alike + old[skip:], "new_text": alike + new[skip:]}
+
+
+def _as_json(shown: dict[str, Any]) -> str:
+    return json.dumps(shown, indent=2).replace("\n", "\n  ")
 
 
 def _describe_args(args: dict[str, Any]) -> str:
@@ -544,7 +590,7 @@ def _describe_args(args: dict[str, Any]) -> str:
         else _cut(v)
         for k, v in args.items()
     }
-    return json.dumps(shown, indent=2).replace("\n", "\n  ")
+    return _as_json(shown)
 
 
 # Words of an argument's name that say who a message goes to: to,
@@ -556,8 +602,8 @@ _NAME_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 # How far into the arguments a recipient is looked for: Microsoft's mail
 # tools put them in a message inside the arguments.
 _SEND_DEPTH = 2
-# Text that starts as a JSON object does, after what a parser may skip.
-_OBJECT_TEXT = re.compile(r"[\s\ufeff]*\{")
+# Text that starts as a JSON object or list does, after what a parser may skip.
+_OBJECT_TEXT = re.compile(r"[\s\ufeff]*[\[{]")
 # What `_as_object` gives for such text that Python cannot read.
 _UNREAD = object()
 # A name in JSON text: a string with a colon after it.
@@ -602,8 +648,8 @@ def _label(name: str) -> str:
     """An argument's name at the start of a line. The model can make one up,
     so one with a space in it, or a letter that may look like one, is quoted:
     it cannot pass for words of Hearth's own."""
-    shown = _visible(name)
-    return shown if shown.isascii() and " " not in shown else json.dumps(name)
+    plain = name.isascii() and " " not in name
+    return _visible(name) if plain else json.dumps(name)
 
 
 def _send_fields(
@@ -652,6 +698,15 @@ def _send_fields(
                 rest[key] = left
         else:
             rest[key] = value
+            # A list of messages, each with recipients of its own.
+            for number, item in enumerate(inner if isinstance(inner, list) else ()):
+                found, not_read, _, _ = _send_fields(
+                    {f"{key}[{number}]": item},
+                    path,
+                    depth if isinstance(item, dict) else depth + 1,
+                )
+                recipients += found
+                unread += not_read
     return recipients, unread, subjects, rest
 
 
@@ -704,7 +759,7 @@ def _as_object(value: Any) -> Any:
             parsed = json.loads(value, parse_int=_whole)
         except (ValueError, RecursionError):
             return _UNREAD
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict | list):
             return parsed
     return value
 
@@ -914,7 +969,9 @@ def _squashed(name: str) -> str:
 
 
 def _cut(value: Any) -> Any:
-    return value if len(str(value)) <= 200 else str(value)[:200] + "..."
+    """The value, or the start of a long one and how much is not shown."""
+    more = len(str(value)) - 200
+    return value if more <= 0 else f"{str(value)[:200]}... ({more:,} more characters)"
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:

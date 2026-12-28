@@ -172,7 +172,12 @@ the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
 and you get the prompt back to say what to do instead. The prompt shows characters a terminal would not, such
 as a carriage return, an escape sequence or a newline, as escapes like `\r`,
 `\x1b` or `\n`, so a command cannot hide part of itself; a command that has any
-also shows each backslash doubled. A date or a time in a call's arguments is
+also shows each backslash doubled. A path, an address, a search or a fact is shown
+whole. Only a file's text is cut, at 200 characters, and the prompt says how many
+more there are; an edit is shown from where it changes something. If a path goes
+through a link, the prompt says where it leads, and `forget`, `remember` and
+`reminders` show the whole fact or reminder that would go.
+A date or a time in a call's arguments is
 also shown in words above them, as `Friday, December 25, 2026, 1:00 PM to
 2:00 PM`: see [Dates and times](MCP-Servers#dates-and-times). For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`

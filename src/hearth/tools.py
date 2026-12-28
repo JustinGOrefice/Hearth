@@ -7,6 +7,7 @@ and on the NPU each prompt token costs prefill time.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import difflib
 import fnmatch
 import functools
@@ -313,6 +314,22 @@ def other_computer(path: str, cwd: Path | None = None) -> str | None:
     return None if named in map(computer_named, own) else named
 
 
+def real_path(path: str, cwd: Path | None = None) -> str | None:
+    """Where a path leads, or None if that is what it says: a link in a project
+    can lead out of it, and git brings links along. Not looked for on another
+    computer."""
+    folder, path = str(cwd or Path.cwd()), os.path.expanduser(path)
+    if computer_named(folder) or computer_named(path):
+        return None
+    try:
+        given = os.path.join(os.path.realpath(folder), path)
+        real = os.path.realpath(given)
+    except (OSError, ValueError):
+        return None
+    says = os.path.normcase(os.path.normpath(given))
+    return None if os.path.normcase(real) == says else real
+
+
 @dataclass
 class ToolContext:
     cwd: Path
@@ -594,6 +611,10 @@ class Tool(ABC):
                 f"This may use files on another computer, {computer}. Windows "
                 "would connect to it, and may sign in there as you."
             )
+        path = args.get("path")
+        if self.kind(args) == "write" and isinstance(path, str) and path:
+            if real := real_path(path, cwd):
+                return f"Through a link or a short name, this is {real}"
         return ""
 
     def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
@@ -2117,6 +2138,11 @@ class ReplaceInFilesTool(Tool):
     def summary(self, args: dict[str, Any]) -> str:
         return f"{args.get('old', '')} -> {args.get('new', '')}"
 
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        if args.get("path"):
+            return super().confirm_note(args, cwd)
+        return f"In every file under {cwd or Path.cwd()}"
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         old, new = str(args["old"]), str(args["new"])
         if not old.strip():
@@ -2130,7 +2156,7 @@ class ReplaceInFilesTool(Tool):
         name_of = ctx.names_in(base)
         word = _whole_word(old)
         changed: list[str] = []
-        places = searched = in_longer = in_hidden = 0
+        places = searched = in_longer = in_hidden = in_linked = 0
         failed: list[str] = []
         other: list[str] = []  # files with old in them that are not UTF-8 (#389)
         damaged: list[str] = []  # and those that edit_file can't change either
@@ -2150,6 +2176,8 @@ class ReplaceInFilesTool(Tool):
             relative = file.relative_to(base)
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
+            elif file != root and not file.resolve().is_relative_to(root):
+                in_linked += found  # through a junction, which os.walk goes into
             elif encoding is None:
                 damaged.append(name_of(file))
             elif not utf8:
@@ -2178,6 +2206,11 @@ class ReplaceInFilesTool(Tool):
             )
         if in_hidden:
             left.append(f"Left alone: {_count(in_hidden, 'place')} in hidden folders.")
+        if in_linked:
+            left.append(
+                f"Left alone: {_count(in_linked, 'place')} in folders that are "
+                f"linked from here and not in {root}."
+            )
         if other:
             line = f"Left alone, not UTF-8: {', '.join(self._first(other))}."
             if _holds_a_name(old):
@@ -3614,6 +3647,11 @@ class RememberTool(Tool):
     )
     default_kind = "memory"
 
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        return _whole_fact(args, "replaces", ctx), ""
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         """Add the fact, and take out the one it corrects.
 
@@ -3743,11 +3781,26 @@ def _replaceable(old: str, fact: str) -> bool:
     return bool(memory.known([old], fact) or memory.alike([old], fact))
 
 
+def _whole_fact(args: dict[str, Any], key: str, ctx: ToolContext) -> dict[str, Any]:
+    """The arguments with the whole fact in place of the piece of it that args
+    gives, so that the user is asked about what will be taken out."""
+    facts = memory.read_facts(ctx.memory_path)
+    found = memory.find(facts, str(args.get(key) or ""))
+    if not found or not memory.same(facts, found):
+        return args
+    return {**args, key: memory.text_of(facts[found[0]])}
+
+
 class ForgetTool(Tool):
     name = "forget"
     description = "Remove a remembered fact that is wrong or no longer true."
     parameters = _obj(["fact"], fact=_str("Text of the fact to remove"))
     default_kind = "memory"
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        return _whole_fact(args, "fact", ctx), ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         text = " ".join(str(args["fact"]).split())
@@ -3870,6 +3923,21 @@ class RemindersTool(Tool):
         "with that number."
     )
     parameters = _obj([], cancel=_int("The number of a reminder to remove"))
+    # The reminder that the call being checked cancels, to show in the question.
+    _cancels = ""
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        self._cancels = ""
+        with contextlib.suppress(reminders.ReminderFileError, OSError):
+            for reminder in reminders.pending(ctx.reminders_file):
+                if str(args.get("cancel")).strip().lstrip("#") == str(reminder.id):
+                    self._cancels = f"{reminder.text}{repeats(reminder)}"
+        return args, ""
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This reminder: {self._cancels}" if self._cancels else ""
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "memory" if args.get("cancel") not in (None, "") else "read"
