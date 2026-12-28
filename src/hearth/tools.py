@@ -71,12 +71,14 @@ _EVERYTHING = (
     r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME\}/*)["']?"""
     r"""(?=$|[\s;|&()<>*`}\],])"""
 )
+# The program rm, also as /bin/rm, but not the option in `docker run --rm`.
+_RM = r"(?<![\w.-])rm"
 
 # Never run these, whatever the permission mode.
 BLOCKED_COMMANDS = [
     # rm of everything, with any options (-rf, --recursive, --no-preserve-root).
     # _removes_everything finds it among other names.
-    re.compile(r"\brm[^\S\n]+(-[\w-]*[^\S\n]+)*" + _EVERYTHING),
+    re.compile(_RM + r"[^\S\n]+(-[\w-]*[^\S\n]+)*" + _EVERYTHING),
     # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
     # only throw the data away or print it (#80).
     re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)" + _NAME_ENDS + ")"),
@@ -100,8 +102,9 @@ BLOCKED_COMMANDS = [
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
 _COMMAND_ENDS = re.compile(r"[\n;|&()<>]|\s#")
-_RM = re.compile(r"\brm\s")
-_RECURSIVE = re.compile(r"\s-(\w*[rR]|-recursive\b)")
+_REMOVE = re.compile(_RM + r"\s")
+# Among rm's options, so not the -print of a `find` that is further on.
+_RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
 _AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
 
 
@@ -109,7 +112,7 @@ def _removes_everything(text: str) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
     the names it is given, as in `rm -rf build ~`."""
     for command in _COMMAND_ENDS.split(text):
-        if rm := _RM.search(command):
+        if rm := _REMOVE.search(command):
             names = command[rm.end() - 1 :]
             if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
                 return True

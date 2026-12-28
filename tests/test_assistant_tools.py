@@ -531,7 +531,8 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "rm -rf /|cat", "echo `rm -rf ~`", "sh -c 'rm -rf ~;'",
      # Among other names, before the options, and on the next line of the same command.
      "rm -rf build ~", "rm -r ~ build", "rm build -rf ~", "rm -rf build $HOME/*",
-     "rm --recursive build /", "rm -rf build \\\n  ~", "cd x && rm -rf build ~; ls",
+     "rm --recursive build /", "/bin/rm -rf build ~", "docker run --rm img rm -rf x /",
+     "rm -rf build \\\n  ~", "cd x && rm -rf build ~; ls",
      # A drive of Windows, as Git Bash, WSL and Windows itself name it.
      "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
      "rm -rf //",
@@ -636,7 +637,11 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      # The other name belongs to another command, or to none.
      "rm -rf build\nls /", "rm -rf build; ls /", "rm -rf build && ls ~",
      "rm -rf build # not /", "rm notes.txt && ls ~",
-     "git commit -m 'rm the old files in / now'"],
+     "git commit -m 'rm the old files in / now'",
+     # An option named rm, and options of another program.
+     "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
+     "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
+     "docker rm -f web && ls -R /", "find / -name x.rm -print"],
 )  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:
     assert BashTool().blocked_reason({"command": command}) is None
