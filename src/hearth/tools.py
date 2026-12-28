@@ -68,8 +68,8 @@ _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 # Windows, which is /c in Git Bash and /mnt/c in WSL. The shell ends the word
 # after it, or a wildcard takes all that is in it.
 _EVERYTHING = (
-    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME\}/*)["']?"""
-    r"""(?=$|[\s;|&()<>*`}\],])"""
+    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME(:\?[^}]*)?\}/*)"""
+    r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*|\{\*)"""
 )
 # The program rm, also as /bin/rm, but not the option in `docker run --rm`.
 _RM = r"(?<![\w.-])rm"
@@ -103,25 +103,52 @@ BLOCKED_COMMANDS = [
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
 # A quoted part of a command, also one that is never closed, or an escaped
 # character. A `;` in one ends no command.
-_QUOTED = re.compile(r"""'[^']*'?|"(\\.|[^"\\])*"?|\\.""", re.DOTALL)
+_QUOTED_PART = re.compile(r"""'([^']*)'?|"((?:\\.|[^"\\])*)"?|\\(.)""", re.DOTALL)
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
 _COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
-_REMOVE = re.compile(_RM + r"\s")
-# Among rm's options, so not the -print of a `find` that is further on.
-_RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
-_AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
+_RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
+_ALL_OF_IT = re.compile(_EVERYTHING)
+_ASSIGNMENT = re.compile(r"\w+=[^(`]*")
+# rm, also as /bin/rm, and what it begins after when that is no space: `$(rm`.
+_RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
+# What rm still runs after, with other words between. After any other program it
+# is part of a text, as in `git commit -m "Say that rm -r takes / too"`.
+_RUN_OTHERS = {
+    "sudo", "doas", "env", "xargs", "nohup", "time", "timeout", "nice", "ionice",
+    "command", "exec", "eval", "busybox", "find", "docker", "podman", "kubectl",
+    "docker-compose", "ssh", "wsl", "then", "do", "else", "if", "elif", "while",
+    "until",
+}  # fmt: skip
 
 
 def _removes_everything(text: str) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
     the names it is given, as in `rm -rf build ~`."""
+    inside: list[str] = []
+
+    def unquoted(part: re.Match[str]) -> str:
+        words = part[1] or part[2] or part[3] or ""
+        if not re.search(r"[\s;|&()<>#]", words):
+            return words
+        inside.append(words)  # it may be a command itself, as after `sh -c`
+        return "_"
+
+    text = _QUOTED_PART.sub(unquoted, text)
     for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
-        if rm := _REMOVE.search(command):
-            names = command[rm.end() - 1 :]
-            if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
-                return True
-    return False
+        words = [w for w in command.split() if not _ASSIGNMENT.fullmatch(w)]
+        for at, word in enumerate(words):
+            if not (rm := _RM_WORD.fullmatch(word)):
+                continue
+            before = words[at - 1] if at else "{"
+            others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_OTHERS
+            if rm[1] or others or before[-1] in "({`!":
+                names = words[at + 1 :]
+                if any(map(_RECURSIVE.match, names)):
+                    if any(map(_ALL_OF_IT.match, names)):
+                        return True
+                break
+    return any(map(_removes_everything, inside))
 
 
 # mkfs formats a disk, so it is never run either. A command that only reads,
@@ -1365,10 +1392,10 @@ class BashTool(Tool):
         # text removal, so unlike parsing the command it cannot fail.
         bare = _QUOTING.sub("", command)
         if any(
-            _removes_everything(text) or any(p.search(text) for p in BLOCKED_COMMANDS)
-            for text in (command, bare, _QUOTED.sub("_", command))
+            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
         ) or (
-            (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            _removes_everything(command)
+            or (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
             and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"

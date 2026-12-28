@@ -536,6 +536,12 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # Nor do these end it, quoted or escaped.
      'rm -rf build ";" ~', "rm -rf build '|' /", 'rm -rf build " #" ~',
      "rm -rf ~/'x;y' ~", "rm -rf a\\;b ~", "rm -rf 'it;' \"a\\\";b\" ~",
+     "rm -rf build; rm -rf x ~", "sudo -n rm -rf x ~", "FOO=1 rm -rf x ~", "! rm -r x ~",
+     "x=$(rm -rf y ~)", 'echo "so $(rm -rf x ~)"', "find . -exec rm -rf {} ~ ;",
+     "ls | xargs rm -rf / x", "if true; then rm -rf x ~; fi", "{ rm -rf x ~; }",
+     "bash -c 'cd x && rm -rf \"a b\" ~'", 'rm -rf "Folder (old)" /c/*',
+     # Everything in the folder, by its hidden names too.
+     "rm -rf ~/{*,.*}", "rm -rf $HOME/.*", 'rm -rf "${HOME:?}"/*',
      # A redirect or a substitution does not end the command.
      "rm -rf build 2>/dev/null ~", "rm -rf build >log /", "rm -rf build 2>&1 ~",
      "rm -rf build &>/dev/null /", 'rm -rf "$(pwd)/x" ~', "rm -rf ~ 2>/dev/null",
@@ -644,6 +650,10 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "rm -rf build\nls /", "rm -rf build; ls /", "rm -rf build && ls ~",
      "rm -rf build # not /", "rm notes.txt && ls ~",
      "git commit -m 'rm the old files in / now'",
+     # A text that speaks of rm, as a commit message does.
+     'git commit -m "Explain that rm -r removes files and / or folders"',
+     "echo 'use rm -r to remove a folder / directory' >> n.txt",
+     "cat > n.md <<'EOF'\nUse rm -r for a folder / directory\nEOF",
      # An option named rm, and options of another program.
      "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
      "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
@@ -3930,6 +3940,20 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("bundle exec rspec", "bundle exec rake"),
         ("mise x node@20 -- node --version", "mise x node@20 -- rm -rf src"),
         ("mise exec node@20 -- node -v", "mise exec node@20 -- rm -rf src"),
+        # Short names of groups and of subcommands that run a program.
+        ("gh cs list", "gh cs ssh -- rm -rf src"),
+        ("gh cs ssh -- ls", "gh cs ssh -- rm -rf src"),
+        ("gh ext list", "gh ext install x/gh-x"),
+        ("helm dep list", "helm dep update"),
+        ("bundle e rspec", "bundle e rake"),
+        ("npm exe prettier", "npm exe rimraf"),
+        ("mise r lint", "mise r deploy"),
+        ("podman unshare ls", "podman unshare rm -rf src"),
+        ("pnpm bash build.sh", "pnpm bash -c 'rm -rf src'"),
+        ("yarn env ls", "yarn env rm -rf src"),
+        # One word that reads like two, or like the settings that a key ends with.
+        ("'git push' x", "git push --force"),
+        ("git 'commit -m' x", "git commit -m x"),
         ("bunx eslint", "bunx rimraf"),
         ("terraform plan", "terraform apply"),
         ("terraform state list", "terraform state rm x"),
@@ -3971,6 +3995,11 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("npm.cmd test", "npm.cmd test -- --watch"),
         ("npx eslint@9 .", "npx eslint@9 src"),
         ("make", "make"),
+        ("go run .", "go run . -v"),
+        ("bun run start", "bun run start"),
+        ("yarn watch", "yarn watch --all"),
+        ("pnpm start", "pnpm start"),
+        ("gh cs list", "gh cs list -L 3"),
         ("bundle exec rspec a", "bundle exec rspec b"),
         ("terraform plan", "terraform plan -out x"),
         # Quoted, these are text. A wildcard in an argument picks no program.
