@@ -3654,11 +3654,33 @@ class RememberTool(Tool):
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
         self._takes_out = ""
-        self._takes_out = _whole_fact(args.get("replaces"), ctx)
+        facts = memory.read_facts(ctx.memory_path)
+        _, found, goes = self._corrects(facts, args, ctx)
+        if goes:
+            self._takes_out = _shown_facts(facts, found)
         return args, ""
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         return f"This replaces: {self._takes_out}" if self._takes_out else ""
+
+    @staticmethod
+    def _corrects(
+        facts: list[str], args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[list[int], list[int], bool]:
+        """The facts that say the new one already, those that replaces names,
+        and whether these go: if they are one fact, about what the new one is."""
+        fact = " ".join(str(args.get("fact") or "").split())
+        # Small models save the same preference again in a later session, and
+        # each copy pushes an older fact out of the prompt. They also save it
+        # again in other words, in the same turn (#225). Not a fact that a
+        # forget beside this call takes out: the two would leave neither.
+        forgotten = _taken_out(facts, ctx, ("forget",))
+        already = [i for i in memory.known(facts, fact) if i not in forgotten]
+        replaces = " ".join(str(args.get("replaces") or "").split())
+        # A fact does not replace itself: saved already, it would be lost.
+        found = [i for i in memory.find(facts, replaces) if i not in already]
+        one = bool(found) and memory.same(facts, found)
+        return already, found, one and _replaceable(facts[found[0]], fact)
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         """Add the fact, and take out the one it corrects.
@@ -3679,22 +3701,14 @@ class RememberTool(Tool):
         if not fact:
             raise ToolError("fact is empty")
         facts = memory.read_facts(ctx.memory_path)
-        # Small models save the same preference again in a later session, and
-        # each copy pushes an older fact out of the prompt. They also save it
-        # again in other words, in the same turn (#225). Not a fact that a
-        # forget beside this call takes out: the two would leave neither.
-        forgotten = _taken_out(facts, ctx, ("forget",))
-        already = [i for i in memory.known(facts, fact) if i not in forgotten]
+        already, found, goes = self._corrects(facts, args, ctx)
         replaces = " ".join(str(args.get("replaces") or "").split())
-        # A fact does not replace itself: saved already, it would be lost.
-        found = [i for i in memory.find(facts, replaces) if i not in already]
         gone: list[str] = []
         kept = ""
-        if found and memory.same(facts, found):
-            if _replaceable(facts[found[0]], fact):
-                gone = _forget(ctx.memory_path, found)
-            else:
-                kept = memory.text_of(facts[found[0]])
+        if goes:
+            gone = _forget(ctx.memory_path, found)
+        elif found and memory.same(facts, found):
+            kept = memory.text_of(facts[found[0]])
         if already:
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
@@ -3789,14 +3803,9 @@ def _replaceable(old: str, fact: str) -> bool:
     return bool(memory.known([old], fact) or memory.alike([old], fact))
 
 
-def _whole_fact(text: Any, ctx: ToolContext) -> str:
-    """The fact that a piece of its text names, with each of its copies, or
-    nothing where that names none or several."""
-    facts = memory.read_facts(ctx.memory_path)
-    found = memory.find(facts, str(text or ""))
-    if not found or not memory.same(facts, found):
-        return ""
-    return "; ".join(memory.shown(facts[i]) for i in found)
+def _shown_facts(facts: list[str], numbers: list[int]) -> str:
+    """A fact with each of its copies, for the question."""
+    return "; ".join(memory.shown(facts[i]) for i in numbers)
 
 
 class ForgetTool(Tool):
@@ -3812,7 +3821,10 @@ class ForgetTool(Tool):
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
         self._takes_out = ""
-        self._takes_out = _whole_fact(args.get("fact"), ctx)
+        facts = memory.read_facts(ctx.memory_path)
+        found = memory.find(facts, str(args.get("fact") or ""))
+        if found and memory.same(facts, found):
+            self._takes_out = _shown_facts(facts, found)
         return args, ""
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:

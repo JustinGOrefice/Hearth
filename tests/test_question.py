@@ -137,6 +137,28 @@ def test_a_fact_named_with_its_date_is_still_the_one_that_goes(
     assert memory.read_facts(ctx.memory_path) == ["- Likes tea and coffee (2026-12-05)"]
 
 
+def test_only_a_fact_that_remember_takes_out_is_shown_as_replaced(
+    ctx: ToolContext,
+) -> None:
+    def replaced(**args: str) -> tuple[bool, list[str]]:
+        """Whether the question says that a fact goes, and what does."""
+        shown = "This replaces: " in question("remember", args, ctx)
+        before = memory.read_facts(ctx.memory_path)
+        TOOLS["remember"].run(args, ctx)
+        after = memory.read_facts(ctx.memory_path)
+        return shown, [memory.text_of(fact) for fact in before if fact not in after]
+
+    for fact in ("Likes tea", "Likes tea and coffee", "Uses Python for data analysis"):
+        memory.add(ctx.memory_path, fact, "2026-12-01")
+    # "tea" is in two facts, but the new one says the first of them already.
+    assert replaced(fact="Likes tea", replaces="tea") == (
+        True,
+        ["Likes tea and coffee"],
+    )
+    # About something else, so it stays.
+    assert replaced(fact="Has a cat named Milo", replaces="Python") == (False, [])
+
+
 def test_letters_that_are_drawn_as_nothing_are_shown() -> None:
     assert cli._visible("a\u3164b\u2800\U000e0141") == "a\\u3164b\\u2800\\U000e0141"
     # An emoji's own mark stays, but not one after a letter, or a second one.
