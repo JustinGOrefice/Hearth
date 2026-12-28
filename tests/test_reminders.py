@@ -672,7 +672,7 @@ def test_reminders_lists_and_cancels(ctx: ToolContext) -> None:
 def test_setting_and_cancelling_ask_first_but_listing_does_not() -> None:
     asked: list[str] = []
 
-    def confirm(tool, args, outside) -> str:
+    def confirm(tool, args, outside, cwd) -> str:
         asked.append(tool.name)
         return "n"
 

@@ -209,10 +209,15 @@ class TerminalUI(AgentUI):
             self._write("    " + self.style.dim(line) + "\n")
 
     def confirm(
-        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        outside: str | None = None,
+        cwd: Path | None = None,
     ) -> str | None:
         """outside: the tool that brought text someone else wrote into the
-        conversation, when that is why the call asks (#339)."""
+        conversation, when that is why the call asks (#339). cwd: the working
+        directory, whose computer is not another one."""
         # The user decides from this text whether the command runs, so it must
         # show every character of it: a raw carriage return or escape sequence
         # could overwrite or hide part of the line (#90). Other tools' arguments
@@ -221,7 +226,7 @@ class TerminalUI(AgentUI):
             detail = _visible(str(args.get("command")))
         else:
             detail = _describe_call(tool, args)
-        if note := tool.confirm_note(args):
+        if note := tool.confirm_note(args, cwd):
             detail += f"\n  {_visible(note)}"
         what = tool.name
         if isinstance(tool, McpTool):
@@ -238,7 +243,7 @@ class TerminalUI(AgentUI):
             )
         if outside is not None or tool.asks_always(args):
             choices = "  [y]es / [n]o: "
-        elif covers := tool.always_covers(args):
+        elif covers := tool.always_covers(args, cwd):
             # Less than the whole tool: say how much, in the entry's words.
             choices = (
                 f"  [y]es / [n]o / [a]lways for this session, for {_visible(covers)}: "

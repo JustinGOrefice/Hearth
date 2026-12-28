@@ -112,7 +112,9 @@ def run_calls(
 def asking(*replies: str) -> tuple[PermissionPolicy, list[str]]:
     queue, asked = list(replies), []
 
-    def confirm(tool: Any, args: dict[str, Any], outside: str | None) -> str:
+    def confirm(
+        tool: Any, args: dict[str, Any], outside: str | None, cwd: Path | None
+    ) -> str:
         asked.append(tool.name)
         return queue.pop(0)
 
@@ -420,6 +422,43 @@ def test_a_command_in_a_project_on_another_computer_reads_there() -> None:
     # To Git Bash this is //evil/share/x.
     args = {"command": "cat //nas/../evil/share/x"}
     assert not PermissionPolicy("readonly").check(bash, args, cwd=cwd).allowed
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "relative"),
+    [
+        (
+            "write_file",
+            {"path": "//nas/share/project/x.py", "content": "x"},
+            {"path": "x.py", "content": "x"},
+        ),
+        ("bash", {"command": "rm //nas/share/project/x"}, {"command": "rm x"}),
+    ],
+)
+def test_a_project_on_another_computer_is_asked_about_as_any_project(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    args: dict[str, Any],
+    relative: dict[str, Any],
+) -> None:
+    prompts: list[str] = []
+
+    def answer(prompt: str) -> str:
+        prompts.append(prompt)
+        return "a"
+
+    monkeypatch.setattr("builtins.input", answer)
+    policy = PermissionPolicy("ask", TerminalUI().confirm)
+    tool, project = default_tools()[name], Path("//nas/share/project")
+    assert policy.check(tool, args, cwd=project).allowed
+    assert policy.check(tool, relative, cwd=project).allowed
+    assert len(prompts) == 1 and "nas" not in prompts[0]
+    # From a folder of this computer the same path is on another one.
+    assert policy.check(tool, args, cwd=Path("work")).allowed
+    assert len(prompts) == 2
+    first, second = capsys.readouterr().out.split("Allow ")[1:]
+    assert "another computer" not in first and "another computer, nas" in second
 
 
 def test_always_for_a_command_covers_the_projects_own_computer() -> None:

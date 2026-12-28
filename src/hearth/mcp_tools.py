@@ -149,7 +149,9 @@ class McpTool(Tool):
         """None: what a path means is up to the server, which may be elsewhere."""
         return None
 
-    def always_covers(self, args: dict[str, Any]) -> str | None:
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
         return self.spared(args) if self.always_ask else None
 
     def unless_note(self) -> str:

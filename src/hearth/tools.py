@@ -518,10 +518,12 @@ class Tool(ABC):
             return None
         return other_computer(path, cwd) if isinstance(path, str) else None
 
-    def always_covers(self, args: dict[str, Any]) -> str | None:
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
         """What an "always" answer to this call covers when that is less than
         the whole tool, in words for the prompt. None for the whole tool."""
-        computer = self.computer(args)
+        computer = self.computer(args, cwd)
         return f"files on {computer}" if computer else None
 
     def summary(self, args: dict[str, Any]) -> str:
@@ -536,9 +538,9 @@ class Tool(ABC):
         """True when this call was a search and its result says it found nothing."""
         return False
 
-    def confirm_note(self, args: dict[str, Any]) -> str:
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         """A line for the permission prompt: what this call sends, and where."""
-        if computer := self.computer(args):
+        if computer := self.computer(args, cwd):
             return (
                 f"This may use files on another computer, {computer}. Windows "
                 "would connect to it, and may sign in there as you."
@@ -1132,7 +1134,9 @@ class BashTool(Tool):
                     return found
         return None
 
-    def always_covers(self, args: dict[str, Any]) -> str | None:
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
         return None  # PermissionPolicy._key says it for commands
 
     # gpt-oss runs a command through its container.exec as a program's
@@ -2960,7 +2964,7 @@ class WebSearchTool(Tool):
     def __init__(self, backend: SearchBackend) -> None:
         self.backend = backend
 
-    def confirm_note(self, args: dict[str, Any]) -> str:
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         return f"The query goes to {self.backend.where()}."
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:

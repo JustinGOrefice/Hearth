@@ -43,8 +43,9 @@ from .tools import (
 # Asks the user about a call and returns their answer, or None when nobody is
 # there to answer, such as standard input piped from a file that has run out.
 # The third argument is the tool that brought text someone else wrote into the
-# conversation, when that is why the call asks, or None.
-Confirm = Callable[[Tool, dict[str, Any], str | None], str | None]
+# conversation, when that is why the call asks, or None. The fourth is the
+# working directory, where it is known.
+Confirm = Callable[[Tool, dict[str, Any], str | None, Path | None], str | None]
 NO_WAY_TO_ASK = "Refused: no way to ask the user for permission."
 READ_ONLY_REFUSAL = "Refused: the assistant is in read-only mode."
 # Added to it for a call that would only read: why it counts as more than that.
@@ -204,13 +205,13 @@ class PermissionPolicy:
         if self.mode == "readonly":
             return Decision(False, refusal)
         if always:
-            return self._ask(tool, args, None, outside)
+            return self._ask(tool, args, None, outside, cwd)
         if self.mode == "auto":
             return Decision(True)
         key = self._key(tool, args, cwd)
         if key is not None and key in self.always_allow:
             return Decision(True)
-        return self._ask(tool, args, key)
+        return self._ask(tool, args, key, cwd=cwd)
 
     def _ask(
         self,
@@ -218,11 +219,12 @@ class PermissionPolicy:
         args: dict[str, Any],
         key: str | None,
         outside: str | None = None,
+        cwd: Path | None = None,
     ) -> Decision:
         """Ask the user. key: what an "always" answer covers, None for
         nothing. outside: the tool whose text from someone else is why the
-        call asks, if that is why."""
-        reply = None if self.confirm is None else self.confirm(tool, args, outside)
+        call asks, if that is why. cwd: as in check."""
+        reply = self.confirm(tool, args, outside, cwd) if self.confirm else None
         if reply is None:
             if outside is not None:
                 return Decision(
@@ -242,7 +244,7 @@ class PermissionPolicy:
     def _key(tool: Tool, args: dict[str, Any], cwd: Path | None = None) -> str | None:
         """What an "always" answer covers, or None if it can cover nothing more."""
         if tool.name != "bash":
-            covers = tool.always_covers(args)
+            covers = tool.always_covers(args, cwd)
             return tool.name if covers is None else f"{tool.name}: {covers}"
         command = str(args.get("command", ""))
         # With a word that bash fills in, the same key could stand for another
