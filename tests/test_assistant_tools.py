@@ -814,6 +814,62 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("find . \\\\-delete", False),
         ("grep 'a\\\\b' x", False),
         ('grep "\\bfoo\\b" x', True),
+        # A file's name can be an option, and a wildcard puts it in the command.
+        ("rg foo *", False),
+        ("rg foo ?-pre*", False),
+        ("rg foo [-]*", False),
+        ("rg foo --p*", False),
+        ("rg foo ''*", False),
+        ("rg foo ''--p*", False),
+        ("rg foo '-'*", False),
+        ("rg foo \\-*", False),
+        ("find * -name x", False),
+        ("find . -d*", False),
+        ("git log *", False),
+        ("git diff --outp*", False),
+        ("tree *", False),
+        ("file *", False),
+        ("date -d *", False),
+        ("ls | rg foo *", False),
+        # Not when the name follows other text, when the wildcard is quoted, or
+        # when the program has no option that does harm.
+        ("rg foo ./*", True),
+        ("rg foo src/*.py", True),
+        ("git diff HEAD src/*", True),
+        ("find src/* -name x", True),
+        ("rg 'a*' x", True),
+        ("rg '*' x", True),
+        ('rg "[a-z]+" x', True),
+        ("rg \\*foo x", True),
+        ("find . -name '*.py'", True),
+        ("git log '*.py'", True),
+        ("grep foo *", True),
+        ("ls *.py", True),
+        ("wc -l *", True),
+        ("l* x", False),
+        # Bash connects for these two names, but only after a <.
+        ("cat < /dev/tcp/127.0.0.1/80", False),
+        ("cat </dev/tcp/127.0.0.1/80", False),
+        ("cat < /dev/udp/127.0.0.1/53", False),
+        ("cat < '/dev/tcp/127.0.0.1/80'", False),
+        ('cat < /dev/t"cp"/127.0.0.1/80', False),
+        ("cat < /dev/t\\cp/127.0.0.1/80", False),
+        ("ls; cat < /dev/tcp/127.0.0.1/80", False),
+        ("cat a.txt < /dev/tcp/127.0.0.1/80", False),
+        ("grep -rn /dev/tcp/ src", True),
+        ("cat < /dev/null", True),
+        # After a backslash a > is text, so the & ends the command and what
+        # follows it runs. A digit before &> is a word, which can run too.
+        ("ls \\>&2 x", False),
+        ("ls 2\\>&1 x", False),
+        ("ls \\>/dev/null", False),
+        ("ls \\&>/dev/null", False),
+        ("ls; 1&>/dev/null", False),
+        ("1&>/dev/null", False),
+        ("ls && 2&>>/dev/null x", False),
+        ("ls 1&>/dev/null", True),
+        ("ls \\2>&1", True),
+        ("ls; 2>/dev/null", True),
     ],
 )
 def test_read_only_command_detection(command: str, read_only: bool) -> None:
@@ -829,6 +885,8 @@ def test_read_only_command_detection(command: str, read_only: bool) -> None:
         "find . -name '*.tmp' $\"-delete\"",
         "find . -name '*.tmp' ${X:--delete}",
         "find () (rm notes.tmp); find",
+        "find . -name '*.tmp' ?delete",
+        "find . -name '*.tmp' -d*",
     ],
 )
 def test_readonly_mode_refuses_what_bash_reads_otherwise(
@@ -836,6 +894,7 @@ def test_readonly_mode_refuses_what_bash_reads_otherwise(
 ) -> None:
     kept = ctx.cwd / "notes.tmp"
     kept.write_text("x")
+    (ctx.cwd / "-delete").write_text("")  # for the wildcards to find
     policy, bash = PermissionPolicy("readonly"), BashTool()
 
     def ask(command: str) -> str | None:
@@ -857,7 +916,7 @@ def test_readonly_mode_refuses_two_backslashes_in_a_row(ctx: ToolContext) -> Non
     assert not PermissionPolicy("readonly").check(BashTool(), args).allowed
     # Let through, it deletes in Git Bash, which gets one of the backslashes.
     # Should this fail there, bash gets the command as written, and
-    # `_bash_reads_otherwise` need not refuse it any more.
+    # `bash_reads_otherwise` need not refuse it any more.
     BashTool().run(args, ctx)
     git_bash = os.name == "nt" and not bash_launcher().wsl
     assert kept.exists() is not git_bash
@@ -3131,6 +3190,24 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("gh codespace ports -c x", "gh codespace ports visibility 80:public -c x"),
         ("kubectl create secret generic a", "kubectl create secret tls b"),
         ("gh repo deploy-key list", "gh repo deploy-key"),
+        # A word that bash fills in can be another program or subcommand, or
+        # nothing at all, the next time.
+        ("$X ls", "$X rm -rf notes"),
+        ("git $X commit", "git $X push --force"),
+        ("git ${X} commit", "git ${X} push --force"),
+        ("git {,} commit", "git {,} push --force"),
+        ("gh pr $X 105", "gh pr $X 106"),
+        ("uv run $X", "uv run $X -c x"),
+        ("git * commit", "git * push --force"),
+        ("./b* x", "./b* y"),
+        ("docker compose u* web", "docker compose u* db"),
+        # Also further on, though there it only costs a question.
+        ("pytest", "pytest $ARGS"),
+        # With a parenthesis it defines a function.
+        ("pytest", "pytest () (rm notes)"),
+        # These two are bash's own, and run the program after them.
+        ("! make", "! rm -rf src"),
+        ("coproc make", "coproc rm -rf src"),
     ],
 )  # fmt: skip
 def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
@@ -3157,6 +3234,10 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("docker compose logs web", "docker compose logs db"),
         ("gh repo deploy-key list", "gh repo deploy-key list -R x/y"),
         ("gh repo view x/y", "gh repo view a/b"),
+        # Quoted, these are text. A wildcard in an argument picks no program.
+        ("git commit -m x", "git commit -m 'Fix f(a) for {b,c} at $5'"),
+        ("git add *.py", "git add src/*.py ?.txt"),
+        ("pytest tests/test_*.py", "pytest"),
     ],
 )
 def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> None:
