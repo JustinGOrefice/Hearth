@@ -55,6 +55,7 @@ details out of it."""
 # Short, with the tools first: longer ones had Qwen3.5-4B-NPU answer "Saved as
 # email.txt" with no call made. Of 14 requests that need a tool, it called one
 # in 14 with this, as with combat mode off, and in 10 to 13 with four others.
+# Of 14 more, tried after this one was chosen, 13 with it on and 13 with it off.
 COMBAT_SECTION = """\
 Combat mode is on: the user wants swearing and roasts.
 1. Call the tools the task needs first. Nothing is saved, sent or remembered \

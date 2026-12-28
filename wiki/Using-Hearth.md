@@ -105,6 +105,8 @@ on, for `hearth serve`'s agent and `hearth -p` too.
 - **What stays clean.** The model is told to keep files, code, commit
   messages, emails, drafts, reminders and saved facts clean, to use no slurs,
   and to drop the act and be kind when you are upset.
+- **Not every reply swears.** `Qwen3.5-4B-NPU` swore in 12 of 19 replies where
+  it was meant to. The others were tame, or a jab without the swearing.
 - **It is only an instruction.** Nothing checks the words, and a small model
   can slip. Read what it wrote before you send it to anyone, and leave
   `HEARTH_COMBAT` off where a script passes a reply on.
