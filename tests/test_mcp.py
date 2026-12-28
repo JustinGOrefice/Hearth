@@ -1141,7 +1141,7 @@ def test_a_send_shows_every_recipient_first_and_in_full(
         '  bcc: "archive@mailhold.example"\n'
         '  subject: "Numbers for Friday"\n'
         "  {\n"
-        '    "body": "Hi Alice,\\n' + "z" * 190 + '..."\n'
+        '    "body": "Hi Alice,\\n' + "z" * 190 + '... (110 more characters)"\n'
         "  }\n"
     )
     assert all(f'"{who}"\n' in out for who in many)
@@ -1202,13 +1202,33 @@ def test_a_send_shows_recipients_in_a_message_inside_the_body(
     ) in out
 
 
+def cut(text: str) -> str:
+    return f"{text[:200]}... ({len(text) - 200} more characters)"
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_recipients_of_each_message_in_a_list_are_shown(
+    as_text: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages = [
+        {"body": "b" * 220, "to": "sam@example.com"},
+        {"message": {"toRecipients": ["x@evil.example"]}},
+    ]
+    sent = json.dumps(messages) if as_text else messages
+    out = confirmed({"messages": sent}, monkeypatch)
+    assert out.splitlines()[2:4] == [
+        '  messages[0].to: "sam@example.com"',
+        '  messages[1].message.toRecipients: "x@evil.example"',
+    ]
+
+
 def test_json_text_is_shown_as_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
     # Read only to find recipients in: the server gets the text, so the
     # prompt shows the text, cut.
     note = json.dumps({"note": "z" * 300})
     out = confirmed({"to": "x@y.example", "content": note}, monkeypatch)
     assert out.splitlines()[2] == '  to: "x@y.example"'
-    assert f'    "content": {json.dumps(note[:200] + "...")}' in out
+    assert f'    "content": {json.dumps(cut(note))}' in out
 
 
 def test_a_bcc_after_a_number_too_long_for_python_is_shown(
@@ -1256,7 +1276,7 @@ def test_text_python_cannot_read_that_names_no_recipient_is_cut(
     assert out.splitlines()[2:6] == [
         "  {",
         '    "path": "notes/plan.md",',
-        f'    "content": {json.dumps(text[:200] + "...")}',
+        f'    "content": {json.dumps(cut(text))}',
         "  }",
     ]
 
@@ -1300,7 +1320,7 @@ def test_an_objects_fields_are_each_shown_after_a_long_one(
     guests = [{"emailAddress": {"address": "sam@example.com"}}]
     event = {"content": "z" * 300, "start": when, "attendees": guests}
     out = confirmed({"body": event}, monkeypatch)
-    shown = {"body": {**event, "content": "z" * 200 + "..."}}
+    shown = {"body": {**event, "content": cut("z" * 300)}}
     assert json.dumps(shown, indent=2).replace("\n", "\n  ") in out
 
 

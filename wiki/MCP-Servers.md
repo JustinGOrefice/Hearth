@@ -318,13 +318,14 @@ Allow mail_send_email (send_email, from the MCP server mail)?
 ```
 
 - Every recipient is shown, one to a line and never cut, however many there
-  are. Other long arguments, the body among them, are cut at 200 characters.
-  The fields of an object are cut one by one, so an event's long text does not
-  hide its times or who is invited.
+  are. Other long arguments, the body among them, are cut at 200 characters,
+  and how many more there are is shown. The fields of an object are cut one by
+  one, so an event's long text does not hide its times or who is invited.
 - A recipient is an argument whose name has `to` at its start or end, or
   `cc`, `bcc` or `recipient` anywhere: `to`, `toRecipients`, `bcc_addresses`,
   `forward_to`, `reply_to`. One inside a `message` is found too, and shown as
   `message.toRecipients`, up to two levels in: `body.Message.toRecipients`.
+  In a list of messages, each one's are shown: `messages[0].to`.
   So is one inside an argument the model sent as JSON text, which a server
   may read as the object it holds.
 - JSON text that Hearth cannot read but a server might, such as text nested

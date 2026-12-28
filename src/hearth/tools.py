@@ -7,6 +7,7 @@ and on the NPU each prompt token costs prefill time.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import difflib
 import fnmatch
 import functools
@@ -313,6 +314,22 @@ def other_computer(path: str, cwd: Path | None = None) -> str | None:
     return None if named in map(computer_named, own) else named
 
 
+def real_path(path: str, cwd: Path | None = None) -> str | None:
+    """Where a path leads, or None if that is what it says: a link in a project
+    can lead out of it, and git brings links along. Not looked for on another
+    computer."""
+    folder, path = str(cwd or Path.cwd()), os.path.expanduser(path)
+    if computer_named(folder) or computer_named(path):
+        return None
+    try:
+        given = os.path.join(os.path.realpath(folder), path)
+        real = os.path.realpath(given)
+    except (OSError, ValueError):
+        return None
+    says = os.path.normcase(os.path.normpath(given))
+    return None if os.path.normcase(real) == says else real
+
+
 @dataclass
 class ToolContext:
     cwd: Path
@@ -594,6 +611,10 @@ class Tool(ABC):
                 f"This may use files on another computer, {computer}. Windows "
                 "would connect to it, and may sign in there as you."
             )
+        path = args.get("path")
+        if self.kind(args) == "write" and isinstance(path, str) and path:
+            if real := real_path(path, cwd):
+                return f"Through a link or a short name, this is {real}"
         return ""
 
     def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
@@ -2117,6 +2138,11 @@ class ReplaceInFilesTool(Tool):
     def summary(self, args: dict[str, Any]) -> str:
         return f"{args.get('old', '')} -> {args.get('new', '')}"
 
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        if args.get("path"):
+            return super().confirm_note(args, cwd)
+        return f"In every file under {cwd or Path.cwd()}"
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         old, new = str(args["old"]), str(args["new"])
         if not old.strip():
@@ -2130,7 +2156,7 @@ class ReplaceInFilesTool(Tool):
         name_of = ctx.names_in(base)
         word = _whole_word(old)
         changed: list[str] = []
-        places = searched = in_longer = in_hidden = 0
+        places = searched = in_longer = in_hidden = in_linked = 0
         failed: list[str] = []
         other: list[str] = []  # files with old in them that are not UTF-8 (#389)
         damaged: list[str] = []  # and those that edit_file can't change either
@@ -2150,6 +2176,8 @@ class ReplaceInFilesTool(Tool):
             relative = file.relative_to(base)
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
+            elif file != root and not file.resolve().is_relative_to(root):
+                in_linked += found  # through a junction, which os.walk goes into
             elif encoding is None:
                 damaged.append(name_of(file))
             elif not utf8:
@@ -2178,6 +2206,11 @@ class ReplaceInFilesTool(Tool):
             )
         if in_hidden:
             left.append(f"Left alone: {_count(in_hidden, 'place')} in hidden folders.")
+        if in_linked:
+            left.append(
+                f"Left alone: {_count(in_linked, 'place')} in folders that are "
+                f"linked from here and not in {root}."
+            )
         if other:
             line = f"Left alone, not UTF-8: {', '.join(self._first(other))}."
             if _holds_a_name(old):
@@ -3614,6 +3647,41 @@ class RememberTool(Tool):
     )
     default_kind = "memory"
 
+    # The fact that the call being checked takes out, to show in the question.
+    _takes_out = ""
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        self._takes_out = ""
+        facts = memory.read_facts(ctx.memory_path)
+        _, found, goes = self._corrects(facts, args, ctx)
+        if goes:
+            self._takes_out = _shown_facts(facts, found)
+        return args, ""
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This replaces: {self._takes_out}" if self._takes_out else ""
+
+    @staticmethod
+    def _corrects(
+        facts: list[str], args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[list[int], list[int], bool]:
+        """The facts that say the new one already, those that replaces names,
+        and whether these go: if they are one fact, about what the new one is."""
+        fact = " ".join(str(args.get("fact") or "").split())
+        # Small models save the same preference again in a later session, and
+        # each copy pushes an older fact out of the prompt. They also save it
+        # again in other words, in the same turn (#225). Not a fact that a
+        # forget beside this call takes out: the two would leave neither.
+        forgotten = _taken_out(facts, ctx, ("forget",))
+        already = [i for i in memory.known(facts, fact) if i not in forgotten]
+        replaces = " ".join(str(args.get("replaces") or "").split())
+        # A fact does not replace itself: saved already, it would be lost.
+        found = [i for i in memory.find(facts, replaces) if i not in already]
+        one = bool(found) and memory.same(facts, found)
+        return already, found, one and _replaceable(facts[found[0]], fact)
+
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         """Add the fact, and take out the one it corrects.
 
@@ -3633,22 +3701,14 @@ class RememberTool(Tool):
         if not fact:
             raise ToolError("fact is empty")
         facts = memory.read_facts(ctx.memory_path)
-        # Small models save the same preference again in a later session, and
-        # each copy pushes an older fact out of the prompt. They also save it
-        # again in other words, in the same turn (#225). Not a fact that a
-        # forget beside this call takes out: the two would leave neither.
-        forgotten = _taken_out(facts, ctx, ("forget",))
-        already = [i for i in memory.known(facts, fact) if i not in forgotten]
+        already, found, goes = self._corrects(facts, args, ctx)
         replaces = " ".join(str(args.get("replaces") or "").split())
-        # A fact does not replace itself: saved already, it would be lost.
-        found = [i for i in memory.find(facts, replaces) if i not in already]
         gone: list[str] = []
         kept = ""
-        if found and memory.same(facts, found):
-            if _replaceable(facts[found[0]], fact):
-                gone = _forget(ctx.memory_path, found)
-            else:
-                kept = memory.text_of(facts[found[0]])
+        if goes:
+            gone = _forget(ctx.memory_path, found)
+        elif found and memory.same(facts, found):
+            kept = memory.text_of(facts[found[0]])
         if already:
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
@@ -3743,11 +3803,32 @@ def _replaceable(old: str, fact: str) -> bool:
     return bool(memory.known([old], fact) or memory.alike([old], fact))
 
 
+def _shown_facts(facts: list[str], numbers: list[int]) -> str:
+    """A fact with each of its copies, for the question."""
+    return "; ".join(memory.shown(facts[i]) for i in numbers)
+
+
 class ForgetTool(Tool):
     name = "forget"
     description = "Remove a remembered fact that is wrong or no longer true."
     parameters = _obj(["fact"], fact=_str("Text of the fact to remove"))
     default_kind = "memory"
+
+    # The fact that the call being checked takes out, to show in the question.
+    _takes_out = ""
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        self._takes_out = ""
+        facts = memory.read_facts(ctx.memory_path)
+        found = memory.find(facts, str(args.get("fact") or ""))
+        if found and memory.same(facts, found):
+            self._takes_out = _shown_facts(facts, found)
+        return args, ""
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This fact: {self._takes_out}" if self._takes_out else ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         text = " ".join(str(args["fact"]).split())
@@ -3870,6 +3951,27 @@ class RemindersTool(Tool):
         "with that number."
     )
     parameters = _obj([], cancel=_int("The number of a reminder to remove"))
+    # The reminder that the call being checked cancels, to show in the question.
+    _cancels = ""
+
+    def repair(
+        self, args: dict[str, Any], ctx: ToolContext
+    ) -> tuple[dict[str, Any], str]:
+        self._cancels = ""
+        with contextlib.suppress(reminders.ReminderFileError, OSError, ValueError):
+            number = self._number(args.get("cancel"))
+            for reminder in reminders.pending(ctx.reminders_file):
+                if reminder.id == number:
+                    self._cancels = f"{reminder.text}{repeats(reminder)}"
+        return args, ""
+
+    @staticmethod
+    def _number(cancel: Any) -> int:
+        """The reminder's number, as `3`, `"#3"` or `"03"`. ValueError if none."""
+        return int(str(cancel).strip().lstrip("#"))
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This reminder: {self._cancels}" if self._cancels else ""
 
     def kind(self, args: dict[str, Any]) -> Kind:
         return "memory" if args.get("cancel") not in (None, "") else "read"
@@ -3885,7 +3987,7 @@ class RemindersTool(Tool):
             if cancel in (None, ""):
                 return list_reminders(reminders.pending(path), reminders.now())
             try:
-                number = int(str(cancel).strip().lstrip("#"))
+                number = self._number(cancel)
             except ValueError:
                 raise ToolError(
                     f"cancel takes a reminder's number, not {cancel!r}"
