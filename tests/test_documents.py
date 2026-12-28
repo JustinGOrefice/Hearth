@@ -681,8 +681,13 @@ def test_a_count_of_days_is_no_date_in_1900(ctx: ToolContext) -> None:
     settings = '<workbookPr date1904="1"/>'
     assert shown(ctx, 'd" days"', "12", settings) == "12"
     assert shown(ctx, 'd" days "h:mm', "0.5", settings) == "12:00"
-    # A month, a year or a day of the week makes it a date.
-    for code in ("d/m", "d-mmm h:mm", "yy d", "ddd d"):
+    # WEEKDAY() gives 1 to 7, shown by its name in dddd: 2 is a Monday, not
+    # 2 January 1900.
+    for code in ("ddd", "dddd", "[$-409]dddd", "ddd d"):
+        assert shown(ctx, code, "2") == "2", code
+        assert shown(ctx, code, "46388") == "2027-01-01", code
+    # A month or a year makes it a date.
+    for code in ("d/m", "d-mmm h:mm", "yy d", "dddd, d mmmm"):
         assert shown(ctx, code, "12") == "1900-01-12", code
 
 

@@ -395,8 +395,8 @@ _FORMAT_TOKEN = re.compile(
     | \[ (?P<test> <= | >= | <> | < | > | = ) (?P<limit> {_NUMBER} ) \]
     | \[ [^\]]* \]?  # a colour, a currency or a language
     | AM/PM | A/P
-    | (?P<day> D{{1,2}} (?! D ) )  # of the month: 3 and more are of the week
-    | (?P<date> Y+ | D+ | M{{3,}} )
+    | (?P<day> D+ )  # of the month, or with 3 and more of the week
+    | (?P<date> Y+ | M{{3,}} )
     | (?P<m> M{{1,2}} )  # a month, or minutes
     | (?P<percent> % )
     | (?P<text> @ )
@@ -544,9 +544,10 @@ def _shown_time(section: _Section, first_day: int, number: float) -> str:
     if seconds or section.seconds:
         after += f":{seconds:02}"
     kind = section.kind
-    # A day without a month or year mostly counts days, as in d" days "h:mm. So
-    # less than a year of them is no date in 1900: 12 stays 12 days, and with a
-    # time they are given in hours, as below.
+    # A day without a month or year mostly counts days, as in d" days "h:mm, or
+    # names what WEEKDAY() gives, as in dddd. So less than a year of them is no
+    # date in 1900: 12 stays 12, and with a time they are given in hours, as
+    # below.
     if number < 366 and kind == "day":
         return ""
     if number < 366 and kind == "day and time":
