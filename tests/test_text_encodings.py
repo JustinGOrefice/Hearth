@@ -58,7 +58,7 @@ DAMAGED = "Name\nJos\u00e9\n".encode() + b"Zo\xc3\n"
 # Bytes that are no text Hearth knows.
 UNKNOWN = {
     "damaged UTF-8": DAMAGED,
-    "damaged UTF-8 with a mark": codecs.BOM_UTF8 + b"Name\nZo\xeb\n",
+    "damaged UTF-8 with a mark": codecs.BOM_UTF8 + b"Name\nZo\xeb \xe9 \xe8\n",
     "UTF-32": codecs.BOM_UTF32_LE + "Name\n".encode("utf-32-le"),
     "UTF-32, big end first": codecs.BOM_UTF32_BE + "Name\n".encode("utf-32-be"),
     "UTF-16 cut in a character": utf16("Name\n\u65e5\u672c")[:-1],
@@ -105,6 +105,33 @@ def test_text_is_told_from_its_bytes_and_gives_them_back(
 @every_unknown
 def test_bytes_that_are_no_known_text_are_not_guessed_at(data: bytes) -> None:
     assert _decoded(data) is None
+
+
+@pytest.mark.parametrize(
+    ("code_page", "text"),
+    [
+        ("cp1252", "Viel Spa\u00df\u201c, sagte J\u00f6rg f\u00fcr alle"),
+        ("cp1251", "\u0418\u0451 \u0438\u043c\u044f \u2014 \u0410\u043d\u043d\u0430"),
+        ("cp932", "\u3068\u3042\u308b\u65e5\u672c\u8a9e\u306e\u6587"),
+        ("cp936", "\u4e2d\u6587\u7684\u6587\u5b57\u5728\u8fd9\u91cc"),
+        ("cp949", "\ud55c\uad6d\uc5b4 \ubb38\uc7a5\uc785\ub2c8\ub2e4"),
+    ],
+    indirect=["code_page"],
+)
+def test_a_pair_that_looks_like_utf8_does_not_hide_the_code_page(text: str) -> None:
+    # Some of its bytes are a UTF-8 character by chance, as in nearly every
+    # page of Chinese, Japanese or Korean.
+    data = text.encode(tools._code_page())
+    assert not data.decode(errors="ignore").isascii()
+    known = _decoded(data)
+    assert known is not None and known[0] == text
+
+
+def test_a_file_with_as_much_good_utf8_as_bad_is_utf8() -> None:
+    good = "Jos\u00e9 Zo\u00eb Ren\u00e9 ".encode()
+    for bad in [b"\xff", b"\xff \xe9", b"\xff \xe9 \xe8"]:
+        assert _decoded(good + bad) is None
+    assert _decoded(good + b"\xe9 \xe9 \xe8 \xeb") is not None
 
 
 @pytest.mark.parametrize("code_page", ["cp932"], indirect=True)
@@ -247,10 +274,13 @@ def test_an_edit_with_a_character_the_encoding_lacks_is_refused(
         assert path.read_bytes() == utf16(ROWS.replace("5 \u20ac", new))
 
 
-# Text that cp1252 has bytes for, which Hearth would read as something else, and
-# the characters that do it. The first two pairs are a UTF-8 character each.
+# A file in cp1252 with one accent.
+NAMED = b"Name Zo\xeb\r\n"
+# Text that cp1252 has bytes for, which Hearth would read as something else in
+# that file, and the characters that do it. The first two pairs are a UTF-8
+# character each, and one other accent does not outweigh it.
 MISREAD = {
-    "a quote after a sharp s": ("\u201eSpa\u00df\u201c", "'\u00df\u201c'"),
+    "a quote after a sharp s": ("Spa\u00df\u201c", "'\u00df\u201c'"),
     "a no-break space after a capital": ("CAF\u00c9\u00a0: 3", "'\u00c9\\xa0'"),
     "a UTF-8 mark": ("\u00ef\u00bb\u00bfName", "'\u00ef\u00bb\u00bf'"),
     "a UTF-16 mark": ("\u00ff\u00feName", "'\u00ff\u00fe'"),
@@ -266,7 +296,7 @@ def test_an_edit_that_could_not_be_read_again_is_refused(
     ctx: ToolContext, text: str, named: str
 ) -> None:
     path = ctx.cwd / "b.csv"
-    path.write_bytes(SAVED["cp1252"])
+    path.write_bytes(NAMED)
     with pytest.raises(ToolError) as error:
         edit(ctx, "b.csv", "Name", text)
     assert str(error.value) == (
@@ -274,7 +304,18 @@ def test_an_edit_that_could_not_be_read_again_is_refused(
         f"{named} again, so nothing was written. Write something else in its place, "
         "or leave it out"
     )
-    assert path.read_bytes() == SAVED["cp1252"]
+    assert path.read_bytes() == NAMED
+
+
+def test_an_edit_can_have_such_a_pair_beside_enough_other_accents(
+    ctx: ToolContext,
+) -> None:
+    path = ctx.cwd / "b.csv"
+    path.write_bytes(SAVED["cp1252"])
+    edit(ctx, "b.csv", "Name", "\u201eSpa\u00df\u201c")
+    changed = ROWS.replace("Name", "\u201eSpa\u00df\u201c")
+    assert path.read_bytes() == changed.encode("cp1252")
+    assert "\u201eSpa\u00df\u201c;Price" in read(ctx, "b.csv")
 
 
 @pytest.mark.parametrize("code_page", ["cp932"], indirect=True)
@@ -282,13 +323,12 @@ def test_an_edit_in_a_code_page_with_two_bytes_to_a_character(ctx: ToolContext) 
     path = ctx.cwd / "b.csv"
     path.write_bytes("\u65e5\u672c,1\r\n".encode("cp932"))
     edit(ctx, "b.csv", "1", "\u8a9e")
-    changed = "\u65e5\u672c,\u8a9e\r\n".encode("cp932")
-    assert path.read_bytes() == changed
+    assert path.read_bytes() == "\u65e5\u672c,\u8a9e\r\n".encode("cp932")
     # The second byte of the one and the first of the other are a UTF-8 character.
     assert "\u3068\u3042".encode("cp932") == b"\x82\xc6\x82\xa0"
-    with pytest.raises(ToolError, match="could not read '\u3068\u3042' again"):
-        edit(ctx, "b.csv", "\u8a9e", "\u3068\u3042")
-    assert path.read_bytes() == changed
+    edit(ctx, "b.csv", "\u8a9e", "\u3068\u3042")
+    assert path.read_bytes() == "\u65e5\u672c,\u3068\u3042\r\n".encode("cp932")
+    assert read(ctx, "b.csv") == "1  \u65e5\u672c,\u3068\u3042"
 
 
 @pytest.mark.parametrize("name", ["utf-16-le", "cp1252"])
@@ -376,7 +416,7 @@ def test_contents_that_could_not_be_read_again_are_written_as_utf8(
     ctx: ToolContext, text: str, named: str
 ) -> None:
     path = ctx.cwd / "b.csv"
-    path.write_bytes(SAVED["cp1252"])
+    path.write_bytes(NAMED)
     assert write(ctx, "b.csv", f"{text}\n") == (
         f"Replaced {path} (1 lines). It was saved as cp1252, in which Hearth could "
         f"not read {named} again, so it is UTF-8 now"

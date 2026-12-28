@@ -246,14 +246,15 @@ Excel still reads it. If the code page lacks a character of the new text, such a
 order mark is kept, and the model does not see it. `replace_in_files` changes
 UTF-8 files only, and names the others that have the old name in them.
 
-A file that is not valid UTF-8 but has some UTF-8 characters outside ASCII in it
-counts as damaged UTF-8, not as a code page. `read_file` and `grep` show `�` for
-its bad bytes, and `edit_file` refuses it and names the first line that has one.
-Text in a code page can look like that too. Chinese, Japanese and Korean text
-often does, and some Russian text. In Western European text one pair of
-characters is enough: `ß` or an accented capital such as `É` right before a
-typographic quote, a dash or a no-break space, as in `„Spaß“`. Save such a file as
-UTF-8 first.
+A file that is not valid UTF-8 counts as damaged UTF-8, not as a code page, when
+it has at least as many good UTF-8 characters outside ASCII as bad places.
+`read_file` and `grep` show `�` for its bad bytes, and `edit_file` refuses it and
+names the first line that has one. A file in a code page with hardly any accents
+can look like that too: `ß` or an accented capital such as `É` right before a
+typographic quote, a dash or a no-break space has the bytes of one UTF-8
+character, as in `„Spaß“`. Save such a file as UTF-8 first. The other way round,
+UTF-8 with few accents and more damage than that is read in the code page, and
+each good accent in it then shows as two wrong characters.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps

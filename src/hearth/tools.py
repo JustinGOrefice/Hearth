@@ -2712,7 +2712,7 @@ def _decoded(data: bytes) -> tuple[str, _Encoding] | None:
     try:
         text = data[len(mark) :].decode(codec)
     except UnicodeDecodeError:
-        return _in_code_page(data) if codec == "utf-8" else None
+        return None if mark else _in_code_page(data)
     # UTF-32's mark begins as UTF-16's does, and a binary file can too.
     if codec != "utf-8" and "\0" in text:
         return None
@@ -2722,11 +2722,17 @@ def _decoded(data: bytes) -> tuple[str, _Encoding] | None:
 def _in_code_page(data: bytes) -> tuple[str, _Encoding] | None:
     """Bytes that are not valid UTF-8 as text in the Windows code page, if they are.
 
-    Not when any character outside ASCII is valid UTF-8: a UTF-8 file with one
-    damaged byte is still UTF-8, and each good accent in it would become two
-    wrong characters.
+    Not when it has at least as many good UTF-8 characters outside ASCII as bad
+    places: a UTF-8 file with one damaged byte is still UTF-8, and each good
+    accent in it would become two wrong characters. One good character is no
+    sign of UTF-8. Text in a code page has some by chance, as nearly every
+    page of Chinese, Japanese or Korean does.
     """
-    if b"\0" in data or not data.decode("utf-8", errors="ignore").isascii():
+    read = data.decode("utf-8", errors="ignore")
+    good = len(read) - len(read.encode("ascii", errors="ignore"))
+    marked = data.decode("utf-8", errors="replace")
+    bad = marked.count("\ufffd") - read.count("\ufffd")
+    if b"\0" in data or good >= bad:
         return None
     encoding = _Encoding(_code_page())
     try:
@@ -2797,8 +2803,8 @@ def _unfit(text: str, encoding: _Encoding) -> str:
     encoding's name, or "" when it can.
 
     In cp1252, ß and a closing quote have the two bytes of one UTF-8 character.
-    A file with them counts as damaged UTF-8 (see _in_code_page), so Hearth
-    could save it once, and then neither read its accents nor edit it again.
+    With few other accents, the file then counts as damaged UTF-8 (_in_code_page):
+    Hearth could save it once, and then neither read it right nor edit it again.
     """
     if encoding.codec == "utf-8":
         return ""
