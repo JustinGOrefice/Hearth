@@ -55,7 +55,7 @@ OTHER_COMPUTER = (
     " This may be on another computer, {computer}, which it may not contact."
 )
 STARTS_A_PROGRAM = (
-    " The git settings of this project make it start a program or fetch: {settings}"
+    " The git settings of this project may make it start a program or fetch: {settings}"
 )
 # The refusal of a call held for text someone else wrote, with nobody to ask,
 # as in `hearth serve` (#339). {call} is the held tool, {tool} the one whose

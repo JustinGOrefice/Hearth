@@ -121,7 +121,7 @@ def test_a_program_under_a_less_usual_name_is_asked_about(
     command: str,
 ) -> None:
     git(project, "config", "--global", "filter.lfs.clean", "git-lfs clean -- %f")
-    git(project, "config", "hook.x.event", "post-index-change")
+    git(project, "config", "--global", "hook.x.event", "post-index-change")
     (project / ".gitattributes").write_text(f"*.txt {attribute}\n")
     if setting.startswith("hook"):
         (project / "a.txt").write_text("a\n")  # not changed after all
@@ -139,15 +139,15 @@ def test_a_program_under_a_less_usual_name_is_asked_about(
 def test_git_lfs_fetches_nothing_and_costs_no_question(
     project: Path, program: str, tmp_path: Path
 ) -> None:
-    """To fetch a file, it can start a program that the project's settings name."""
+    """To fetch a file, it can start a program that its settings name."""
     for name, value in {
         "filter.lfs.smudge": "git-lfs smudge -- %f",
         "diff.shown.textconv": "cat",
+        "lfs.standalonetransferagent": "x",
+        "lfs.customtransfer.x.path": "sh",
+        "lfs.customtransfer.x.args": program.partition(" ")[2],
     }.items():
         git(project, "config", "--global", name, value)
-    git(project, "config", "lfs.standalonetransferagent", "x")
-    git(project, "config", "lfs.customtransfer.x.path", "sh")
-    git(project, "config", "lfs.customtransfer.x.args", program.partition(" ")[2])
     (project / ".gitattributes").write_text("*.txt filter=lfs diff=shown\n")
     (project / "a.txt").write_text(
         f"version https://git-lfs.github.com/spec/v1\noid sha256:{'1' * 64}\nsize 5\n"
@@ -270,7 +270,7 @@ def test_git_in_wsl_gets_its_settings_too(monkeypatch: pytest.MonkeyPatch) -> No
     assert tools.git_starts(Path.cwd()) == "diff.external=x"
     argv, env = calls[0]
     assert argv[:5] == ["wsl.exe", "--exec", "git", "-C", "./"]
-    assert env["GIT_CONFIG_COUNT"] == "3"
+    assert env["GIT_CONFIG_COUNT"] == "4"
     assert env["GIT_CONFIG_KEY_2"] == "core.fsmonitor"
     assert set(env["WSLENV"].split(":")) == {*env, "MINE/p"} - {"WSLENV"}
 
@@ -293,6 +293,70 @@ def test_a_repository_that_takes_the_folder_around_it_is_asked_about(
     git(project, "update-index", "--add", "--cacheinfo", entry)
     (project / "lib" / ".git").mkdir(parents=True)  # no repository: git goes up
     assert "settings that could not be read" in decide(project, "git status")[1]
+
+
+@pytest.mark.parametrize("where", ["in the history", "without its folder"])
+def test_git_does_not_go_into_a_submodule_that_was_not_looked_into(
+    project: Path, program: str, tmp_path: Path, where: str
+) -> None:
+    add_inside(project, "lib", program)
+    git(project, "commit", "-qm", "two")
+    git(project / "lib", "commit", "-qam", "newer")
+    git(project, "commit", "-qam", "three")
+    if where == "in the history":
+        git(project, "rm", "-q", "--cached", "lib")
+    else:
+        modules = project / ".git" / "modules" / "lib"
+        modules.parent.mkdir()
+        shutil.move(project / "lib" / ".git", modules)
+        shutil.move(project / "lib", project.parent / "moved")
+        (project / ".gitmodules").write_text(
+            '[submodule "lib"]\n\tpath = lib\n\turl = x\n'
+        )
+    assert git_alone_runs_it(project, "git log -p --submodule=diff", tmp_path / "ran")
+    assert not decide(project, "git log -p --submodule=diff")[0]
+    # Their own setting, for all projects, is no choice for this submodule.
+    git(project, "config", "--global", "diff.submodule", "diff")
+    assert git_alone_runs_it(project, "git log -p", tmp_path / "ran")
+    assert decide(project, "git log -p") == (True, "")
+    assert "Subproject commit" in run(project, "git log -p")
+    assert not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git log -p --submodule", "git diff --submodule=log", "git log --subm=diff",
+     "git show --remerge-diff", "git log -m -p --diff-merges=remerge"],
+)  # fmt: skip
+def test_options_that_go_into_submodules_ask(command: str) -> None:
+    assert bash.kind({"command": command}) == "exec"
+    assert bash.kind({"command": command.partition(" --")[0]}) == "read"
+
+
+def test_files_in_another_folder_are_asked_about(project: Path, program: str) -> None:
+    """The submodules are there too, and not where Hearth would look."""
+    other = project.parent / "other"
+    shutil.copytree(project, other / "lib")
+    git(other / "lib", "config", "filter.x.clean", program)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=project, capture_output=True, text=True
+    ).stdout.strip()
+    git(project, "update-index", "--add", "--cacheinfo", f"160000,{head},lib")
+    git(project, "config", "core.worktree", "../../other")
+    assert "core.worktree=../../other" in decide(project, "git status")[1]
+
+
+def test_an_ordinary_submodule_costs_no_question(project: Path) -> None:
+    """Its settings name its folder, as `git submodule add` writes them."""
+    source = project.parent / "source"
+    shutil.copytree(project, source)
+    allow = ["-c", "protocol.file.allow=always"]
+    git(project, *allow, "submodule", "add", "-q", source.as_posix(), "a/lib")
+    (project / "a" / "lib" / "src").mkdir()
+    for folder in (project, project / "a" / "lib", project / "a" / "lib" / "src"):
+        assert decide(folder, "git status") == (True, "")
+    git(project / "a" / "lib", "config", "core.worktree", "../../../../a")
+    assert "core.worktree=" in decide(project, "git status")[1]
 
 
 def test_a_submodule_that_was_not_cloned_costs_no_question(project: Path) -> None:
@@ -336,7 +400,12 @@ def printed(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
         "gpg.program=x", "gpg.ssh.program=x", "core.alternaterefscommand=x",
         "diff..command=x", "diff..textconv=x", "filter..process=x", "merge..driver=x",
         "hook.x.command=x", "hook..command=x", "lfs.extension.x.smudge=x",
-        "lfs.Extension.x.clean=x",
+        "lfs.Extension.x.clean=x", "lfs.customtransfer.x.path=x", "lfs.storage=../x",
+        "filter.other.clean=git-lfs clean -- %f", "extensions.partialclone=git-lfs clean",
+        "remote.x.partialclonefilter=blob:none", "remote.x.uploadpack=x",
+        "core.unsetenvvars=GIT_CONFIG_COUNT", "core.worktree=../x", "diff.submodule=diff",
+        "status.submodulesummary=true", "log.diffmerges=remerge", "log.showsignature=true",
+        "includeif.onbranch:x.path=y", "core.new=x", "new.setting=x", "hook.x.event=post-index-change",
         "extensions.partialclone=origin", "remote.origin.promisor=true",
     ],
 )  # fmt: skip
@@ -356,8 +425,11 @@ def test_settings_that_start_something(
         "filter.lfs.clean=git-lfs clean -- %f",
         "filter.lfs.process=git-lfs filter-process --skip",
         "remote.origin.url=https://example.test/x", "diff.renames=true",
-        "filter.lfs.required=true", "gpg.format=ssh", "hook.x.event=pre-commit",
-        "lfs.standalonetransferagent=x", "lfs.customtransfer.x.path=x",
+        "filter.lfs.required=true", "gpg.format=ssh", "core.sshCommand=ssh -i key",
+        "branch.a.b.merge=refs/heads/a.b", "branch.main.vscode-merge-base=origin/main",
+        "remote.origin.gh-resolved=base", "submodule.lib.active=true", "alias.st=status",
+        "lfs.https://example.test/x.git/info/lfs.access=basic", "user.email=s@example.test",
+        "include.path=../.gitconfig", "extensions.worktreeconfig=true",
     ],
 )  # fmt: skip
 def test_settings_that_start_nothing(
@@ -389,8 +461,17 @@ def test_a_repository_that_holds_itself_ends_the_look(
     printed: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tools.os.path, "lexists", lambda path: True)
-    printed(listing(), "160000 0 0\tsub\0")
+    printed(listing("user.name=Sam"), "160000 0 0\tsub\0")
     assert tools.git_starts(Path.cwd()) == "settings of too many repositories to read"
+
+
+def test_a_repository_inside_without_settings_is_asked_about(
+    printed: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git shows none when it takes the owner for someone else."""
+    monkeypatch.setattr(tools.os.path, "lexists", lambda path: True)
+    printed(listing("user.name=Sam", scope="global"), "160000 0 0\tsub\0")
+    assert tools.git_starts(Path.cwd()) == "settings that could not be read"
 
 
 def test_always_covers_the_settings_it_was_answered_for(
