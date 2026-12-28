@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import validate_mode
-from .tools import Tool
+from .tools import WILDCARD_MARK, Tool, bash_reads_otherwise, mark_wildcards
 
 # Asks the user about a call and returns their answer, or None when nobody is
 # there to answer, such as standard input piped from a file that has run out.
@@ -125,8 +125,9 @@ SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
 CONTAINER_PROGRAMS = {"docker", "podman", "kubectl"}
 # Programs that only run the command given to them. "Always" for one of them
 # would cover every command there is, so it covers nothing. The list cannot
-# be complete: it holds the ones in common use.
+# be complete: it holds the ones in common use. `!` and coproc are bash's own.
 WRAPPER_PROGRAMS = {
+    "!", "coproc",
     "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
     "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
     "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
@@ -227,14 +228,16 @@ class PermissionPolicy:
             covers = tool.always_covers(args)
             return tool.name if covers is None else f"{tool.name}: {covers}"
         command = str(args.get("command", ""))
-        if _COMPOUND.search(command):
+        # With a word that bash fills in, the same key could stand for another
+        # program next time. With a parenthesis it can define a function.
+        if _COMPOUND.search(command) or bash_reads_otherwise(command):
             return None
         try:
-            words = shlex.split(command)
+            words = shlex.split(mark_wildcards(command))
         except ValueError:
             return None
-        if not words or "=" in words[0]:
-            return None  # empty, or starts with VAR=value
+        if not words or "=" in words[0] or WILDCARD_MARK in words[0]:
+            return None  # empty, or starts with VAR=value or a wildcard
         program = _program_name(words[0])
         if program in WRAPPER_PROGRAMS:
             return None
@@ -265,7 +268,7 @@ class PermissionPolicy:
                 groups = NESTED_GROUPS.get(path, set())
                 named += 1
         key = words[:named]
-        if any(word.startswith("-") for word in key[1:]):
+        if any(word.startswith("-") or WILDCARD_MARK in word for word in key[1:]):
             return None
         # `uv run bash -c ...` is bash again, with uv in front.
         if runs_program and _program_name(key[-1]) in WRAPPER_PROGRAMS:

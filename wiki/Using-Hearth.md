@@ -135,6 +135,10 @@ nothing to go on with. With `hearth -c -p "request"` it is saved, and
 something else than what the command shows. The same goes for two backslashes in
 a row, and outside quotes for a parenthesis or a `<` with no space before it.
 `ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine.
+Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to another
+computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
+`rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
+run something, and a file's name can be one. `rg TODO ./*.py` is fine.
 File writes, commands that can change things, web requests and saving
 to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
@@ -148,7 +152,9 @@ also shown in words above them, as `Friday, December 25, 2026, 1:00 PM to
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`
 or `docker compose ps`, the word after it too; for a subcommand that runs a
 program, such as `uv run pytest`, that program too). It never covers a command that chains,
-pipes, redirects or nests others, one with an option before its subcommand
+pipes, redirects or nests others, one with a variable, a list in braces or a
+parenthesis outside quotes, one with a wildcard in its program or subcommand, one
+with an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs

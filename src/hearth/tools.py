@@ -133,9 +133,12 @@ _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b
 # A file descriptor counts only at the start of a word, as in bash. Words end
 # only at a space or tab here (or a newline, which `_UNSAFE_SHELL` refuses), not
 # at every `\s`: `ls >&2\fx`, with a form feed, writes the file `2\fx`.
+# After a backslash a `>` is plain text, and the `&` behind it ends the command.
+# A digit before `&>` is a word of its own, so it stays: it may be a program.
 _HARMLESS_REDIRECT = re.compile(
-    r"(?:(?<![^ \t;|&()])[0-9])?(?:&>>?|>>?|>\|)[ \t]*/dev/null(?=$|[ \t;|&)])"
-    r"|(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
+    r"(?<!\\)(?:&>>?|(?:(?<![^ \t;|&()])[0-9])?(?:>>?|>\|))"
+    r"[ \t]*/dev/null(?=$|[ \t;|&)])"
+    r"|(?<!\\)(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
 # A whole command in which each `$` is plain text: in single quotes, after a
 # backslash, or before one of the characters named here, as in `grep "foo$"`.
@@ -152,6 +155,13 @@ _QUOTED = re.compile(r"""\\.|'[^']*'|"(?:[^\\"]|\\.)*+\"""", re.DOTALL)
 # A `<` ends the word before it, so the option in `--comp</dev/null` is `--comp`.
 # After a space it hides nothing, as in `wc -l < a.txt`.
 _SPLITS_WORDS = re.compile(r"[()]|[^ \t<]<")
+# A wildcard outside quotes, in the group. What is quoted is matched to skip it.
+_WILDCARD = re.compile(_QUOTED.pattern + r"|([*?\[])", re.DOTALL)
+# Stands for such a wildcard in the words of a command, where the quotes that
+# tell it from a plain `*` are gone. No command that runs can hold this character.
+WILDCARD_MARK = "\0"
+# Reading from these, as in `cat < /dev/tcp/HOST/PORT`, makes bash connect.
+_NETWORK_FILES = ("/dev/tcp/", "/dev/udp/")
 _CWD_MARKER = "__HEARTH_CWD__"
 _CWD_END = "__HEARTH_CWD_END__"
 _CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
@@ -1256,12 +1266,12 @@ def _signal(pids: Iterable[int], signum: int) -> None:
             pass  # it has ended, or its number is another user's by now
 
 
-def _bash_reads_otherwise(command: str) -> bool:
+def bash_reads_otherwise(command: str) -> bool:
     """Whether bash may make other words of the command than those it shows.
 
     An option that bash puts together itself, from a variable or from braces,
-    is not in the words that `is_read_only_command` looks at. Wildcards and `~`
-    are not looked for.
+    is not in the words that `is_read_only_command` looks at. Wildcards are not
+    looked for: `mark_wildcards` is for them. Nor is `~`, which gives a path.
     """
     # Git Bash gets the command as a Windows argument, in which it reads `\\`
     # as `\`. So what it runs is not quoted the way the command shows.
@@ -1280,6 +1290,11 @@ def _bash_reads_otherwise(command: str) -> bool:
     return False
 
 
+def mark_wildcards(command: str) -> str:
+    """The command with WILDCARD_MARK for each wildcard that bash would fill in."""
+    return _WILDCARD.sub(lambda m: WILDCARD_MARK if m[1] else m[0], command)
+
+
 def is_read_only_command(command: str) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
     # A space in place of each, so that removing one never joins two words.
@@ -1287,17 +1302,35 @@ def is_read_only_command(command: str) -> bool:
     if (
         not command.strip()
         or _UNSAFE_SHELL.search(command)
-        or _bash_reads_otherwise(command)
+        or bash_reads_otherwise(command)
     ):
         return False
-    for segment in re.split(r"&&|\|\||;|\|", command):
+    for segment in re.split(r"&&|\|\||;|\|", mark_wildcards(command)):
         try:
             words = shlex.split(segment)
         except ValueError:
             return False
-        if words and not _is_read_only_program(words):
+        if words and (_connects(words) or not _is_read_only_program(words)):
             return False
     return True
+
+
+def _connects(words: list[str]) -> bool:
+    """Whether a `<` among the words reads from the network."""
+    return any(
+        word.startswith("<") and (word.lstrip("<") or after).startswith(_NETWORK_FILES)
+        for word, after in zip(words, [*words[1:], ""], strict=True)
+    )
+
+
+def _may_become_an_option(arg: str) -> bool:
+    """Whether a file's name can make an option of arg, as `--pre=x` does of `*`.
+
+    The name begins with what is before the first wildcard, so `./*` and
+    `src/*.py` cannot.
+    """
+    before, wildcard, _ = arg.partition(WILDCARD_MARK)
+    return bool(wildcard) and (not before or before.startswith("-"))
 
 
 def _is_unsafe_option(arg: str, option: str, takes_value: str = "") -> bool:
@@ -1357,6 +1390,8 @@ def _is_read_only_program(words: list[str]) -> bool:
     program, args = words[0], words[1:]
     unsafe = UNSAFE_OPTIONS.get(program, ())
     takes_value = _VALUE_OPTIONS.get(program, "")
+    if unsafe and any(_may_become_an_option(a) for a in args):
+        return False
     if unsafe and any(
         _is_unsafe_option(a, u, takes_value)
         for a in _option_words(program, args)
