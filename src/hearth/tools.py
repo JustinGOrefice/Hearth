@@ -3344,7 +3344,10 @@ class RememberTool(Tool):
         if already:
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
-            memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
+            try:
+                memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
+            except memory.NotUtf8 as exc:
+                raise ToolError(str(exc)) from exc
             result = [f"Remembered: {fact}"]
         result += [f"{FORGOT}{memory.shown(old)}" for old in gone]
         if kept:

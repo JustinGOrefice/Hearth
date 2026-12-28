@@ -103,6 +103,7 @@ from hearth.llm import (
     _collect_stream,
     parse_text_tool_calls,
 )
+from hearth.memory import NotUtf8
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import (
     COMBAT_SECTION,
@@ -4057,8 +4058,8 @@ def test_the_model_hears_that_a_fact_was_not_saved(
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("I like cafés, remember that") == "It was not saved."
     [result] = [m["content"] for m in model.requests[1] if m["role"] == "tool"]
-    assert result.startswith("Error: ") and "Remembered" not in result
-    assert f"{settings.memory_path} is not saved as UTF-8" in result
+    # As a refusal, not under the name of a Python error, as a fault in a tool is.
+    assert result == f"Error: {NotUtf8(settings.memory_path)}"
     assert settings.memory_path.read_bytes() == data
 
 

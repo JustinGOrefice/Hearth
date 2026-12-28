@@ -376,7 +376,8 @@ def test_a_file_is_read_and_changed_in_the_encoding_it_has(
     added = "- Likes cafés \ufffd (2026-12-28)\n"
     assert path.read_bytes() == mark + f"{BY_HAND}\n{added}".encode(encoding)
 
-    assert memory.remove(path, [0, 2]) == ["About me", "- I use npm"]
+    removed = memory.remove(path, [0, 2])
+    assert removed == ["About me", "- I use npm"]
     kept = "\r\n- Lives in Köln \U0001f3e0\r\n"
     assert path.read_bytes() == mark + (kept + added).encode(encoding)
 
