@@ -3433,6 +3433,37 @@ def test_remember_replaces_the_fact_it_corrects(facts: ToolContext) -> None:
     assert lines[2].startswith("- I use pnpm (") and len(lines) == 3
 
 
+@pytest.mark.parametrize("refused", ["append", "replace"])
+def test_remember_loses_no_fact_when_a_write_is_refused(
+    facts: ToolContext, monkeypatch: pytest.MonkeyPatch, refused: str
+) -> None:
+    # The old fact was taken out first, and the new one then not added (#432).
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    real_open = Path.open
+
+    def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        return refuse() if "a" in mode else real_open(self, mode, *args, **kwargs)
+
+    if refused == "append":
+        monkeypatch.setattr(Path, "open", open_)
+    else:
+        monkeypatch.setattr(os, "replace", refuse)
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    failed = ""
+    try:
+        RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, facts)
+    except (ToolError, PermissionError) as exc:
+        failed = str(exc)
+    lines = remembered(facts)
+    if failed:
+        assert lines == FACTS and "could not write" in failed
+    else:
+        assert lines[:2] == [FACTS[0], FACTS[2]] and "I use pnpm" in lines[2]
+    assert [p.name for p in facts.memory_path.parent.iterdir()] == ["memory.md"]
+
+
 def test_remember_saves_the_fact_when_replaces_is_not_one_fact(
     facts: ToolContext,
 ) -> None:

@@ -4026,17 +4026,16 @@ class RememberTool(Tool):
         replaces = " ".join(str(args.get("replaces") or "").split())
         gone: list[str] = []
         kept = ""
-        if goes:
-            gone = _forget(ctx.memory_path, found)
-        elif found and memory.same(facts, found):
+        if not goes and found and memory.same(facts, found):
             kept = memory.text_of(facts[found[0]])
         if already:
+            if goes:
+                gone = _forget(ctx.memory_path, found)
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
-            try:
-                memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
-            except memory.NotUtf8 as exc:
-                raise ToolError(str(exc)) from exc
+            today = f"{datetime.now():%Y-%m-%d}"
+            with _changing(ctx.memory_path):
+                gone = memory.add(ctx.memory_path, fact, today, found if goes else ())
             result = [f"Remembered: {fact}"]
         result += [f"{FORGOT}{memory.shown(old)}" for old in gone]
         if kept:
@@ -4180,8 +4179,15 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
 
 
 def _forget(path: Path, numbers: list[int]) -> list[str]:
-    try:
+    with _changing(path):
         return memory.remove(path, numbers)
+
+
+@contextlib.contextmanager
+def _changing(path: Path) -> Iterator[None]:
+    """Tell the model why the file of facts was not changed."""
+    try:
+        yield
     except memory.NotUtf8 as exc:
         raise ToolError(str(exc)) from exc
     except OSError as exc:

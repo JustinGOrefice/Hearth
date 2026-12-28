@@ -8,11 +8,15 @@ have neither the dash nor the date, and blank lines are left where they are.
 from __future__ import annotations
 
 import difflib
+import os
 import re
-from collections.abc import Iterable
+import shutil
+import tempfile
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from . import reminders
 from .config import decode_text, encode_text, text_encoding
 
 # Characters of the file that reach the system prompt.
@@ -280,31 +284,39 @@ def known(facts: list[str], fact: str) -> list[int]:
     return [i for i, old in enumerate(facts) if _same(_said(old), said)]
 
 
-def add(path: Path, fact: str, date: str) -> None:
+def add(path: Path, fact: str, date: str, instead_of: Sequence[int] = ()) -> list[str]:
     """Append a fact as its own line, after whatever the file holds.
 
     It is written in the file's own encoding. Raises NotUtf8 when that is not
     known, rather than leave a file in two encodings (#417). A fact in ASCII
     still goes into a file in a code page, where its bytes are the same.
 
-    A file that remove has written back never raises it: remember takes the
-    old fact out first, and would then have lost it for nothing.
+    instead_of: facts to take out, as remove does, and returned. Both are done
+    in one write: with two, a second one that failed left neither fact (#432).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     saved = _read(path)
+    rest = saved.text
+    removed: list[str] = []
+    if instead_of:
+        rest, removed = _without(path, saved, instead_of)
     ascii_fits = saved.encoding == "utf-8" and not saved.wide
     if not saved.known and not (ascii_fits and fact.isascii()):
         raise NotUtf8(path)
     # A file edited by hand may end without a line break.
-    start = "\n" if saved.text and not saved.text.endswith(("\n", "\r")) else ""
-    # Without a NUL, which would make the file look like UTF-16 (_read).
-    line = f"{start}- {fact} ({date})\n".replace("\0", "")
-    # Not refused for half an emoji: the fact this one replaces is gone (#395).
-    with path.open("ab") as handle:
-        handle.write(encode_text(line).decode().encode(saved.encoding))
+    start = "\n" if rest and not rest.endswith(("\n", "\r")) else ""
+    # Without a NUL, which would make the file look like UTF-16 (_read), and
+    # with U+FFFD for half an emoji (#395).
+    line = encode_text(f"{start}- {fact} ({date})\n".replace("\0", "")).decode()
+    if removed:
+        _rewrite(path, saved, rest + line)
+    else:
+        with path.open("ab") as handle:
+            handle.write(line.encode(saved.encoding))
+    return removed
 
 
-def remove(path: Path, numbers: list[int]) -> list[str]:
+def remove(path: Path, numbers: Sequence[int]) -> list[str]:
     """Take facts out of the file by their place in read_facts; return them.
 
     Every other line stays as it is, blank lines and line endings too, and so
@@ -312,15 +324,43 @@ def remove(path: Path, numbers: list[int]) -> list[str]:
     Raises NotUtf8 for a file that cannot be read back as it was written.
     """
     saved = _read(path)
+    rest, removed = _without(path, saved, numbers)
+    _rewrite(path, saved, rest)
+    return removed
+
+
+def _without(
+    path: Path, saved: _Saved, numbers: Sequence[int]
+) -> tuple[str, list[str]]:
+    """The file's text without those facts, and the facts."""
     if not saved.known:
         raise NotUtf8(path)
     lines = saved.text.splitlines(keepends=True)
     places = [i for i, line in enumerate(lines) if line.strip()]
     gone = {places[n] for n in numbers}
-    removed = [lines[i].strip() for i in sorted(gone)]
     rest = "".join(line for i, line in enumerate(lines) if i not in gone)
-    path.write_bytes(saved.mark + rest.encode(saved.encoding))
-    return removed
+    return rest, [lines[i].strip() for i in sorted(gone)]
+
+
+def _rewrite(path: Path, saved: _Saved, text: str) -> None:
+    """Give the file this text, all of it or, when a write fails, none (#432)."""
+    path = path.resolve()  # a link stays one
+    # Renaming needs no leave to write the file itself: one that the user made
+    # read-only is refused here, as before.
+    reminders.once_free(lambda: path.open("r+b").close())
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(saved.mark + text.encode(saved.encoding))
+            out.flush()
+            # On the disk before it takes the old one's place, or a power cut
+            # could leave an empty file.
+            os.fsync(out.fileno())
+        shutil.copymode(path, temporary)
+        reminders.once_free(lambda: os.replace(temporary, path))
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def for_prompt(path: Path, limit: int = MEMORY_LIMIT) -> tuple[str, int]:
