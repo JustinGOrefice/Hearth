@@ -1349,7 +1349,12 @@ def open_mcp(
     A bad entry, a server that does not start or a missing extra is a
     warning, and Hearth starts without it. can_ask: whether a user is there
     to answer a question a server has in the middle of a call.
+
+    The chat, -p and `hearth serve` each call this once as they start, so what
+    is wrong with memory.md's encoding is said here too (#417).
     """
+    if note := memory.encoding_note(settings.memory_path):
+        ui.warn(note)
     config = load_config(settings.mcp_config_path)
     if not config.servers and not config.errors:
         return None

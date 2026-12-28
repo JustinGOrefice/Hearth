@@ -468,8 +468,12 @@ def test_a_file_with_a_byte_order_mark_is_read_and_written_back_without(
     [
         CAFE.encode("cp1252"),  # PowerShell's plain Set-Content
         b"\xff\xfe" + CAFE.encode("utf-16-le")[:-1],  # cut off within a letter
+        # These were read, with a NUL beside each letter, and called invalid
+        # JSON (#417).
+        CAFE.replace("é", "e").encode("utf-16-le"),
+        b"\xff\xfe\0\0" + CAFE.encode("utf-32-le"),
     ],
-    ids=["code page", "cut utf-16"],
+    ids=["code page", "cut utf-16", "utf-16 without a mark", "utf-32"],
 )
 def test_a_file_in_another_encoding_is_left_alone(tmp_path: Path, data: bytes) -> None:
     path = tmp_path / "reminders.json"

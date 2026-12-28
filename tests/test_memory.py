@@ -341,3 +341,129 @@ def test_a_fact_with_half_an_emoji_is_remembered(tmp_path: Path) -> None:
     memory.add(path, "Uses pnpm \ud83d, lives in K\u00f6ln", "2026-12-28")
     line = "- Uses pnpm \ufffd, lives in K\u00f6ln (2026-12-28)\n"
     assert path.read_bytes() == line.encode("utf-8")
+
+
+BY_HAND = "About me\r\n\r\n- Lives in Köln \U0001f3e0\r\n- I use npm"
+
+
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [
+        (b"", "utf-8"),
+        # What Windows PowerShell 5.1 writes: Set-Content -Encoding utf8,
+        (b"\xef\xbb\xbf", "utf-8"),
+        (b"\xff\xfe", "utf-16-le"),  # and > or Out-File.
+        (b"\xfe\xff", "utf-16-be"),
+    ],
+    ids=["utf-8", "utf-8 with a mark", "utf-16 le", "utf-16 be"],
+)
+def test_a_file_is_read_and_changed_in_the_encoding_it_has(
+    path: Path, mark: bytes, encoding: str
+) -> None:
+    # UTF-16 reached the model with a NUL beside each letter, and a fact was
+    # added to it as UTF-8 (#417).
+    path.write_bytes(mark + BY_HAND.encode(encoding))
+    assert memory.read_facts(path) == [
+        "About me",
+        "- Lives in Köln \U0001f3e0",
+        "- I use npm",
+    ]
+    assert memory.for_prompt(path) == (BY_HAND.replace("\r\n", "\n"), 0)
+    assert memory.encoding_note(path) is None
+
+    # Half an emoji is no reason to lose the fact in UTF-16 either (#395).
+    memory.add(path, "Likes cafés \ud83d", "2026-12-28")
+    added = "- Likes cafés \ufffd (2026-12-28)\n"
+    assert path.read_bytes() == mark + f"{BY_HAND}\n{added}".encode(encoding)
+
+    assert memory.remove(path, [0, 2]) == ["About me", "- I use npm"]
+    kept = "\r\n- Lives in Köln \U0001f3e0\r\n"
+    assert path.read_bytes() == mark + (kept + added).encode(encoding)
+
+    # With no fact left, the next one is still in the file's encoding.
+    memory.remove(path, [0, 1])
+    memory.add(path, "Uses WSL", "2026-12-28")
+    assert path.read_bytes() == mark + "\r\n- Uses WSL (2026-12-28)\n".encode(encoding)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        BY_HAND.replace(" \U0001f3e0", "").encode("cp1252"),
+        # A line that Windows PowerShell's Add-Content put into a UTF-8 file.
+        b"\xef\xbb\xbf- I use npm\r\n" + "- Lives in Köln\r\n".encode("cp1252"),
+    ],
+    ids=["code page", "code page after utf-8"],
+)
+def test_a_file_in_a_code_page_takes_facts_in_ascii_alone(
+    path: Path, data: bytes
+) -> None:
+    path.write_bytes(data)
+    assert "- Lives in K\ufffdln" in memory.for_prompt(path)[0]
+    assert memory.encoding_note(path) == (
+        f"{path} is not saved as UTF-8, so some letters in it reach the model as "
+        "\ufffd. Open it in an editor and save it as UTF-8."
+    )
+    # As UTF-8, the é would leave the file in two encodings (#417).
+    with pytest.raises(memory.NotUtf8, match="is not saved as UTF-8"):
+        memory.add(path, "Likes cafés", "2026-12-28")
+    assert path.read_bytes() == data
+    memory.add(path, "Uses WSL", "2026-12-28")
+    start = b"" if data.endswith(b"\n") else b"\n"
+    assert path.read_bytes() == data + start + b"- Uses WSL (2026-12-28)\n"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        BY_HAND.encode("utf-16-le"),
+        BY_HAND.encode("utf-16-be"),
+        b"\xff\xfe\0\0" + BY_HAND.encode("utf-32-le"),
+        b"\0\0\xfe\xff" + BY_HAND.encode("utf-32-be"),
+        # In ASCII alone, the bytes are UTF-8 too, with NULs.
+        "- I use npm\r\n".encode("utf-16-le"),
+        "- I use npm\r\n".encode("utf-16-be"),
+        "• I use npm\r\n".encode("utf-16-le"),
+        "- I use npm\r\n".encode("utf-32-le"),
+        "- I use npm\r\n".encode("utf-32-be"),
+    ],
+    ids=[
+        "utf-16 le", "utf-16 be", "utf-32 le with a mark", "utf-32 be with a mark",
+        "ascii utf-16 le", "ascii utf-16 be", "bullet utf-16 le", "ascii utf-32 le",
+        "ascii utf-32 be",
+    ],
+)  # fmt: skip
+def test_a_file_with_a_nul_beside_each_letter_is_left_out_and_alone(
+    path: Path, data: bytes
+) -> None:
+    path.write_bytes(data)
+    assert memory.for_prompt(path) == ("", 0)
+    assert memory.encoding_note(path) == (
+        f"{path} is not saved as UTF-8, so the model does not see the facts in it. "
+        "Open it in an editor and save it as UTF-8."
+    )
+    # The tools find a fact, to say why they can't change it, and show no NUL.
+    facts = memory.read_facts(path)
+    assert facts[-1].endswith("I use npm") and "\0" not in "".join(facts)
+    with pytest.raises(memory.NotUtf8, match="is not saved as UTF-8"):
+        memory.remove(path, [0])
+    with pytest.raises(memory.NotUtf8, match="is not saved as UTF-8"):
+        memory.add(path, "Uses WSL", "2026-12-28")
+    assert path.read_bytes() == data
+
+
+def test_utf16_that_is_cut_off_is_read_as_far_as_it_goes(path: Path) -> None:
+    data = b"\xff\xfe" + "- I use npm\r\n- Likes tea".encode("utf-16-le")[:-1]
+    path.write_bytes(data)
+    assert memory.for_prompt(path) == ("- I use npm\n- Likes te\ufffd", 0)
+    assert "is not saved as UTF-8" in (memory.encoding_note(path) or "")
+    with pytest.raises(memory.NotUtf8):
+        memory.add(path, "Uses WSL", "2026-12-28")
+    assert path.read_bytes() == data
+
+
+def test_a_nul_in_a_fact_does_not_make_the_file_look_like_utf16(tmp_path: Path) -> None:
+    path = tmp_path / "memory.md"
+    memory.add(path, "\0Uses WSL", "2026-12-28")
+    assert memory.for_prompt(path) == ("- Uses WSL (2026-12-28)", 0)
+    assert memory.encoding_note(path) is None

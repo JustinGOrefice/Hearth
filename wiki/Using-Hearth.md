@@ -383,8 +383,16 @@ asks first in `ask` mode, and so does removing one.
   editor: `$VISUAL` or `$EDITOR` if set, otherwise Notepad on Windows and
   `nano` or `vi` elsewhere. You can also edit or delete the file freely.
   Lines you write by hand need no dash or date, and blank lines stay where
-  they are. Keep the file as UTF-8: Hearth will not rewrite one saved in
-  another encoding.
+  they are. Keep the file as UTF-8. The UTF-16 that Windows PowerShell's `>`
+  and `Out-File` write is read too, and `remember` and `forget` leave the file
+  in the encoding it has. No other encoding is read, such as what PowerShell's
+  plain `Set-Content` writes for an accented letter: Hearth and `hearth serve`
+  say so when they start, and the model gets a `�` for each such letter. From
+  a file in UTF-32, or in UTF-16 without a byte order mark, it gets no facts
+  at all. Hearth removes nothing from a file it cannot read, and refuses a new
+  fact that would leave the file in two encodings: one in plain ASCII still
+  goes into a file like `Set-Content`'s. Save the file as UTF-8 to put it
+  right.
 - **How much the model sees.** Only the newest 3,000 characters go into the
   system prompt, as whole facts. Once the file is longer than that, the
   oldest facts no longer reach the model: Hearth says so when it starts, and
