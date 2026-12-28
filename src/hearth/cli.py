@@ -80,7 +80,9 @@ from .tools import (
     list_reminders,
     repeats,
     shown_lines,
+    start_only_programs_on_the_path,
     truncate,
+    users_environment,
 )
 
 HELP = """\
@@ -2226,7 +2228,7 @@ def edit_memory(path: Path, ui: TerminalUI) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()  # Notepad asks whether to create a file that is not there
-        subprocess.run([*command, str(path)], check=False)
+        subprocess.run([*command, str(path)], check=False, env=users_environment())
     except OSError as exc:
         ui.error(f"Could not open {path} with {command[0]}: {exc.strerror or exc}")
         return
@@ -2715,6 +2717,7 @@ def repl(
 
 def main(argv: Sequence[str] | None = None) -> int:
     write_utf8()
+    start_only_programs_on_the_path()
     # A byte that is not UTF-8, as in `ls | hearth`, comes in as Python gives it
     # in a file's name; on most Linux systems it ended the session (#395).
     if reconfigure := getattr(sys.stdin, "reconfigure", None):

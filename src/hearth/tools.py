@@ -1289,6 +1289,35 @@ class BashTool(Tool):
         return truncate(output, ctx.output_limit)
 
 
+# With this set, whatever its value, Windows looks for a program on the PATH only.
+_PATH_ONLY = "NoDefaultCurrentDirectoryInExePath"
+_SET_BY_HEARTH = "hearth"
+
+
+def start_only_programs_on_the_path() -> None:
+    """Keep Windows from starting programs out of the folder Hearth runs in.
+
+    Given a bare name, it looks there before it looks on the PATH. So a project
+    with a bash.bat in it had its own file run for every command, `ls` in
+    readonly mode among them, and one with an npx.cmd in place of an MCP server.
+    """
+    if _WINDOWS:
+        os.environ.setdefault(_PATH_ONLY, _SET_BY_HEARTH)
+
+
+def users_environment() -> dict[str, str]:
+    """The environment for what the user runs: as Hearth was started with.
+
+    With _PATH_ONLY, a batch file no longer finds the one beside it.
+    """
+    env = dict(os.environ)
+    if (
+        env.get(_PATH_ONLY.upper()) == _SET_BY_HEARTH
+    ):  # Windows' names, as Python gives them
+        del env[_PATH_ONLY.upper()]
+    return env
+
+
 def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
 
@@ -1311,7 +1340,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
-        env={**os.environ, _RUN_TAG: tag},
+        env={**users_environment(), _RUN_TAG: tag},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
