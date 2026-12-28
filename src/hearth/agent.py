@@ -732,6 +732,9 @@ class McpSource(Protocol):
     def instructions(self) -> dict[str, str]:
         """By server, the `instructions` of its entry in mcp.json."""
 
+    def from_others(self) -> set[str]:
+        """The tools listed in `from_others`, their servers running or not."""
+
 
 class AgentUI:
     """Hooks for showing progress. The default shows nothing."""
@@ -1827,6 +1830,9 @@ class Agent:
                 self._pass_on_notices()
             return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
+            # Such an error quotes the result too: the SDK gives the email that
+            # did not fit the tool's own description of its results.
+            self._took_in(tool)
             return self._fail(
                 call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
             )

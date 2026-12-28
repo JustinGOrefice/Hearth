@@ -179,6 +179,9 @@ class Mailbox:
     def instructions(self) -> dict[str, str]:
         return {}
 
+    def from_others(self) -> set[str]:
+        return set()
+
 
 class CountedIds(ShortIds):
     """Hearth's short names, and how many calls it refused for a wrong one: the

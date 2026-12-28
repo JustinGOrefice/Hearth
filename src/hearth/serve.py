@@ -41,7 +41,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -704,7 +704,9 @@ def images_for(
 
 
 def outside_in_steps(
-    messages: list[dict[str, Any]], tools: dict[str, Tool]
+    messages: list[dict[str, Any]],
+    tools: dict[str, Tool],
+    from_others: Iterable[str] = (),
 ) -> str | None:
     """The tool that brought text someone else wrote into the conversation,
     by the step lines of the earlier replies the editor sends back, or None.
@@ -714,7 +716,9 @@ def outside_in_steps(
     editor sends no tool results, so a call of a tool whose entry lists it in
     from_others counts whatever came back, as in outside_source. A copy of
     such a line in the model's own text could only make Hearth ask more.
+    from_others: those tools by name, for the ones whose server has stopped.
     """
+    stopped = set(from_others) - set(tools)
     for message in messages:
         content = message.get("content")
         if message.get("role") != "assistant":
@@ -727,6 +731,8 @@ def outside_in_steps(
             tool = tools.get(line["tool"])
             if isinstance(tool, McpTool) and tool.outside_text:
                 return tool.name
+            if line["tool"] in stopped:
+                return line["tool"]
     return None
 
 
@@ -1164,7 +1170,8 @@ class _Handler(BaseHTTPRequestHandler):
                 mcp=server.mcp,
             )
             agent.sync_mcp_tools()
-            agent.outside_from = outside_in_steps(messages, agent.tools)
+            listed = server.mcp.from_others() if server.mcp else ()
+            agent.outside_from = outside_in_steps(messages, agent.tools, listed)
         else:
             # Its history holds the earlier turns' tool calls and results.
             agent.client, agent.ui = model, transcript

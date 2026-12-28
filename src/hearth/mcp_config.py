@@ -187,7 +187,7 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         if not re.match(r"https?://", server.url):
             raise ConfigError("url must start with http:// or https://")
         server.headers = {
-            k: _expand(v, f"headers.{k}", env)
+            k: _header(_expand(v, f"headers.{k}", env), k)
             for k, v in _string_map(entry, "headers").items()
         }
     if "tools" in entry:
@@ -254,6 +254,18 @@ def _expand(value: str, key: str, env: Mapping[str, str]) -> str:
         return env[name]
 
     return _VARIABLE.sub(value_of, value)
+
+
+def _header(value: str, name: str) -> str:
+    """The value as a header can hold it: a variable set from a file often ends
+    in a line break. The error does not quote it, as it can be a token."""
+    value = value.strip()
+    if re.search(r"[\0-\x08\n-\x1f\x7f]", value):
+        raise ConfigError(
+            f"headers.{name}: there is a line break or another control character "
+            "in it, which no header can hold"
+        )
+    return value
 
 
 def _str(entry: dict[str, Any], key: str) -> str:

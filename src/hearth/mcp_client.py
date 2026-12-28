@@ -22,6 +22,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import contextvars
+import copy
 import difflib
 import json
 import logging
@@ -59,6 +60,7 @@ from .mcp_tools import (
     parse_form,
     prepare_schema,
     result_text,
+    tool_name,
     unique_names,
 )
 from .tools import Tool, ToolError
@@ -256,6 +258,14 @@ class McpBridge:
     def instructions(self) -> dict[str, str]:
         """By server, the `instructions` of its entry in mcp.json (#302)."""
         return {s.name: s.instructions for s in self.config.servers if s.instructions}
+
+    def from_others(self) -> set[str]:
+        """The tools listed in `from_others`, their servers running or not."""
+        return {
+            tool_name(server.name, tool)
+            for server in self.config.servers
+            for tool in server.from_others
+        }
 
     def take_notices(self) -> list[str]:
         """What happened to servers since the last call: one line each."""
@@ -654,6 +664,20 @@ def _open_log(path: Path | None) -> TextIO:
 _LOG_HANDLERS: dict[str, logging.Handler] = {}
 
 
+class _NoTokens(logging.Formatter):
+    """Leaves out the traceback of an error in the SDK's sign-in: pydantic's
+    quotes the answer that did not fit, and with it parts of the tokens."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name.startswith(("mcp.client.auth", "mcp.client.oauth")):
+            record = copy.copy(record)
+            if record.exc_info and record.exc_info[0]:
+                record.msg = f"{record.getMessage()} ({record.exc_info[0].__name__})"
+                record.args = None
+            record.exc_info = record.exc_text = None
+        return super().format(record)
+
+
 def _quiet_libraries(errlog: TextIO) -> None:
     """Send the SDK's warnings to the debug log, not the terminal.
 
@@ -667,6 +691,7 @@ def _quiet_libraries(errlog: TextIO) -> None:
         if old := _LOG_HANDLERS.pop(name, None):
             logger.removeHandler(old)
         handler = logging.StreamHandler(errlog)
+        handler.setFormatter(_NoTokens())
         handler.setLevel(logging.WARNING)
         logger.addHandler(handler)
         logger.setLevel(logging.WARNING)
@@ -771,6 +796,9 @@ def describe(exc: BaseException) -> str:
         return f"it answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
+    if isinstance(exc, httpx2.LocalProtocolError):
+        # Its text quotes the header it could not send, a token's among them.
+        return "the request could not be sent: check the headers in its entry"
     if isinstance(exc, OAuthRegistrationError):
         # The status, and the error code: see _Provider.
         return (
