@@ -1795,11 +1795,14 @@ class Agent:
         try:
             # The calls of one reply run in turn, so a call after a read of
             # an email in the same reply is checked with the email in.
-            decision = self.policy.check(tool, args, self.outside_from)
+            cwd = self.ctx.cwd
+            decision = self.policy.check(tool, args, self.outside_from, cwd)
             if not decision.allowed:
                 if decision.declined:
                     self._declined = tool.name
                 return self._fail(call, "denied", decision.reason, tool)
+            if computer := tool.computer(args, cwd):
+                self.ctx.computers.add(computer)
             result = tool.run(args, self.ctx)
         except ToolError as exc:
             # An error can hold the server's own text, which for such a tool

@@ -222,7 +222,7 @@ class TerminalUI(AgentUI):
         else:
             detail = _describe_call(tool, args)
         if note := tool.confirm_note(args):
-            detail += f"\n  {note}"
+            detail += f"\n  {_visible(note)}"
         what = tool.name
         if isinstance(tool, McpTool):
             # The server's tool name is the server's text: shown escaped too.

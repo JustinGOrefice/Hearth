@@ -28,10 +28,17 @@ import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .config import validate_mode
-from .tools import WILDCARD_MARK, Tool, bash_reads_otherwise, mark_wildcards
+from .tools import (
+    COMPOUND,
+    WILDCARD_MARK,
+    Tool,
+    bash_reads_otherwise,
+    mark_wildcards,
+)
 
 # Asks the user about a call and returns their answer, or None when nobody is
 # there to answer, such as standard input piped from a file that has run out.
@@ -40,6 +47,10 @@ from .tools import WILDCARD_MARK, Tool, bash_reads_otherwise, mark_wildcards
 Confirm = Callable[[Tool, dict[str, Any], str | None], str | None]
 NO_WAY_TO_ASK = "Refused: no way to ask the user for permission."
 READ_ONLY_REFUSAL = "Refused: the assistant is in read-only mode."
+# Added to it for a call that would only read: why it counts as more than that.
+OTHER_COMPUTER = (
+    " This may be on another computer, {computer}, which it may not contact."
+)
 # The refusal of a call held for text someone else wrote, with nobody to ask,
 # as in `hearth serve` (#339). {call} is the held tool, {tool} the one whose
 # result brought the text in. The call and the cause come first: the terminal
@@ -136,9 +147,6 @@ WRAPPER_PROGRAMS = {
     "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
     "powershell", "pwsh",
 }  # fmt: skip
-# A command with any of these does more than run one program, so "always" for
-# its program must not cover it.
-_COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
 
 
 def _program_name(word: str) -> str:
@@ -172,25 +180,34 @@ class PermissionPolicy:
         self.mode = validate_mode(mode)
 
     def check(
-        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        outside: str | None = None,
+        cwd: Path | None = None,
     ) -> Decision:
         """outside: the tool that brought text someone else wrote into the
-        conversation, or None while none has."""
+        conversation, or None while none has. cwd: the working directory, whose
+        computer is not another one."""
         if reason := tool.blocked_reason(args):
             return Decision(False, f"Blocked: {reason}.")
         kind = tool.kind(args)
+        refusal = READ_ONLY_REFUSAL
+        if kind == "read" and (computer := tool.computer(args, cwd)):
+            kind = "network"
+            refusal += OTHER_COMPUTER.format(computer=computer)
         if outside is not None and not tool.asks_after_outside_text(args):
             outside = None  # not held for it
         always = tool.asks_always(args) or outside is not None
         if kind == "read" and not always:
             return Decision(True)
         if self.mode == "readonly":
-            return Decision(False, READ_ONLY_REFUSAL)
+            return Decision(False, refusal)
         if always:
             return self._ask(tool, args, None, outside)
         if self.mode == "auto":
             return Decision(True)
-        key = self._key(tool, args)
+        key = self._key(tool, args, cwd)
         if key is not None and key in self.always_allow:
             return Decision(True)
         return self._ask(tool, args, key)
@@ -222,15 +239,20 @@ class PermissionPolicy:
         return Decision(False, "The user declined this action.", declined=True)
 
     @staticmethod
-    def _key(tool: Tool, args: dict[str, Any]) -> str | None:
+    def _key(tool: Tool, args: dict[str, Any], cwd: Path | None = None) -> str | None:
         """What an "always" answer covers, or None if it can cover nothing more."""
         if tool.name != "bash":
             covers = tool.always_covers(args)
             return tool.name if covers is None else f"{tool.name}: {covers}"
         command = str(args.get("command", ""))
         # With a word that bash fills in, the same key could stand for another
-        # program next time. With a parenthesis it can define a function.
-        if _COMPOUND.search(command) or bash_reads_otherwise(command):
+        # program next time. With a parenthesis it can define a function. And
+        # "always" for `cp` is not one for files on any other computer.
+        if (
+            COMPOUND.search(command)
+            or bash_reads_otherwise(command)
+            or tool.computer(args, cwd)
+        ):
             return None
         try:
             words = shlex.split(mark_wildcards(command))
