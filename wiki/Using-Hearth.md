@@ -205,8 +205,11 @@ no longer hold the step up for ever.
 PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text
 files. The text is numbered and cut like any other file's, so `offset` and `limit` read a range of it, and
 each page, sheet or slide starts with a line such as `--- page 2 ---`. Word
-tables and Excel cells are separated by tabs, sheet by sheet. These files can
-be up to 50 MB.
+tables and Excel cells are separated by tabs, sheet by sheet. Excel dates,
+times and percentages read as `2027-01-01`, `14:30` and `19%`, whatever format
+the cell shows them in, and hours added up can pass 24, as in `37:30`. Other
+numbers read as Excel stores them, without their currency or rounding. These
+files can be up to 50 MB.
 
 - **Word, Excel and PowerPoint** need nothing extra.
 - **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.

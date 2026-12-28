@@ -11,6 +11,7 @@ import re
 import shutil
 import zipfile
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 import pytest
 
@@ -487,6 +488,422 @@ def test_cells_without_a_reference_keep_their_columns(ctx: ToolContext) -> None:
     )
     text = documents.document_text(ctx.cwd / "plain.xlsx")
     assert text.splitlines()[1:] == ["Name\tAge", "\t42"]
+
+
+# -- dates, times and percentages in Excel (#386) --------------------------------
+
+
+def number_styles(*formats: int | str) -> str:
+    """styles.xml with General as style 0, then a style for each format: the
+    number of one of Excel's own, or a custom code.
+
+    It also has what must not be taken for them: the named styles' formats, and
+    a conditional format that uses the first custom one's number again.
+    """
+    customs, cells = "", '<xf numFmtId="0"/>'
+    for at, item in enumerate(formats):
+        if isinstance(item, str):
+            customs += f'<numFmt numFmtId="{164 + at}" formatCode={quoteattr(item)}/>'
+        cells += f'<xf numFmtId="{164 + at if isinstance(item, str) else item}"/>'
+    return (
+        f'<styleSheet xmlns="{S}"><numFmts>{customs}</numFmts>'
+        '<cellStyleXfs><xf numFmtId="14"/><xf numFmtId="0"/></cellStyleXfs>'
+        f"<cellXfs>{cells}</cellXfs>"
+        '<dxfs><dxf><numFmt numFmtId="164" formatCode="General"/></dxf></dxfs>'
+        "</styleSheet>"
+    )
+
+
+def one_row(
+    ctx: ToolContext, cells: str, styles: str | bytes | None, settings: str = ""
+) -> str:
+    """The text of a workbook's only row."""
+    path = ctx.cwd / "row.xlsx"
+    parts = {
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{S}" xmlns:r="{R}">{settings}<sheets>'
+            '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": rels({"rId1": "worksheets/sheet1.xml"}),
+        "xl/worksheets/sheet1.xml": (
+            f'<worksheet xmlns="{S}"><sheetData><row r="1">{cells}</row></sheetData>'
+            "</worksheet>"
+        ),
+    }
+    write_zip(path, parts)
+    if styles is not None:
+        with zipfile.ZipFile(path, "a") as archive:
+            archive.writestr("xl/styles.xml", styles)
+    return documents.document_text(path).removeprefix("--- sheet S ---\n")
+
+
+def shown(ctx: ToolContext, code: int | str, value: str, settings: str = "") -> str:
+    cell = f'<c r="A1" s="1"><v>{value}</v></c>'
+    return one_row(ctx, cell, number_styles(code), settings)
+
+
+def test_read_file_shows_dates_times_and_percentages(ctx: ToolContext) -> None:
+    styles = number_styles(14, 20, 9, "dd/mm/yyyy", 22, "[h]:mm")
+    cells = (
+        '<c r="A1" s="1"><v>46388</v></c>'
+        '<c r="B1" s="2"><v>0.60416666666666663</v></c>'
+        '<c r="C1" s="3"><v>0.19</v></c>'
+        '<c r="D1" s="4"><v>46388</v></c>'
+        '<c r="E1" s="5"><v>46388.604166666664</v></c>'
+        '<c r="F1" s="6"><v>1.5625</v></c>'
+        '<c r="G1" s="0"><v>46388</v></c>'
+    )
+    one_row(ctx, cells, styles)
+    assert read(ctx, "row.xlsx").splitlines()[1] == (
+        "2  2027-01-01\t14:30\t19%\t2027-01-01\t2027-01-01 14:30\t37:30\t46388"
+    )
+
+
+def test_excels_own_formats_are_known_by_number(ctx: ToolContext) -> None:
+    dates = [14, 15, 16, 17, 22, *range(27, 32), 34, 35, 36, *range(50, 59)]
+    for number in dates:
+        assert shown(ctx, number, "46388") == "2027-01-01", number
+    for number in (18, 19, 20, 21, 32, 33):
+        assert shown(ctx, number, "0.5625") == "13:30", number
+    # Chinese has a time where Japanese has a date.
+    for number in (34, 35, 52, 53, 55, 56):
+        assert shown(ctx, number, "0.5625") == "13:30", number
+    for number in (45, 47):
+        assert shown(ctx, number, "0.00347222222222222") == "00:05:00", number
+    assert shown(ctx, 46, "1.5625") == "37:30"
+    for number in (9, 10):
+        assert shown(ctx, number, "0.195") == "19.5%", number
+    # Numbers, currencies, scientific, fractions, text, and unknown ones.
+    for number in (*range(9), 11, 12, 13, 23, 26, *range(37, 45), 48, 49, 59, 163):
+        assert shown(ctx, number, "46388.50") == "46388.50", number
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "yyyy-mm-dd",
+        "DD/MM/YYYY",
+        "mmm-yy",
+        "mmmm",
+        "mm",
+        "d",
+        "[$-409]d\\-mmm\\-yy;@",
+        "[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy",
+        '[$-411]ggge"年"m"月"d"日";@',
+        "[Red]yyyy\\-mm\\-dd",
+        'd" de "mmmm" de "yyyy',
+        "_-dd/mm/yyyy_-",
+        "* dd/mm/yyyy",
+        "yyyy/mm/dd@",
+    ],
+)
+def test_a_custom_date_is_shown_as_a_date(ctx: ToolContext, code: str) -> None:
+    assert shown(ctx, code, "46388") == "2027-01-01"
+    assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "h:mm",
+        "hh:mm:ss",
+        "h:mm AM/PM",
+        "h\\hmm",
+        'h" h "mm" min"',
+        "[$-F400]h:mm:ss\\ AM/PM",
+        "hh:mm;@",
+        # A gap as wide as a letter, and one that fills the cell.
+        "h:mm_d",
+        "*dh:mm",
+    ],
+)
+def test_a_custom_time_is_shown_as_a_time(ctx: ToolContext, code: str) -> None:
+    assert shown(ctx, code, "0.60416666666666663") == "14:30"
+    assert shown(ctx, code, "0.60422453703703705") == "14:30:05"
+    assert shown(ctx, code, "0") == "00:00"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "m/d/yy h:mm",
+        "yyyy-mm-ddThh:mm:ss",
+        "hh:mm dd/mm/yyyy",
+        "h:mm:ss.000 d-mmm",
+        "h AM/PM mmmm",
+    ],
+)
+def test_a_custom_date_with_a_time_is_shown_as_both(
+    ctx: ToolContext, code: str
+) -> None:
+    assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30"
+    assert shown(ctx, code, "46388") == "2027-01-01"
+
+
+def test_a_duration_counts_past_24_hours(ctx: ToolContext) -> None:
+    for code in ("[h]:mm", "[hh]:mm:ss", '[H]"h "mm', "[h]", "[m]"):
+        assert shown(ctx, code, "1.5625") == "37:30", code
+        assert shown(ctx, code, "0.0625") == "1:30", code
+    assert shown(ctx, "[h]:mm:ss", "1.5625578703703703") == "37:30:05"
+
+
+def test_minutes_without_hours_keep_their_seconds(ctx: ToolContext) -> None:
+    """00:05 for five minutes would look like five seconds."""
+    for code in ("mm:ss", "mm:ss.0", "mmss.00"):
+        assert shown(ctx, code, "0.00347222222222222") == "00:05:00", code
+    for code in ("[mm]:ss", "[ss]", "[s].00"):
+        assert shown(ctx, code, "0.0625") == "1:30:00", code
+
+
+def test_a_time_that_hides_whole_days_gives_them(ctx: ToolContext) -> None:
+    """Excel shows both as a time of day alone."""
+    assert shown(ctx, "h:mm", "1.5625") == "37:30"
+    assert shown(ctx, "h:mm", "1") == "24:00"
+    assert shown(ctx, "h:mm", "46388.604166666664") == "2027-01-01 14:30"
+    assert shown(ctx, "h:mm", "46388") == "2027-01-01 00:00"
+
+
+def test_a_count_of_days_is_no_date_in_1900(ctx: ToolContext) -> None:
+    """d is the day of the month, and also how formats show days added up."""
+    for code in ('d" days"', "d", "dd", "d\\d"):
+        for value in ("0", "0.5", "1.5625", "12", "45", "365.5"):
+            assert shown(ctx, code, value) == value, code
+        assert shown(ctx, code, "366") == "1900-12-31", code
+        assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30", code
+    for code in ('d" days "h:mm', "dd:hh:mm", "d.hh:mm:ss", 'h:mm" and "d" days"'):
+        assert shown(ctx, code, "0.5625") == "13:30", code
+        assert shown(ctx, code, "1.5625") == "37:30", code
+        assert shown(ctx, code, "12") == "288:00", code
+        assert shown(ctx, code, "45.5") == "1092:00", code
+        assert shown(ctx, code, "46388") == "2027-01-01", code
+        assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30", code
+    # The 1904 setting moves dates, not amounts.
+    settings = '<workbookPr date1904="1"/>'
+    assert shown(ctx, 'd" days"', "12", settings) == "12"
+    assert shown(ctx, 'd" days "h:mm', "0.5", settings) == "12:00"
+    # WEEKDAY() gives 1 to 7, shown by its name in dddd: 2 is a Monday, not
+    # 2 January 1900.
+    for code in ("ddd", "dddd", "[$-409]dddd", "ddd d"):
+        assert shown(ctx, code, "2") == "2", code
+        assert shown(ctx, code, "46388") == "2027-01-01", code
+    # A month or a year makes it a date.
+    for code in ("d/m", "d-mmm h:mm", "yy d", "dddd, d mmmm"):
+        assert shown(ctx, code, "12") == "1900-01-12", code
+
+
+@pytest.mark.parametrize(
+    ("code", "value", "percent"),
+    [
+        ("0%", "0.19", "19%"),
+        ("0%", "0.195", "19.5%"),
+        ("0.00%", "0.28999999999999998", "29%"),
+        ("0%", "7.0000000000000007E-2", "7%"),
+        ("0%", "0.30000000000000004", "30%"),
+        ("0.0%", "0.33333333333333331", "33.3333333333333%"),
+        ("0%", "1", "100%"),
+        ("0%", "12", "1200%"),
+        ("0%", "0", "0%"),
+        ("0%", "-0.05", "-5%"),
+        ("0.00%", "1.0000000000000001E-5", "0.001%"),
+        ("#,##0.0\\ %", "0.5", "50%"),
+        ('0%" off"', "0.5", "50%"),
+        ("0%;@", "-0.05", "-5%"),
+    ],
+)
+def test_a_percentage_keeps_its_precision(
+    ctx: ToolContext, code: str, value: str, percent: str
+) -> None:
+    assert shown(ctx, code, value) == percent
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "General",
+        "0.00",
+        "#,##0.00",
+        "0.00E+00",
+        "# ?/?",
+        "@",
+        "",
+        ";;;",
+        # Letters and a % sign that are only text.
+        '0" days"',
+        '"day "0',
+        '0"%"',
+        "0\\%",
+        "0\\d",
+        "0_d",
+        "*d0",
+        "[Red]0",
+        "[Yellow]0;[Magenta]-0",
+        '#,##0.00\\ "USD"',
+        "[$USD]\\ #,##0.00",
+        "[$kr-41D]#,##0",
+        # Not valid without quotes, but written by some programs.
+        "0 days",
+        "#,##0 USD",
+        "Standard",
+        # Cut off or odd.
+        '"d',
+        "[d",
+        "0\\",
+        "y" * 256,
+    ],
+)
+def test_any_other_number_is_left_as_it_is_stored(ctx: ToolContext, code: str) -> None:
+    for value in ("46388", "0.60416666666666663", "1.0E+2", "-3"):
+        assert shown(ctx, code, value) == value
+
+
+def test_the_section_for_the_value_decides(ctx: ToolContext) -> None:
+    def each(code: str, *values: str) -> list[str]:
+        return [shown(ctx, code, value) for value in values]
+
+    # Zero and up, then below; or above zero, below, and zero.
+    assert each('0%;"-"0', "0.5", "0", "-0.5") == ["50%", "0%", "-0.5"]
+    assert each("0%;[Red]-0%;0", "0.5", "-0.5", "0") == ["50%", "-50%", "0"]
+    assert each('0;0%;"none"', "0.5", "-0.5", "0") == ["0.5", "-50%", "0"]
+    assert each("0;0;0%;@", "0.5", "-0.5", "0") == ["0.5", "-0.5", "0%"]
+    # A section can say for which values it is.
+    assert each("[<1]h:mm;d/m/yyyy", "0.5625", "46388") == ["13:30", "2027-01-01"]
+    assert each("[>=1]0;[<0]0.0;0%", "1", "-1", "0.5") == ["1", "-1", "50%"]
+    assert each("[=1]0;[<>2]0%;0", "1", "0.5", "2") == ["1", "50%", "2"]
+    assert each("[<=0.5]0%", "0.5", "0.6") == ["50%", "0.6"]
+    assert each("[>0.5]0%", "0.5", "0.6") == ["0.5", "60%"]
+
+
+def test_a_time_is_rounded_to_the_second(ctx: ToolContext) -> None:
+    both = "yyyy-mm-dd hh:mm:ss"
+    assert shown(ctx, both, "46388.999999999") == "2027-01-02"
+    assert shown(ctx, both, "46387.604166666") == "2026-12-31 14:30"
+    assert shown(ctx, both, "46388.0000000001") == "2027-01-01"
+    assert shown(ctx, "h:mm", "0.99999999999") == "00:00"
+    assert shown(ctx, "h:mm", "0.041666666") == "01:00"
+    assert shown(ctx, "[h]:mm", "1.99999999999") == "48:00"
+
+
+def test_a_day_excel_does_not_have_is_left_as_it_is(ctx: ToolContext) -> None:
+    assert shown(ctx, 14, "2958465") == "9999-12-31"
+    odd = ("2958466", "2958465.99999999999", "1e300", "1e999", "-1", "-0.5", "0")
+    for value in (*odd, "n/a", "nan", "1_000", "4 6"):
+        assert shown(ctx, 14, value) == value
+    for value in ("1e999", "-1e999", "nan", "infinity", "1_0"):
+        assert shown(ctx, 9, value) == value
+    assert shown(ctx, "[h]:mm", "-0.5") == "-0.5"
+
+
+def test_dates_around_excels_29_february_1900(ctx: ToolContext) -> None:
+    days = {
+        "1": "1900-01-01",
+        "59": "1900-02-28",
+        "60": "1900-02-29",
+        "61": "1900-03-01",
+        "59.5": "1900-02-28 12:00",
+        "0.5": "12:00",
+    }
+    for value, day in days.items():
+        assert shown(ctx, 14, value) == day
+
+
+def test_a_workbook_can_count_from_1904(ctx: ToolContext) -> None:
+    for on in ("1", "true"):
+        settings = f'<workbookPr date1904="{on}"/>'
+        assert shown(ctx, 14, "44926", settings) == "2027-01-01"
+        assert shown(ctx, 22, "44926.5", settings) == "2027-01-01 12:00"
+        assert shown(ctx, 14, "0", settings) == "1904-01-01"
+        assert shown(ctx, 14, "59", settings) == "1904-02-29"
+        assert shown(ctx, 14, "2957003", settings) == "9999-12-31"
+        assert shown(ctx, 14, "2957004", settings) == "2957004"
+        assert shown(ctx, 20, "0.5", settings) == "12:00"
+        assert shown(ctx, 46, "1.5", settings) == "36:00"
+    for settings in ('<workbookPr date1904="0"/>', "<workbookPr/>"):
+        assert shown(ctx, 14, "46388", settings) == "2027-01-01"
+
+
+@pytest.mark.parametrize(
+    "styles",
+    [
+        None,
+        "",
+        "<styleSheet><cellXfs>",
+        '<?xml version="1.0" encoding="unheard-of"?><styleSheet/>',
+        b"\x00\xff\xfe",
+        "<html/>",
+        f'<styleSheet xmlns="{S}"/>',
+        f'<styleSheet xmlns="{S}"><cellXfs/></styleSheet>',
+        f'<styleSheet xmlns="{S}"><numFmts><numFmt/></numFmts>'
+        '<cellXfs><xf/><xf/><xf numFmtId="x"/></cellXfs></styleSheet>',
+    ],
+)
+def test_a_workbook_without_good_styles_gives_its_numbers(
+    ctx: ToolContext, styles: str | bytes | None
+) -> None:
+    cells = '<c r="A1" s="1"><v>46388</v></c><c r="B1" s="2"><v>0.19</v></c>'
+    assert one_row(ctx, cells, styles) == "46388\t0.19"
+
+
+def test_styles_that_cannot_be_unpacked_give_the_numbers(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cells = '<c r="A1" s="1"><v>46388</v></c>'
+    assert one_row(ctx, cells, number_styles(14)) == "2027-01-01"
+    monkeypatch.setattr(documents, "_MAX_PART_BYTES", 2000)
+    assert one_row(ctx, cells, number_styles(14) + " " * 2000) == "46388"
+
+
+def test_a_cell_naming_no_style_is_left_as_it_is(ctx: ToolContext) -> None:
+    for style in ("2", "-1", "x", ""):
+        cell = f'<c r="A1" s="{style}"><v>46388</v></c>'
+        assert one_row(ctx, cell, number_styles(14)) == "46388"
+    # Without the attribute it is style 0.
+    styles = (
+        f'<styleSheet xmlns="{S}"><cellXfs><xf numFmtId="14"/></cellXfs></styleSheet>'
+    )
+    assert one_row(ctx, '<c r="A1"><v>46388</v></c>', styles) == "2027-01-01"
+
+
+def test_a_custom_code_goes_before_excels_own_of_its_number(ctx: ToolContext) -> None:
+    styles = (
+        f'<styleSheet xmlns="{S}">'
+        '<numFmts><numFmt numFmtId="14" formatCode="0.00"/></numFmts>'
+        '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>'
+    )
+    assert one_row(ctx, '<c r="A1" s="1"><v>46388</v></c>', styles) == "46388"
+
+
+def test_only_numbers_are_shown_by_their_format(ctx: ToolContext) -> None:
+    cells = (
+        '<c r="A1" s="1" t="n"><v>46388</v></c>'
+        '<c r="B1" s="1" t="str"><f>A1&amp;""</f><v>46388</v></c>'
+        '<c r="C1" s="1" t="d"><v>2027-01-01T00:00:00</v></c>'
+        '<c r="D1" s="1" t="inlineStr"><is><t>46388</t></is></c>'
+        '<c r="E1" s="1" t="e"><v>#N/A</v></c>'
+        '<c r="F1" s="1" t="b"><v>1</v></c>'
+        '<c r="G1" s="1"/>'
+        '<c r="H1" s="1"><f>A1+1</f><v>46389</v></c>'
+    )
+    assert one_row(ctx, cells, number_styles(14)) == (
+        "2027-01-01\t46388\t2027-01-01T00:00:00\t46388\t#N/A\tTRUE\t\t2027-01-02"
+    )
+
+
+def test_a_format_is_read_once_for_a_style(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes = []
+    read_code = documents._format_sections
+
+    def counted(code: str) -> tuple[documents._Section, ...]:
+        codes.append(code)
+        return read_code(code)
+
+    monkeypatch.setattr(documents, "_format_sections", counted)
+    cells = '<c s="1"><v>46388</v></c>' * 100
+    assert one_row(ctx, cells, number_styles("d/m/y")).split("\t") == (
+        ["2027-01-01"] * 100
+    )
+    assert codes.count("d/m/y") == 1
 
 
 def test_a_deck_that_lists_a_slide_too_often_is_refused(
