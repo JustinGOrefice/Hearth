@@ -200,6 +200,10 @@ not UTF-8, so bash's own commands show a folder `Café` under its name. `cmd`
 and PowerShell write in another encoding, and their accents can still come out
 wrong.
 
+Windows allows no colon in a file name, so a call to write `Recipe: Lentil soup.md`
+there is refused before you are asked about it, and the model is told why. The
+text used to go into a hidden part of an empty file named `Recipe` (#387).
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has

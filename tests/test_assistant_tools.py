@@ -29,6 +29,7 @@ from hearth.tools import (
     RememberTool,
     ReplaceInFilesTool,
     TodoTool,
+    Tool,
     ToolContext,
     ToolError,
     WebFetchTool,
@@ -36,6 +37,7 @@ from hearth.tools import (
     WriteFileTool,
     _expand_braces,
     _walk_files,
+    _without_colons,
     bash_folder,
     bash_launcher,
     bash_pythons,
@@ -1028,6 +1030,189 @@ def test_edit_and_write_keep_windows_line_endings(ctx: ToolContext) -> None:
     assert path.read_bytes() == b"a\r\nb\r\n"
     WriteFileTool().run({"path": "unix.txt", "content": "a\nb\n"}, ctx)
     assert (ctx.cwd / "unix.txt").read_bytes() == b"a\nb\n"
+
+
+@pytest.mark.parametrize(
+    ("given", "plain"),
+    [
+        ("Recipe: Lentil soup.md", "Recipe - Lentil soup.md"),
+        ("notes/Plan : May/12:30.md", "notes/Plan - May/12-30.md"),
+        ("a.py:12", "a.py-12"),
+        ("letter.docx::$DATA", "letter.docx--$DATA"),
+        ("./x:y", "./x-y"),
+        ("C:\\x: y.md", "C:\\x - y.md"),
+        ("C:x:y", "C:x-y"),
+        ("\\\\?\\C:\\x:y", "\\\\?\\C:\\x-y"),
+        ("//host/share/x:y", "//host/share/x-y"),
+        # No colon after the drive.
+        *[
+            (path, path)
+            for path in [
+                "a.md", "~/a.md", ".", "", "C:\\x", "C:/Users/me/x.md", "C:x",
+                "\\\\?\\C:\\x", "//?/C:/x", "\\\\?\\UNC\\host\\share\\x",
+                "//host/share/x", "//wsl.localhost/Ubuntu/home/me/x",
+            ]
+        ],
+    ],
+)  # fmt: skip
+def test_a_colon_is_found_after_the_drive_of_a_windows_path(
+    given: str, plain: str
+) -> None:
+    assert _without_colons(given) == plain
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a character like any other elsewhere")
+def test_a_name_with_a_colon_is_not_one_to_write_on_windows(ctx: ToolContext) -> None:
+    # The text went into a hidden stream: "Created Recipe: Lentil soup.md", and
+    # the user had an empty file named Recipe (#387).
+    make_tree(ctx.cwd, "a.py")
+    says = "a file name on Windows can't have a colon, so nothing was written to "
+    write = {"content": "Boil.\n"}
+    edit = {"old_text": "x = 1", "new_text": "x = 2"}
+    replace_x = {"old": "x", "new": "y"}
+    for name, other in [
+        ("new/Recipe: Lentil soup.md", "new/Recipe - Lentil soup.md"),
+        ("new.docx::$DATA", "new.docx--$DATA"),
+        (f"{ctx.cwd}\\a.py:12", f"{ctx.cwd}\\a.py-12"),
+    ]:
+        with pytest.raises(ToolError) as error:
+            WriteFileTool().check_args({"path": name, **write}, ctx)
+        assert str(error.value) == f"{says}{name}. Use another name, such as {other}"
+        # A file to edit is there already, so another name is no help.
+        for tool, args in [(EditFileTool(), edit), (ReplaceInFilesTool(), replace_x)]:
+            with pytest.raises(ToolError) as error:
+                tool.check_args({"path": name, **args}, ctx)
+            assert str(error.value) == says + name
+    assert os.listdir(ctx.cwd) == ["a.py"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a drive is Windows' own")
+def test_a_path_with_only_its_drives_colon_is_written(ctx: ToolContext) -> None:
+    path = ctx.cwd / "notes" / "a.md"
+    ways = [str(path), path.as_posix(), f"\\\\?\\{path}", f"{path.drive}notes/a.md"]
+    for number, name in enumerate([*ways, *bash_names(path)]):
+        args = {"path": name, "content": f"{number}\n"}
+        args, _ = WriteFileTool().repair(args, ctx)
+        WriteFileTool().check_args(args, ctx)
+        WriteFileTool().run(args, ctx)
+        assert path.read_text() == f"{number}\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="not in a name on Windows")
+def test_a_colon_in_a_name_is_written_elsewhere(ctx: ToolContext) -> None:
+    name = "Recipe: Lentil soup.md"
+    write = {"path": name, "content": "Boil.\n"}
+    edit = {"path": name, "old_text": "Boil", "new_text": "Simmer"}
+    for tool, args in [(WriteFileTool(), write), (EditFileTool(), edit)]:
+        tool.check_args(args, ctx)
+        tool.run(args, ctx)
+    assert (ctx.cwd / name).read_text() == "Simmer.\n"
+
+
+def test_an_object_for_a_json_file_is_written_as_json(ctx: ToolContext) -> None:
+    # A call made as JSON can hold the contents as an object, and the file got
+    # {'debug': True, 'name': None}, which is not JSON (#387).
+    write = WriteFileTool()
+    for given, kind, text in [
+        (
+            {"debug": True, "name": None, "city": "Z\u00fcrich"},
+            "an object",
+            '{\n  "debug": true,\n  "name": null,\n  "city": "Z\u00fcrich"\n}\n',
+        ),
+        ([1, "a"], "a list", '[\n  1,\n  "a"\n]\n'),
+        ({}, "an object", "{}\n"),
+    ]:
+        # In coerce, so that the user is asked about the text that is written.
+        args, note = write.coerce({"path": "conf/a.JSON", "content": given})
+        assert args == {"path": "conf/a.JSON", "content": text}
+        assert note == f"(content takes text, not {kind}; wrote it as JSON.)"
+        write.check_args(args, ctx)
+        write.run(args, ctx)
+        assert (ctx.cwd / "conf" / "a.JSON").read_bytes() == text.encode()
+    # Text is written as it came, whatever it holds.
+    as_text = {"path": "conf/a.JSON", "content": '{"debug":true, "city":"\\u00fc"}'}
+    assert write.coerce(as_text) == (as_text, "")
+    write.run(as_text, ctx)
+    assert (ctx.cwd / "conf/a.JSON").read_text() == as_text["content"]
+    # 1e999 is read as infinity, which JSON does not have.
+    endless = {"path": "a.json", "content": {"x": float("inf")}}
+    assert write.coerce(endless) == (endless, "")
+    with pytest.raises(ToolError, match="content must be the file's text"):
+        write.check_args(endless, ctx)
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        ({"a": 1}, "an object"),
+        (["a"], "a list"),
+        (True, "true or false"),
+        (None, "null"),
+        (3.10, "a number"),  # written as 3.1
+    ],
+)
+def test_a_value_that_is_not_text_is_not_written(
+    ctx: ToolContext, value: Any, kind: str
+) -> None:
+    # str() wrote it as Python has it: {'a': 1}, True, None (#387).
+    write = {"path": "a.md", "content": "x"}
+    edit = {"path": "a.md", "old_text": "x", "new_text": "y"}
+    rename = {"old": "x", "new": "y"}
+    calls: list[tuple[Tool, dict[str, Any], list[str]]] = [
+        (WriteFileTool(), write, ["path", "content"]),
+        (EditFileTool(), edit, ["path", "old_text", "new_text"]),
+        (ReplaceInFilesTool(), rename, ["old", "new"]),
+    ]
+    for tool, args, keys in calls:
+        for key in keys:
+            text = "the file's text" if key == "content" else "text"
+            given, note = tool.coerce({**args, key: value})
+            with pytest.raises(ToolError) as error:
+                tool.check_args(given, ctx)
+            assert note == "" and str(error.value) == (
+                f"{key} must be {text} as one string, not {kind}, "
+                "so nothing was written"
+            )
+    # No path is the working folder, for the tool that can do without one.
+    ReplaceInFilesTool().check_args({**rename, "path": None}, ctx)
+
+
+def test_a_whole_number_is_taken_as_text(ctx: ToolContext) -> None:
+    calls: list[tuple[Tool, dict[str, Any], str]] = [
+        (WriteFileTool(), {"content": 8080}, "8080"),
+        (EditFileTool(), {"old_text": 8080, "new_text": 9090}, "9090"),
+        (ReplaceInFilesTool(), {"old": 9090, "new": 0}, "0"),
+    ]
+    for tool, args, text in calls:
+        tool.check_args({"path": "port.txt", **args}, ctx)
+        tool.run({"path": "port.txt", **args}, ctx)
+        assert (ctx.cwd / "port.txt").read_text() == text
+
+
+def test_text_that_cannot_be_saved_leaves_every_file_as_it_was(
+    ctx: ToolContext,
+) -> None:
+    # Half of an emoji. The file was opened for writing, and so emptied,
+    # before its new text was encoded (#387).
+    half = "so \ud83d"
+    (ctx.cwd / "a.txt").write_bytes(b"old_name\r\n")
+    (ctx.cwd / "b.txt").write_bytes(b"old_name\n")
+    calls: list[tuple[Tool, dict[str, Any]]] = [
+        (WriteFileTool(), {"path": "a.txt", "content": half}),
+        (WriteFileTool(), {"path": "new/folder/c.txt", "content": half}),
+        (EditFileTool(), {"path": "a.txt", "old_text": "name", "new_text": half}),
+        (ReplaceInFilesTool(), {"old": "old_name", "new": half}),
+    ]
+    for tool, args in calls:
+        with pytest.raises(ToolError, match="nothing was written") as error:
+            tool.run(args, ctx)
+        assert "U+D83D" in str(error.value) and str(error.value).isascii()
+    assert (ctx.cwd / "a.txt").read_bytes() == b"old_name\r\n"
+    assert (ctx.cwd / "b.txt").read_bytes() == b"old_name\n"
+    assert sorted(os.listdir(ctx.cwd)) == ["a.txt", "b.txt"]
+    # A whole one is saved.
+    WriteFileTool().run({"path": "a.txt", "content": "\U0001f600"}, ctx)
+    assert (ctx.cwd / "a.txt").read_bytes() == b"\xf0\x9f\x98\x80"
 
 
 def test_edit_errors(ctx: ToolContext) -> None:

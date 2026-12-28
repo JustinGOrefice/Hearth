@@ -12,6 +12,7 @@ import functools
 import io
 import json
 import locale
+import ntpath
 import os
 import posixpath
 import re
@@ -445,7 +446,9 @@ class Tool(ABC):
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
         if ctx and self.kind(args) == "write":
+            _refuse_other_than_text(args, self.parameters)
             _refuse_document(str(args.get("path") or "."), ctx)
+            _refuse_colon(str(args.get("path") or "."), new=self.path_kind is None)
 
     def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Rename arguments a model gives under other names this tool can read.
@@ -622,6 +625,60 @@ def _refuse_document(given: str, ctx: ToolContext) -> None:
             f"Hearth can read {path.suffix.lower()} files but not write them, so "
             f"nothing was written to {path.name}. Tell the user so; to save text, "
             "write a .md, .txt or .csv file"
+        )
+
+
+def _refuse_colon(given: str, new: bool) -> None:
+    """Raise ToolError for a path to write with a colon in a name, on Windows.
+
+    There the text goes into a hidden stream of the file named before the
+    colon: write_file to "Recipe: Lentil soup.md" said "Created", and the user
+    had an empty file named Recipe (#387). new: the file may be a new one, so
+    another name for it is a help.
+    """
+    if os.name != "nt" or (other := _without_colons(given)) == given:
+        return
+    hint = f". Use another name, such as {other}" if new else ""
+    raise ToolError(
+        "a file name on Windows can't have a colon, so nothing was written to "
+        f"{given}{hint}"
+    )
+
+
+def _without_colons(given: str) -> str:
+    """A Windows path with no colon after its drive: "Plan - May.md" for
+    "Plan: May.md". The same path, when it has none there."""
+    drive, rest = ntpath.splitdrive(given)
+    return drive + re.sub(r" *: +", " - ", rest).replace(":", "-")
+
+
+# What a value that is not text is called, for the model that sent it.
+_NOT_TEXT = {
+    dict: "an object",
+    list: "a list",
+    bool: "true or false",
+    float: "a number",
+    type(None): "null",
+}
+
+
+def _refuse_other_than_text(args: dict[str, Any], parameters: dict[str, Any]) -> None:
+    """Raise ToolError for a value to write that is not the text itself.
+
+    str() writes an object, true and null as Python has them: a file held
+    {'debug': True} (#387). Nor is a number with a point always what the model
+    wrote: 3.10 is read as 3.1. A whole number is, so 8080 is taken as text.
+    """
+    for key in parameters.get("required", []):
+        value = args[key]
+        if parameters["properties"][key].get("type") != "string" or (
+            isinstance(value, (str, int)) and not isinstance(value, bool)
+        ):
+            continue
+        text = "the file's text" if key == "content" else "text"
+        raise ToolError(
+            f"{key} must be {text} as one string, not "
+            f"{_NOT_TEXT.get(type(value), 'another value')}, so nothing was written"
         )
 
 
@@ -1539,6 +1596,28 @@ class WriteFileTool(Tool):
     )
     default_kind = "write"
 
+    def coerce(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Turn an object or a list for a .json file into the JSON it stands for.
+
+        A call made as JSON can hold the contents so, and they were written as
+        Python has them, {'debug': True} (#387). Turned into text here, the
+        user is asked about what will be written. In any other file it is not
+        clear what was meant: check_args refuses it.
+        """
+        args, note = super().coerce(args)
+        content = args.get("content")
+        name = str(args.get("path"))
+        if not isinstance(content, (dict, list)) or not name.lower().endswith(".json"):
+            return args, note
+        try:
+            text = json.dumps(content, indent=2, ensure_ascii=False, allow_nan=False)
+        except (ValueError, RecursionError):  # 1e999, or nested too deep
+            return args, note
+        wrote = (
+            f"(content takes text, not {_NOT_TEXT[type(content)]}; wrote it as JSON.)"
+        )
+        return {**args, "content": f"{text}\n"}, "\n".join(filter(None, (note, wrote)))
+
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
@@ -1554,12 +1633,12 @@ class WriteFileTool(Tool):
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
         existed = path.exists()
-        path.parent.mkdir(parents=True, exist_ok=True)
         content = str(args["content"])
         if existed and uses_crlf(path) and "\r\n" not in content:
             content = content.replace("\n", "\r\n")
-        with path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(content)
+        data = _encoded(content)  # before a folder is made, too
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
         verb = "Replaced" if existed else "Created"
         return f"{verb} {path} ({len(content.splitlines())} lines)"
 
@@ -1638,8 +1717,7 @@ class EditFileTool(Tool):
             text = pattern.sub(fill, text)
         else:
             text = text.replace(old, new)
-        with path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
+        path.write_bytes(_encoded(text))
         plural = "s" if count > 1 else ""
         return f"Edited {path} ({count} replacement{plural}{loose})"
 
@@ -1709,8 +1787,9 @@ class ReplaceInFilesTool(Tool):
             raise self._not_a_name(old, word, hits)
         for file, name, text, found in hits:
             try:
-                with file.open("w", encoding="utf-8", newline="") as handle:
-                    handle.write(word.sub(lambda _: new, text))
+                # Each has new in it, so text that can't be saved stops at the first,
+                # before that one is written.
+                file.write_bytes(_encoded(word.sub(lambda _: new, text)))
             except OSError as exc:
                 failed.append(f"{name}: {exc.strerror or exc}")
                 continue
@@ -2206,6 +2285,23 @@ def uses_crlf(path: Path) -> bool:
 
 def _to_crlf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+def _encoded(text: str) -> bytes:
+    """Text as the bytes to write, for before the file is opened.
+
+    Opening a file to write empties it, so with half of an emoji in the text,
+    which has no bytes in UTF-8, the old contents were lost (#387).
+    """
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        # By its code: the character itself can't be sent or printed either.
+        raise ToolError(
+            f"the text has U+{ord(text[error.start]):04X} in it, which is only half "
+            "of a character such as an emoji and can't be saved, so nothing was "
+            "written. Write the whole character, or leave it out"
+        ) from error
 
 
 def _mtime(path: Path) -> float:
