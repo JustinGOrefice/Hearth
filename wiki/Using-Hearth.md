@@ -233,6 +233,24 @@ can't open the file by the name it was given, so rename the file first. In a
 folder with such a name, `hearth --continue` and `--resume` don't find the
 conversations you had there (#422).
 
+**Text files that are not UTF-8.** In Windows PowerShell 5.1, `>` writes UTF-16,
+and Excel's plain CSV format uses the code page Windows is set to, such as
+`cp1252`. `read_file`, `grep` and `edit_file` read both (#389): UTF-16 when the
+file starts with a byte order mark, and otherwise the code page. On Linux, in
+WSL and on macOS the code page is always taken to be `cp1252`. `edit_file` saves
+the file in the encoding it had, and so does `write_file` when it replaces one, so
+Excel still reads it. If the code page lacks a character of the new text, such as
+`→`, `edit_file` changes nothing and tells the model which one it is, and
+`write_file` saves the file as UTF-8 and says so. New files are UTF-8. A byte
+order mark is kept, and the model does not see it. `replace_in_files` changes
+UTF-8 files only, and names the others that have the old name in them.
+
+A file that is not valid UTF-8 but has some UTF-8 characters outside ASCII in it
+counts as damaged UTF-8, not as a code page. `read_file` and `grep` show `�` for
+its bad bytes, and `edit_file` refuses it and names the first line that has one.
+Chinese, Japanese and Korean text in a code page often looks like that too, and
+so does some Russian text: save such a file as UTF-8 first.
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has

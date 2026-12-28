@@ -6,6 +6,7 @@ and on the NPU each prompt token costs prefill time.
 
 from __future__ import annotations
 
+import codecs
 import difflib
 import fnmatch
 import functools
@@ -1892,13 +1893,13 @@ class ReadFileTool(Tool):
                 raise ToolError(str(error)) from error
         if size > self.max_bytes:
             raise ToolError(f"{path} is larger than 5 MB; use bash with head or grep")
-        raw = path.read_bytes()
-        if b"\0" in raw[:4096]:
+        shown = _shown(path.read_bytes(), 4096)
+        if shown is None:
             raise ToolError(
                 f"{path} looks like a binary file. read_file reads text files "
                 f"and {DOCUMENT_FORMATS} files"
             )
-        return raw.decode("utf-8", errors="replace").splitlines()
+        return shown[0].splitlines()
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
@@ -1985,13 +1986,25 @@ class WriteFileTool(Tool):
         path = ctx.resolve(str(args["path"]))
         existed = path.exists()
         content = str(args["content"])
-        if existed and uses_crlf(path) and "\r\n" not in content:
+        # Excel reads a CSV file in the encoding it saved it in (#389).
+        encoding = _kept_encoding(path)
+        if existed and uses_crlf(path, encoding) and "\r\n" not in content:
             content = content.replace("\n", "\r\n")
-        data = _encoded(content)  # before a folder is made, too
+        if encoding.mark:  # encode writes it, and one is enough
+            content = content.removeprefix("\ufeff")
+        now = ""
+        try:
+            data = encoding.encode(content)
+        except UnicodeEncodeError as error:
+            data = _encoded(content)  # before a folder is made, too
+            now = (
+                f". It was saved as {encoding.codec}, which has no {_missing(error)}, "
+                "so it is UTF-8 now"
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         verb = "Replaced" if existed else "Created"
-        return f"{verb} {path} ({len(content.splitlines())} lines)"
+        return f"{verb} {path} ({len(content.splitlines())} lines){now}"
 
 
 class EditFileTool(Tool):
@@ -2017,8 +2030,14 @@ class EditFileTool(Tool):
         old, new = str(args["old_text"]), str(args["new_text"])
         if not old:
             raise ToolError("old_text is empty; use write_file to create a file")
-        with path.open(encoding="utf-8", newline="") as handle:
-            text = handle.read()
+        data = path.read_bytes()
+        known = _decoded(data)
+        if known is None:
+            raise _not_known(path, data)
+        text, encoding = known
+        if encoding.mark:  # not in text, but `cat` in bash shows it to the model
+            old = old.removeprefix("\ufeff") or old
+            new = new.removeprefix("\ufeff")
         # The space can be in new_text only, with the name right in old_text,
         # and the edit would put PAGE_ SIZE in the file (#183). Done before
         # the search, as the re-indenting matches take new_text as it is.
@@ -2068,7 +2087,7 @@ class EditFileTool(Tool):
             text = pattern.sub(fill, text)
         else:
             text = text.replace(old, new)
-        path.write_bytes(_encoded(text))
+        path.write_bytes(_encoded(text, encoding))
         plural = "s" if count > 1 else ""
         return f"Edited {path} ({count} replacement{plural}{loose})"
 
@@ -2117,30 +2136,39 @@ class ReplaceInFilesTool(Tool):
         changed: list[str] = []
         places = searched = in_longer = in_hidden = 0
         failed: list[str] = []
-        hits: list[tuple[Path, str, str, int]] = []  # file, its name, text, places
+        other: list[str] = []  # files with old in them that are not UTF-8 (#389)
+        damaged: list[str] = []  # and those that edit_file can't change either
+        # A file, its encoding, its name, its text, and the places in it.
+        hits: list[tuple[Path, _Encoding, str, str, int]] = []
         for file in [root] if root.is_file() else _walk_files(root):
-            text = _whole_text(file)
-            if text is None:
+            read = _whole_text(file)
+            if read is None:
                 continue
-            searched += 1
+            text, encoding = read
             found = len(word.findall(text))
-            in_longer += text.count(old) - found
+            if utf8 := encoding is not None and encoding.codec == "utf-8":
+                searched += 1
+                in_longer += text.count(old) - found
             if not found:
                 continue
             relative = file.relative_to(base)
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 in_hidden += found  # saved runs and tool data, not the project
-                continue
-            hits.append((file, name_of(file), text, found))
+            elif encoding is None:
+                damaged.append(name_of(file))
+            elif not utf8:
+                other.append(name_of(file))
+            else:
+                hits.append((file, encoding, name_of(file), text, found))
         # Nothing is written before every file is read: a value in several
         # places is refused whole, not after the first file has changed.
         if sum(found for *_, found in hits) > 1 and not _holds_a_name(old):
-            raise self._not_a_name(old, word, hits)
-        for file, name, text, found in hits:
+            raise self._not_a_name(old, word, hits, other + damaged)
+        for file, encoding, name, text, found in hits:
             try:
                 # Each has new in it, so text that can't be saved stops at the first,
                 # before that one is written.
-                file.write_bytes(_encoded(word.sub(lambda _: new, text)))
+                file.write_bytes(_encoded(word.sub(lambda _: new, text), encoding))
             except OSError as exc:
                 failed.append(f"{name}: {exc.strerror or exc}")
                 continue
@@ -2154,21 +2182,38 @@ class ReplaceInFilesTool(Tool):
             )
         if in_hidden:
             left.append(f"Left alone: {_count(in_hidden, 'place')} in hidden folders.")
+        if other:
+            left.append(
+                f"Left alone, not UTF-8: {', '.join(self._first(other))}. "
+                "Change them with edit_file."
+            )
+        if damaged:
+            left.append(
+                "Left alone, not UTF-8 and in no encoding Hearth can write: "
+                f"{', '.join(self._first(damaged))}. Tell the user so."
+            )
         left += [f"Could not write {line}" for line in failed]
         if not changed:
             nothing = f"{old} was not found in {_count(searched, 'file')}"
-            raise ToolError(". ".join([nothing, *left]).rstrip("."))
+            raise ToolError(". ".join(line.rstrip(".") for line in [nothing, *left]))
         head = (
             f"Replaced {old} with {new} in {_count(places, 'place')} "
             f"in {_count(len(changed), 'file')}:"
         )
-        more = len(changed) - self.files_listed
-        if more > 0:
-            changed = [*changed[: self.files_listed], f"... and {more} more files"]
-        return "\n".join([head, *changed, *left])
+        return "\n".join([head, *self._first(changed), *left])
+
+    def _first(self, files: list[str]) -> list[str]:
+        more = len(files) - self.files_listed
+        if more <= 0:
+            return files
+        return [*files[: self.files_listed], f"... and {more} more files"]
 
     def _not_a_name(
-        self, old: str, word: re.Pattern[str], hits: list[tuple[Path, str, str, int]]
+        self,
+        old: str,
+        word: re.Pattern[str],
+        hits: list[tuple[Path, _Encoding, str, str, int]],
+        not_utf8: list[str],
     ) -> ToolError:
         """Refuse a value that stands in several places, and list their lines.
 
@@ -2179,7 +2224,7 @@ class ReplaceInFilesTool(Tool):
         shown each line, as grep shows it, to pick from with edit_file.
         """
         lines: list[str] = []
-        for _, name, text, _ in hits:
+        for *_, name, text, _ in hits:
             for match in word.finditer(text):
                 number = text.count("\n", 0, match.start()) + 1
                 start = text.rfind("\n", 0, match.start()) + 1
@@ -2192,6 +2237,9 @@ class ReplaceInFilesTool(Tool):
         more = len(lines) - self.lines_listed
         if more > 0:
             lines = [*lines[: self.lines_listed], f"... and {more} more lines"]
+        if not_utf8:
+            names = ", ".join(self._first(not_utf8))
+            lines.append(f"It is also in files that are not UTF-8: {names}")
         return ToolError(
             f"{old} is not a name: it is in {places} places, and replace_in_files "
             "would change them all.\n" + "\n".join(lines) + "\n"
@@ -2224,13 +2272,13 @@ def _whole_word(text: str) -> re.Pattern[str]:
     return re.compile(start + re.escape(text) + end)
 
 
-def _whole_text(path: Path) -> str | None:
-    """A file's text as it is on disk, or None for one that should not be rewritten.
+def _whole_text(path: Path) -> tuple[str, _Encoding | None] | None:
+    """A file's text and encoding, as _shown gives them, or None for one that
+    replace_in_files passes over.
 
-    That is a link, a file over 2 MB, a binary file, one that is not UTF-8,
-    and a PDF or Office file: a PDF can be all ASCII, and holds the length of
-    its text and where each part starts (#385). Line endings are kept as they
-    are.
+    That is a link, a file over 2 MB, a binary file, and a PDF or Office file:
+    a PDF can be all ASCII, and holds the length of its text and where each
+    part starts (#385). Line endings are kept as they are.
     """
     if is_document(path):
         return None
@@ -2240,12 +2288,7 @@ def _whole_text(path: Path) -> str | None:
         data = path.read_bytes()
     except OSError:
         return None
-    if b"\0" in data[:2048]:
-        return None
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    return _shown(data, 2048)
 
 
 class _Found(NamedTuple):
@@ -2626,10 +2669,10 @@ def _describe(indent: str) -> str:
     return " and ".join(parts)
 
 
-def uses_crlf(path: Path) -> bool:
+def uses_crlf(path: Path, encoding: _Encoding) -> bool:
     try:
         with path.open("rb") as handle:
-            return b"\r\n" in handle.read(8192)
+            return "\r\n".encode(encoding.codec) in handle.read(8192)
     except OSError:
         return False
 
@@ -2638,15 +2681,134 @@ def _to_crlf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
 
 
-def _encoded(text: str) -> bytes:
+class _Encoding(NamedTuple):
+    """How a file holds its text: in a codec, after a byte order mark or none."""
+
+    codec: str
+    mark: bytes = b""
+
+    def encode(self, text: str) -> bytes:
+        return self.mark + text.encode(self.codec)
+
+
+_UTF8 = _Encoding("utf-8")
+# UTF-16 without its mark can't be told from a binary file.
+_MARKS = {
+    codecs.BOM_UTF8: "utf-8",
+    codecs.BOM_UTF16_LE: "utf-16-le",
+    codecs.BOM_UTF16_BE: "utf-16-be",
+}
+
+
+def _decoded(data: bytes) -> tuple[str, _Encoding] | None:
+    """A file's text, without its byte order mark, and the encoding it is in.
+
+    Windows PowerShell's > writes UTF-16, and Excel's plain CSV is in the
+    Windows code page (#389). Encoding the text gives the same bytes again, so
+    an edit changes nothing else. None for bytes that are no text Hearth knows.
+    """
+    mark = next((mark for mark in _MARKS if data.startswith(mark)), b"")
+    codec = _MARKS.get(mark, "utf-8")
+    try:
+        text = data[len(mark) :].decode(codec)
+    except UnicodeDecodeError:
+        return _in_code_page(data) if codec == "utf-8" else None
+    # UTF-32's mark begins as UTF-16's does, and a binary file can too.
+    if codec != "utf-8" and "\0" in text:
+        return None
+    return text, _Encoding(codec, mark)
+
+
+def _in_code_page(data: bytes) -> tuple[str, _Encoding] | None:
+    """Bytes that are not valid UTF-8 as text in the Windows code page, if they are.
+
+    Not when any character outside ASCII is valid UTF-8: a UTF-8 file with one
+    damaged byte is still UTF-8, and each good accent in it would become two
+    wrong characters.
+    """
+    if b"\0" in data or not data.decode("utf-8", errors="ignore").isascii():
+        return None
+    encoding = _Encoding(_code_page())
+    try:
+        text = data.decode(encoding.codec)
+        # cp932 has two codes for some characters, and writes only one of them.
+        return (text, encoding) if encoding.encode(text) == data else None
+    except UnicodeError:
+        return None
+
+
+def _code_page() -> str:
+    """The encoding of text that is not Unicode: the one Windows is set to.
+
+    Nothing on Linux says which one a file from Windows is in. There, and on a
+    Windows set to UTF-8, it is taken to be the most common one.
+    """
+    page = locale.getencoding() if _WINDOWS else "utf-8"
+    return "cp1252" if codecs.lookup(page).name == "utf-8" else page
+
+
+def _shown(data: bytes, start: int) -> tuple[str, _Encoding | None] | None:
+    """A file's text to read or search, and the encoding to write it back in.
+
+    Bytes that _decoded does not know are read as UTF-8 with U+FFFD for the bad
+    ones, and have no encoding. None for a binary file: one with a NUL among
+    its first bytes, as many as start says, that is not UTF-16.
+    """
+    known = _decoded(data)
+    utf16 = known is not None and known[1].codec.startswith("utf-16")
+    if b"\0" in data[:start] and not utf16:
+        return None
+    return known or (data.decode("utf-8", errors="replace"), None)
+
+
+def _kept_encoding(path: Path) -> _Encoding:
+    """The encoding for a file's new contents: the one it has, or UTF-8 when it
+    is new, empty, no text Hearth knows or too big for read_file."""
+    try:
+        if path.is_file() and path.stat().st_size <= ReadFileTool.max_bytes:
+            known = _decoded(path.read_bytes())
+            return known[1] if known else _UTF8
+    except OSError:  # writing it will say what is wrong
+        pass
+    return _UTF8
+
+
+def _not_known(path: Path, data: bytes) -> ToolError:
+    """Refuse to change a file whose bytes _decoded does not know."""
+    place = ""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        line = data.count(b"\n", 0, error.start) + 1
+        place = f" (line {line} has the byte 0x{data[error.start]:02X})"
+    return ToolError(
+        f"{path} is not valid UTF-8{place}, and not text in another encoding "
+        "that Hearth can write, so nothing was changed. Tell the user so"
+    )
+
+
+def _missing(error: UnicodeEncodeError) -> str:
+    """The character that an encoding does not have. With its code, as it may
+    be a space that looks like any other."""
+    character = error.object[error.start]
+    return f"{character!r} (U+{ord(character):04X})"
+
+
+def _encoded(text: str, encoding: _Encoding = _UTF8) -> bytes:
     """Text as the bytes to write, for before the file is opened.
 
     Opening a file to write empties it, so with half of an emoji in the text,
     which has no bytes in UTF-8, the old contents were lost (#387).
     """
     try:
-        return text.encode("utf-8")
+        return encoding.encode(text)
     except UnicodeEncodeError as error:
+        if not "\ud800" <= text[error.start] <= "\udfff":
+            raise ToolError(
+                f"the file is saved in the encoding {encoding.codec}, which has no "
+                f"{_missing(error)}, so nothing was written. Write something else "
+                "in its place, or leave it out"
+            ) from error
         # By its code: the character itself can't be sent or printed either.
         raise ToolError(
             f"the text has U+{ord(text[error.start]):04X} in it, which is only half "
@@ -3095,12 +3257,15 @@ def _text_lines(path: Path) -> Iterator[tuple[int, str]]:
         if path.stat().st_size > 2 * 1024 * 1024:
             return
         with path.open("rb") as handle:
-            if b"\0" in handle.read(2048):
-                return
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            yield from enumerate(handle, start=1)
+            data = handle.read(2048)
+            if b"\0" in data and not data.startswith(tuple(_MARKS)):
+                return  # a binary file, before the rest of it is read
+            data += handle.read()
     except OSError:
         return
+    if shown := _shown(data, 2048):
+        # As in a file opened as text, a line ends at \n, \r\n or \r.
+        yield from enumerate(io.StringIO(shown[0], newline=None), start=1)
 
 
 # ---------------------------------------------------------------------------
