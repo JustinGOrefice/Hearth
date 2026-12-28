@@ -4275,6 +4275,19 @@ def test_normalize_base_url(given: str, expected: str) -> None:
     assert normalize_base_url(given) == expected
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["localhost:133O5", "localhost:99999", "http://:80", "ftp://host", "http://[::1"],
+)
+def test_a_bad_server_url_names_the_setting(value: str) -> None:
+    # The first request used to end in httpx.InvalidURL or OverflowError (#400).
+    with pytest.raises(ValueError, match="^--base-url=.*localhost:13305$"):
+        normalize_base_url(value)
+    for name in ("HEARTH_BASE_URL", "LEMONADE_BASE_URL"):
+        with pytest.raises(ValueError, match=f"^{name}={re.escape(repr(value))}: "):
+            Settings.from_env({name: value})
+
+
 def test_thinking_is_off_unless_turned_on(settings: Settings, tmp_path: Path) -> None:
     class Model(FakeModel):
         def chat(self, messages, **kwargs):
