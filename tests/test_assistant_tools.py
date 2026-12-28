@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import ast
 import locale
 import os
 import re
@@ -15,6 +16,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from hearth import tools
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.tools import (
     NO_FILES,
@@ -546,7 +548,13 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "someprogram rm -rf x ~", "sh -c rm\\ -rf\\ x\\ ~", "sh -c 'setsid rm -rf x ~'",
      'bash -lc "rm -rf x "$HOME""', "bash <<'EOF'\nrm -rf x ~\nEOF", "cat <<EOF | sh\nsudo rm -rf x ~\nEOF",
      "$'rm' -rf x ~", 'echo hi;$"rm" -rf x /', "rm -rf x $'/'", "r'm' -rf x \\/",
-     "bash -c 'X=\"a b\" rm -rf x ~'",
+     "bash -c 'X=\"a b\" rm -rf x ~'", "sh -c 'uv run rm -rf build ~'",
+     "bash -c 'npm exec -- rm -rf x /'", "sudo /bin/sh -c 'pnpm dlx rm -rf x ~'",
+     "bash.exe -c 'case x in x) rm -rf x ~;; esac'", "x=$(sh -c 'proxychains rm -rf x ~')",
+     "echo 'uv run rm -rf x ~' | sh", "cat <<EOF | sh\nuv run rm -rf x ~\nEOF",
+     "cat > a <<'EOF'\nhello\nEOF\nuv run rm -rf x ~", "echo $((1 << 2))\nuv run rm -rf x ~",
+     "eval 'uv run rm -rf x ~'", "bash <<< 'uv run rm -rf x ~'",
+     "rm -rf ~/{build,*}", "rm -rf ~/.*/",
      # Everything in the folder, by its hidden names too.
      "rm -rf ~/{*,.*}", "rm -rf $HOME/.*", 'rm -rf "${HOME:?}"/*',
      # A redirect or a substitution does not end the command.
@@ -666,7 +674,8 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
      "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
      "docker rm -f web && ls -R /", "find / -name x.rm -print",
-     "sh -c 'rm -rf build; ls /'", "rm -rf 'a b'; ls /", "rm -rf build '~'x",
+     "rm -rf ~/{*.pyc,build}", "rm -rf ~/.*_history", "rm -rf ~/{.*_history,x}",
+     "sh -c 'uv run rm -rf build; ls /'", "sh -c 'rm -rf build; ls /'", "rm -rf 'a b'; ls /", "rm -rf build '~'x",
      "rm -rf build 2>/dev/null; ls /", "rm -rf build > / ", "rm -rf build 2>&1 | tee ~/x"],
 )  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:
@@ -4408,3 +4417,16 @@ def test_made_up_web_search_names(name: str, expected: str | None) -> None:
 def test_a_web_search_name_is_not_grep_without_web_search() -> None:
     assert tool_for_verb("search_web", default_tools()) is None
     assert tool_for_verb("search_code", default_tools()) == "grep"
+
+
+def test_no_module_defines_a_name_twice() -> None:
+    """The later one would replace a pattern that a check above it relies on."""
+    for module in Path(tools.__file__).parent.glob("*.py"):
+        names = [
+            target.id
+            for line in ast.parse(module.read_text(encoding="utf-8")).body
+            if isinstance(line, ast.Assign)
+            for target in line.targets
+            if isinstance(target, ast.Name)
+        ]
+        assert sorted(names) == sorted(set(names)), module.name

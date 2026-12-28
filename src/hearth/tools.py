@@ -69,7 +69,7 @@ _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 # after it, or a wildcard takes all that is in it.
 _EVERYTHING = (
     r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME(:\?[^}]*)?\}/*)"""
-    r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*|\{\*)"""
+    r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*(?:$|[\s;|&()<>`}\],"'/])|\{(?:[^{}\s]*,)?\.?\*[,}])"""
 )
 # The program rm, also as /bin/rm, but not the option in `docker run --rm`.
 _RM = r"(?<![\w.-])rm"
@@ -125,7 +125,8 @@ _WORD = re.compile(
 _QUOTES = re.compile(
     r"""\$?'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL
 )
-_HEREDOC = re.compile(r"<<(?!<)[^\n]*\n")
+# Opens a heredoc, with the line that closes it.
+_HEREDOC_CLOSES = re.compile(r"(?<!<)<<-?[^\S\n]*[\"'\\]?(\w+)")
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
 _COMMAND_ENDS = re.compile(r"[\n;|&]")
@@ -134,8 +135,13 @@ _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
 _RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
 _ALL_OF_IT = re.compile(_EVERYTHING)
-# After one of these, also with other words between, an rm in a text runs. After
-# another word it is what the text is about: "Say that rm -r takes / too".
+# A program that takes a text and runs it.
+_RUNS_TEXT = re.compile(
+    r"(?<![\w.$-])((ba|da|z|k|a|c|tc|fi|pw|power)?sh|powershell|cmd|eval|su|trap|watch"
+    r"|wsl)(\.exe)?(?![\w./-])"
+)
+# After one of these, also with other words between, an rm in any other text counts.
+# After another word it is what the text is about: "Say that rm -r takes / too".
 _RUN_RM = WRAPPER_PROGRAMS | {
     "find", "docker", "podman", "kubectl", "docker-compose", "then", "do", "else",
     "if", "elif", "while", "until",
@@ -150,14 +156,30 @@ def _unquoted(word: str) -> str:
     )
 
 
-def _removes_everything(command: str, inside: int = 0) -> bool:
+def _heredocs(command: str) -> tuple[str, list[str]]:
+    """A command without the texts of its heredocs, and those texts. One that is
+    never closed stays in, as does a second one on the same line."""
+    lines = command.split("\n")
+    last = {line.strip("\t\r"): at for at, line in enumerate(lines)}
+    kept, texts, at = [], [], 0
+    while at < len(lines):
+        kept.append(lines[at])
+        at += 1
+        opened = _HEREDOC_CLOSES.search(kept[-1])
+        if opened and last.get(opened[1], -1) >= at:
+            start = at
+            while lines[at].strip("\t\r") != opened[1]:
+                at += 1
+            texts.append("\n".join(lines[start:at]))
+            at += 1
+    return "\n".join(kept), texts
+
+
+def _removes_everything(command: str, about: bool = False, inside: int = 0) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
-    the names it is given, as in `rm -rf build ~`. inside: how many quotes or
-    heredocs the text is in. It may be a command too, as after `sh -c`."""
-    texts: list[str] = []
-    if not inside and (here := _HEREDOC.search(command)):
-        texts.append(command[here.end() :])
-        command = command[: here.end()]
+    the names it is given, as in `rm -rf build ~`. about: this is a text that may
+    only be about commands. inside: how many quotes or heredocs it is in."""
+    command, texts = _heredocs(command)
 
     def plain(found: re.Match[str]) -> str:
         word = _unquoted(found[1] or "")
@@ -167,15 +189,16 @@ def _removes_everything(command: str, inside: int = 0) -> bool:
         name = re.match(r"\w+=", word)  # as in `X="a b" rm`
         return f"{name[0] if name else ''}_"
 
-    command = _REDIRECT.sub(" ", _WORD.sub(plain, command))
-    for one in _COMMAND_ENDS.split(command):
+    command = _WORD.sub(plain, command)
+    runs_text = _RUNS_TEXT.search(command) is not None
+    for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
         words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
         for at, word in enumerate(words):
             if not (rm := _RM_WORD.fullmatch(word)):
                 continue
             before = words[at - 1] if at else "{"
             others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_RM
-            if inside and not (rm[1] or others or before[-1] in "({`!"):
+            if about and not (rm[1] or others or before[-1] in "({`!"):
                 continue
             names = words[at + 1 :]
             if any(map(_RECURSIVE.match, names)):
@@ -183,7 +206,9 @@ def _removes_everything(command: str, inside: int = 0) -> bool:
                     return True
             break
     # Nobody writes a command in quotes inside quotes more than a few times.
-    return inside < 4 and any(_removes_everything(one, inside + 1) for one in texts)
+    return inside < 4 and any(
+        _removes_everything(one, not runs_text, inside + 1) for one in texts
+    )
 
 
 # mkfs formats a disk, so it is never run either. A command that only reads,
