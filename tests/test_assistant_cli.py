@@ -1853,7 +1853,12 @@ def test_all_that_reads_reminders_in_another_encoding_says_so(
     assert problem in said(lambda ui: cli.show_due(path, ui))
     assert problem in said(lambda ui: cli.reminders_command("", path, ui))
     assert problem in said(lambda ui: cli.reminders_command("cancel 1", path, ui))
-    assert problem in said(lambda ui: cli.doctor(settings, ui, down()))
+    # With nothing else wrong, this is what makes --doctor fail.
+    codes: list[int] = []
+    healthy = fake_lemonade(npu=True)
+    doctor = said(lambda ui: codes.append(cli.doctor(settings, ui, healthy)))
+    assert problem in doctor
+    assert codes == [1]
     assert problem in said(
         lambda ui: cli.watch_reminders(
             settings, ui, show=lambda t: None, sleep=lambda s: None, rounds=1

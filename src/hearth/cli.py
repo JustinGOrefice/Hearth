@@ -1105,12 +1105,14 @@ def doctor(
     settings: Settings, ui: TerminalUI, transport: httpx.BaseTransport | None = None
 ) -> int:
     ui.info(watcher_status(settings))
+    failed = 0
     try:
         reminders.pending(settings.reminders_path)
     except reminders.ReminderFileError as exc:
         ui.error(f"Reminders: {exc}")
+        failed = 1
     servers = doctor_mcp(settings, ui)
-    return max(servers, check_server(settings, ui, transport))
+    return max(failed, servers, check_server(settings, ui, transport))
 
 
 def check_server(
