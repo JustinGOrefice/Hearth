@@ -210,10 +210,14 @@ def prune(folder: Path, keep: int = KEEP, spare: Path | None = None) -> None:
         path.unlink(missing_ok=True)
 
 
-def load(path: Path) -> Session:
-    """Read a session file, or raise BrokenSession naming it."""
+def load(path: Path, wait: bool = True) -> Session:
+    """Read a session file, or raise BrokenSession naming it.
+
+    wait: when it may not be read just then, as while another Hearth replaces
+    it on Windows, try for a second before calling it broken (#393).
+    """
     try:
-        raw = path.read_bytes()
+        raw = reminders.once_free(path.read_bytes) if wait else path.read_bytes()
         data = json.loads(raw.decode("utf-8"))
     except OSError as exc:
         raise BrokenSession(path, exc.strerror or str(exc)) from exc
@@ -276,11 +280,15 @@ def recent(folder: Path) -> tuple[list[Session], list[BrokenSession]]:
     """The saved sessions, the last saved first, and the files that are broken."""
     found: list[Session] = []
     broken: list[BrokenSession] = []
+    wait = True
     for path in files(folder):
         try:
-            found.append(load(path))
+            found.append(load(path, wait))
         except BrokenSession as exc:
             broken.append(exc)
+            # Files that can never be read, as those of another user, must not
+            # take a second each: there can be a hundred.
+            wait = wait and not isinstance(exc.__cause__, PermissionError)
     return found, broken
 
 

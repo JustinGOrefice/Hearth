@@ -758,6 +758,36 @@ def test_a_file_in_use_for_a_moment_is_tried_again(
     assert user_texts(sessions.load(path).messages) == ["plan the garden", "buy soil"]
 
 
+def test_a_conversation_in_use_for_a_moment_is_gone_on_with(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `hearth -c` starts while another Hearth replaces the file: the
+    # conversation is not called broken, nor an older one gone on with.
+    folder = settings.sessions_path
+    _, older = open_conversation(folder)
+    os.utime(older, (1, 1))
+    session, path = open_conversation(folder)
+    refused = refuse(monkeypatch, Path, "read_bytes", 5)
+    found = cli.newest_here(settings, session.cwd, ui)
+    assert found and found.path == path
+    assert len(refused) == 5 and output(ui) == ""
+
+
+def test_files_hearth_may_not_read_are_not_each_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(4):
+        open_conversation(tmp_path / "s")
+    refused = refuse(monkeypatch, Path, "read_bytes", 1000)
+    found, broken = sessions.recent(tmp_path / "s")
+    assert not found and len(broken) == 4
+    # The first is tried for a second, 21 times, and the others once.
+    assert len(refused) == 21 + 3
+
+
 def test_a_file_that_stays_unreadable_loses_no_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
