@@ -96,7 +96,7 @@ def test_a_program_that_the_projects_settings_name_is_asked_about(
 
 def git_alone_runs_it(folder: Path, command: str, ran: Path) -> bool:
     os.utime(folder / "a.txt", (1, 1))  # so that git looks at the file again
-    subprocess.run(["bash", "-c", command], cwd=folder, capture_output=True)
+    subprocess.run(command.split(), cwd=folder, capture_output=True)
     found = ran.exists()
     ran.unlink(missing_ok=True)
     return found
