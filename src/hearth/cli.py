@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import dataclasses
+import io
 import json
+import locale
 import math
 import os
 import re
@@ -49,7 +52,6 @@ from .config import (
     PERMISSION_MODES,
     Settings,
     candidate_base_urls,
-    decode_text,
     is_wsl,
     normalize_base_url,
 )
@@ -2471,13 +2473,100 @@ def read_message(
     return "\n".join(lines), len(lines) == 1 and not block
 
 
+def decode_line(line: bytes, errors: str, windows: bool = os.name == "nt") -> str:
+    """One line of what is piped to Hearth: UTF-8, or on Windows the system's
+    code page when it is not that, as `type notes.txt | hearth` sends a file.
+
+    The whole line is read in the one or the other, not each byte: in a code
+    page such as cp932 a character has two. Elsewhere errors says what
+    becomes of a byte that is not UTF-8.
+    """
+    try:
+        return line.decode()
+    except UnicodeDecodeError:
+        if windows:
+            return line.decode(locale.getencoding(), errors="replace")
+        return line.decode(errors=errors)
+
+
+class PipedDecoder(codecs.BufferedIncrementalDecoder):
+    """What is piped to Hearth, as text: UTF-8, with or without a byte order
+    mark, or UTF-16 when it starts with that mark, as a file written by
+    Windows PowerShell does. A line that is not UTF-8 is decode_line's.
+
+    Python reads a pipe in the system's code page on Windows, so `Résumé`
+    reached the model as `RÃ©sumÃ©` (#401). Which encoding it is shows in the
+    first bytes, and this looks at them when they are read for the first
+    line. Read at startup, they could be waited for in vain: a program may
+    wait for the prompt before it writes, or never write.
+    """
+
+    started = False
+    utf16: codecs.IncrementalDecoder | None = None
+
+    def _buffer_decode(self, input: Any, errors: str, final: bool) -> tuple[str, int]:
+        """The text of the whole lines in input, and how many bytes they are.
+        The rest comes again, in front of what is read next."""
+        if not self.started and input[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            self.started = True
+            # Python's own, which takes the mark off and keeps half a character
+            # until the rest of it comes.
+            self.utf16 = codecs.getincrementaldecoder("utf-16")("replace")
+        if self.utf16:
+            return self.utf16.decode(input, final), len(input)
+        end = len(input) if final else input.rfind(b"\n") + 1
+        lines = input[:end].splitlines(keepends=True)
+        if lines and not self.started:
+            self.started = True
+            lines[0] = lines[0].removeprefix(codecs.BOM_UTF8)
+        return "".join(decode_line(line, errors) for line in lines), end
+
+
+# The encoding that has sys.stdin read with PipedDecoder: a text stream takes
+# its decoder by name only.
+PIPED = "hearth_piped"
+
+
+def find_piped(name: str) -> codecs.CodecInfo | None:
+    if name != PIPED:
+        return None
+    utf8 = codecs.lookup("utf-8")
+    return codecs.CodecInfo(
+        utf8.encode,
+        utf8.decode,
+        incrementalencoder=utf8.incrementalencoder,
+        incrementaldecoder=PipedDecoder,
+        name=PIPED,
+    )
+
+
+codecs.register(find_piped)
+
+
+def set_up_stdin() -> None:
+    """Have what is piped in read by PipedDecoder, for everything that asks
+    with input(). Nothing is read here, and a terminal keeps its encoding.
+
+    A byte that is not UTF-8, as in `ls | hearth`, comes in as Python gives it
+    in a file's name; on most Linux systems it ended the session (#395).
+    """
+    if sys.stdin is None:
+        # Started with none, as `hearth <&-` is: input() then raises a
+        # RuntimeError, and not the EOFError that ends a session.
+        sys.stdin = io.StringIO()
+    if reconfigure := getattr(sys.stdin, "reconfigure", None):
+        if stdin_is_terminal():
+            reconfigure(errors="surrogateescape")
+        else:
+            reconfigure(encoding=PIPED, errors="surrogateescape")
+
+
 def piped_input(stream: TextIO | None) -> str:
     """What was piped to `hearth -p`, or "" when standard input is a terminal.
 
     `cat error.log | hearth -p "why did this fail?"` passed no log: -p never
-    read standard input (#162). The bytes are read as UTF-8 whatever the
-    system's own encoding, or as UTF-16 when they start with its byte order
-    mark, as a file written by Windows PowerShell does.
+    read standard input (#162). The bytes are read as PipedDecoder says,
+    whatever the system's own encoding.
     """
     try:
         if stream is None or stream.isatty():
@@ -2488,7 +2577,7 @@ def piped_input(stream: TextIO | None) -> str:
         data = raw.read()
     except (OSError, ValueError):  # closed, or a test runner's stand-in
         return ""
-    return decode_text(data, errors="replace").strip()
+    return PipedDecoder("replace").decode(data, final=True).strip()
 
 
 def with_piped_input(prompt: str, piped: str) -> str:
@@ -2718,10 +2807,7 @@ def repl(
 def main(argv: Sequence[str] | None = None) -> int:
     write_utf8()
     start_only_programs_on_the_path()
-    # A byte that is not UTF-8, as in `ls | hearth`, comes in as Python gives it
-    # in a file's name; on most Linux systems it ended the session (#395).
-    if reconfigure := getattr(sys.stdin, "reconfigure", None):
-        reconfigure(errors="surrogateescape")
+    set_up_stdin()
     args = parse_args(argv)
     ui = TerminalUI()
     try:
