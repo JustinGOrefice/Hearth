@@ -43,6 +43,12 @@ server's README:
 - A server with `command` runs as a program on this computer and talks over
   its standard input and output (stdio). `args`, `env` and `cwd` go with it.
   On Windows, `npx` is found as `npx.cmd`.
+- Such a server runs in Hearth's own folder, `~/.hearth`, unless `cwd` gives
+  another. In a project's folder, `npx NAME` and `python -m NAME` would run the
+  project's own copy of `NAME`, if it has one. A `command` with a relative path,
+  such as `./server.sh`, is looked for in the server's folder; for files named in
+  `args`, give the whole path. `"cwd": "."` runs a server in the folder Hearth was
+  started in: use it only for one that needs that, and in projects you trust.
 - A server with `url` is reached over Streamable HTTP. `headers` go with
   every request. The old HTTP+SSE transport is not offered.
 - `${VAR}` is read from the environment, so a token need not be written in

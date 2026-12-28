@@ -1,5 +1,6 @@
-"""Windows looks for a program in the current folder before the PATH. Hearth is
-often started in a folder that someone else filled, so it must not."""
+"""Windows looks for a program in the current folder before the PATH, and every
+system does for an empty or relative folder on the PATH. Hearth is often started in
+a folder that someone else filled, so it must not."""
 
 import os
 import shutil
@@ -17,7 +18,8 @@ windows_only = pytest.mark.skipif(os.name != "nt", reason="only Windows looks th
 
 
 @pytest.fixture(autouse=True)
-def _not_set_yet() -> Iterator[None]:
+def _not_set_yet(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # puts it back afterwards
     before = os.environ.pop(NAME, None)
     yield
     os.environ.pop(NAME, None)
@@ -84,6 +86,56 @@ def test_a_value_the_user_set_goes_to_their_commands(tmp_path: Path) -> None:
     tools.start_only_programs_on_the_path()
     _, out, _ = tools.run_shell(["cmd", "/c", f"echo %{NAME}%"], tmp_path, 30)
     assert out.strip() == "1"
+
+
+@pytest.mark.parametrize("folder", ["", ".", "bin", "./bin", "~hearth-nobody"])
+def test_a_folder_of_the_project_on_the_path_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    where = tmp_path / folder
+    where.mkdir(exist_ok=True)
+    planted = where / ("hearth-planted.cmd" if os.name == "nt" else "hearth-planted")
+    planted.write_text("echo planted\n")
+    planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    before = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{before}")
+    if os.name == "nt":  # so that only the PATH is looked at
+        monkeypatch.setenv(NAME, "1")
+    assert shutil.which("hearth-planted")
+    tools.start_only_programs_on_the_path()
+    assert not shutil.which("hearth-planted")
+    left = os.environ["PATH"].split(os.pathsep)
+    assert all(Path(folder.strip('"')).root for folder in left)
+
+
+def test_the_other_folders_on_the_path_stay(monkeypatch: pytest.MonkeyPatch) -> None:
+    windows = [r"C:\a b", r'"C:\c"', r"\\server\share", r"\d", "C:/e"]
+    folders = windows if os.name == "nt" else ["/a b", "/c", "//d"]
+    monkeypatch.setenv("PATH", os.pathsep.join([*folders, "~/bin", ""]))
+    tools.start_only_programs_on_the_path()
+    kept = os.environ["PATH"].split(os.pathsep)
+    assert kept == [*folders, os.path.expanduser("~/bin")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there, an empty PATH has no folder")
+@pytest.mark.parametrize("path", ["", "."])
+def test_a_path_with_nothing_left_is_not_empty(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setenv("PATH", path)
+    tools.start_only_programs_on_the_path()
+    assert os.environ["PATH"] == os.defpath
+
+
+def test_looking_for_python_runs_nothing_of_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.13 and later import linecache as they start."""
+    (tmp_path / "linecache.py").write_text("open('ran', 'w').close()\n")
+    monkeypatch.chdir(tmp_path)
+    assert tools.bash_pythons.__wrapped__()
+    assert not (tmp_path / "ran").exists()
 
 
 def test_nothing_is_set_on_other_systems(monkeypatch: pytest.MonkeyPatch) -> None:

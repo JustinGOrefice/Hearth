@@ -1173,7 +1173,9 @@ _BASH_DRIVE = re.compile(r"/(?:mnt/)?([A-Za-z])/(?=[^/])")
 # Small models type python or python3 as if both always existed. On Windows,
 # `bash` is often WSL's, where only python3 exists, or Git Bash, where python3
 # can be the Microsoft Store stub; on Linux, python may be missing.
-_PYTHON_CHECK = "-c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
+# -I: without it, Python imports modules from the folder it runs in, some of its
+# own that it needs only later among them.
+_PYTHON_CHECK = "-I -c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
 # "probed" at the end shows the script ran: a bash that cannot start, such as
 # WSL's bash.exe with no distribution installed, says nothing about Python.
 _PYTHON_PROBE = (
@@ -1201,6 +1203,7 @@ def bash_pythons() -> tuple[str, ...] | None:
     try:
         proc = subprocess.run(
             [*bash_launcher().argv, "-c", _PYTHON_PROBE],
+            cwd=Path.home(),
             capture_output=True,
             text=True,
             errors="replace",
@@ -1578,14 +1581,26 @@ _SET_BY_HEARTH = "hearth"
 
 
 def start_only_programs_on_the_path() -> None:
-    """Keep Windows from starting programs out of the folder Hearth runs in.
+    """Keep programs in the folder Hearth runs in from starting by their name.
 
-    Given a bare name, it looks there before it looks on the PATH. So a project
-    with a bash.bat in it had its own file run for every command, `ls` in
+    Given a bare name, Windows looks there before it looks on the PATH. So a
+    project with a bash.bat in it had its own file run for every command, `ls` in
     readonly mode among them, and one with an npx.cmd in place of an MCP server.
+    An empty or relative folder on the PATH does the same, on every system.
     """
     if _WINDOWS:
         os.environ.setdefault(PATH_ONLY, _SET_BY_HEARTH)
+    if "PATH" in os.environ:
+        os.environ["PATH"] = _same_from_every_folder(os.environ["PATH"])
+
+
+def _same_from_every_folder(path: str) -> str:
+    """The PATH without the folders that depend on where a program is started."""
+    # bash reads a ~ on the PATH as the home folder. Others take it for a name.
+    folders = [os.path.expanduser(folder) for folder in path.split(os.pathsep)]
+    kept = [folder for folder in folders if Path(folder.strip('"')).root]
+    # An empty PATH is the folder a program runs in, except on Windows.
+    return os.pathsep.join(kept) or ("" if _WINDOWS else os.defpath)
 
 
 def users_environment() -> dict[str, str]:
