@@ -148,6 +148,12 @@ Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to anothe
 computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
 run something, and a file's name can be one. `rg TODO ./*.py` is fine.
+A project can bring settings for git that make even `git status` or `git diff`
+start a program. Hearth runs these commands without git's hooks and without
+`core.fsmonitor`. It asks if the project's own settings name another program, such
+as `diff.external` or a filter, and shows which; `a` then covers that command with
+those settings. The same goes for a partial clone, where git may fetch what is
+missing. Your own settings for all projects, and those of Git LFS, cost no question.
 On Windows, reading a file on another computer asks as well, such as
 `\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
 tools: Windows connects to that computer, and may sign in there with your
