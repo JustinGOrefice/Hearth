@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import functools
+import glob
 import io
 import json
 import locale
@@ -2757,6 +2758,26 @@ def _split_pattern(pattern: str, windows: bool) -> tuple[str, str]:
     return folder, text[end:]
 
 
+def _whole_pattern(pattern: str, ctx: ToolContext) -> str:
+    """A pattern that begins with a whole path or ~/, for a file's whole path.
+
+    Files are found under the resolved name of the folder searched, and the
+    model writes the one it was shown: through a link, or as bash printed it.
+    So the folder is resolved here too. Empty for any other pattern.
+    """
+    windows = os.name == "nt"
+    if not _is_whole(pattern, windows) and not pattern.startswith("~/"):
+        return ""
+    folder, rest = _split_pattern(pattern, windows)
+    if not folder:  # //server/share: see _split_pattern
+        return pattern
+    try:
+        top = ctx.resolve(ctx.from_bash(folder)).as_posix().rstrip("/")
+    except (OSError, ValueError):  # a broken path
+        return pattern
+    return f"{glob.escape(top)}/{rest}"
+
+
 # Where WSL's bash has the drives: /mnt/c is all of C:, and /mnt all of them.
 _WSL_DRIVES = re.compile(r"mnt(?:\\[A-Za-z])?")
 
@@ -2799,7 +2820,7 @@ def _matching(root: Path, patterns: list[str], ctx: ToolContext) -> Iterator[Pat
     name_of = ctx.names_in(folder)
     begins = _folder_shown(folder, ctx)
     named = [q for q in patterns if alone or (begins and q.startswith(begins))]
-    whole = [q for q in patterns if _is_whole(q, os.name == "nt")]
+    whole = [q for p in patterns if (q := _whole_pattern(p, ctx))]
     by_path = any("/" in q for q in patterns)  # else the name alone decides
     found = False
     by_name: list[Path] = []

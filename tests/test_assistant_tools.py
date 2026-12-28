@@ -2656,6 +2656,36 @@ def test_grep_include_with_a_path(
         assert out.startswith("No matches in 0 files.")
 
 
+def test_grep_include_with_a_whole_path_as_the_model_was_shown_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A project reached through a link, a path as bash prints it, and ~/. The
+    # files were compared with where the folder really is, and none matched.
+    real, link = tmp_path / "real [1]", tmp_path / "link"
+    make_tree(real, "top.py", "src/app.py", "src/pkg/app.py")
+    if os.name == "nt":  # a symlink needs a right that few users have there
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(link))
+    ctx = ToolContext(cwd=link, memory_path=tmp_path / "memory.md")
+    starts = [link.as_posix(), str(link), "~", f"{link.as_posix()}/src/.."]
+    if os.name == "nt":
+        starts.append(f"/{link.drive[0].lower()}{link.as_posix()[2:]}")
+    for start in starts:
+        for include, names in [
+            ("src/*.py", ["src/app.py", "src/pkg/app.py"]),
+            ("src/app.py", ["src/app.py"]),  # one file, and no other of its name
+            ("nowhere/*.py", []),
+        ]:
+            args = {"pattern": "x", "include": f"{start}/{include}"}
+            out = GrepTool().run(args, ctx).splitlines()
+            wanted = [f"{name}:1: x = 1" for name in names]
+            assert out == wanted if names else out[0].startswith("No matches in 0")
+
+
 @pytest.mark.parametrize(
     ("args", "moved", "expected"),
     [
