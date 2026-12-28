@@ -6,6 +6,7 @@ and on the NPU each prompt token costs prefill time.
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import contextlib
 import difflib
@@ -116,17 +117,20 @@ WRAPPER_PROGRAMS = {
     "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
     "winpty", "gsudo", "runas", "forfiles", "conhost",
 }  # fmt: skip
-# A comment, or a word of a command: quoted and plain parts with no space between
-# them. A quote may be left open.
-_WORD = re.compile(
-    r"""(?<!\S)\#[^\n]* | ( (?: '[^']*'? | "(?:\\.|[^"\\])*"? | \\. | [^\s\\'";|&()<>] )+ )""",
+# A word of a command: quoted and plain parts with no space between them. A quote
+# may be left open.
+_WORD = r"""(?: \$\$ | \$'(?:\\.|[^'\\])*'? | '[^']*'? | "(?:\\.|[^"\\])*"? | \\.
+    | [^\s\\'";|&()<>] )+"""
+# The parts of a command: a comment, a heredoc's opening, a word, or a line's end.
+_PART = re.compile(
+    rf"""(?<![^\s;|&()<>])\#[^\n]* | (?<!<)<<(?!<)-?[^\S\n]*(?P<closes>{_WORD})
+    | (?P<word>{_WORD}) | \n""",
     re.DOTALL | re.VERBOSE,
 )
 _QUOTES = re.compile(
-    r"""\$?'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL
+    r"""\$'((?:\\.|[^'\\])*)'?|'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""",
+    re.DOTALL,
 )
-# Opens a heredoc, with the line that closes it.
-_HEREDOC_CLOSES = re.compile(r"(?<!<)<<-?[^\S\n]*([\"'\\]?)(\w+)")
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
 _COMMAND_ENDS = re.compile(r"[\n;|&]")
@@ -153,54 +157,72 @@ _RUN_RM = WRAPPER_PROGRAMS | {
 
 def _unquoted(word: str) -> str:
     """A word of a command as bash hands it on."""
-    return _QUOTES.sub(
-        lambda part: part[1] or re.sub(r"\\(.)", r"\1", part[2] or "") or part[3] or "",
-        word,
-    )
+
+    def inside(part: re.Match[str]) -> str:
+        escaped = part[1] or part[3]
+        return re.sub(r"\\(.)", r"\1", escaped) if escaped else part[2] or part[4] or ""
+
+    return _QUOTES.sub(inside, word)
 
 
-def _heredocs(command: str) -> tuple[str, list[tuple[str, bool]]]:
-    """A command without the texts of its heredocs, and those texts, each with
-    whether bash runs something in it. One that is never closed stays in, as
-    does a second one on the same line."""
-    lines = command.split("\n")
-    last = {line.strip("\t\r"): at for at, line in enumerate(lines)}
-    kept, texts, at = [], [], 0
-    while at < len(lines):
-        kept.append(lines[at])
-        at += 1
-        opened = _HEREDOC_CLOSES.search(kept[-1])
-        if opened and last.get(opened[2], -1) >= at:
-            start = at
-            while lines[at].strip("\t\r") != opened[2]:
-                at += 1
-            text = "\n".join(lines[start:at])
-            texts.append((text, not opened[1] and bool(_RUNS_INSIDE.search(text))))
-            at += 1
-    return "\n".join(kept), texts
+def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
+    """A command with `_` for each text in it, a word with a space or the like or
+    a heredoc, and those texts, each with whether bash runs something in it."""
+    lines: dict[str, list[int]] = {}  # where they start, to find a heredoc's end
+    at = 0
+    for line in command.split("\n"):
+        lines.setdefault(line.strip("\t\r"), []).append(at)
+        at += len(line) + 1
+    plain: list[str] = []
+    texts: list[tuple[str, bool]] = []
+    heredocs: list[str] = []  # opened on this line
+    sum_open = False  # in `$((1 << 2))` nothing is opened
+    at = 0
+    while part := _PART.search(command, at):
+        between = command[at : part.start()]
+        plain.append(between)
+        sum_open = sum_open or "((" in between
+        at = part.end()
+        if part["closes"]:
+            if not sum_open:
+                heredocs.append(part["closes"])
+        elif part["word"]:
+            word = _unquoted(part["word"])
+            if re.search(r"[\s;|&()<>]", word):
+                runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", part["word"]))
+                texts.append((word, runs is not None))
+                name = re.match(r"\w+=", word)  # as in `X="a b" rm`
+                word = f"{name[0] if name else ''}_"
+            plain.append(word)
+        elif part[0] == "\n":
+            plain.append("\n")
+            for closes in heredocs:
+                starts = lines.get(_unquoted(closes), [])
+                if (next_one := bisect.bisect_left(starts, at)) == len(starts):
+                    break  # never closed, so what follows may be commands
+                text = command[at : starts[next_one]]
+                literal = closes != _unquoted(closes)
+                texts.append((text, not literal and bool(_RUNS_INSIDE.search(text))))
+                at = command.find("\n", starts[next_one])
+                at = len(command) if at < 0 else at
+            heredocs, sum_open = [], False
+    return "".join(plain) + command[at:], texts
 
 
-def _removes_everything(command: str, about: bool = False, inside: int = 0) -> bool:
+def _removes_everything(
+    command: str, about: bool = False, kept: bool = True, inside: int = 0
+) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
     the names it is given, as in `rm -rf build ~`. about: this is a text that may
-    only be about commands. inside: how many quotes or heredocs it is in."""
-    command, texts = _heredocs(command)
-
-    def plain(found: re.Match[str]) -> str:
-        word = _unquoted(found[1] or "")
-        if not re.search(r"[\s;|&()<>]", word):
-            return word
-        runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", found[1]))
-        texts.append((word, runs is not None))
-        name = re.match(r"\w+=", word)  # as in `X="a b" rm`
-        return f"{name[0] if name else ''}_"
-
-    keeps_text = True
-    command = _REDIRECT.sub(" ", _WORD.sub(plain, command))
-    for one in _COMMAND_ENDS.split(command):
+    only be about commands. kept: every command around it only keeps or prints
+    its texts. inside: how many quotes or heredocs it is in."""
+    command, texts = _texts_apart(command)
+    for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
         words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
-        if words and _KEEPS_TEXT.isdisjoint((words[0], " ".join(words[:2]))):
-            keeps_text = False
+        if not about and (
+            program := " ".join(words[:2]).lstrip("$({` ").rstrip(")}` ")
+        ):
+            kept = kept and not _KEEPS_TEXT.isdisjoint((program, program.split()[0]))
         for at, word in enumerate(words):
             if not (rm := _RM_WORD.fullmatch(word)):
                 continue
@@ -215,7 +237,7 @@ def _removes_everything(command: str, about: bool = False, inside: int = 0) -> b
             break
     # Nobody writes a command in quotes inside quotes more than a few times.
     return inside < 4 and any(
-        _removes_everything(text, (about or keeps_text) and not runs, inside + 1)
+        _removes_everything(text, kept and not runs, kept, inside + 1)
         for text, runs in texts
     )
 
