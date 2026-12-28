@@ -733,11 +733,134 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
         ("ls 2>&1 $(rm x)", False),
         ("ls2>/dev/null", False),
         ("python script.py 2>/dev/null", False),
+        # Bash puts words together itself, so an option can be missing from the
+        # command as it is written. First, braces with a list or a range.
+        ("find . -{delete,print}", False),
+        ("find . -name '*.tmp' -{print,delete}", False),
+        ("find . -{'delete',print}", False),
+        ("find . {-name,a\\ b,-delete}", False),
+        ("find . {x},-delete}", False),  # bash's list starts at the first {
+        ("git diff --outpu{t,t}=x.txt", False),
+        ("rg --pr{e,e}=./x.sh a", False),
+        ("ls | rg --pr{e,e}=./x.sh a", False),
+        ("ls file{1..3}", False),
+        # Then $ in any form.
+        ("find . $'-delete'", False),
+        ('find . $"-delete"', False),
+        ("find . $'\\x2ddelete'", False),
+        ("find . ${X:--delete}", False),
+        ('find . "${X:--delete}"', False),
+        ("find . -${X}delete", False),
+        ("find . $1-delete", False),
+        ("find . $@-delete", False),
+        ('find . "$*"-delete', False),
+        ("ls $((1 + 1))", False),
+        ("ls $[1 + 1]", False),
+        ("ls $NAME", False),
+        ('ls "$NAME"', False),
+        ("cat 'a'$NAME", False),
+        ('cat "it\'s" $NAME', False),  # that ' opens no quoted text
+        ("cat \\'$NAME \\'", False),  # nor do these
+        ('cat "\\\\$NAME"', False),  # an escaped backslash, not an escaped $
+        # These two as well: with HOME unset, "$HOME"-delete is -delete, and
+        # in a folder named `a -delete` an unquoted $PWD has that option.
+        ("ls $HOME", False),
+        ('find . "$HOME"-delete', False),
+        ("find $PWD", False),
+        # A $ that bash leaves alone.
+        ("grep 'foo$' x", True),
+        ('grep "foo$" x', True),
+        ("grep foo$ x", True),
+        ("cat x | grep foo$", True),
+        ("grep foo$|wc -l", True),
+        ("grep foo$;ls", True),
+        ("grep foo$&&ls", True),
+        ("grep foo$ x 2>/dev/null", True),
+        ('grep -c "x(" *.py | grep -v ":1$" | wc -l', True),
+        ('grep -E "^(foo$)" x', True),
+        ('grep "\\(foo$\\)" x', True),
+        ('git log -L "/^a$/,+5:x"', True),
+        ('grep "foo$ " x', True),
+        ("grep '$NAME ${NAME} $1' x", True),
+        ('grep "\\$NAME" x', True),
+        ("grep \\$NAME x", True),
+        # Braces that are quoted, or have no list or range in them.
+        ("rg 'a{2,3}' x", True),
+        ('rg "a{2,3}" x', True),
+        ("rg a\\{2,3} x", True),
+        ("grep '{ print $1, $2 }' x.awk", True),
+        ("find . -name {}", True),
+        ("git show HEAD@{1}", True),
+        ("git log @{u}..HEAD", True),
+        ("git log HEAD..@{u}", True),
+        ("git diff main@{upstream}", True),
+        ("git show HEAD@{1} -- a,b c}", True),  # in different words
+        # With a parenthesis, a function named like a listed program can run
+        # any other. Quoted, or after a backslash, it is plain text.
+        ("ls () (rm x); ls", False),
+        ("ls () (rm x) && ls", False),
+        ("ls (", False),
+        ("ls )", False),
+        ("grep '(a)' x", True),
+        ("find . \\( -name a -o -name b \\)", True),
+        # A < ends the word before it, so the option there is one cut short.
+        ("file --comp</dev/null -m magic", False),
+        ("file '--comp'</dev/null -m magic", False),
+        ("date --se</dev/null +%F", False),
+        ("wc -l\t<a.txt", True),
+        ("grep x <<< 'x y'", True),
+        ("grep 'a<b' x", True),
+        # Git Bash is given one backslash for these two.
+        ("find . \\\\-delete", False),
+        ("grep 'a\\\\b' x", False),
+        ('grep "\\bfoo\\b" x', True),
     ],
 )
 def test_read_only_command_detection(command: str, read_only: bool) -> None:
     assert is_read_only_command(command) is read_only
     assert (BashTool().kind({"command": command}) == "read") is read_only
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name '*.tmp' -{delete,print}",
+        "find . -name '*.tmp' $'-delete'",
+        "find . -name '*.tmp' $\"-delete\"",
+        "find . -name '*.tmp' ${X:--delete}",
+        "find () (rm notes.tmp); find",
+    ],
+)
+def test_readonly_mode_refuses_what_bash_reads_otherwise(
+    ctx: ToolContext, command: str
+) -> None:
+    kept = ctx.cwd / "notes.tmp"
+    kept.write_text("x")
+    policy, bash = PermissionPolicy("readonly"), BashTool()
+
+    def ask(command: str) -> str | None:
+        """What bash printed, or None when the command was refused."""
+        args = {"command": command}
+        return bash.run(args, ctx) if policy.check(bash, args).allowed else None
+
+    assert ask("find . -name '*.tmp'") == "./notes.tmp"
+    assert ask(command) is None
+    assert kept.exists()
+    bash.run({"command": command}, ctx)  # it does delete, once it is let through
+    assert not kept.exists()
+
+
+def test_readonly_mode_refuses_two_backslashes_in_a_row(ctx: ToolContext) -> None:
+    kept = ctx.cwd / "notes.tmp"
+    kept.write_text("x")
+    args = {"command": "find . -name '*.tmp' \\\\-delete"}
+    assert not PermissionPolicy("readonly").check(BashTool(), args).allowed
+    # Let through, it deletes in Git Bash, which gets one of the backslashes.
+    # Should this fail there, bash gets the command as written, and
+    # `_bash_reads_otherwise` need not refuse it any more.
+    BashTool().run(args, ctx)
+    git_bash = os.name == "nt" and not bash_launcher().wsl
+    assert kept.exists() is not git_bash
 
 
 # -- files ---------------------------------------------------------------------
