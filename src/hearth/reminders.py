@@ -115,6 +115,8 @@ _PART = re.compile(
     rf"\s*(?:,|and)?\s*(?:half\s+an?\s+(?P<half>{_UNIT})|(?P<n>{_AMOUNT})\s*"
     rf"(?P<unit>{_UNIT})(?P<and_half>\s+and\s+a\s+half)?)(?![a-z])"
 )
+# The hours and minutes of "in 1h30" and "in 1:30".
+_HOURS_MINUTES = re.compile(r"(\d{1,2})(?::|\s*h\s*)([0-5]\d)")
 
 _WEEKDAYS = {
     **dict.fromkeys(["mon", "monday"], 0),
@@ -148,6 +150,9 @@ _PARTS_OF_DAY = {
     "night": (20, True),
     "tonight": (20, True),
 }
+_NIGHT = {"night", "tonight"}
+# Hours that _hours reads as noon or later in the afternoon, also at night.
+_NOT_AT_NIGHT = {"12", "1", "2", "3", "4"}
 _FILLER = {"at", "on", "in", "the", "this", "of", "by", "for", "around", "o'clock"}
 
 _DAY_WORDS = re.compile(
@@ -181,7 +186,7 @@ def parse_when(text: str, at: datetime, zone: tzinfo | None = None) -> datetime:
         if _utc(found) <= _utc(at):
             raise TimeError(f"{text.strip()} has already passed.")
         return found
-    if (offset := _relative(words)) is not None:
+    if (offset := _relative(words, text.strip())) is not None:
         days, seconds = offset
         if not days and not seconds:
             raise TimeError(f"{text.strip()} is no time from now.")
@@ -214,10 +219,20 @@ def _iso(text: str, zone: tzinfo | None) -> datetime | None:
     return _in_zone(found, zone)
 
 
-def _relative(words: str) -> tuple[int, float] | None:
+def _relative(words: str, original: str) -> tuple[int, float] | None:
     """Whole days and seconds, for "in 1 hour 30 minutes", "2 days", "20m"."""
     body = re.sub(r"^in\s+", "", words)
     body = re.sub(r"\s+from now$", "", body)
+    if body != words:
+        # With these words a number is never a time of day: "in 1h30" was read
+        # as 01:30, and "in 5" as 17:00 (#392).
+        if found := _HOURS_MINUTES.fullmatch(body):
+            return 0, int(found[1]) * 3600 + int(found[2]) * 60
+        if re.fullmatch(_AMOUNT, body):
+            raise TimeError(
+                f"{original!r} has no unit. Ask the user if it is minutes or hours, "
+                "then give it as in 'in 20 minutes' or 'in 2 hours'."
+            )
     days, seconds, place = 0, 0.0, 0
     while place < len(body):
         part = _PART.match(body, place)
@@ -266,6 +281,8 @@ def _absolute(
         raise unreadable
     today = local_now.date()
     hours = _hours(clock, part, bool(day_match), original)
+    if part in _NIGHT:
+        _ask_am_or_pm(clock, original, "with the day, as in 'tonight at 12am'")
     if not day_match:
         # The next time the clock shows one of the hours: today, or tomorrow.
         for day in (today, today + timedelta(days=1)):
@@ -275,17 +292,31 @@ def _absolute(
                     return found
         raise unreadable  # cannot happen: tomorrow is always ahead
     [(hour, minute)] = hours
+    # A night starts on the evening of its day, so "friday night at 1am" is on
+    # Saturday (#392). As far as 4:59, which _ask_am_or_pm asks about too.
+    late = part in _NIGHT and hour <= SMALL_HOURS_END
+
+    def on(day: date) -> datetime:
+        return _localize(_on(day, hour, minute) + timedelta(days=late), zone)
+
     if local_now.hour < SMALL_HOURS_END and day_match["tomorrow"]:
         # Not yet gone to bed: at 00:30, "tomorrow at 9" is in eight and a
         # half hours, not in a day and a half. The reply says which day.
         today -= timedelta(days=1)
     day, may_roll = _day(day_match, today, original)
-    found = _localize(_on(day, hour, minute), zone)
+    last_evening = today - timedelta(days=1)
+    goes_on = _day(day_match, last_evening, original)[0] == last_evening
+    if goes_on and _utc(on(last_evening)) > _utc(local_now):
+        # At 00:30, "tonight at 1am" is in half an hour. "tonight at 12am" is
+        # not refused as passed then: it is the midnight still to come, at the
+        # end of the evening that "tonight at 8" means.
+        day = last_evening
+    found = on(day)
     passed = _utc(found) <= _utc(local_now)
     if passed and may_roll == "week":
-        found = _localize(_on(day + timedelta(days=7), hour, minute), zone)
+        found = on(day + timedelta(days=7))
     elif passed and may_roll == "year":
-        found = _localize(_on(_next_year(day), hour, minute), zone)
+        found = on(_next_year(day))
     if _utc(found) <= _utc(local_now):
         raise TimeError(f"{original} has already passed ({describe(found)}).")
     return found
@@ -317,6 +348,16 @@ def _hours(
         # "tomorrow at 3" is 15:00: few set a reminder for 03:00 that way.
         return [(hour + 12 if hour < 7 else hour, minute)]
     return [(hour, minute), ((hour + 12) % 24, minute)]
+
+
+def _ask_am_or_pm(clock: re.Match[str] | None, original: str, how: str) -> None:
+    """Refuse a night's "at 12" or "at 1": Hearth can do it once it knows which
+    is meant. how: the way to give the time then."""
+    if clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT:
+        raise TimeError(
+            f"{original!r} is not clear. Ask the user if the time is am or pm, "
+            f"then give it {how}."
+        )
 
 
 def _day(found: re.Match[str], today: date, original: str) -> tuple[date, str]:
@@ -395,8 +436,6 @@ _REPEAT_DAYS = {
     **{name: frozenset({n}) for name, n in _WEEKDAYS.items()},
 }
 _REPEAT_PARTS = _PARTS_OF_DAY.keys() - {"tonight"}
-# Hours that _hours reads as noon or later in the afternoon, also at night.
-_NOT_AT_NIGHT = {"12", "1", "2", "3", "4"}
 _EVERY = {"every", "each"}
 # Repeats Hearth does not do. Here so that the answer says which it does.
 _OTHER_REPEATS = {
@@ -515,13 +554,9 @@ def parse_repeat(text: str) -> Repeat | None:
         )
     part = parts[0] if parts else None
     [(hour, minute)] = _hours(clock, part, True, original)
-    unsaid = clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT
-    if part in ("evening", "night") and unsaid:
-        # "every night at 12", or at 1. Hearth can do it once it knows which.
-        raise TimeError(
-            f"{original!r} is not clear. Ask the user if the time is am or pm, "
-            "then give it with the days alone, as in 'every day at 12am'."
-        )
+    if part in ("evening", "night"):
+        how = "with the days alone, as in 'every day at 12am'"
+        _ask_am_or_pm(clock, original, how)
     return Repeat(frozenset().union(*named) or _EVERY_DAY, hour, minute)
 
 

@@ -179,6 +179,139 @@ def test_unreadable_and_past_times_are_errors(text: str, error: str) -> None:
         when(text)
 
 
+def read_at(asked: tuple[int, int, int], text: str) -> tuple[int, int, int]:
+    """The day, hour and minute read at a day, hour and minute of December
+    2026, on a clock without changes, so that Windows runs these too."""
+    found = parse_when(text, datetime(2026, 12, *asked, tzinfo=AT.tzinfo), AT.tzinfo)
+    return (found.day, found.hour, found.minute)
+
+
+@pytest.mark.parametrize(
+    ("asked", "text", "expected"),
+    [
+        # Thursday the 10th. The night of a day starts on its evening (#392).
+        ((10, 20, 0), "tonight at midnight", (11, 0, 0)),
+        ((10, 20, 0), "midnight tonight", (11, 0, 0)),
+        ((10, 20, 0), "tonight at 12am", (11, 0, 0)),
+        ((10, 20, 0), "tonight at 00:30", (11, 0, 30)),
+        ((10, 20, 0), "tonight at 1am", (11, 1, 0)),
+        ((10, 9, 0), "tonight at 1am", (11, 1, 0)),
+        # What "am" as the answer about "tonight at 4:30" comes back as.
+        ((10, 20, 0), "tonight at 4:30am", (11, 4, 30)),
+        ((10, 20, 0), "tomorrow night at midnight", (12, 0, 0)),
+        ((10, 20, 0), "tomorrow night at 1am", (12, 1, 0)),
+        ((10, 20, 0), "thursday night at 1am", (11, 1, 0)),
+        ((10, 20, 0), "friday night at midnight", (12, 0, 0)),
+        ((10, 20, 0), "at 2am on friday night", (12, 2, 0)),
+        ((10, 20, 0), "dec 24 at night at 1am", (25, 1, 0)),
+        # Past midnight, in the night that Thursday's evening began.
+        ((11, 0, 30), "tonight at 1am", (11, 1, 0)),
+        ((11, 0, 30), "thursday night at 1am", (11, 1, 0)),
+        ((11, 0, 30), "tonight at 12am", (12, 0, 0)),
+        ((11, 0, 30), "tomorrow night at 12am", (12, 0, 0)),
+        ((11, 0, 30), "tomorrow night at 1am", (12, 1, 0)),
+        ((11, 0, 30), "friday night at 1am", (12, 1, 0)),
+        ((11, 0, 30), "next friday night at 1am", (19, 1, 0)),
+        ((11, 2, 0), "thursday night at 1am", (18, 1, 0)),
+        ((11, 0, 30), "day after tomorrow at night at 1am", (14, 1, 0)),
+        # Before midnight, or no night: as it was.
+        ((10, 9, 0), "tonight at 8", (10, 20, 0)),
+        ((10, 9, 0), "tonight at 11", (10, 23, 0)),
+        ((10, 9, 0), "tonight at 5", (10, 17, 0)),
+        ((10, 9, 0), "tonight at 23:00", (10, 23, 0)),
+        ((11, 0, 30), "tonight at 11", (11, 23, 0)),
+        ((10, 9, 0), "tonight at 1pm", (10, 13, 0)),
+        ((10, 9, 0), "friday night", (11, 20, 0)),
+        ((10, 9, 0), "friday night at 5am", (11, 5, 0)),
+        ((10, 9, 0), "friday at midnight", (11, 0, 0)),
+        ((10, 9, 0), "tomorrow at 1am", (11, 1, 0)),
+        ((10, 9, 0), "midnight", (11, 0, 0)),
+        ((10, 9, 0), "1am at night", (11, 1, 0)),
+    ],
+)
+def test_a_night_goes_on_after_midnight(
+    asked: tuple[int, int, int], text: str, expected: tuple[int, int, int]
+) -> None:
+    assert read_at(asked, text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["tonight at 12", "tonight at 1", "2 tonight", "tonight at 3:30",
+     "friday night at 12", "tomorrow night at 4", "12 at night"],
+)  # fmt: skip
+def test_an_hour_that_is_not_at_night_is_asked_about_once_too(text: str) -> None:
+    """As it is for a repeat (#325): these were noon and the afternoon."""
+    with pytest.raises(TimeError, match="if the time is am or pm") as refused:
+        read_at((10, 9, 0), text)
+    [shown] = re.findall(r"as in '([^']+)'", str(refused.value))
+    assert read_at((10, 9, 0), shown) == (11, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("in 1h30", (10, 15, 30)),
+        ("in 1:30", (10, 15, 30)),
+        ("in 2h15", (10, 16, 15)),
+        ("in 1h 30", (10, 15, 30)),
+        ("in 0:45", (10, 14, 45)),
+        ("in 15h30", (11, 5, 30)),
+        ("1:30 from now", (10, 15, 30)),
+        ("Remind me in 1h30.", (10, 15, 30)),
+        # Not a duration: "in" is a filler word, or there is none.
+        ("at 5 in the morning", (11, 5, 0)),
+        ("in the morning", (11, 9, 0)),
+        ("in the evening at 8", (10, 20, 0)),
+        ("9 in the evening", (10, 21, 0)),
+        ("15h30", (10, 15, 30)),
+        ("at 15h30", (10, 15, 30)),
+        ("tomorrow at 9h30", (11, 9, 30)),
+    ],
+)
+def test_in_before_hours_and_minutes_is_a_duration(
+    text: str, expected: tuple[int, int, int]
+) -> None:
+    assert read_at((10, 14, 0), text) == expected
+
+
+@pytest.mark.parametrize(
+    "text", ["in 5", "in 10", "in 30", "in five", "in 1.30", "5 from now"]
+)
+def test_a_number_without_a_unit_is_asked_about(text: str) -> None:
+    """At 14:00, "in 5" was 17:00 and "in 10" was 22:00."""
+    with pytest.raises(TimeError, match="Ask the user if it is minutes or") as refused:
+        read_at((10, 14, 0), text)
+    said = str(refused.value)
+    assert said.startswith(f"{text!r} has no unit.")
+    shown = re.findall(r"'([^']+)'", said)[1:]
+    assert [read_at((10, 14, 0), t) for t in shown] == [(10, 14, 20), (10, 16, 0)]
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [("in 1:75", "not a time of day"), ("in 0:00", "no time from now")],
+)
+def test_hours_and_minutes_that_are_no_duration(text: str, error: str) -> None:
+    with pytest.raises(TimeError, match=error):
+        read_at((10, 14, 0), text)
+
+
+@needs_zones
+def test_a_night_and_a_duration_across_a_clock_change() -> None:
+    # 1 November 2026, 02:00 EDT becomes 01:00 EST: 01:00 comes twice, and
+    # the first is meant.
+    found = when("tonight at 1am", (2026, 10, 31, 20, 0))
+    assert wall(found) == (11, 1, 1, 0)
+    assert found.utcoffset() == timedelta(hours=-4)
+    assert wall(when("tonight at 3am", (2026, 11, 1, 0, 30))) == (11, 1, 3, 0)
+    assert wall(when("in 2h30", (2026, 11, 1, 0, 30))) == (11, 1, 2, 0)
+    # 8 March 2026, 02:00 EST becomes 03:00 EDT: 02:30 never happens.
+    assert wall(when("saturday night at 2:30am", (2026, 3, 7, 12, 0))) == (3, 8, 3, 30)
+    assert wall(when("tonight at 2:30am", (2026, 3, 8, 0, 30))) == (3, 8, 3, 30)
+    assert wall(when("in 1:30", (2026, 3, 8, 1, 0))) == (3, 8, 3, 30)
+
+
 @needs_zones
 def test_an_iso_time_with_an_offset_is_kept() -> None:
     found = when("2026-12-24T18:00:00+00:00")
