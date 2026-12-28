@@ -533,6 +533,9 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "rm -rf build ~", "rm -r ~ build", "rm build -rf ~", "rm -rf build $HOME/*",
      "rm --recursive build /", "/bin/rm -rf build ~", "docker run --rm img rm -rf x /",
      "rm -rf build \\\n  ~", "cd x && rm -rf build ~; ls",
+     # Nor do these end it, quoted or escaped.
+     'rm -rf build ";" ~', "rm -rf build '|' /", 'rm -rf build " #" ~',
+     "rm -rf ~/'x;y' ~", "rm -rf a\\;b ~", "rm -rf 'it;' \"a\\\";b\" ~",
      # A redirect or a substitution does not end the command.
      "rm -rf build 2>/dev/null ~", "rm -rf build >log /", "rm -rf build 2>&1 ~",
      "rm -rf build &>/dev/null /", 'rm -rf "$(pwd)/x" ~', "rm -rf ~ 2>/dev/null",
@@ -645,6 +648,7 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
      "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
      "docker rm -f web && ls -R /", "find / -name x.rm -print",
+     "sh -c 'rm -rf build; ls /'", "rm -rf 'a b'; ls /", "rm -rf build '~'x",
      "rm -rf build 2>/dev/null; ls /", "rm -rf build > / ", "rm -rf build 2>&1 | tee ~/x"],
 )  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:

@@ -101,6 +101,9 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
+# A quoted part of a command, also one that is never closed, or an escaped
+# character. A `;` in one ends no command.
+_QUOTED = re.compile(r"""'[^']*'?|"(\\.|[^"\\])*"?|\\.""", re.DOTALL)
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
 _COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
@@ -1363,7 +1366,7 @@ class BashTool(Tool):
         bare = _QUOTING.sub("", command)
         if any(
             _removes_everything(text) or any(p.search(text) for p in BLOCKED_COMMANDS)
-            for text in (command, bare)
+            for text in (command, bare, _QUOTED.sub("_", command))
         ) or (
             (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
             and not is_read_only_command(command)
