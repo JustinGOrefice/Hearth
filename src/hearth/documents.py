@@ -10,6 +10,9 @@ the model can say where something is and read a range of lines.
 
 from __future__ import annotations
 
+import functools
+import math
+import operator
 import re
 import shutil
 import subprocess
@@ -17,7 +20,10 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
+from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 # A document's text can be much smaller than the file: a PDF of scans or a
@@ -267,13 +273,15 @@ def _xlsx_text(path: Path) -> str:
         workbook = "xl/workbook.xml"
         targets = _targets(archive, workbook)
         shared = _shared_strings(archive)
+        book = _xml(archive, workbook)
+        styles = _number_styles(archive, book)
         sheets = []
         left = [_MAX_TEXT_CHARS]
-        for sheet in _xml(archive, workbook).iter(f"{_S}sheet"):
+        for sheet in book.iter(f"{_S}sheet"):
             target = targets.get(sheet.get(f"{_R}id", ""))
             if target is None or target not in archive.namelist():
                 continue
-            rows = _sheet_rows(_xml(archive, target), shared, left)
+            rows = _sheet_rows(_xml(archive, target), shared, styles, left)
             sheets.append((sheet.get("name", ""), "\n".join(rows)))
     return _marked("sheet", sheets)
 
@@ -296,7 +304,10 @@ def _column(letters: str) -> int:
 
 
 def _sheet_rows(
-    sheet: ElementTree.Element, shared: list[str], left: list[int]
+    sheet: ElementTree.Element,
+    shared: list[str],
+    styles: dict[str, Callable[[str], str]],
+    left: list[int],
 ) -> list[str]:
     """Each row's cells, tab-separated, with a cell's place kept across gaps.
 
@@ -312,7 +323,7 @@ def _sheet_rows(
             at = _column(match.group(1)) if match else at + 1
             if at >= _EXCEL_COLUMNS:
                 continue  # not a real cell, and would be billions of tabs
-            if value := _cell_value(cell, shared):
+            if value := _cell_value(cell, shared, styles):
                 cells[at] = value
         if cells:
             left[0] -= sum(map(len, cells.values())) + max(cells) + 1
@@ -322,7 +333,11 @@ def _sheet_rows(
     return rows
 
 
-def _cell_value(cell: ElementTree.Element, shared: list[str]) -> str:
+def _cell_value(
+    cell: ElementTree.Element,
+    shared: list[str],
+    styles: dict[str, Callable[[str], str]],
+) -> str:
     kind = cell.get("t", "n")
     if kind == "inlineStr":
         return "".join(t.text or "" for t in cell.iter(f"{_S}t"))
@@ -334,7 +349,215 @@ def _cell_value(cell: ElementTree.Element, shared: list[str]) -> str:
             return ""
     if kind == "b":
         return "TRUE" if value == "1" else "FALSE"
+    # Only a number: a formula's text and an ISO date (type d) read as they are.
+    if kind == "n" and (show := styles.get(cell.get("s", "0"))):
+        return show(value)
     return value
+
+
+# Excel stores a date as a count of days, a time as a part of a day and 19% as
+# 0.19. Only the cell's number format tells them from other numbers (#386).
+
+_DAY_SECONDS = 24 * 60 * 60
+_LAST_DAY = 2958465  # 31 December 9999, the last date Excel has
+_DAYS_TO_1904 = 1462  # how far the 1904 setting's day 0 is from the usual one
+_NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:E[-+]?[0-9]+)?"
+_IS_NUMBER = re.compile(_NUMBER, re.IGNORECASE)
+
+# Excel's own formats, which a file names by number alone, each as a code of
+# its kind. 27 to 36 and 50 to 58 are East Asian, and some of those are a date
+# in one language and a time in another. A date's code does for both: it shows
+# a value below 1 as a time.
+_BUILT_IN_FORMATS = {
+    str(number): code
+    for code, numbers in {
+        "0%": (9, 10),
+        "yyyy-mm-dd": (
+            *range(14, 18),
+            22,
+            *range(27, 32),
+            *range(34, 37),
+            *range(50, 59),
+        ),
+        "h:mm": (*range(18, 22), 32, 33),
+        "mm:ss": (45, 47),
+        "[h]:mm": (46,),
+    }.items()
+    for number in numbers
+}
+
+_FORMAT_TOKEN = re.compile(
+    rf"""
+      "[^"]*"? | \\. | _. | \*.  # quoted, escaped, a gap, a filler: no codes
+    | (?P<hours> \[H+\] | H+ )
+    | (?P<minutes> \[M+\] )
+    | (?P<seconds> (?: \[S+\] | S+ ) (?: \.0+ )? )
+    | \[ (?P<test> <= | >= | <> | < | > | = ) (?P<limit> {_NUMBER} ) \]
+    | \[ [^\]]* \]?  # a colour, a currency or a language
+    | AM/PM | A/P
+    | (?P<date> Y+ | D+ | M{{3,}} )
+    | (?P<m> M{{1,2}} )  # a month, or minutes
+    | (?P<percent> % )
+    | (?P<text> @ )
+    | (?P<end> ; )
+    # A digit's place, or a letter that no date has. A, B, E and G are in East
+    # Asian dates, and T is in 2027-01-01T14:30.
+    | (?P<other> [0\#?] | (?! [ABEGT] ) [A-Z] )
+    | .
+    """,
+    re.IGNORECASE | re.DOTALL | re.VERBOSE,
+)
+_CLOCK = ("hours", "minutes", "seconds")
+
+_TESTS: dict[str, Callable[[float, float], bool]] = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "=": operator.eq,
+    "<>": operator.ne,
+}
+# The values each section of a format is for when it doesn't say, in a format
+# of one section, two and three.
+_ANY = (">=", -math.inf)
+_SECTION_TESTS = (
+    (_ANY,),
+    ((">=", 0.0), _ANY),
+    ((">", 0.0), ("<", 0.0), _ANY),
+)
+
+
+class _Section(NamedTuple):
+    """One section of a number format: `0%;[Red]-0%` has two."""
+
+    test: str
+    limit: float
+    kind: str  # date, time, duration, percent, or empty for any other number
+    seconds: bool  # shown even when they are 0
+
+
+def _number_styles(
+    archive: zipfile.ZipFile, book: ElementTree.Element
+) -> dict[str, Callable[[str], str]]:
+    """What shows a stored number as it is meant, by the style its cell names.
+
+    A style that leaves numbers as they are stored is not in it.
+    """
+    try:
+        root = _xml(archive, "xl/styles.xml")
+    except Exception:  # noqa: BLE001 - the numbers can be read without the styles
+        return {}
+    settings = book.find(f"{_S}workbookPr")
+    from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
+    codes = dict(_BUILT_IN_FORMATS)
+    for custom in root.iterfind(f"{_S}numFmts/{_S}numFmt"):
+        codes[custom.get("numFmtId", "")] = custom.get("formatCode", "")
+    styles: dict[str, Callable[[str], str]] = {}
+    for index, style in enumerate(root.iterfind(f"{_S}cellXfs/{_S}xf")):
+        sections = _format_sections(codes.get(style.get("numFmtId", "0"), ""))
+        if any(section.kind for section in sections):
+            styles[str(index)] = functools.partial(
+                _shown_number, sections, _DAYS_TO_1904 if from_1904 else 0
+            )
+    return styles
+
+
+@functools.lru_cache
+def _format_sections(code: str) -> tuple[_Section, ...]:
+    if len(code) > 255:  # more than Excel allows
+        return ()
+    parts: list[list[re.Match[str]]] = [[]]
+    for token in _FORMAT_TOKEN.finditer(code):
+        if token.lastgroup == "end":
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    # A last section with an @ is for text, as in yyyy-mm-dd;@, and so is a
+    # fourth one.
+    if len(parts) > 1 and any(token.lastgroup == "text" for token in parts[-1]):
+        parts.pop()
+    parts = parts[:3]
+    sections = []
+    for part, (test, limit) in zip(parts, _SECTION_TESTS[len(parts) - 1], strict=True):
+        for token in part:
+            if token.lastgroup == "limit":  # it does say, as in [<1]h:mm
+                test, limit = token["test"], float(token["limit"])
+        sections.append(_Section(test, limit, *_section_kind(part)))
+    return tuple(sections)
+
+
+def _section_kind(tokens: list[re.Match[str]]) -> tuple[str, bool]:
+    names = [token.lastgroup for token in tokens if token.lastgroup]
+    if "percent" in names:
+        return "percent", False
+    if "other" in names:
+        return "", False
+    for at, name in enumerate(names):
+        if name == "m":
+            after_hours = names[max(at - 1, 0)] == "hours"
+            before_seconds = names[at + 1 : at + 2] == ["seconds"]
+            names[at] = "minutes" if after_hours or before_seconds else "date"
+    if "date" in names:
+        return "date", False
+    if not any(name in _CLOCK for name in names):
+        return "", False
+    # Five minutes in mm:ss are given as 00:05:00: 00:05 would look like 5
+    # seconds beside 00:04:50.
+    seconds = "seconds" in names and "hours" not in names
+    # [h] counts on past 24, where h starts again.
+    total = any(token.lastgroup in _CLOCK and token[0][0] == "[" for token in tokens)
+    return "duration" if total else "time", seconds
+
+
+def _shown_number(sections: tuple[_Section, ...], first_day: int, value: str) -> str:
+    """A stored number as its format means it, or as it is stored."""
+    if not _IS_NUMBER.fullmatch(value):
+        return value
+    number = float(value)
+    for section in sections:
+        if _TESTS[section.test](number, section.limit):
+            break
+    else:
+        return value
+    if section.kind == "percent" and math.isfinite(number):
+        # The 15 digits Excel itself goes by, as 29% can be stored as
+        # 0.28999999999999998. Not cut to the format's: 19.5% in 0% isn't 20%.
+        percent = Decimal(f"{number:.15g}").scaleb(2)
+        return f"{percent:f}%"
+    if section.kind in ("date", "time", "duration") and 0 <= number < _LAST_DAY + 1:
+        return _shown_time(section, first_day, number) or value
+    return value
+
+
+def _shown_time(section: _Section, first_day: int, number: float) -> str:
+    """A count of days as a date, a time or both; empty if Excel has no such day."""
+    day, rest = divmod(round(number * _DAY_SECONDS), _DAY_SECONDS)
+    hours, seconds = divmod(rest, 60 * 60)
+    minutes, seconds = divmod(seconds, 60)
+    after = f":{minutes:02}"
+    if seconds or section.seconds:
+        after += f":{seconds:02}"
+    # A time of day (h:mm) leaves out whole days without a sign of it, and a
+    # reader should know of them. Less than a year of them is taken for hours
+    # added up, and all are given: 37:30, where the cell shows 13:30. More is a
+    # moment, given with the date the cell leaves out.
+    if section.kind == "duration" or (section.kind == "time" and 1 <= number < 366):
+        return f"{day * 24 + hours}{after}"
+    clock = f"{hours:02}{after}"
+    if section.kind == "time" and number < 1:
+        return clock
+    day += first_day
+    if day > _LAST_DAY:
+        return ""
+    if day == 0:  # the day before 1 January 1900: a time with no date
+        return clock if rest else ""
+    if day == 60:
+        shown = "1900-02-29"  # Excel has this day, though 1900 was no leap year
+    else:
+        # So its days before that one are counted from a day later.
+        start = date(1899, 12, 31 if day < 60 else 30)
+        shown = (start + timedelta(day)).isoformat()
+    return f"{shown} {clock}" if rest or section.kind == "time" else shown
 
 
 # -- PowerPoint ----------------------------------------------------------------
