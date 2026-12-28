@@ -447,7 +447,7 @@ when that is, by the computer's clock. The reply says the time it set, such as
 misreading shows at once. Setting or cancelling a reminder asks first in `ask`
 mode; listing them does not.
 
-- **Times it reads.** `in 20 minutes`, `20m`, `in 1h30m`, `an hour and a
+- **Times it reads.** `in 20 minutes`, `20m`, `in 1h30`, `an hour and a
   half`; `at 15:00`, `at 3pm`, `noon`; `tomorrow 9am`, `tonight at 8`,
   `friday 14:30`, `next monday`; `dec 24 6pm`, `2026-12-24 18:00`. A clock
   time with no day is the next time the clock shows it, so `at 15:00` after
@@ -455,6 +455,15 @@ mode; listing them does not.
   pm, 1 to 6 is afternoon (`tomorrow at 3` is 15:00). A day with no time is
   9:00. Before 4:00, `tomorrow` is the day that has just begun. Hours count
   real time and days keep the time of day, across a change of the clocks.
+- **Nights.** A night starts on the evening of the day you name, and midnight
+  to 4:59 is the end of it: `friday night at 1am` is 1:00 on Saturday, and
+  `tonight at midnight` is the midnight to come. Without `night`, `friday at
+  midnight` is the start of Friday. At 00:30, `tonight at 1am` is in half an
+  hour. With `night` or `tonight`, 12 and 1 to 4 need am or pm: for `tonight
+  at 12`, Hearth tells the model to ask you which.
+- **After "in".** `in 1h30` and `in 1:30` are an hour and a half from now; `at
+  15h30` is a time of day. A number alone, as in `in 5`, has no unit, so Hearth
+  tells the model to ask you if it is minutes or hours.
 - **Repeats.** `every day at 8am`, `daily at 9`, `every weekday at 9` (Monday
   to Friday), `every weekend at 10` (Saturday and Sunday), `every monday and
   thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
