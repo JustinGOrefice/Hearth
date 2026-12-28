@@ -1659,6 +1659,7 @@ class Recorder:
         session.backend = agent.settings.backend or ""
         session.outside_from, session.outside_saved = agent.outside_from, True
         folder = agent.settings.sessions_path
+        before = session.path
         try:
             sessions.save(session, folder)
         except OSError as exc:
@@ -1668,6 +1669,11 @@ class Recorder:
                     f"Could not save the conversation in {folder}: "
                     f"{exc.strerror or exc}"
                 )
+        if before not in (None, session.path):  # (#393)
+            self.ui.warn(
+                "This conversation was also continued in another Hearth, so this "
+                "one is now saved separately. hearth --resume lists both."
+            )
 
 
 def _when(session: sessions.Session) -> str:

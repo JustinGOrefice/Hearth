@@ -6,10 +6,15 @@ conversation can go on under another model or server. The files hold whatever
 the model read (file contents, command output, web pages), which can include
 keys, so only their owner can read them: 0600 in a folder that is 0700, as on
 Linux and macOS a private key is.
+
+Two Hearths can have the same conversation open. The second to save it leaves
+the other's file alone and goes on in a file of its own (#393).
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -20,12 +25,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import reminders
 from .images import as_saved
 
 # Saved conversations kept; older ones are deleted when a newer one is saved.
 KEEP = 100
 # Characters of the first request that make a conversation's title.
 TITLE_CHARS = 60
+# Seconds a save waits for another Hearth's, which takes a few milliseconds.
+LOCK_WAIT = 1.0
 VERSION = 1
 
 
@@ -64,6 +72,9 @@ class Session:
     title: str = ""
     # The file it was read from or is written to; set by save and load.
     path: Path | None = None
+    # A digest of that file as this Hearth last read or wrote it. The time it
+    # was changed would not do: file systems round it.
+    digest: str = ""
     # The tool that first brought text someone else wrote into it, such as
     # an email, which makes every MCP call that acts ask (Agent.outside_from,
     # #339). outside_saved is False for a file saved before that, which kept
@@ -116,6 +127,10 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
 
     The file is written whole to a temporary file beside it and renamed over
     the old one, so a crash part way through leaves the last good copy.
+
+    When another process has changed the file, it is left alone and the session
+    goes to a new one, with an id of its own: both conversations are kept, and
+    session.path is another one than before (#393).
     """
     _private_folder(folder)
     session.updated = datetime.now().astimezone()
@@ -123,20 +138,50 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
         first = next((m for m in session.messages if m.get("role") == "user"), None)
         if first and isinstance(first.get("content"), str):
             session.title = title_of(first["content"])
-    path = session.path or folder / session.file_name
-    data = json.dumps(session.to_json(), ensure_ascii=False, indent=1)
-    handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
-    try:
-        # mkstemp makes the file 0600 already.
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
-            out.write(data)
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-    session.path = path
-    prune(folder, keep, spare=path)
+    with contextlib.ExitStack() as stack:
+        # Two Hearths that save at once take turns, or both could find the file
+        # unchanged. Without the lock, as for a while after a Hearth died with
+        # it, the conversation is saved all the same.
+        with contextlib.suppress(OSError):
+            stack.enter_context(
+                reminders.locked(folder, error=TimeoutError, wait=LOCK_WAIT)
+            )
+        path = session.path or folder / session.file_name
+        if session.path and _changed(session.path, session.digest):
+            session.id = secrets.token_hex(3)
+            path = folder / session.file_name
+        text = json.dumps(session.to_json(), ensure_ascii=False, indent=1)
+        data = text.encode("utf-8")
+        handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
+        try:
+            # mkstemp makes the file 0600 already.
+            with os.fdopen(handle, "wb") as out:
+                out.write(data)
+            reminders.once_free(lambda: os.replace(temporary, path))
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        session.path, session.digest = path, _digest(data)
+        # Also with the lock, or one that another Hearth saves just now could
+        # be deleted as an old one.
+        prune(folder, keep, spare=path)
     return path
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _changed(path: Path, digest: str) -> bool:
+    """Whether another process has written the file since it had this digest."""
+    try:
+        return _digest(reminders.once_free(path.read_bytes)) != digest
+    except FileNotFoundError:
+        return False  # deleted, so there is nothing in it to keep
+    except OSError:
+        # Still not readable after a second. Taken for changed, no turn is
+        # lost: not this conversation's, nor one that may be in the file.
+        return True
 
 
 def _private_folder(folder: Path) -> None:
@@ -162,15 +207,22 @@ def files(folder: Path) -> list[Path]:
 
 
 def prune(folder: Path, keep: int = KEEP, spare: Path | None = None) -> None:
-    """Delete all but the newest keep session files, never spare."""
+    """Delete all but the newest keep session files, never spare. One that is
+    open in another program on Windows is left for a later save."""
     for path in [p for p in files(folder) if p != spare][max(keep - 1, 0) :]:
-        path.unlink(missing_ok=True)
+        with contextlib.suppress(PermissionError):
+            path.unlink(missing_ok=True)
 
 
-def load(path: Path) -> Session:
-    """Read a session file, or raise BrokenSession naming it."""
+def load(path: Path, wait: bool = True) -> Session:
+    """Read a session file, or raise BrokenSession naming it.
+
+    wait: when it may not be read just then, as while another Hearth replaces
+    it on Windows, try for a second before calling it broken (#393).
+    """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = reminders.once_free(path.read_bytes) if wait else path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
     except OSError as exc:
         raise BrokenSession(path, exc.strerror or str(exc)) from exc
     except UnicodeDecodeError as exc:
@@ -219,6 +271,7 @@ def load(path: Path) -> Session:
             id=str(data.get("id", "")),
             title=str(data.get("title", "")),
             path=path,
+            digest=_digest(raw),
             outside_from=outside,
             outside_saved="outside_from" in data,
         )
@@ -231,11 +284,15 @@ def recent(folder: Path) -> tuple[list[Session], list[BrokenSession]]:
     """The saved sessions, the last saved first, and the files that are broken."""
     found: list[Session] = []
     broken: list[BrokenSession] = []
+    wait = True
     for path in files(folder):
         try:
-            found.append(load(path))
+            found.append(load(path, wait))
         except BrokenSession as exc:
             broken.append(exc)
+            # Files that can never be read, as those of another user, must not
+            # take a second each: there can be a hundred.
+            wait = wait and not isinstance(exc.__cause__, PermissionError)
     return found, broken
 
 

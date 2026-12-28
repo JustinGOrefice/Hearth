@@ -4,13 +4,16 @@ import io
 import json
 import os
 import stat
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from hearth import cli, sessions
+from hearth import cli, reminders, sessions
 from hearth.agent import (
     DROPPED_OUTPUT,
     OUTSIDE_HEAD,
@@ -557,3 +560,338 @@ def test_an_older_file_finds_an_email_by_the_call_once_its_result_is_dropped(
     session = sessions.load(saved("mail_read_email"))
     assert cli.resume(agent, session, cli.Recorder(agent, ui), ui)
     assert agent.outside_from == "mail_read_email"
+
+
+# -- one conversation in two Hearths (#393) ----------------------------------------
+
+SEPARATELY = "This conversation was also continued in another Hearth"
+
+
+@pytest.mark.parametrize(
+    ("second", "typed"),
+    [
+        (["-c"], ["order the seeds", "/exit"]),
+        (["-c", "-p", "order the seeds"], []),
+        (["--resume"], ["1", "order the seeds", "/exit"]),
+    ],
+)
+def test_a_conversation_open_in_two_terminals_keeps_the_turns_of_both(
+    settings: Settings,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    second: list[str],
+    typed: list[str],
+) -> None:
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    said_there: list[str] = []
+
+    def other_terminal() -> None:
+        """The second terminal, start to end, while the first waits for a line."""
+        capsys.readouterr()
+        lines = iter(typed)
+        with monkeypatch.context() as there:
+            there.setattr("builtins.input", lambda prompt="": next(lines))
+            assert cli.main([*second, "--cwd", str(project)]) == 0
+        said_there.append(capsys.readouterr().out)
+
+    def first_terminal() -> Iterator[str]:
+        yield "plan the garden"
+        other_terminal()
+        yield "buy soil"
+        yield "dig"
+        yield "/exit"
+
+    lines = first_terminal()
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.main(["--cwd", str(project)]) == 0
+    # The second saved first, to the file there was. The first says once that
+    # it goes on in a file of its own.
+    assert SEPARATELY not in said_there[0]
+    assert capsys.readouterr().out.count(SEPARATELY) == 1
+    kept = {tuple(user_texts(sessions.load(p).messages)): p for p in saved(settings)}
+    assert set(kept) == {
+        ("plan the garden", "order the seeds"),
+        ("plan the garden", "buy soil", "dig"),
+    }
+    assert len({sessions.load(path).id for path in kept.values()}) == 2
+
+    # Both can be gone on with, each in its own file.
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+    for told, path in kept.items():
+        later = path.stat().st_mtime + 60
+        os.utime(path, (later, later))  # the newest here
+        assert cli.main(["-c", "-p", "go on", "--cwd", str(project)]) == 0
+        assert user_texts(sent[-1][1:]) == [*told, "go on"]
+        assert user_texts(sessions.load(path).messages) == [*told, "go on"]
+    assert set(saved(settings)) == set(kept.values())
+    assert SEPARATELY not in capsys.readouterr().out
+
+
+def add_turn(path: Path, text: str) -> sessions.Session:
+    """Go on with the saved conversation as another Hearth does."""
+    other = sessions.load(path)
+    other.messages.append({"role": "user", "content": text})
+    assert sessions.save(other, path.parent) == path
+    return other
+
+
+def open_conversation(folder: Path) -> tuple[sessions.Session, Path]:
+    session = sessions.Session(
+        cwd=folder, messages=[{"role": "user", "content": "plan the garden"}]
+    )
+    return session, sessions.save(session, folder)
+
+
+def test_the_conversation_saved_separately_is_whole(
+    settings: Settings, tmp_path: Path, project: Path, ui: cli.TerminalUI
+) -> None:
+    # Above all outside_from: without it, the copy would no longer ask before
+    # an MCP call that acts, with the email still in it (#339).
+    agent, client = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.messages.append({"role": "user", "content": "Read Dana's email"})
+    agent.ctx.todos = [{"content": "Answer her", "status": "pending"}]
+    agent.ctx.short_ids.load({"outlook-id-1": ["outlook", "AAMk" * 40]})
+    agent.ctx.cwd = project
+    agent.outside_from = "mail_read_email"
+    recorder.save()
+    [path] = saved(settings)
+    add_turn(path, "from the other terminal")
+    theirs = path.read_bytes()
+    recorder.save()
+    assert path.read_bytes() == theirs
+    [copy] = set(saved(settings)) - {path}
+    first, second = (json.loads(p.read_text(encoding="utf-8")) for p in (path, copy))
+    assert first["id"] != second["id"] and copy.stem.endswith(f"-{second['id']}")
+    assert second["outside_from"] == "mail_read_email"
+    assert second["todos"] and second["short_ids"]
+    assert second["working"] == str(project) != second["cwd"]
+    for same in ("title", "started", "cwd", "working", "todos", "short_ids",
+                 "outside_from", "model", "backend"):  # fmt: skip
+        assert second[same] == first[same], same
+    # A new conversation in either is a new file, and says nothing.
+    assert output(ui).count(SEPARATELY) == 1
+    assert cli.handle_command("/reset", agent, client, ui, recorder)
+    agent.messages.append({"role": "user", "content": "Something else"})
+    recorder.save()
+    recorder.save()
+    assert len(saved(settings)) == 3 and output(ui).count(SEPARATELY) == 1
+
+
+def test_going_back_to_what_the_other_hearth_saved(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # /resume reads the file again, so its turns are in this Hearth too, and
+    # the next save goes to it.
+    agent, client = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.messages.append({"role": "user", "content": "plan the garden"})
+    recorder.save()
+    [path] = saved(settings)
+    add_turn(path, "order the seeds")
+    assert cli.handle_command("/resume 1", agent, client, ui, recorder)
+    agent.messages.append({"role": "user", "content": "buy soil"})
+    recorder.save()
+    assert saved(settings) == [path] and SEPARATELY not in output(ui)
+    assert user_texts(sessions.load(path).messages) == [
+        "plan the garden", "order the seeds", "buy soil",
+    ]  # fmt: skip
+
+
+def test_the_contents_tell_whether_a_file_was_changed(tmp_path: Path) -> None:
+    session, path = open_conversation(tmp_path / "s")
+    before = path.stat()
+    # A new time is no change: a backup or a sync tool can set one.
+    os.utime(path, (1, 1))
+    assert sessions.save(session, tmp_path / "s") == path
+    # The same time is no proof of none: file systems round it.
+    add_turn(path, "order the seeds")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert sessions.save(session, tmp_path / "s") != path
+
+
+def test_a_deleted_conversation_is_written_again(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, _ = make_agent(settings, tmp_path, ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.messages.append({"role": "user", "content": "hi"})
+    recorder.save()
+    [path] = saved(settings)
+    path.unlink()
+    recorder.save()
+    assert saved(settings) == [path] and output(ui) == ""
+
+
+def refuse(
+    monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, times: int
+) -> list[int]:
+    """Refuse the first calls of owner.name, as Windows refuses to read or to
+    replace a file another process has open; returns a list of each refusal."""
+    monkeypatch.setattr(reminders, "WINDOWS", True)
+    monkeypatch.setattr(reminders.time, "sleep", lambda seconds: None)
+    real = getattr(owner, name)
+    refused: list[int] = []
+
+    def attempt(*args: Any) -> Any:
+        if len(refused) < times:
+            refused.append(1)
+            raise PermissionError(13, "Permission denied")
+        return real(*args)
+
+    monkeypatch.setattr(owner, name, attempt)
+    return refused
+
+
+@pytest.mark.parametrize(("owner", "name"), [(Path, "read_bytes"), (os, "replace")])
+def test_a_file_in_use_for_a_moment_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: Any, name: str
+) -> None:
+    session, path = open_conversation(tmp_path / "s")
+    session.messages.append({"role": "user", "content": "buy soil"})
+    refused = refuse(monkeypatch, owner, name, 5)
+    assert sessions.save(session, tmp_path / "s") == path
+    assert len(refused) == 5
+    assert sessions.files(tmp_path / "s") == [path]
+    assert user_texts(sessions.load(path).messages) == ["plan the garden", "buy soil"]
+
+
+def test_a_conversation_in_use_for_a_moment_is_gone_on_with(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `hearth -c` starts while another Hearth replaces the file: the
+    # conversation is not called broken, nor an older one gone on with.
+    folder = settings.sessions_path
+    _, older = open_conversation(folder)
+    os.utime(older, (1, 1))
+    session, path = open_conversation(folder)
+    refused = refuse(monkeypatch, Path, "read_bytes", 5)
+    found = cli.newest_here(settings, session.cwd, ui)
+    assert found and found.path == path
+    assert len(refused) == 5 and output(ui) == ""
+
+
+def test_files_hearth_may_not_read_are_not_each_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(4):
+        open_conversation(tmp_path / "s")
+    refused = refuse(monkeypatch, Path, "read_bytes", 1000)
+    found, broken = sessions.recent(tmp_path / "s")
+    assert not found and len(broken) == 4
+    # The first is tried for a second, 21 times, and the others once.
+    assert len(refused) == 21 + 3
+
+
+def test_a_file_that_stays_unreadable_loses_no_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, path = open_conversation(tmp_path / "s")
+    before = path.read_bytes()
+    session.messages.append({"role": "user", "content": "buy soil"})
+    with monkeypatch.context() as patched:
+        refuse(patched, Path, "read_bytes", 1000)
+        copy = sessions.save(session, tmp_path / "s")
+    assert copy != path and path.read_bytes() == before
+    assert user_texts(sessions.load(copy).messages) == ["plan the garden", "buy soil"]
+
+
+def test_two_saves_at_the_same_moment_keep_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The second begins when the first has found the file unchanged and is
+    # about to replace it: it has to wait, and then finds it changed.
+    session, path = open_conversation(tmp_path / "s")
+    other = sessions.load(path)
+    session.messages.append({"role": "user", "content": "buy soil"})
+    other.messages.append({"role": "user", "content": "order the seeds"})
+    second = threading.Thread(target=sessions.save, args=(other, tmp_path / "s"))
+    real_replace = os.replace
+
+    def replace(source: str, target: Path) -> None:
+        if threading.current_thread() is not second:
+            second.start()
+            second.join(0.3)
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    sessions.save(session, tmp_path / "s")
+    second.join()
+    assert session.path == path and other.path not in (None, path)
+    texts = [user_texts(sessions.load(p).messages)[-1]
+             for p in sessions.files(tmp_path / "s")]  # fmt: skip
+    assert sorted(texts) == ["buy soil", "order the seeds"]
+    assert [p.name for p in tmp_path.iterdir()] == ["s"]  # and no lock is left
+
+
+def test_a_lock_that_is_not_let_go_does_not_stop_a_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert sessions.LOCK_WAIT <= 1
+    monkeypatch.setattr(sessions, "LOCK_WAIT", 0.1)
+    session, path = open_conversation(tmp_path / "s")
+    lock = tmp_path / "s.lock"
+    lock.write_text("12345")  # of a Hearth that has just died
+    session.messages.append({"role": "user", "content": "buy soil"})
+    began = time.monotonic()
+    assert sessions.save(session, tmp_path / "s") == path
+    assert time.monotonic() - began < reminders.LOCK_WAIT / 2
+    assert user_texts(sessions.load(path).messages)[-1] == "buy soil"
+    # What the other Hearth saved is still seen, and the lock is its own.
+    add_turn(path, "order the seeds")
+    assert sessions.save(session, tmp_path / "s") != path and lock.exists()
+
+
+def test_a_turn_saved_while_old_conversations_are_deleted_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another Hearth goes on with the oldest conversation just when this one
+    # has listed the files and is about to delete that one.
+    folder = tmp_path / "s"
+    oldest, path = open_conversation(folder)
+    os.utime(path, (1, 1))
+    oldest.messages.append({"role": "user", "content": "buy soil"})
+    listed = sessions.files
+    other = threading.Thread(target=sessions.save, args=(oldest, folder))
+
+    def files(where: Path) -> list[Path]:
+        found = listed(where)
+        if threading.current_thread() is not other and other.ident is None:
+            other.start()
+            other.join(0.3)
+        return found
+
+    monkeypatch.setattr(sessions, "files", files)
+    new = sessions.Session(cwd=folder, messages=[{"role": "user", "content": "hi"}])
+    sessions.save(new, folder, keep=1)
+    other.join(10)
+    assert user_texts(sessions.load(path).messages) == ["plan the garden", "buy soil"]
+
+
+@pytest.mark.parametrize("busy", ["the lock", "an old conversation"])
+def test_a_file_that_cannot_be_deleted_does_not_fail_the_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: str
+) -> None:
+    # The conversation is on disk by then, so "Could not save" would be untrue.
+    folder = tmp_path / "s"
+    _, old = open_conversation(folder)
+    held = old if busy == "an old conversation" else tmp_path / "s.lock"
+    unlink = Path.unlink
+
+    def refuse_held(path: Path, missing_ok: bool = False) -> None:
+        if path == held:
+            raise PermissionError(13, "Permission denied")
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(reminders, "WINDOWS", True)
+    monkeypatch.setattr(reminders.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(Path, "unlink", refuse_held)
+    new = sessions.Session(cwd=folder, messages=[{"role": "user", "content": "hi"}])
+    path = sessions.save(new, folder, keep=1)
+    assert user_texts(sessions.load(path).messages) == ["hi"]
+    assert held.exists()

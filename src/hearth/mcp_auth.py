@@ -34,7 +34,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -57,8 +57,6 @@ from mcp.shared.auth import (
 
 from . import __version__, reminders
 from .mcp_config import ServerConfig
-
-T = TypeVar("T")
 
 KEYRING_SERVICE = "hearth-mcp"
 # How long the listener waits for the browser to come back.
@@ -514,7 +512,7 @@ class TokenStore:
             found = self._forget(*self._entries({}))
             for path in (self.path, self._temporary):
                 with contextlib.suppress(FileNotFoundError):
-                    _once_free(path.unlink)
+                    reminders.once_free(path.unlink)
                     found = True
         return found
 
@@ -535,7 +533,8 @@ class TokenStore:
 
     def _read_saved_file(self) -> dict[str, Any]:
         try:
-            data = json.loads(_once_free(lambda: self.path.read_text("utf-8")))
+            text = reminders.once_free(lambda: self.path.read_text("utf-8"))
+            data = json.loads(text)
         except (FileNotFoundError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
@@ -557,7 +556,7 @@ class TokenStore:
                 os.fsync(handle.fileno())
             with contextlib.suppress(OSError):
                 os.chmod(temporary, 0o600)
-            _once_free(lambda: os.replace(temporary, self.path))
+            reminders.once_free(lambda: os.replace(temporary, self.path))
         except OSError:
             with contextlib.suppress(OSError):
                 temporary.unlink()
@@ -568,17 +567,6 @@ def _name_of(data: dict[str, Any]) -> str:
     """Which sign-in a token file holds. One from before they had names is not
     the same as no file: after a logout there is none."""
     return str(data.get("sign_in", "unnamed")) if data else "none"
-
-
-def _once_free(action: Callable[[], T]) -> T:
-    """Windows does not read, replace or delete a file in the moment another
-    process has it open: try for a second."""
-    for _ in range(20 if reminders.WINDOWS else 0):
-        try:
-            return action()
-        except PermissionError:
-            time.sleep(0.05)
-    return action()
 
 
 def is_this_machine(client_id: str) -> bool:
