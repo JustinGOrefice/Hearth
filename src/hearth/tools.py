@@ -32,6 +32,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Literal, NamedTuple
@@ -2439,11 +2440,16 @@ class ReplaceInFilesTool(Tool):
         failed: list[str] = []
         other: list[str] = []  # files with old in them that are not UTF-8 (#389)
         damaged: list[str] = []  # and those that edit_file can't change either
+        too_large: list[str] = []
         # A file, its encoding, its name, its text, and the places in it.
         hits: list[tuple[Path, _Encoding, str, str, int]] = []
         for file in [root] if root.is_file() else _walk_files(root):
-            read = _whole_text(file)
-            if read is None:
+            if file.is_symlink():
+                continue
+            read = _text_of(file)
+            if isinstance(read, _Unread):
+                if read is _Unread.TOO_LARGE:
+                    too_large.append(name_of(file))
                 continue
             text, encoding = read
             found = len(word.findall(text))
@@ -2491,7 +2497,9 @@ class ReplaceInFilesTool(Tool):
                 f"linked from here and not in {root}."
             )
         if other:
-            line = f"Left alone, not UTF-8: {', '.join(self._first(other))}."
+            line = (
+                f"Left alone, not UTF-8: {', '.join(_first(other, self.files_listed))}."
+            )
             if _holds_a_name(old):
                 line += " Change them with edit_file."
             elif not hits:
@@ -2502,8 +2510,11 @@ class ReplaceInFilesTool(Tool):
         if damaged:
             left.append(
                 "Left alone, not UTF-8, and Hearth can't tell the encoding: "
-                f"{', '.join(self._first(damaged))}. Tell the user so."
+                f"{', '.join(_first(damaged, self.files_listed))}. Tell the user so."
             )
+        if too_large:
+            names = ", ".join(_first(too_large, self.files_listed))
+            left.append(f"Not looked at, over 2 MB: {names}.")
         left += [f"Could not write {line}" for line in failed]
         if not changed:
             nothing = f"{old} was not found in {_count(searched, 'file')}"
@@ -2512,13 +2523,7 @@ class ReplaceInFilesTool(Tool):
             f"Replaced {old} with {new} in {_count(places, 'place')} "
             f"in {_count(len(changed), 'file')}:"
         )
-        return "\n".join([head, *self._first(changed), *left])
-
-    def _first(self, files: list[str]) -> list[str]:
-        more = len(files) - self.files_listed
-        if more <= 0:
-            return files
-        return [*files[: self.files_listed], f"... and {more} more files"]
+        return "\n".join([head, *_first(changed, self.files_listed), *left])
 
     def _not_a_name(
         self,
@@ -2550,13 +2555,20 @@ class ReplaceInFilesTool(Tool):
         if more > 0:
             lines = [*lines[: self.lines_listed], f"... and {more} more lines"]
         if not_utf8:
-            names = ", ".join(self._first(not_utf8))
+            names = ", ".join(_first(not_utf8, self.files_listed))
             lines.append(f"It is also in files that are not UTF-8: {names}")
         return ToolError(
             f"{old} is not a name: it is in {places} places, and replace_in_files "
             "would change them all.\n" + "\n".join(lines) + "\n"
             "Change each line you mean with edit_file."
         )
+
+
+def _first(files: list[str], listed: int) -> list[str]:
+    more = len(files) - listed
+    if more <= 0:
+        return files
+    return [*files[:listed], f"... and {more} more files"]
 
 
 def _count(number: int, noun: str) -> str:
@@ -2584,23 +2596,41 @@ def _whole_word(text: str) -> re.Pattern[str]:
     return re.compile(start + re.escape(text) + end)
 
 
-def _whole_text(path: Path) -> tuple[str, _Encoding | None] | None:
-    """A file's text and encoding, as _shown gives them, or None for one that
-    replace_in_files passes over.
+class _Unread(Enum):
+    """Why _text_of gives no text for a file."""
 
-    That is a link, a file over 2 MB, a binary file, and a PDF or Office file:
-    a PDF can be all ASCII, and holds the length of its text and where each
-    part starts (#385). Line endings are kept as they are.
+    BINARY = "binary"
+    DOCUMENT = "PDF or Office"
+    TOO_LARGE = "too large"
+    FAILED = "could not be read"
+
+
+# grep and replace_in_files read no larger file when they go through a folder.
+_SEARCHED_BYTES = 2 * 1024 * 1024
+
+
+def _text_of(
+    path: Path, max_bytes: int = _SEARCHED_BYTES
+) -> tuple[str, _Encoding | None] | _Unread:
+    """A file's text and encoding, as _shown gives them, or why there is none.
+
+    A PDF can be all ASCII, and holds the length of its text and where each
+    part starts (#385), so a PDF or Office file is none by its name. Line
+    endings are kept as they are.
     """
     if is_document(path):
-        return None
+        return _Unread.DOCUMENT
     try:
-        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
-            return None
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(2048)
+            if b"\0" in data and not data.startswith(tuple(_MARKS)):
+                return _Unread.BINARY  # before the rest of it is read
+            if os.fstat(handle.fileno()).st_size > max_bytes:
+                return _Unread.TOO_LARGE
+            data += handle.read()
     except OSError:
-        return None
-    return _shown(data, 2048)
+        return _Unread.FAILED
+    return _shown(data, 2048) or _Unread.BINARY
 
 
 class _Found(NamedTuple):
@@ -3508,6 +3538,9 @@ class GrepTool(Tool):
     )
     limit = 100
     line_preview = 200  # characters of each matching line shown
+    unsearched_listed = 5
+    # The whole file is read into memory, so one given alone has a limit too.
+    max_bytes_alone = 50 * 1024 * 1024
     path_kind = "file or folder"
     shows_state = True
 
@@ -3545,6 +3578,7 @@ class GrepTool(Tool):
         else:
             files = [root] if root.is_file() else _walk_files(root)
         searched = 0
+        unsearched: dict[tuple[str, str], list[str]] = {}
         name_of = ctx.names_in(root.parent if root.is_file() else root)
         more = "... (more matches not shown; narrow the search)"
         # In a folder search no file gets more than a quarter of the output:
@@ -3555,9 +3589,17 @@ class GrepTool(Tool):
         size = 0
         for file in files:
             name = name_of(file)
+            read = _text_of(
+                file, self.max_bytes_alone if file == root else _SEARCHED_BYTES
+            )
+            if isinstance(read, _Unread):
+                unsearched.setdefault(self._why(read, file), []).append(name)
+                continue
             searched += 1
             used = left_out = 0
-            for number, line in _text_lines(file):
+            # As in a file opened as text, a line ends at \n, \r\n or \r.
+            lines = io.StringIO(read[0], newline=None)
+            for number, line in enumerate(lines, start=1):
                 if not regex.search(line):
                     continue
                 entry = f"{name}:{number}: {line.strip()[: self.line_preview]}"
@@ -3576,8 +3618,14 @@ class GrepTool(Tool):
                     f"{name}: ... {left_out} more matching lines in this file"
                 )
                 size += len(results[-1]) + 1
+        left = []
+        for (why, instead), names in unsearched.items():
+            # A photo beside the files that were searched is no news.
+            if why != _Unread.BINARY.value or not searched:
+                first = ", ".join(_first(names, self.unsearched_listed))
+                left.append(f"Not searched, {why}: {first}.{instead}")
         if results:
-            return "\n".join(results)
+            return "\n".join([*results, *left])
         # Say what was searched: after a bare "No matches." Qwen3.5 ran the
         # same search again, and with this it tried another.
         nothing = f"{NO_MATCHES}{searched} file{'' if searched == 1 else 's'}."
@@ -3589,23 +3637,17 @@ class GrepTool(Tool):
                 " The search is case-sensitive; set ignore_case to match other "
                 "capitalisations."
             )
-        return nothing
+        return "\n".join([nothing, *left])
 
-
-def _text_lines(path: Path) -> Iterator[tuple[int, str]]:
-    try:
-        if path.stat().st_size > 2 * 1024 * 1024:
-            return
-        with path.open("rb") as handle:
-            data = handle.read(2048)
-            if b"\0" in data and not data.startswith(tuple(_MARKS)):
-                return  # a binary file, before the rest of it is read
-            data += handle.read()
-    except OSError:
-        return
-    if shown := _shown(data, 2048):
-        # As in a file opened as text, a line ends at \n, \r\n or \r.
-        yield from enumerate(io.StringIO(shown[0], newline=None), start=1)
+    def _why(self, unread: _Unread, file: Path) -> tuple[str, str]:
+        """Why a file was not searched, and what to do instead, if anything."""
+        if unread is _Unread.DOCUMENT:
+            return unread.value, " To see its text, use read_file."
+        if unread is not _Unread.TOO_LARGE:
+            return unread.value, ""
+        if file.stat().st_size > self.max_bytes_alone:
+            return "over 50 MB", " To search one, use grep in bash."
+        return "over 2 MB", " To search one, give it as path."
 
 
 # ---------------------------------------------------------------------------

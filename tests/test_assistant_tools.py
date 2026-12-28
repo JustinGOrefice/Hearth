@@ -1841,10 +1841,22 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
         "Replaced old_name with new_name in 2 places in 1 file:",
         "win.txt: 2",
         "Left alone, not UTF-8: latin.txt. Change them with edit_file.",
+        "Not looked at, over 2 MB: big.txt.",
     ]
     assert (ctx.cwd / "win.txt").read_bytes() == b"new_name\r\nnew_name\r\n"
     for name, data in untouched.items():
         assert (ctx.cwd / name).read_bytes() == data
+
+
+def test_replace_in_files_says_what_was_too_large_when_it_finds_nothing(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.txt").write_text("nothing\n")
+    (ctx.cwd / "big.log").write_bytes(b"old_name\n" * 300_000)
+    (ctx.cwd / "big.bin").write_bytes(b"\0" * 3_000_000)
+    error = r"^old_name was not found in 1 file\. Not looked at, over 2 MB: big\.log$"
+    with pytest.raises(ToolError, match=error):
+        replace(ctx, "old_name", "new_name")
 
 
 def test_replace_in_files_leaves_a_link_alone(ctx: ToolContext) -> None:
@@ -2472,6 +2484,66 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "("}, ctx)
     with pytest.raises(ToolError, match="no such"):
         grep.run({"pattern": "x", "path": "missing"}, ctx)
+
+
+def test_grep_names_the_files_it_did_not_search(ctx: ToolContext) -> None:
+    # They counted as searched, so a word in them was reported as nowhere (#436).
+    (ctx.cwd / "small.py").write_text("x = 1\n")
+    (ctx.cwd / "big.log").write_bytes(b"ERROR old_name\n" + b"-" * 2_200_000)
+    (ctx.cwd / "lease.pdf").write_bytes(b"%PDF-1.4\n(The tenant ERROR pays.) Tj\n")
+    (ctx.cwd / "photo.jpg").write_bytes(b"\xff\xd8\0" + b"ERROR" * 600_000)
+    grep = GrepTool()
+    left = [
+        "Not searched, over 2 MB: big.log. To search one, give it as path.",
+        "Not searched, PDF or Office: lease.pdf. To see its text, use read_file.",
+    ]
+
+    out = grep.run({"pattern": "[0-9]{9}"}, ctx)
+    assert out == "\n".join(["No matches in 1 file.", *left])
+    assert grep.found_nothing({}, out)
+    # What was found in the others may not be all there is.
+    assert grep.run({"pattern": "x = "}, ctx).splitlines() == [
+        "small.py:1: x = 1",
+        *left,
+    ]
+    # Only the files that were asked for are named.
+    only = {"pattern": "x = ", "include": "*.py"}
+    assert grep.run(only, ctx) == "small.py:1: x = 1"
+
+
+def test_grep_searches_a_large_file_given_alone(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ctx.cwd / "big.log").write_bytes(b"-" * 2_200_000 + b"\nERROR old_name\n")
+    alone = {"pattern": "ERROR", "path": "big.log"}
+    assert GrepTool().run(alone, ctx) == "big.log:2: ERROR old_name"
+    # Up to a limit, since the whole file is read into memory.
+    monkeypatch.setattr(GrepTool, "max_bytes_alone", 2_100_000)
+    too_large = "Not searched, over 50 MB: big.log. To search one, use grep in bash."
+    for args in [alone, {"pattern": "ERROR"}]:
+        out = GrepTool().run(args, ctx)
+        assert out.startswith("No matches in 0 files.")
+        assert out.endswith(too_large)
+
+
+def test_grep_says_why_a_file_given_alone_was_not_searched(ctx: ToolContext) -> None:
+    (ctx.cwd / "photo.jpg").write_bytes(b"\xff\xd8\0ERROR")
+    (ctx.cwd / "lease.pdf").write_bytes(b"%PDF-1.4\n(ERROR) Tj\n")
+    grep = GrepTool()
+    out = grep.run({"pattern": "[0-9]", "path": "photo.jpg"}, ctx)
+    assert out == "No matches in 0 files.\nNot searched, binary: photo.jpg."
+    out = grep.run({"pattern": "ERROR", "path": "lease.pdf"}, ctx)
+    assert out.startswith("No matches in 0 files.")
+    assert "Not searched, PDF or Office: lease.pdf." in out
+
+
+def test_grep_lists_only_the_first_files_it_did_not_search(ctx: ToolContext) -> None:
+    for n in range(7):
+        (ctx.cwd / f"{n}.pdf").write_bytes(b"%PDF-1.4\n")
+    assert (
+        "PDF or Office: 0.pdf, 1.pdf, 2.pdf, 3.pdf, 4.pdf, ... and 2 more files."
+        in (GrepTool().run({"pattern": "[0-9]"}, ctx))
+    )
 
 
 def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:

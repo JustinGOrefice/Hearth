@@ -278,6 +278,11 @@ character, as in `„Spaß“`. Save such a file as UTF-8 first. The other way r
 UTF-8 with few accents and more damage than that is read in the code page, and
 each good accent in it then shows as two wrong characters.
 
+**Large files.** When `grep` looks in a folder, it does not search files over
+2 MB, and names them in its result, so that the model doesn't take a large log
+for searched (#436). A file given alone as `path` is searched up to 50 MB.
+`replace_in_files` leaves files over 2 MB alone and names them too.
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has
@@ -325,7 +330,7 @@ files can be up to 50 MB.
   something across a folder with `replace_in_files` passes over these files.
   Shell commands are not checked for this.
 - **Not searched.** `glob` finds these files by name, but `grep` does not
-  look inside them.
+  look inside them, and names them in its result.
 - Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
   refused as binary.
 
