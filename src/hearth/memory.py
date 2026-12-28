@@ -12,6 +12,8 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
+from .config import encode_text
+
 # Characters of the file that reach the system prompt.
 MEMORY_LIMIT = 3000
 OMITTED = "[... older entries omitted]"
@@ -242,8 +244,9 @@ def add(path: Path, fact: str, date: str) -> None:
     lines = _lines(path)
     # A file edited by hand may end without a line break.
     start = "\n" if lines and not lines[-1].endswith(("\n", "\r")) else ""
-    with path.open("a", encoding="utf-8", newline="") as handle:
-        handle.write(f"{start}- {fact} ({date})\n")
+    # Not refused for half an emoji: the fact this one replaces is gone (#395).
+    with path.open("ab") as handle:
+        handle.write(encode_text(f"{start}- {fact} ({date})\n"))
 
 
 def remove(path: Path, numbers: list[int]) -> list[str]:

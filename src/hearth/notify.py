@@ -20,7 +20,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 
-from .config import is_wsl
+from .config import encode_text, is_wsl
 
 TITLE = "Hearth reminder"
 SECONDS = 20
@@ -116,7 +116,9 @@ def command(
 
 def notify(body: str, title: str = TITLE, run: Run = _run) -> str | None:
     """Show a desktop notification. None when it was shown, or why not."""
-    argv = command(body, title)
+    # Half an emoji fits in no command line or script, and would end the
+    # watcher (#395).
+    argv = command(encode_text(body).decode(), title)
     if argv is None:
         return f"Hearth has no way to show a notification on {system()}"
     try:

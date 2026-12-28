@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
+from hearth.config import encode_text
 from hearth.llm import (
     ATTRIBUTE_ESCAPED,
     ATTRIBUTE_LEFT_OVER,
@@ -19,6 +20,7 @@ from hearth.llm import (
     PYTHON,
     REPETITION,
     UNCLEAR_XML,
+    ChatClient,
     LemonadeClient,
     OllamaClient,
     ServerError,
@@ -2426,3 +2428,96 @@ def test_a_reply_of_only_an_unread_call_keeps_its_text() -> None:
     assert plain.unread_call == ""
     empty = chat_reply(delta(content="<tool_call>\n</tool_call>"), delta())
     assert empty.unread_call == ""
+
+
+# A file's name that is not UTF-8, half an emoji, one whose halves are apart, and
+# text that UTF-8 has bytes for (#395).
+ODD_TEXT = (
+    "caf\udce9.txt \ud83d! \ud83d\ude00 | é 日本 😀 👩\u200d👧 \x00 \ufeff \u2028"
+)
+SENT_TEXT = "caf\ufffd.txt \ufffd! 😀 | é 日本 😀 👩\u200d👧 \x00 \ufeff \u2028"
+
+
+def test_only_what_utf8_has_no_bytes_for_is_replaced() -> None:
+    every = "".join(map(chr, [*range(0xD800), *range(0xE000, 0x110000)]))
+    assert encode_text(every) == every.encode("utf-8")
+    assert encode_text(every + "\ud83d") == (every + "\ufffd").encode("utf-8")
+    assert encode_text(ODD_TEXT) == SENT_TEXT.encode("utf-8")
+    for half in map(chr, range(0xD800, 0xE000)):
+        assert encode_text(f"a{half}b{half}") == "a\ufffdb\ufffd".encode()
+
+
+@pytest.mark.parametrize("client_class", [LemonadeClient, OllamaClient])
+def test_a_character_utf8_has_no_bytes_for_does_not_fail_a_request(
+    client_class: type[ChatClient],
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"status": "success", "done": True})
+
+    client = client_class("http://model.test", transport=httpx.MockTransport(handler))
+    client.load(ODD_TEXT, 8192)
+    tools = [{"type": "function", "function": {"name": "t", "description": ODD_TEXT}}]
+    messages = [{"role": "user", "content": ODD_TEXT}]
+    client.chat(messages, model="m", tools=tools)
+    load, chat = (json.loads(request.content.decode("utf-8")) for request in sent)
+    assert SENT_TEXT in load.values()
+    assert chat["messages"] == [{"role": "user", "content": SENT_TEXT}]
+    assert chat["tools"][0]["function"]["description"] == SENT_TEXT
+    assert messages[0]["content"] == ODD_TEXT  # the name still opens the file
+
+
+@pytest.mark.parametrize("client_class", [LemonadeClient, OllamaClient])
+def test_any_other_request_is_sent_as_httpx_sends_json(
+    client_class: type[ChatClient],
+) -> None:
+    # A server reuses its work on a prompt that starts with the same bytes, so
+    # they stay what they were: compact, and with é as itself.
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"status": "success", "done": True})
+
+    client = client_class("http://model.test", transport=httpx.MockTransport(handler))
+    client.load("mödel", 8192)
+    client.chat(
+        [{"role": "user", "content": f'"{SENT_TEXT}"\\ \t\r\n\x7f / <a>'}],
+        model="mödel",
+        temperature=0.1,
+        options={"top_p": 1e-9, "stop": [], "seed": None},
+    )
+    client.list_models()
+    with pytest.raises(ValueError):  # not JSON, so not sent
+        client.chat([], model="m", temperature=float("nan"))
+    assert [request.method for request in sent] == ["POST", "POST", "GET"]
+    with httpx.Client() as plain:
+        for request in sent[:2]:
+            body = json.loads(request.content)
+            same = plain.build_request("POST", request.url, json=body)
+            assert request.content == same.content
+            assert dict(request.headers) == dict(same.headers)
+    assert sent[2].content == b"" and "content-type" not in sent[2].headers
+
+
+def test_a_models_name_can_hold_what_utf8_has_no_bytes_for(tmp_path) -> None:
+    # Typed after /model, such a name ended the session. With a debug log, so
+    # did the note in it about the server's answer (#395).
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(404, text=json.dumps({"error": "no \ud83d"}))
+
+    client = LemonadeClient(
+        "http://localhost:13305/v1",
+        transport=httpx.MockTransport(handler),
+        debug_log=tmp_path / "debug.log",
+    )
+    client.template_dir = tmp_path
+    assert client.loaded_as_hearth_loads("caf\udce9")
+    assert asked == ["/v1/models/caf\ufffd"]
+    log = (tmp_path / "debug.log").read_text(encoding="utf-8")
+    assert "no copy of caf\\udce9's chat template yet" in log and "no \\ud83d" in log

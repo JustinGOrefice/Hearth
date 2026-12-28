@@ -23,6 +23,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import difflib
+import json
 import logging
 import os
 import queue
@@ -41,6 +42,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from . import __version__
+from .config import encode_text
 from .mcp_auth import (
     LoginListener,
     LoginNeeded,
@@ -222,6 +224,9 @@ class McpBridge:
         if state is None or state.status != "running" or state.client is None:
             why = f": {state.error_for_model}" if state and state.error else ""
             raise ToolError(f"the MCP server {server} is not running{why}")
+        # A character that UTF-8 has no bytes for, as one in a file's name, would
+        # end the connection to the server (#395).
+        args = json.loads(encode_text(json.dumps(args, ensure_ascii=False)))
         timeout = state.config.timeout
         call = _Call(tool)
         try:

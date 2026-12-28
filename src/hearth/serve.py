@@ -48,7 +48,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .agent import Agent, AgentUI, McpSource, read_apart
-from .config import Settings
+from .config import Settings, encode_text
 from .images import KEY as ATTACHED
 from .images import (
     READ_APART,
@@ -850,7 +850,7 @@ class Readings:
     @staticmethod
     def _key(model: str, image: dict[str, Any], text: str) -> tuple[str, str]:
         picture = hashlib.sha256(f"{model}\n{image['data']}".encode())
-        return picture.hexdigest(), hashlib.sha256(text.encode()).hexdigest()
+        return picture.hexdigest(), hashlib.sha256(encode_text(text)).hexdigest()
 
 
 class _WatchedModel:

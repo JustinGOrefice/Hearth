@@ -754,6 +754,29 @@ def test_notify_reports_why_it_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert notify.notify("tea") == "Hearth has no way to show a notification on linux"
 
 
+@pytest.mark.parametrize("on", ["linux", "macos", "windows", "wsl"])
+def test_a_reminder_with_half_an_emoji_is_shown(
+    monkeypatch: pytest.MonkeyPatch, on: str
+) -> None:
+    # A model can write one. It ended the watcher, which then showed none of
+    # the reminders after it (#395).
+    monkeypatch.setattr(notify, "system", lambda: on)
+    monkeypatch.setattr(notify.shutil, "which", lambda name: name)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    assert notify.notify("tea \ud83d", run=run) is None
+    body = calls[0][-1]
+    if on in ("windows", "wsl"):
+        script = base64.b64decode(body).decode("utf-16-le")
+        encoded = script.split("$body = Text '")[1].split("'")[0]
+        body = base64.b64decode(encoded).decode("utf-8")
+    assert body == "tea \ufffd"
+
+
 def test_a_reminder_given_back_keeps_every_key(tmp_path: Path) -> None:
     path = tmp_path / "reminders.json"
     entry = {"id": 4, "text": "standup", "due": "2026-12-10T09:00:00-05:00",

@@ -299,6 +299,21 @@ def decode_text(data: bytes, errors: str = "strict") -> str:
     return data.decode("utf-16" if wide else "utf-8-sig", errors=errors)
 
 
+def encode_text(text: str) -> bytes:
+    """The text as UTF-8, with U+FFFD for each character UTF-8 has no bytes for.
+
+    Those are the surrogates, one half of a pair each. Python puts one in a
+    file's name for each byte that is not UTF-8, and JSON can hold half an
+    emoji (#395). A pair whose halves come as two characters is the one
+    character it stands for.
+    """
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        pairs = text.encode("utf-16-le", errors="surrogatepass")
+        return pairs.decode("utf-16-le", errors="replace").encode("utf-8")
+
+
 def is_wsl() -> bool:
     try:
         return "microsoft" in Path("/proc/version").read_text().lower()

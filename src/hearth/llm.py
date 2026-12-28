@@ -77,6 +77,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import chat_templates
+from .config import encode_text
 from .images import short_data
 
 TextCallback = Callable[[str], None]
@@ -1310,6 +1311,23 @@ def _partial_suffix(text: str, tag: str) -> int:
     return 0
 
 
+def json_body(body: dict[str, Any] | None) -> dict[str, Any]:
+    """The arguments that have httpx send body as JSON; none for no body.
+
+    httpx's own json= fails on a character UTF-8 has no bytes for, such as one
+    in a file's name, and so did every later request of the conversation
+    (#395). Any other body is sent as json= sends it, to the byte: a server
+    reuses its work on a prompt only while the start of it stays the same.
+    """
+    if body is None:
+        return {}
+    text = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return {
+        "content": encode_text(text),
+        "headers": {"Content-Type": "application/json"},
+    }
+
+
 class ChatClient:
     """What Hearth needs from a model server, and the streaming they share.
 
@@ -1411,8 +1429,10 @@ class ChatClient:
     def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> httpx.Response:
+        # A path can hold a model's name, as the user typed it (#395).
+        path = encode_text(path).decode()
         try:
-            response = self._http.request(method, path, json=body)
+            response = self._http.request(method, path, **json_body(body))
         except httpx.HTTPError as exc:
             raise ServerError(
                 f"Cannot reach {self.name} at {self.base_url}: {exc}"
@@ -1478,7 +1498,7 @@ class ChatClient:
         first_token: list[float] = []
         try:
             start = self.clock()
-            with self._http.stream("POST", path, json=body) as response:
+            with self._http.stream("POST", path, **json_body(body)) as response:
                 if response.status_code >= 400:
                     response.read()
                     raise ServerError(
@@ -1535,7 +1555,9 @@ class ChatClient:
 
     def _debug(self, *parts: str) -> None:
         if self.debug_log:
-            with self.debug_log.open("a", encoding="utf-8") as handle:
+            with self.debug_log.open(
+                "a", encoding="utf-8", errors="backslashreplace"
+            ) as handle:
                 handle.write("\n".join(parts) + "\n")
 
     def _debug_lines(self, lines: Iterator[str]) -> Iterator[str]:
