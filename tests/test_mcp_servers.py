@@ -2427,6 +2427,15 @@ def test_no_error_quotes_a_header() -> None:
     assert "s3cret" not in mcp_client.describe(ExceptionGroup("x", [error]))
 
 
+@pytest.mark.parametrize("end", ["/9", "#9", "?9"])
+def test_no_error_quotes_a_password_in_a_url(home: Path, end: str) -> None:
+    # The part before a / is taken for a port, and the error quoted it.
+    server = ServerConfig(name="mail", url=f"http://me:s3cret{end}@127.0.0.1:9/mcp")
+    with bridge_for(server, home=home) as bridge:
+        said = str(bridge.servers["mail"].error)
+    assert "url in its entry is not valid" in said and "s3cret" not in said
+
+
 def test_drafts_marks_its_tools_and_a_name_that_is_no_tool_is_said(
     home: Path,
 ) -> None:

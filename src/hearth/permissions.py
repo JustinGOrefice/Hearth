@@ -35,6 +35,7 @@ from .config import validate_mode
 from .tools import (
     COMPOUND,
     WILDCARD_MARK,
+    WRAPPER_PROGRAMS,
     Tool,
     bash_reads_otherwise,
     mark_wildcards,
@@ -94,7 +95,7 @@ SUBCOMMAND_GROUPS = {
     "gh": {"pr", "issue", "repo", "release", "workflow", "gist", "secret",
            "variable", "label", "auth", "extension", "codespace", "project",
            "ssh-key", "gpg-key", "cache", "ruleset", "org", "alias", "config",
-           "attestation"},
+           "attestation", "cs", "ext", "extensions", "rs", "at"},
     "uv": {"pip", "tool", "python", "cache", "self"},
     "pip": {"cache", "config"},
     "pip3": {"cache", "config"},
@@ -120,7 +121,7 @@ SUBCOMMAND_GROUPS = {
     "bundle": {"config", "plugin"},
     "mise": {"cache", "config", "plugins", "settings", "tasks"},
     "terraform": {"state", "workspace", "providers"},
-    "helm": {"repo", "plugin", "registry", "dependency"},
+    "helm": {"repo", "plugin", "registry", "dependency", "dependencies", "dep"},
     "winget": {"source"},
     "choco": {"source", "config", "feature"},
     "scoop": {"bucket", "cache", "config"},
@@ -131,6 +132,7 @@ SUBCOMMAND_GROUPS = {
 NESTED_GROUPS: dict[tuple[str, ...], set[str]] = {
     ("gh", "repo"): {"deploy-key", "autolink"},
     ("gh", "codespace"): {"ports"},
+    ("gh", "cs"): {"ports"},
     ("kubectl", "create"): {"secret", "service"},
     ("docker", "buildx"): {"imagetools"},
     ("docker", "trust"): {"key", "signer"},
@@ -139,8 +141,11 @@ NESTED_GROUPS: dict[tuple[str, ...], set[str]] = {
 }
 # Subcommands that run what is named after them (`uv run pytest`,
 # `npm run build`), so "always" covers that much only.
-# run-script, rum and urn are npm's other names for run, and x for exec.
-RUNNER_SUBCOMMANDS = {"run", "exec", "dlx", "x", "run-script", "rum", "urn"}
+# run-script, rum and urn are npm's other names for run, and x for exec. mise has
+# r for run, and bundle and npm take the start of exec.
+RUNNER_SUBCOMMANDS = {
+    "run", "exec", "dlx", "x", "run-script", "rum", "urn", "r", "e", "ex", "exe",
+}  # fmt: skip
 # These run what is named after them with no subcommand between.
 RUNNER_PROGRAMS = {"npx", "uvx", "pnpx", "bunx"}
 # `npm create vite` fetches the package create-vite and runs it.
@@ -153,7 +158,7 @@ RUN_ANYTHING = {
     ("git", "submodule", "foreach"), ("git", "filter-branch"), ("npm", "explore"),
     ("yarn", "workspace"), ("yarn", "workspaces"), ("pipx", "runpip"),
     ("kubectl", "debug"), ("podman", "machine", "ssh"), ("gh", "codespace", "ssh"),
-    ("mise", "exec"), ("mise", "x"),
+    ("gh", "cs", "ssh"), ("podman", "unshare"), ("mise", "exec"), ("mise", "x"),
 }  # fmt: skip
 # Each word after them is one more thing to make, or a variable. A variable can
 # name the shell that everything runs in.
@@ -169,21 +174,13 @@ SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
 CONTAINER_PROGRAMS = {
     "docker", "podman", "kubectl", "docker-compose", "podman-compose",
 }  # fmt: skip
-# Programs that only run the command given to them. "Always" for one of them
-# would cover every command there is, so it covers nothing. The list cannot
-# be complete: it holds the ones in common use. The first line is bash's own.
-WRAPPER_PROGRAMS = {
-    "!", "coproc", "source", ".", "trap",
-    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
-    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
-    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
-    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
-    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
-    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
-    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
-    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
-    "winpty", "gsudo", "runas", "forfiles", "conhost",
-}  # fmt: skip
+# Of WRAPPER_PROGRAMS, the ones that only the shell runs. After `go run`, `.` is a folder,
+# and after `bun run`, start is a script.
+SHELL_ONLY = {"!", "coproc", "source", ".", "trap", "start"}
+# These run a program with no subcommand: `pnpm bash` is `pnpm exec bash`. The
+# names left out are common ones for a script.
+ANY_PROGRAM = {"pnpm", "yarn"}
+SCRIPT_NAMES = {"start", "watch"}
 
 
 def _program_name(word: str) -> str:
@@ -201,7 +198,7 @@ def _covered(words: list[str], runners: int = 0) -> int | None:
     `uv tool run ruff`) as much of that one. runners: how many of those came
     before; nobody needs more than a few, and a command can hold thousands."""
     program = _program_name(words[0])
-    if program in WRAPPER_PROGRAMS or runners > 3:
+    if runners > 3 or program in WRAPPER_PROGRAMS - (SHELL_ONLY if runners else set()):
         return None
     if program not in SUBCOMMAND_PROGRAMS:
         return 1
@@ -209,6 +206,10 @@ def _covered(words: list[str], runners: int = 0) -> int | None:
         return None
     if {(program, *words[1:2]), (program, *words[1:3])} & RUN_ANYTHING:
         return None
+    if program in ANY_PROGRAM and words[1:2]:
+        no_program = SCRIPT_NAMES | RUNNER_SUBCOMMANDS  # `pnpm exec eslint`
+        if _program_name(words[1]) in WRAPPER_PROGRAMS - no_program:
+            return None
     if words[1:2] and words[1] in CREATES.get(program, ()):
         return 3 if len(words) > 2 else None
     runs = 1 if program in RUNNER_PROGRAMS else 0  # where the program it runs is
@@ -357,4 +358,5 @@ class PermissionPolicy:
             return None
         # With other settings, the same command starts another program.
         settings = tool.starts(args, cwd)
-        return "bash:" + " ".join(key) + (f" with {settings}" if settings else "")
+        # Quoted, so that no word can pass for two, or for the settings.
+        return f"bash:{shlex.join(key)}" + (f" with {settings}" if settings else "")

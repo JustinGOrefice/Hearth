@@ -6,6 +6,7 @@ and on the NPU each prompt token costs prefill time.
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import contextlib
 import difflib
@@ -68,8 +69,8 @@ _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 # Windows, which is /c in Git Bash and /mnt/c in WSL. The shell ends the word
 # after it, or a wildcard takes all that is in it.
 _EVERYTHING = (
-    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME\}/*)["']?"""
-    r"""(?=$|[\s;|&()<>*`}\],])"""
+    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME(:\?[^}]*)?\}/*)"""
+    r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*(?:$|[\s;|&()<>`}\],"'/])|\{(?:[^{}\s]*,)?\.?\*[,}])"""
 )
 # The program rm, also as /bin/rm, but not the option in `docker run --rm`.
 _RM = r"(?<![\w.-])rm"
@@ -101,27 +102,144 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
-# A quoted part of a command, also one that is never closed, or an escaped
-# character. A `;` in one ends no command.
-_QUOTED = re.compile(r"""'[^']*'?|"(\\.|[^"\\])*"?|\\.""", re.DOTALL)
+# Programs that only run the command given to them. "Always" for one of them
+# would cover every command there is, so it covers nothing. The list cannot
+# be complete: it holds the ones in common use. The first line is bash's own.
+WRAPPER_PROGRAMS = {
+    "!", "coproc", "source", ".", "trap",
+    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
+    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
+    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
+    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
+    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
+    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
+    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
+    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
+    "winpty", "gsudo", "runas", "forfiles", "conhost",
+}  # fmt: skip
+# A word of a command: quoted and plain parts with no space between them. A quote
+# may be left open.
+_WORD = r"""(?: \$\$ | \$'(?:\\.|[^'\\])*'? | '[^']*'? | "(?:\\.|[^"\\])*"? | \\.
+    | [^\s\\'";|&()<>] )+"""
+# The parts of a command: a comment, a heredoc's opening, a word, or a line's end.
+_PART = re.compile(
+    rf"""(?<![^\s;|&()<>])\#[^\n]* | (?<!<)<<(?!<)-?[^\S\n]*(?P<closes>{_WORD})
+    | (?P<word>{_WORD}) | \n""",
+    re.DOTALL | re.VERBOSE,
+)
+_QUOTES = re.compile(
+    r"""\$'((?:\\.|[^'\\])*)'?|'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""",
+    re.DOTALL,
+)
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
-_COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
-_REMOVE = re.compile(_RM + r"\s")
-# Among rm's options, so not the -print of a `find` that is further on.
-_RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
-_AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
+_COMMAND_ENDS = re.compile(r"[\n;|&]")
+_ASSIGNMENT = re.compile(r"\w+=[^(`]*")
+# rm, also as /bin/rm, and what it begins after when that is no space: `$(rm`.
+_RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
+_RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
+_ALL_OF_IT = re.compile(_EVERYTHING)
+# Commands that only keep or print a text they are given. In no other text may an
+# rm be what it is about: a shell, `python -c` and `ssh` run theirs.
+_KEEPS_TEXT = {
+    "echo", "printf", "cat", "grep", "cd", "git add", "git commit", "git tag",
+    "git push", "git status", "git log", "gh pr", "gh issue",
+}  # fmt: skip
+# What bash runs inside a text, unless that is in single quotes.
+_RUNS_INSIDE = re.compile(r"(?<!\\)(\$\(|`)")
+# After one of these, also with other words between, an rm in such a text counts too.
+# After another word it is what the text is about: "Say that rm -r takes / too".
+_RUN_RM = WRAPPER_PROGRAMS | {
+    "find", "docker", "podman", "kubectl", "docker-compose", "then", "do", "else",
+    "if", "elif", "while", "until",
+}  # fmt: skip
 
 
-def _removes_everything(text: str) -> bool:
+def _unquoted(word: str) -> str:
+    """A word of a command as bash hands it on."""
+
+    def inside(part: re.Match[str]) -> str:
+        escaped = part[1] or part[3]
+        return re.sub(r"\\(.)", r"\1", escaped) if escaped else part[2] or part[4] or ""
+
+    return _QUOTES.sub(inside, word)
+
+
+def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
+    """A command with `_` for each text in it, a word with a space or the like or
+    a heredoc, and those texts, each with whether bash runs something in it."""
+    lines: dict[str, list[int]] = {}  # where they start, to find a heredoc's end
+    at = 0
+    for line in command.split("\n"):
+        lines.setdefault(line.strip("\t\r"), []).append(at)
+        at += len(line) + 1
+    plain: list[str] = []
+    texts: list[tuple[str, bool]] = []
+    heredocs: list[str] = []  # opened on this line
+    sum_open = False  # in `$((1 << 2))` nothing is opened
+    at = 0
+    while part := _PART.search(command, at):
+        between = command[at : part.start()]
+        plain.append(between)
+        sum_open = sum_open or "((" in between
+        at = part.end()
+        if part["closes"]:
+            if not sum_open:
+                heredocs.append(part["closes"])
+        elif part["word"]:
+            word = _unquoted(part["word"])
+            if re.search(r"[\s;|&()<>]", word):
+                runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", part["word"]))
+                texts.append((word, runs is not None))
+                name = re.match(r"\w+=", word)  # as in `X="a b" rm`
+                word = f"{name[0] if name else ''}_"
+            plain.append(word)
+        elif part[0] == "\n":
+            plain.append("\n")
+            for closes in heredocs:
+                starts = lines.get(_unquoted(closes), [])
+                if (next_one := bisect.bisect_left(starts, at)) == len(starts):
+                    break  # never closed, so what follows may be commands
+                text = command[at : starts[next_one]]
+                literal = closes != _unquoted(closes)
+                texts.append((text, not literal and bool(_RUNS_INSIDE.search(text))))
+                at = command.find("\n", starts[next_one])
+                at = len(command) if at < 0 else at
+            heredocs, sum_open = [], False
+    return "".join(plain) + command[at:], texts
+
+
+def _removes_everything(
+    command: str, about: bool = False, kept: bool = True, inside: int = 0
+) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
-    the names it is given, as in `rm -rf build ~`."""
-    for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
-        if rm := _REMOVE.search(command):
-            names = command[rm.end() - 1 :]
-            if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
-                return True
-    return False
+    the names it is given, as in `rm -rf build ~`. about: this is a text that may
+    only be about commands. kept: every command around it only keeps or prints
+    its texts. inside: how many quotes or heredocs it is in."""
+    command, texts = _texts_apart(command)
+    for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
+        words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
+        if not about and (
+            program := " ".join(words[:2]).lstrip("$({` ").rstrip(")}` ")
+        ):
+            kept = kept and not _KEEPS_TEXT.isdisjoint((program, program.split()[0]))
+        for at, word in enumerate(words):
+            if not (rm := _RM_WORD.fullmatch(word)):
+                continue
+            before = words[at - 1] if at else "{"
+            others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_RM
+            if about and not (rm[1] or others or before[-1] in "({`!"):
+                continue
+            names = words[at + 1 :]
+            if any(map(_RECURSIVE.match, names)):
+                if any(map(_ALL_OF_IT.match, names)):
+                    return True
+            break
+    # Nobody writes a command in quotes inside quotes more than a few times.
+    return inside < 4 and any(
+        _removes_everything(text, kept and not runs, kept, inside + 1)
+        for text, runs in texts
+    )
 
 
 # mkfs formats a disk, so it is never run either. A command that only reads,
@@ -1356,10 +1474,13 @@ class BashTool(Tool):
         # text removal, so unlike parsing the command it cannot fail.
         bare = _QUOTING.sub("", command)
         if any(
-            _removes_everything(text) or any(p.search(text) for p in BLOCKED_COMMANDS)
-            for text in (command, bare, _QUOTED.sub("_", command))
+            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
         ) or (
-            (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            (
+                _removes_everything(command)
+                or _FORMATS_DISK.search(command)
+                or _FORMATS_DISK.search(bare)
+            )
             and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"

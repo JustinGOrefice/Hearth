@@ -802,6 +802,12 @@ def describe(exc: BaseException) -> str:
         return f"it answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
+    if isinstance(exc, httpx2.InvalidURL):
+        # Its text quotes a piece of the url, which can be of a password in it.
+        return (
+            "the url in its entry is not valid. In a password in it, write / as "
+            "%2F, # as %23 and ? as %3F"
+        )
     if isinstance(exc, httpx2.LocalProtocolError):
         # Its text quotes the header it could not send, a token's among them.
         return "the request could not be sent: check the headers in its entry"

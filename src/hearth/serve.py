@@ -717,8 +717,9 @@ def outside_in_steps(
     from_others counts whatever came back, as in outside_source. A copy of
     such a line in the model's own text could only make Hearth ask more.
     from_others: those tools by name, for the ones whose server has stopped.
+    Another server's tool can have the name by now.
     """
-    stopped = set(from_others) - set(tools)
+    named = set(from_others)
     for message in messages:
         content = message.get("content")
         if message.get("role") != "assistant":
@@ -731,7 +732,7 @@ def outside_in_steps(
             tool = tools.get(line["tool"])
             if isinstance(tool, McpTool) and tool.outside_text:
                 return tool.name
-            if line["tool"] in stopped:
+            if line["tool"] in named:
                 return line["tool"]
     return None
 
