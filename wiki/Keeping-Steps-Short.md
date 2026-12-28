@@ -95,6 +95,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   with `"replace_all": "false"` replaced every match. A boolean argument given
   as a string is now true only for `true`, `1`, `yes` or `on` (in any case),
   and false for anything else, and the model is told to send true or false.
+- **An object as a file's text.** A call made as JSON can hold the contents of
+  a `.json` file as an object or a list instead of text, and `write_file`
+  wrote it as Python does: `{'debug': True}`. It is now written as JSON, which
+  is also what you are asked about. For any other file it is refused, and so
+  are `true`, `false`, `null` and a number with a point, since 3.10 arrives as
+  3.1 (#387).
 - **A field beside the object it belongs in.** Outlook's tools take a whole
   email or event in one `body`. `bonsai-2:27b` gave `subject` and
   `toRecipients` beside the `body`, where the tool lists no such argument, so
