@@ -79,7 +79,10 @@ OUTSIDE_NO_WAY_TO_ASK = (
 SUBCOMMAND_PROGRAMS = {
     "git", "gh", "uv", "uvx", "pip", "pip3", "npm", "npx", "pnpm", "yarn", "cargo",
     "go", "docker", "podman", "kubectl", "systemctl", "apt", "apt-get", "brew",
-    "conda", "poetry", "make", "dotnet",
+    "conda", "poetry", "make", "gmake", "just", "dotnet", "docker-compose",
+    "podman-compose", "pnpx", "bun", "bunx", "pipx", "pipenv", "pdm", "hatch",
+    "bundle", "mise", "terraform", "helm", "hg", "svn", "dnf", "yum", "snap",
+    "flatpak", "winget", "choco", "scoop", "net", "reg", "sc",
 }  # fmt: skip
 # Subcommands that are groups, where the word after them is what decides what
 # the command does: `gh pr view` reads and `gh pr merge` merges. "Always" for
@@ -99,7 +102,7 @@ SUBCOMMAND_GROUPS = {
             "token", "org"},
     "pnpm": {"store", "config"},
     "yarn": {"cache", "config"},
-    "go": {"mod", "work"},
+    "go": {"mod", "work", "tool"},
     "docker": {"compose", "container", "image", "volume", "network", "system",
                "builder", "buildx", "context", "plugin", "swarm", "node",
                "service", "stack", "secret", "config", "manifest", "trust"},
@@ -111,6 +114,16 @@ SUBCOMMAND_GROUPS = {
     "conda": {"env", "config"},
     "poetry": {"env", "cache", "self", "source"},
     "dotnet": {"tool", "workload", "nuget", "sln", "dev-certs"},
+    "bun": {"pm"},
+    "pdm": {"cache", "config", "plugin", "python", "self", "venv"},
+    "hatch": {"config", "dep", "env", "python", "self"},
+    "bundle": {"config", "plugin"},
+    "mise": {"cache", "config", "plugins", "settings", "tasks"},
+    "terraform": {"state", "workspace", "providers"},
+    "helm": {"repo", "plugin", "registry", "dependency"},
+    "winget": {"source"},
+    "choco": {"source", "config", "feature"},
+    "scoop": {"bucket", "cache", "config"},
 }  # fmt: skip
 # Groups inside those groups, by the words before them: `gh repo deploy-key
 # list` reads and `gh repo deploy-key delete` deletes. The key goes one word
@@ -129,7 +142,22 @@ NESTED_GROUPS: dict[tuple[str, ...], set[str]] = {
 # run-script, rum and urn are npm's other names for run, and x for exec.
 RUNNER_SUBCOMMANDS = {"run", "exec", "dlx", "x", "run-script", "rum", "urn"}
 # These run what is named after them with no subcommand between.
-RUNNER_PROGRAMS = {"npx", "uvx"}
+RUNNER_PROGRAMS = {"npx", "uvx", "pnpx", "bunx"}
+# `npm create vite` fetches the package create-vite and runs it.
+CREATES = {
+    "npm": {"init", "create", "innit"}, "pnpm": {"create"}, "yarn": {"create"},
+    "bun": {"create"},
+}  # fmt: skip
+# Subcommands followed by any command at all, or by a name and then one.
+RUN_ANYTHING = {
+    ("git", "submodule", "foreach"), ("git", "filter-branch"), ("npm", "explore"),
+    ("yarn", "workspace"), ("yarn", "workspaces"), ("pipx", "runpip"),
+    ("kubectl", "debug"), ("podman", "machine", "ssh"), ("gh", "codespace", "ssh"),
+    ("mise", "exec"), ("mise", "x"),
+}  # fmt: skip
+# Each word after them is one more thing to make, or a variable. A variable can
+# name the shell that everything runs in.
+MAKERS = {"make", "gmake", "just"}
 # `npm run watch` runs the script of that name in package.json, which is not
 # the program watch.
 SCRIPT_RUNNERS = {"npm", "pnpm", "yarn"}
@@ -138,25 +166,74 @@ SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
 # then by any command at all to run in it. A service of `docker compose run`
 # usually has the project's folder in it, a container of `exec` keeps what is
 # changed, and `kubectl run` reads its options after the name.
-CONTAINER_PROGRAMS = {"docker", "podman", "kubectl"}
+CONTAINER_PROGRAMS = {
+    "docker", "podman", "kubectl", "docker-compose", "podman-compose",
+}  # fmt: skip
 # Programs that only run the command given to them. "Always" for one of them
 # would cover every command there is, so it covers nothing. The list cannot
-# be complete: it holds the ones in common use. `!` and coproc are bash's own.
+# be complete: it holds the ones in common use. The first line is bash's own.
 WRAPPER_PROGRAMS = {
-    "!", "coproc",
+    "!", "coproc", "source", ".", "trap",
     "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
     "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
     "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
     "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
     "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
     "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
-    "powershell", "pwsh",
+    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
+    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
+    "winpty", "gsudo", "runas", "forfiles", "conhost",
 }  # fmt: skip
 
 
 def _program_name(word: str) -> str:
-    """The name a program is known by: sudo for /usr/bin/sudo, bash for BASH.EXE."""
-    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+    """The name a program is known by: sudo for /usr/bin/sudo, bash for BASH.EXE,
+    npm for npm.cmd and for the npm@10 of npx, pip3 for pip3.12."""
+    name = re.split(r"[/\\]", word)[-1].lower()
+    name = re.sub(r"(?<=.)[@=].*|\.(exe|cmd|bat|com|ps1)$", "", name)
+    return "pip3" if re.fullmatch(r"pip3?\.\d+", name) else name
+
+
+def _covered(words: list[str], runners: int = 0) -> int | None:
+    """How many words at the start of a command an "always" for it covers, or
+    None if it can cover nothing more: the program, with its subcommand if it has
+    those, and after one that runs a program (also one level down, as in
+    `uv tool run ruff`) as much of that one. runners: how many of those came
+    before; nobody needs more than a few, and a command can hold thousands."""
+    program = _program_name(words[0])
+    if program in WRAPPER_PROGRAMS or runners > 3:
+        return None
+    if program not in SUBCOMMAND_PROGRAMS:
+        return 1
+    if program in MAKERS and (len(words) > 2 or "=" in words[-1]):
+        return None
+    if {(program, *words[1:2]), (program, *words[1:3])} & RUN_ANYTHING:
+        return None
+    if words[1:2] and words[1] in CREATES.get(program, ()):
+        return 3 if len(words) > 2 else None
+    runs = 1 if program in RUNNER_PROGRAMS else 0  # where the program it runs is
+    for index, word in enumerate(words[1:3], 1):
+        if word in RUNNER_SUBCOMMANDS and not runs:
+            if program in CONTAINER_PROGRAMS:
+                return None
+            runs = index + 1
+            if program in SCRIPT_RUNNERS and word in SCRIPT_SUBCOMMANDS:
+                return runs + 1
+    if runs:
+        # `uv run bash -c ...` is bash again, with uv in front, and
+        # `uv run git push` is not `uv run git status`.
+        more = _covered(words[runs:], runners + 1) if words[runs:] else 0
+        return None if more is None else runs + more
+    named = 2
+    path: tuple[str, ...] = (program,)
+    groups = SUBCOMMAND_GROUPS.get(program, set())
+    while named <= len(words) and words[named - 1] in groups:
+        if named == len(words):
+            return None  # `git stash` alone stashes
+        path += (words[named - 1],)
+        groups = NESTED_GROUPS.get(path, set())
+        named += 1
+    return named
 
 
 @dataclass
@@ -171,8 +248,8 @@ class Decision:
 class PermissionPolicy:
     mode: str = "ask"
     confirm: Confirm | None = None
-    # Keys the user answered "always" to: a tool name (with the values an
-    # "always" was limited to, as "home_x: domain light"), or "bash:<program>"
+    # Keys the user answered "always" to: a tool's identity (with the values an
+    # "always" was limited to, as "home/x: domain light"), or "bash:<program>"
     # ("bash:git push" for programs with subcommands, "bash:gh pr view" for a
     # subcommand that is a group, "bash:uv run pytest" for a subcommand that
     # runs a program).
@@ -252,7 +329,7 @@ class PermissionPolicy:
         """What an "always" answer covers, or None if it can cover nothing more."""
         if tool.name != "bash":
             covers = tool.always_covers(args, cwd)
-            return tool.name if covers is None else f"{tool.name}: {covers}"
+            return tool.identity + ("" if covers is None else f": {covers}")
         command = str(args.get("command", ""))
         # With a word that bash fills in, the same key could stand for another
         # program next time. With a parenthesis it can define a function. And
@@ -269,40 +346,14 @@ class PermissionPolicy:
             return None
         if not words or "=" in words[0] or WILDCARD_MARK in words[0]:
             return None  # empty, or starts with VAR=value or a wildcard
-        program = _program_name(words[0])
-        if program in WRAPPER_PROGRAMS:
+        covered = _covered(words)
+        if covered is None:
             return None
-        if program not in SUBCOMMAND_PROGRAMS:
-            return f"bash:{words[0]}"
-        # The subcommand, and after one that runs a program (also one level
-        # down, as in `uv tool run ruff`), that program. An option in their
-        # place (`git -C dir push`, `uv run --with x y`) is neither, and what
-        # follows it could be anything.
-        named, runs_program = 2, program in RUNNER_PROGRAMS
-        for index in (1, 2):
-            runner = words[index] if index < len(words) else ""
-            if runner in RUNNER_SUBCOMMANDS:
-                if program in CONTAINER_PROGRAMS:
-                    return None
-                named = index + 2
-                runs_program = not (
-                    program in SCRIPT_RUNNERS and runner in SCRIPT_SUBCOMMANDS
-                )
-                break
-        else:
-            path: tuple[str, ...] = (program,)
-            groups = SUBCOMMAND_GROUPS.get(program, set())
-            while named <= len(words) and words[named - 1] in groups:
-                if named == len(words):
-                    return None  # `git stash` alone stashes
-                path += (words[named - 1],)
-                groups = NESTED_GROUPS.get(path, set())
-                named += 1
-        key = words[:named]
+        # An option in the place of a subcommand or of a program to run
+        # (`git -C dir push`, `uv run --with x y`) is neither, and what follows
+        # it could be anything.
+        key = words[:covered]
         if any(word.startswith("-") or WILDCARD_MARK in word for word in key[1:]):
-            return None
-        # `uv run bash -c ...` is bash again, with uv in front.
-        if runs_program and _program_name(key[-1]) in WRAPPER_PROGRAMS:
             return None
         # With other settings, the same command starts another program.
         settings = tool.starts(args, cwd)

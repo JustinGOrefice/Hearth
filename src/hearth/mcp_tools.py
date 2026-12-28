@@ -75,6 +75,12 @@ class McpTool(Tool):
         # --doctor to help fill in read_only, but never trusted on their own.
         self.annotations = annotations or {}
 
+    @property
+    def identity(self) -> str:
+        """The server's name with the tool's: `name` joins the two, and once this
+        server is gone another's tool can have the same one."""
+        return f"{self.server}/{self.bare_name}"
+
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if self.read_only else "external"
 

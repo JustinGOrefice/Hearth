@@ -64,12 +64,21 @@ SKIP_DIRS = {
 # Anything else carries the name on, and /dev/null2 is another device.
 _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 
+# The whole disk or home folder, as rm is given it: /, ~, $HOME, or a drive of
+# Windows, which is /c in Git Bash and /mnt/c in WSL. The shell ends the word
+# after it, or a wildcard takes all that is in it.
+_EVERYTHING = (
+    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME\}/*)["']?"""
+    r"""(?=$|[\s;|&()<>*`}\],])"""
+)
+# The program rm, also as /bin/rm, but not the option in `docker run --rm`.
+_RM = r"(?<![\w.-])rm"
+
 # Never run these, whatever the permission mode.
 BLOCKED_COMMANDS = [
-    # rm of /, ~ or $HOME, with any options (-rf, --recursive, --no-preserve-root).
-    re.compile(
-        r"\brm\s+(-[\w-]*\s+)*[\"']?(/|~/?|\$HOME/?|\$\{HOME\}/?)[\"']?(\s|$|\*)"
-    ),
+    # rm of everything, with any options (-rf, --recursive, --no-preserve-root).
+    # _removes_everything finds it among other names.
+    re.compile(_RM + r"[^\S\n]+(-[\w-]*[^\S\n]+)*" + _EVERYTHING),
     # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
     # only throw the data away or print it (#80).
     re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)" + _NAME_ENDS + ")"),
@@ -92,6 +101,29 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
+# A quoted part of a command, also one that is never closed, or an escaped
+# character. A `;` in one ends no command.
+_QUOTED = re.compile(r"""'[^']*'?|"(\\.|[^"\\])*"?|\\.""", re.DOTALL)
+# A redirect with its file, after which a command's arguments go on.
+_REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
+_COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
+_REMOVE = re.compile(_RM + r"\s")
+# Among rm's options, so not the -print of a `find` that is further on.
+_RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
+_AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
+
+
+def _removes_everything(text: str) -> bool:
+    """Whether an rm that takes folders has the whole disk or home folder among
+    the names it is given, as in `rm -rf build ~`."""
+    for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
+        if rm := _REMOVE.search(command):
+            names = command[rm.end() - 1 :]
+            if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
+                return True
+    return False
+
+
 # mkfs formats a disk, so it is never run either. A command that only reads,
 # such as `grep mkfs notes.txt` or `ls /sbin/mkfs*`, cannot run it, so a
 # mention of it there is let through (#80).
@@ -583,6 +615,11 @@ class Tool(ABC):
     def starts(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
         """What a call that only reads would start here all the same, or None."""
         return None
+
+    @property
+    def identity(self) -> str:
+        """What an "always" answer is kept under."""
+        return self.name
 
     def always_covers(
         self, args: dict[str, Any], cwd: Path | None = None
@@ -1328,7 +1365,8 @@ class BashTool(Tool):
         # text removal, so unlike parsing the command it cannot fail.
         bare = _QUOTING.sub("", command)
         if any(
-            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
+            _removes_everything(text) or any(p.search(text) for p in BLOCKED_COMMANDS)
+            for text in (command, bare, _QUOTED.sub("_", command))
         ) or (
             (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
             and not is_read_only_command(command)

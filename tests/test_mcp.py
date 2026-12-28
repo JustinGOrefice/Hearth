@@ -698,7 +698,7 @@ def test_an_earlier_always_does_not_cover_a_call_after_someone_elses_text() -> N
     policy = PermissionPolicy("ask", confirm=asking("a", asked))
     assert policy.check(forward, {}).allowed and policy.check(forward, {}).allowed
     assert asked == [(forward.name, None)]
-    assert policy.always_allow == {forward.name}
+    assert policy.always_allow == {"mail/forward_email"}
     assert policy.check(forward, {}, OUTSIDE).allowed
     assert asked[1:] == [(forward.name, OUTSIDE)]
     # Nor does an `unless`: lights are held back as anything else is.
@@ -856,7 +856,8 @@ def test_always_for_lights_covers_lights_and_nothing_else() -> None:
     tool = turn_off()
     policy = PermissionPolicy("ask", confirm=answering("a", asked))
     assert policy.check(tool, LIGHTS).allowed
-    assert policy.always_allow == {f"{NAME}: domain light"}
+    lights = "home/intent__HassTurnOff: domain light"
+    assert policy.always_allow == {lights}
     # Lights anywhere are covered now ...
     assert policy.check(tool, {"name": "Bedside Lamp", "domain": ["light"]}).allowed
     assert asked == [NAME]
@@ -866,7 +867,7 @@ def test_always_for_lights_covers_lights_and_nothing_else() -> None:
     assert policy.check(tool, {"name": "Front Door"}).allowed
     assert policy.check(tool, {"name": "Front Door", "domain": ["lock"]}).allowed
     assert asked == [NAME] * 5
-    assert policy.always_allow == {f"{NAME}: domain light", f"{NAME}: domain switch"}
+    assert policy.always_allow == {lights, lights.replace("light", "switch")}
 
 
 def test_every_argument_an_unless_names_has_to_be_given() -> None:
@@ -1056,6 +1057,19 @@ def test_always_covers_an_external_tool_for_the_session() -> None:
     assert policy.check(mcp_tool(), {"name": "x"}).allowed
     assert policy.check(mcp_tool(), {"name": "y"}).allowed
     assert asked == ["home_HassTurnOn"]
+
+
+def test_always_does_not_pass_to_another_servers_tool_of_the_same_name() -> None:
+    # Hearth's name for a tool joins the server's with the tool's own, and when
+    # one server stops, another's tool can take the name.
+    asked: list[str] = []
+    policy = PermissionPolicy("ask", confirm=answering("a", asked))
+    first = McpTool(Host(), "home", "lab_unlock", "", {}, name="home_lab_unlock")
+    second = McpTool(Host(), "home_lab", "unlock", "", {}, name="home_lab_unlock")
+    assert policy.check(first, {}).allowed and policy.check(first, {}).allowed
+    assert asked == ["home_lab_unlock"]
+    assert policy.check(second, {}).allowed
+    assert asked == ["home_lab_unlock"] * 2
 
 
 def test_the_prompt_names_the_server_and_escapes_it(
