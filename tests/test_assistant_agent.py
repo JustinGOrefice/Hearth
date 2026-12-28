@@ -103,6 +103,7 @@ from hearth.llm import (
     _collect_stream,
     parse_text_tool_calls,
 )
+from hearth.memory import NotUtf8
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import (
     COMBAT_SECTION,
@@ -4040,6 +4041,26 @@ def test_the_model_corrects_and_forgets_what_it_remembered(
     agent.policy.confirm = lambda tool, args, outside, cwd: "n"
     assert agent.run("forget what I use") == DECLINED_NOTE.format(tool="forget")
     assert settings.memory_path.read_text(encoding="utf-8") == before
+
+
+def test_the_model_hears_that_a_fact_was_not_saved(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Added as UTF-8 to a file in a code page, it was "Remembered", and the
+    # file then held two encodings (#417).
+    data = "- Lives in Köln\n- I use npm\n".encode("cp1252")
+    settings.memory_path.parent.mkdir(parents=True)
+    settings.memory_path.write_bytes(data)
+    model = FakeModel(
+        Completion("", tool_calls=[call("remember", fact="Likes cafés")]),
+        Completion("It was not saved."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("I like cafés, remember that") == "It was not saved."
+    [result] = [m["content"] for m in model.requests[1] if m["role"] == "tool"]
+    # As a refusal, not under the name of a Python error, as a fault in a tool is.
+    assert result == f"Error: {NotUtf8(settings.memory_path)}"
+    assert settings.memory_path.read_bytes() == data
 
 
 def test_remember_points_at_an_old_fact_only_when_no_call_takes_it_out(

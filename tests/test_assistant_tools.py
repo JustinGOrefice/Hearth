@@ -3637,6 +3637,52 @@ def test_memory_tools_leave_a_file_that_is_not_utf8_as_it_is(ctx: ToolContext) -
     assert ctx.memory_path.read_bytes() == data
 
 
+def test_memory_tools_say_that_a_file_is_in_utf32(ctx: ToolContext) -> None:
+    # Not that there is no such fact, nor with the facts' NULs (#417).
+    data = b"\xff\xfe\0\0" + "- I use npm\n".encode("utf-32-le")
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_bytes(data)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        ForgetTool().run({"fact": "I use npm"}, ctx)
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, ctx)
+    assert ctx.memory_path.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    "after",
+    ["- Lives in Bonn\r\n".encode("utf-16-le"), b"- \0Likes tea (2026-12-01)\n"],
+    ids=["a line that PowerShell's >> added", "a nul in a fact"],
+)
+def test_remember_loses_no_fact_when_only_later_ones_have_nuls(
+    ctx: ToolContext, after: bytes
+) -> None:
+    # With the old fact taken out, the NULs came first, the file was no longer
+    # one to add to, and neither fact was left (#417).
+    data = b"- Uses npm (2026-12-01)\n" + after
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_bytes(data)
+    args = {"fact": "Uses pnpm instead of npm", "replaces": "Uses npm"}
+    with pytest.raises(ToolError, match="is not saved as UTF-8"):
+        RememberTool().run(args, ctx)
+    assert ctx.memory_path.read_bytes() == data
+
+
+def test_remember_replaces_a_fact_in_a_utf16_file(ctx: ToolContext) -> None:
+    ctx.memory_path.parent.mkdir(parents=True)
+    ctx.memory_path.write_bytes(
+        b"\xff\xfe" + "- Lives in Bonn\r\n- I use npm\r\n".encode("utf-16-le")
+    )
+    # The old fact goes first, so the new one must not be refused then.
+    args = {"fact": "Lives in Köln \ud83d", "replaces": "Lives in Bonn"}
+    out = RememberTool().run(args, ctx)
+    assert out.endswith("\nForgot: Lives in Bonn")
+    data = ctx.memory_path.read_bytes()
+    assert data.startswith(b"\xff\xfe")
+    kept, new = data.decode("utf-16").splitlines()
+    assert kept == "- I use npm" and new.startswith("- Lives in Köln \ufffd (")
+
+
 @pytest.mark.usefixtures("ansi_code_page")
 def test_memory_tools_write_and_read_utf8(ctx: ToolContext) -> None:
     # On Windows a file opened without an encoding is cp1252 (#91).

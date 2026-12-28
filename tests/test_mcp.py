@@ -309,6 +309,11 @@ def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) 
     assert "not valid JSON (line 1" in load_config(path).errors[0]
     path.write_text('{"servers": {}}', encoding="utf-8")
     assert "mcpServers" in load_config(path).errors[0]
+    # Saved as UTF-8, a file of NULs or one with a NUL in its text would still
+    # hold them: its encoding is not what is wrong (#417).
+    for data in (b"\0" * 40, b'{"mcpServers": {"\0": {}}}'):
+        path.write_bytes(data)
+        assert "not valid JSON (line 1" in load_config(path).errors[0]
 
 
 CAFE = '{"mcpServers": {"notes": {"command": "x", "instructions": "Café"}}}\r\n'
@@ -341,9 +346,16 @@ def test_a_file_is_read_with_or_without_a_byte_order_mark(
     [
         CAFE.encode("cp1252"),  # PowerShell's plain Set-Content
         b"\xff\xfe" + CAFE.encode("utf-16-le")[:-1],  # cut off within a letter
+        # In ASCII alone these were read, with a NUL beside each letter, and
+        # called invalid JSON (#417).
+        '{"mcpServers": {}}'.encode("utf-16-le"),
+        '{"mcpServers": {}}'.encode("utf-16-be"),
+        b"\xff\xfe\0\0" + CAFE.encode("utf-32-le"),  # PowerShell's -Encoding utf32
+        '{"mcpServers": {}}'.encode("utf-32-be"),
     ],
-    ids=["code page", "cut utf-16"],
-)
+    ids=["code page", "cut utf-16", "utf-16 le without a mark",
+         "utf-16 be without a mark", "utf-32 le", "utf-32 be without a mark"],
+)  # fmt: skip
 def test_a_file_in_another_encoding_is_an_error_that_says_what_to_do(
     tmp_path: Path, data: bytes
 ) -> None:

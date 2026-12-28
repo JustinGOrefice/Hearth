@@ -11,8 +11,9 @@ import difflib
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
-from .config import encode_text
+from .config import decode_text, encode_text, text_encoding
 
 # Characters of the file that reach the system prompt.
 MEMORY_LIMIT = 3000
@@ -67,26 +68,67 @@ class NotUtf8(ValueError):
         )
 
 
-def _lines(path: Path, strict: bool = False) -> list[str]:
-    """The file's lines with their line endings; none when there is no file.
+class _Saved(NamedTuple):
+    """The file as it is saved: in UTF-8, or in UTF-16 with a byte order mark,
+    as Windows PowerShell's > writes it (#417)."""
 
-    strict: for a file that will be written back. Bytes that are not UTF-8
-    would come back as U+FFFD and be saved so, losing what the user wrote.
-    """
+    text: str  # without the mark
+    mark: bytes = b""
+    encoding: str = "utf-8"  # of the text, going by the mark
+    # Whether all of the file is in that encoding. If not, the text has U+FFFD
+    # or NULs for what is not, and must not be written back: it would be saved
+    # so, losing what the user wrote.
+    known: bool = True
+
+    @property
+    def wide(self) -> bool:
+        """Whether it is in UTF-32, or in UTF-16 without the mark, if only from
+        some line on: the text has a NUL beside each letter there."""
+        return "\0" in self.text
+
+
+def _read(path: Path) -> _Saved:
+    """The file, with its own line endings; an empty one when there is none."""
     try:
-        with path.open(
-            encoding="utf-8", errors="strict" if strict else "replace", newline=""
-        ) as handle:
-            return handle.read().splitlines(keepends=True)
-    except UnicodeDecodeError as exc:
-        raise NotUtf8(path) from exc
+        data = path.read_bytes()
     except OSError:
-        return []
+        return _Saved("")
+    mark, encoding = text_encoding(data)
+    try:
+        text = decode_text(data)
+    except UnicodeDecodeError:
+        text = decode_text(data, errors="replace")
+        return _Saved(text, mark, encoding, known=False)
+    # A NUL anywhere counts, not only at the start, where decode_text looks:
+    # Windows PowerShell's >> adds lines in UTF-16 to a file in UTF-8. Taking
+    # out the fact before them brought the NULs to the start, and remember,
+    # refused only then, had lost the old fact and the new one (#417).
+    return _Saved(text, mark, encoding, known="\0" not in text)
+
+
+def encoding_note(path: Path) -> str | None:
+    """What to say at startup of a file in an encoding that Hearth does not
+    read: the model got it garbled, and nothing told the user (#417)."""
+    saved = _read(path)
+    if saved.known:
+        return None
+    if saved.wide:
+        so = "the model does not see the facts in it"
+    else:
+        so = "some letters in it reach the model as \ufffd"
+    return (
+        f"{path} is not saved as UTF-8, so {so}. Open it in an editor and save "
+        "it as UTF-8."
+    )
 
 
 def read_facts(path: Path) -> list[str]:
     """The remembered facts, oldest first: each line of the file that is not blank."""
-    return [line.strip() for line in _lines(path) if line.strip()]
+    saved = _read(path)
+    # Without the NULs, forget still finds the fact it is given, and so says
+    # that the file is not UTF-8, not that there is no such fact.
+    text = saved.text.replace("\0", "") if saved.wide else saved.text
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def text_of(fact: str) -> str:
@@ -239,28 +281,45 @@ def known(facts: list[str], fact: str) -> list[int]:
 
 
 def add(path: Path, fact: str, date: str) -> None:
-    """Append a fact as its own line, after whatever the file holds."""
+    """Append a fact as its own line, after whatever the file holds.
+
+    It is written in the file's own encoding. Raises NotUtf8 when that is not
+    known, rather than leave a file in two encodings (#417). A fact in ASCII
+    still goes into a file in a code page, where its bytes are the same.
+
+    A file that remove has written back never raises it: remember takes the
+    old fact out first, and would then have lost it for nothing.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = _lines(path)
+    saved = _read(path)
+    ascii_fits = saved.encoding == "utf-8" and not saved.wide
+    if not saved.known and not (ascii_fits and fact.isascii()):
+        raise NotUtf8(path)
     # A file edited by hand may end without a line break.
-    start = "\n" if lines and not lines[-1].endswith(("\n", "\r")) else ""
+    start = "\n" if saved.text and not saved.text.endswith(("\n", "\r")) else ""
+    # Without a NUL, which would make the file look like UTF-16 (_read).
+    line = f"{start}- {fact} ({date})\n".replace("\0", "")
     # Not refused for half an emoji: the fact this one replaces is gone (#395).
     with path.open("ab") as handle:
-        handle.write(encode_text(f"{start}- {fact} ({date})\n"))
+        handle.write(encode_text(line).decode().encode(saved.encoding))
 
 
 def remove(path: Path, numbers: list[int]) -> list[str]:
     """Take facts out of the file by their place in read_facts; return them.
 
-    Every other line stays as it is, blank lines and line endings too.
+    Every other line stays as it is, blank lines and line endings too, and so
+    does the file's encoding, with its byte order mark.
     Raises NotUtf8 for a file that cannot be read back as it was written.
     """
-    lines = _lines(path, strict=True)
+    saved = _read(path)
+    if not saved.known:
+        raise NotUtf8(path)
+    lines = saved.text.splitlines(keepends=True)
     places = [i for i, line in enumerate(lines) if line.strip()]
     gone = {places[n] for n in numbers}
     removed = [lines[i].strip() for i in sorted(gone)]
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        handle.writelines(line for i, line in enumerate(lines) if i not in gone)
+    rest = "".join(line for i, line in enumerate(lines) if i not in gone)
+    path.write_bytes(saved.mark + rest.encode(saved.encoding))
     return removed
 
 
@@ -270,12 +329,17 @@ def for_prompt(path: Path, limit: int = MEMORY_LIMIT) -> tuple[str, int]:
     A file within the limit goes in whole. Past it, the newest facts that fit
     go in, each of them whole: cutting at a character count left the first
     line of the prompt's list as the tail end of a fact.
+
+    Nothing goes in of a file with NULs in it, which the user is told of at
+    startup (encoding_note).
     """
-    lines = _lines(path)
-    text = "".join(lines).replace("\r\n", "\n").strip()
+    saved = _read(path)
+    if saved.wide:
+        return "", 0
+    text = saved.text.replace("\r\n", "\n").strip()
     if len(text) <= limit:
         return text, 0
-    facts = [line.strip() for line in lines if line.strip()]
+    facts = [line.strip() for line in saved.text.splitlines() if line.strip()]
     kept: list[str] = []
     size = 0
     for fact in reversed(facts):
