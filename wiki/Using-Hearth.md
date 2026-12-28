@@ -12,6 +12,7 @@ window's title.
 | `/image PATH [question]` | attach an image to your next message, or ask about it now (see [Images](#images)) |
 | `/image clear` | take back the images attached |
 | `/voice` | turn [voice](Voice) on or off: with it on, Enter on an empty line records what you say, and replies are read aloud |
+| `/combat` | turn combat mode on or off: with it on, replies swear, joke and roast you |
 | `/todos` | show the current checklist |
 | `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |
@@ -95,6 +96,22 @@ The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 - **In scripts.** With `-p`, Hearth reads standard input to its end unless
   it is a terminal. Where a script or a scheduler leaves it open and sends
   nothing, add `< /dev/null`, or Hearth waits.
+
+**Combat mode.** `/combat` has Hearth swear, crack jokes and roast you, your
+code and your files; `/combat` again turns it off. It is off unless you ask
+for it: `hearth --combat` starts with it on, and `HEARTH_COMBAT=on` keeps it
+on, for `hearth serve`'s agent and `hearth -p` too.
+
+- **What stays clean.** The model is told to keep files, code, commit
+  messages, emails, drafts, reminders and saved facts clean, to use no slurs,
+  and to drop the act and be kind when you are upset.
+- **Not every reply swears.** `Qwen3.5-4B-NPU` swore in 11 of 18 replies where
+  it was meant to. The others were tame, or a jab without the swearing.
+- **It is only an instruction.** Nothing checks the words, and a small model
+  can slip. Read what it wrote before you send it to anyone, and leave
+  `HEARTH_COMBAT` off where a script passes a reply on.
+- **Permissions are the same.** It changes how Hearth talks, not what it may
+  do.
 
 **Requests that take many steps.** A step is one reply from the model, with
 the tool calls in it, and a request gets at most 25. If it needs more, Hearth

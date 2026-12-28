@@ -570,7 +570,9 @@ _COMMANDS = {
 # Small local models often end a reply by announcing a step ("Let me check
 # the file.") without making the call. Such a reply is not a real answer.
 _ANNOUNCED_STEP = re.compile(
-    r"\b(let me(?! know)|let's|i'll|i will|i am going to|i'm going to|i need to|"
+    # Not "Don't let me down", which is said to the user.
+    r"\b((?<!don't )(?<!do not )let me(?! know)|"
+    r"let's|i'll|i will|i am going to|i'm going to|i need to|"
     r"next,? i|now i|i should|i can now)\b[^?]*$|"
     # "Need to rename the function definition itself in users.py"
     r"^((now|next|so),? )?(still )?need to\b[^?]*$|"
@@ -1633,6 +1635,7 @@ class Agent:
             mcp_servers=self.mcp_servers,
             mcp_instructions=self.mcp_instructions,
             voice=self.settings.voice,
+            combat=self.settings.combat,
         )
 
     def _complete(

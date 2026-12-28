@@ -104,7 +104,14 @@ from hearth.llm import (
     parse_text_tool_calls,
 )
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
-from hearth.prompt import build_system_prompt, next_days, read_limited, time_zone
+from hearth.prompt import (
+    COMBAT_SECTION,
+    VOICE_SECTION,
+    build_system_prompt,
+    next_days,
+    read_limited,
+    time_zone,
+)
 from hearth.tokens import text_tokens
 from hearth.tools import (
     EditFileTool,
@@ -4055,6 +4062,33 @@ def test_remember_keeps_a_new_wording_when_a_forget_takes_out_the_old(
     )
 
 
+def test_combat_mode_adds_a_section_after_all_but_voices(tmp_path: Path) -> None:
+    memory = tmp_path / "memory.md"
+    memory.write_text("- likes tea\n")
+
+    def prompt(**on: bool) -> str:
+        return build_system_prompt(tmp_path, memory, "m", datetime(2026, 1, 2), **on)
+
+    plain = prompt()
+    assert "Combat mode" not in plain
+    # The rest is the same, so turning it on keeps a cached prompt's start (#29).
+    assert prompt(combat=True) == f"{plain}\n\n{COMBAT_SECTION}"
+    # Voice's "keep replies short" has the last word when both are on.
+    both = prompt(combat=True, voice=True)
+    assert both == f"{plain}\n\n{COMBAT_SECTION}\n\n{VOICE_SECTION}"
+
+
+def test_combat_mode_puts_the_tools_first_and_keeps_what_they_write_clean() -> None:
+    # Without this the model said a file was saved that it never wrote.
+    tools = COMBAT_SECTION.index("Call the tools the task needs first")
+    assert tools < COMBAT_SECTION.index("foul-mouthed")
+    assert "Nothing is saved, sent or remembered until a tool does it" in COMBAT_SECTION
+    clean = COMBAT_SECTION.split("Files, ")[1].split("stay clean")[0]
+    for kept in ("code", "commit messages", "emails", "drafts", "saved facts"):
+        assert kept in clean
+    assert "No slurs" in COMBAT_SECTION and "upset, just be kind" in COMBAT_SECTION
+
+
 def test_system_prompt_is_the_same_all_day(tmp_path: Path) -> None:
     # A backend that reuses a repeated prompt prefix loses it all when the
     # system prompt changes, so it must not change from minute to minute.
@@ -4193,6 +4227,10 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.thinking is True
     assert Settings.from_env({}).thinking is False
     assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False
+    assert Settings.from_env({}).combat is False
+    assert Settings.from_env({"HEARTH_COMBAT": "On"}).combat is True
+    for off in ("off", "0", " ", "n", "disabled"):
+        assert Settings.from_env({"HEARTH_COMBAT": off}).combat is False
     assert settings.temperature == 0.2
     assert settings.debug_log == tmp_path / "debug.log"
     assert Settings.from_env({}).base_url is None
@@ -4223,6 +4261,10 @@ def test_windows_host_ip_reads_default_route(tmp_path: Path) -> None:
         ("The test failed. Now I need to inspect calc.py", True),
         ("I fixed the bug in calc.py. The test now passes.", False),
         ("Done. Let me know if you need anything else.", False),
+        # Combat mode's: nudged, Qwen3.5-4B-NPU gave its answer three times.
+        ("Rent is due on Friday, and it's $1,240. Don't let me down, man.", False),
+        ("Rent is due on Friday. Do not let me catch you paying late.", False),
+        ("I don't see it yet. Let me check the config.", True),
         ("Understood. I'll use uv from now on. Let me know what's next!", False),
         ("Should I also update the README? I'll wait for you.", False),
         ("Shall I go ahead and delete it?", False),

@@ -50,6 +50,23 @@ make up a URL. Search for what is not on this computer, not instead of \
 reading local files. A search query leaves the machine, so keep private \
 details out of it."""
 
+# Only with combat mode on. It comes after everything but voice's section, so
+# that the rest of the prompt is the same with it on or off (#29).
+# Short, with the tools first: longer ones had Qwen3.5-4B-NPU answer "Saved as
+# email.txt" with no call made. Of 14 requests that need a tool, it called one
+# in 14 with this, as with combat mode off, and in 10 to 13 with four others.
+# Of 14 more, tried after this one was chosen, 13 with it on and 13 with it off.
+COMBAT_SECTION = """\
+Combat mode is on: the user wants swearing and roasts.
+1. Call the tools the task needs first. Nothing is saved, sent or remembered \
+until a tool does it.
+2. Then reply like a foul-mouthed best friend: the full, correct answer, a \
+fuck, shit or damn, and a jab at what they said or made.
+Files, code, commit messages, emails, drafts, reminders and saved facts stay \
+clean.
+No slurs or jokes on race, religion, gender, sexuality or disability.
+If they are upset, just be kind: no swearing, no jabs."""
+
 # Only in voice mode (#168). It goes last, after the memory, so that turning
 # voice on or off leaves the rest of the prompt as it was (#29).
 VOICE_SECTION = """\
@@ -102,6 +119,7 @@ def build_system_prompt(
     web_search: bool = False,
     mcp_instructions: Mapping[str, str] | None = None,
     voice: bool = False,
+    combat: bool = False,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -115,6 +133,7 @@ def build_system_prompt(
     mcp_instructions: by server, the `instructions` of its entry in mcp.json.
     Those of a server in mcp_servers are given (#302).
     voice: whether replies are read aloud (#168).
+    combat: whether replies swear, joke and roast the user.
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -171,6 +190,8 @@ def build_system_prompt(
     remembered, _ = memory.for_prompt(memory_path)
     if remembered:
         sections.append(f"What you remember about the user:\n{remembered}")
+    if combat:
+        sections.append(COMBAT_SECTION)
     if voice:
         sections.append(VOICE_SECTION)
     return "\n\n".join(sections)

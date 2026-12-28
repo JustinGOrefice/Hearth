@@ -18,6 +18,7 @@ from hearth.agent import Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ServerError
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
+from hearth.prompt import COMBAT_SECTION
 from hearth.tools import BashTool, WebSearchTool, WriteFileTool, search_backend
 
 MODELS = {
@@ -314,6 +315,39 @@ def test_slash_commands(settings: Settings, tmp_path: Path, ui: cli.TerminalUI) 
     assert run("/reset") and "new conversation" in output(ui)
     assert run("/bogus") and "Unknown command /bogus" in output(ui)
     assert not run("/exit")
+
+
+def test_combat_turns_on_and_off_for_the_next_request(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+
+    def run(line: str) -> str:
+        before = len(output(ui))
+        assert cli.handle_command(line, agent, client, ui)
+        return output(ui)[before:]
+
+    assert COMBAT_SECTION not in agent.system_prompt()
+    assert "Combat mode is on" in run("/combat")
+    assert COMBAT_SECTION in agent.system_prompt()
+    # A word after it is a mistake, and must not switch it: "/combat off"
+    # with it off already would turn it on.
+    assert "takes nothing after it" in run("/combat off")
+    assert COMBAT_SECTION in agent.system_prompt()
+    assert "Combat mode is off" in run("/combat")
+    assert COMBAT_SECTION not in agent.system_prompt()
+    assert "/combat          swearing, jokes and roasts" in run("/help")
+
+
+def test_the_combat_option_turns_it_on(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HEARTH_COMBAT", raising=False)
+    assert cli.build_settings(cli.parse_args([])).combat is False
+    assert cli.build_settings(cli.parse_args(["--combat"])).combat is True
+    # Without the option, the variable's choice stands.
+    monkeypatch.setenv("HEARTH_COMBAT", "on")
+    assert cli.build_settings(cli.parse_args([])).combat is True
 
 
 FACTS = [
