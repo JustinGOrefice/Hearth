@@ -224,7 +224,8 @@ Allow mail_forward (forward, from the MCP server mail)?
   kept this is read for its calls to a tool in `from_others`. `/reset`
   starts a new one without it.
 - **An error counts too.** A call to a tool in `from_others` that fails can
-  bring back the server's own text, such as a site's whole `robots.txt`.
+  bring back the server's own text, such as a site's whole `robots.txt`, or
+  the email itself where the result is not what the server says it returns.
 - **Drafts.** A tool in `drafts` writes a draft and sends nothing, so it asks
   only as any server's tool does: in `ask` mode, where "always" covers it.
   Hearth goes by the entry, not by names: a tool not listed asks.

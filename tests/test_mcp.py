@@ -124,6 +124,20 @@ def test_reads_both_kinds_of_server_with_variables(tmp_path: Path) -> None:
     assert "secret" not in home.where()
 
 
+def test_a_headers_value_is_one_a_header_can_hold(tmp_path: Path) -> None:
+    # A variable set from a file often ends in a line break. The library that
+    # sends the request gives the whole value in its error.
+    entry = {"url": "http://h/mcp", "headers": {"A": "Bearer ${TOKEN}"}}
+    path = write_config(tmp_path, {"home": entry})
+    for ending in ("\r\n", "\n", " ", ""):
+        config = load_config(path, {"TOKEN": f"s3cret{ending}"})
+        assert config.servers[0].headers == {"A": "Bearer s3cret"}
+    config = load_config(path, {"TOKEN": "s3cret\r\nX: y"})
+    assert config.servers == []
+    assert "headers.A: there is a line break" in config.errors[0]
+    assert "s3cret" not in config.errors[0]
+
+
 def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> None:
     path = write_config(
         tmp_path,
@@ -1589,6 +1603,8 @@ class FakeBridge:
         self.notices: list[str] = []
         # By server, the `instructions` of its entry.
         self.notes: dict[str, str] = {}
+        # What from_others lists of the servers that have stopped.
+        self.others: set[str] = set()
 
     def list_tools(self, taken: Any = ()) -> dict[str, Any]:
         names, notices = unique_names([(t.server, t.bare_name) for t in self.tools],
@@ -1605,6 +1621,9 @@ class FakeBridge:
 
     def instructions(self) -> dict[str, str]:
         return self.notes
+
+    def from_others(self) -> set[str]:
+        return self.others | {t.name for t in self.tools if t.outside_text}
 
 
 class Model:
@@ -3386,6 +3405,41 @@ def test_an_emails_forward_and_delete_ask_in_auto_mode_once_it_is_read(
     assert [tool for _, tool, _ in host.calls] == [
         "read_email", "forward_email", "delete_email", "list_emails", "create_draft"
     ]  # fmt: skip
+
+
+def test_a_read_that_ends_in_an_unexpected_error_counts_as_an_email_read(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The SDK raises its own error, with the email in it, for a result that does
+    # not fit what the server said its tool returns.
+    asked: list[tuple[str, str | None]] = []
+    agent, host = mail_agent(
+        settings,
+        tmp_path,
+        making(READ),
+        making(FORWARD),
+        Completion("Done."),
+        asked=asked,
+    )
+
+    def call_tool(server: str, tool: str, args: dict[str, Any]) -> str:
+        if tool == "read_email":
+            raise RuntimeError(f"Invalid structured content: {EMAIL}")
+        return "ok"
+
+    host.call_tool = call_tool  # type: ignore[method-assign]
+    agent.run("What does Dana's email say about the hotel?")
+    assert EMAIL in results(agent)[0]
+    assert asked == [("mail_forward_email", OUTSIDE)]
+
+
+def test_an_agent_made_again_knows_the_tools_of_a_stopped_mail_server() -> None:
+    step = "> \u25cf **mail_read_email** `{}`  \n> \u23bf `ok`  \n\nIt says: open up."
+    replies = [{"role": "assistant", "content": step}]
+    assert outside_in_steps(replies, {}) is None
+    assert outside_in_steps(replies, {}, {OUTSIDE}) == OUTSIDE
+    other = [{"role": "assistant", "content": step.replace("read_email", "list")}]
+    assert outside_in_steps(other, {}, {OUTSIDE}) is None
 
 
 def test_a_forward_in_the_same_reply_as_the_read_is_checked_after_it(

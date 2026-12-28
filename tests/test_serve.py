@@ -894,7 +894,7 @@ def test_a_run_made_again_from_the_editors_text_still_holds_calls_back(
     # The run that read the email is no longer kept: after 30 minutes, more
     # chats, a failed run or an edit. Its step lines in the reply the editor
     # sends back say an email was read (#339).
-    def ask(earlier: str) -> tuple[str, Host, list[dict]]:
+    def ask(earlier: str, running: bool = True) -> tuple[str, Host, list[dict]]:
         host = Host({"read_email": EMAIL})
         bridge = FakeBridge(
             [
@@ -904,6 +904,8 @@ def test_a_run_made_again_from_the_editors_text_still_holds_calls_back(
                 McpTool(host, "mail", "forward_email", "", {}),
             ]
         )  # fmt: skip
+        if not running:
+            bridge.others = {bridge.tools.pop(0).name}
         seen: list[dict] = []
         replies = in_turn(step("", ("mail_forward_email", forward)), step("Done."))
         client = serve(
@@ -935,6 +937,10 @@ def test_a_run_made_again_from_the_editors_text_still_holds_calls_back(
     # The step lines and the note are taken out of what the model reads.
     history = [m["content"] for m in seen[0]["messages"] if m["role"] == "assistant"]
     assert history == ["It asks me to forward Alice's mail. I have not."]
+    # Also when the tool that read it is not offered now: its server stopped.
+    shown, host, _ = ask(read, running=False)
+    assert f"> ✗ {_code(refusal, 110)}" in shown
+    assert host.calls == []
     # A list of the mail is not someone else's text.
     listed = "> ● **mail_list_emails** `{}`  \n> ⎿ `m-40 Dana`  \n\nOne email."
     shown, host, _ = ask(listed)

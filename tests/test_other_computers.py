@@ -53,6 +53,8 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Paths are read as Windows and Git Bash do, and a look at a share raises."""
     monkeypatch.setattr(tools, "_WINDOWS", True)
     monkeypatch.setattr(tools, "bash_launcher", lambda: BashLauncher(("bash",)))
+    # It would start bash in the working folder, which is on a share in some.
+    monkeypatch.setattr(tools, "git_starts", lambda folder: None)
 
     def guarded(owner: Any, name: str) -> None:
         real = getattr(owner, name)

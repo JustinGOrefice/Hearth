@@ -38,6 +38,7 @@ from .tools import (
     Tool,
     bash_reads_otherwise,
     mark_wildcards,
+    truncate,
 )
 
 # Asks the user about a call and returns their answer, or None when nobody is
@@ -51,6 +52,9 @@ READ_ONLY_REFUSAL = "Refused: the assistant is in read-only mode."
 # Added to it for a call that would only read: why it counts as more than that.
 OTHER_COMPUTER = (
     " This may be on another computer, {computer}, which it may not contact."
+)
+STARTS_A_PROGRAM = (
+    " The git settings of this project make it start a program or fetch: {settings}"
 )
 # The refusal of a call held for text someone else wrote, with nobody to ask,
 # as in `hearth serve` (#339). {call} is the held tool, {tool} the one whose
@@ -197,6 +201,9 @@ class PermissionPolicy:
         if kind == "read" and (computer := tool.computer(args, cwd)):
             kind = "network"
             refusal += OTHER_COMPUTER.format(computer=computer)
+        elif kind == "read" and (settings := tool.starts(args, cwd)):
+            kind = "exec"
+            refusal += STARTS_A_PROGRAM.format(settings=truncate(settings, 300))
         if outside is not None and not tool.asks_after_outside_text(args):
             outside = None  # not held for it
         always = tool.asks_always(args) or outside is not None
@@ -297,4 +304,6 @@ class PermissionPolicy:
         # `uv run bash -c ...` is bash again, with uv in front.
         if runs_program and _program_name(key[-1]) in WRAPPER_PROGRAMS:
             return None
-        return "bash:" + " ".join(key)
+        # With other settings, the same command starts another program.
+        settings = tool.starts(args, cwd)
+        return "bash:" + " ".join(key) + (f" with {settings}" if settings else "")

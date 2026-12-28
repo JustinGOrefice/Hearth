@@ -110,7 +110,8 @@ UNSAFE_OPTIONS = {
     "rg": ("--pre", "--hostname-bin"),
     "tree": ("-o", "-R"),
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
-    "git": ("--output",),
+    # `git log --help` opens the manual, on Windows in a web browser.
+    "git": ("--output", "--help"),
 }
 # Options that make a program open the files that a list names, from a file or
 # from a pipe. On Windows these can be on another computer (computer_named), and
@@ -137,6 +138,47 @@ READ_ONLY_GIT_LISTING = {
                "--show-current", "--list"},
     "remote": {"-v", "--verbose"},
 }  # fmt: skip
+# Settings of git that name a program which one of READ_ONLY_GIT can start, and
+# the two of a partial clone, in which it fetches what is not there yet.
+_GIT_STARTS = re.compile(
+    r"diff\.external|diff\..+\.(?:command|textconv)|merge\..+\.driver"
+    r"|filter\..+\.(?:clean|smudge|process)|gpg\.(?:.+\.)?program"
+    r"|core\.alternaterefscommand|extensions\.partialclone|remote\..+\.promisor",
+    re.DOTALL,
+)
+# What `git lfs install --local` writes.
+_GIT_LFS = re.compile(r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?")
+# Before a git command that only reads, so that it starts no hook, and no program
+# to learn which files have changed.
+_GIT_QUIET = (
+    "__gf_n=${GIT_CONFIG_COUNT:-0}\n"
+    'export "GIT_CONFIG_KEY_$__gf_n=core.hooksPath" '
+    '"GIT_CONFIG_VALUE_$__gf_n=/dev/null" '
+    '"GIT_CONFIG_KEY_$((__gf_n+1))=core.fsmonitor" '
+    '"GIT_CONFIG_VALUE_$((__gf_n+1))=false" "GIT_CONFIG_COUNT=$((__gf_n+2))"\n'
+)
+# Prints git's settings for each folder given, each after the scope it is from,
+# and then the files it knows, among which are the repositories inside this one.
+_GIT_SETTINGS = (
+    _GIT_QUIET
+    + r"""
+export GIT_ALLOW_PROTOCOL=none
+command -v git >/dev/null || exit
+for folder; do
+  (
+    if [ "$folder" ] && ! { cd "./$folder" && [ -e .git ]; } 2>/dev/null; then
+      printf 'absent\0\0files\0'  # a submodule that was not cloned
+    elif git config --show-scope --list -z; then
+      printf 'files\0'
+      git -c core.fsmonitor=false ls-files --stage -z :/ 2>/dev/null
+    fi
+  )
+  printf 'end\0'
+done
+"""
+)
+# Repositories inside repositories that git_starts looks into.
+_MOST_REPOSITORIES = 200
 # Options of `git log` that take no value from the next word.
 _GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
@@ -519,6 +561,10 @@ class Tool(ABC):
         if "path" not in self.parameters.get("properties", {}):
             return None
         return other_computer(path, cwd) if isinstance(path, str) else None
+
+    def starts(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
+        """What a call that only reads would start here all the same, or None."""
+        return None
 
     def always_covers(
         self, args: dict[str, Any], cwd: Path | None = None
@@ -1136,6 +1182,27 @@ class BashTool(Tool):
                     return found
         return None
 
+    def starts(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
+        """The settings of the project that make a git command which only reads
+        start a program or fetch, as `diff.external=sh x.sh`."""
+        return git_starts(cwd or Path.cwd()) if self._reads_git(args) else None
+
+    def _reads_git(self, args: dict[str, Any]) -> bool:
+        # Read as is_read_only_command reads it, so that it can be split.
+        command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
+        return self.kind(args) == "read" and any(
+            words[:1] == ["git"] and not READ_ONLY_GIT.isdisjoint(words[1:2])
+            for words in map(shlex.split, _SEGMENTS.split(command))
+        )
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        if settings := self.starts(args, cwd):
+            return (
+                "This only reads, but the git settings of this project make it "
+                f"start a program or fetch: {truncate(settings, 300)}"
+            )
+        return super().confirm_note(args, cwd)
+
     def always_covers(
         self, args: dict[str, Any], cwd: Path | None = None
     ) -> str | None:
@@ -1255,6 +1322,7 @@ class BashTool(Tool):
         # one, with a folder on another computer after it for Hearth to look at.
         marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
         script = (
+            f"{_GIT_QUIET if self._reads_git(args) else ''}"
             f"{command}\n__gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
@@ -1508,6 +1576,53 @@ def _signal(pids: Iterable[int], signum: int) -> None:
             os.kill(pid, signum)
         except (ProcessLookupError, PermissionError):
             pass  # it has ended, or its number is another user's by now
+
+
+def git_starts(folder: Path) -> str | None:
+    """The settings of the repository a folder is in that name a program which a
+    git command that only reads can start, or None.
+
+    They come with a project that was unpacked or copied, or in a folder of one
+    that was cloned. The user's own settings for all projects are their choice.
+    Git looks into the repositories inside this one as well, with their settings.
+    """
+    argv = [*bash_launcher().argv, "-c", _GIT_SETTINGS, "bash"]
+    found: set[str] = set()
+    folders, looked = [""], 0
+    while folders:
+        looked += len(folders)
+        if looked > _MOST_REPOSITORIES:
+            return "settings of too many repositories to read"
+        try:
+            _, out, _ = run_shell([*argv, *folders], folder, 30)
+        except ToolError:
+            return "settings that could not be read in time"
+        except OSError:
+            return None  # no bash, or no such folder: the command cannot run either
+        inside = []
+        for name, printed in zip(folders, out.split("\0end\0"), strict=False):
+            listed, _, files = printed.partition("\0files\0")
+            settings = listed.split("\0")
+            pairs = list(zip(settings[::2], settings[1::2], strict=False))
+            # Not there with a git too old for _GIT_QUIET (2.31).
+            quiet = ("command", "core.fsmonitor\nfalse") in pairs
+            if listed and not quiet and pairs != [("absent", "")]:
+                return "settings that could not be read"
+            for scope, setting in pairs:
+                key, _, value = setting.partition("\n")
+                if (
+                    scope in ("local", "worktree")
+                    and _GIT_STARTS.fullmatch(key)
+                    and not _GIT_LFS.fullmatch(value)
+                ):
+                    found.add(f"{key}={value}")
+            inside += [
+                f"{name}/{file.partition(chr(9))[2]}".lstrip("/")
+                for file in files.split("\0")
+                if file.startswith("160000 ")
+            ]
+        folders = inside
+    return "; ".join(sorted(found)) or None
 
 
 def bash_reads_otherwise(command: str) -> bool:
