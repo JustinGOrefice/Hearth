@@ -414,11 +414,19 @@ class McpBridge:
         if self.ask is not None:
             common["elicitation_callback"] = self._questions(state)
         if config.command:
+            # Not the project's folder: `npx NAME`, `python -m NAME` and, on
+            # Windows, what npx.cmd starts all look in the folder they run in.
+            folder = Path(config.cwd or self.home).absolute()
+            if not config.cwd:
+                folder.mkdir(parents=True, exist_ok=True)
+            command = config.command
+            if os.path.dirname(command):  # else a name, for the PATH
+                command = str(folder / command)
             params = StdioServerParameters(
-                command=config.command,
+                command=command,
                 args=config.args,
                 env=config.env or None,
-                cwd=config.cwd,
+                cwd=str(folder),
             )
             from mcp.client.stdio import stdio_client
 
@@ -796,6 +804,12 @@ def describe(exc: BaseException) -> str:
         return f"it answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
+    if isinstance(exc, httpx2.InvalidURL):
+        # Its text quotes a piece of the url, which can be of a password in it.
+        return (
+            "the url in its entry is not valid. In a password in it, write / as "
+            "%2F, # as %23 and ? as %3F"
+        )
     if isinstance(exc, httpx2.LocalProtocolError):
         # Its text quotes the header it could not send, a token's among them.
         return "the request could not be sent: check the headers in its entry"

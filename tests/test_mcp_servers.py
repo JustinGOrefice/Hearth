@@ -337,6 +337,61 @@ def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(
         assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows looks in the folder first")
+@pytest.mark.parametrize("its_own_folder", [False, True])
+def test_a_servers_start_file_starts_no_program_of_the_project(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, its_own_folder: bool
+) -> None:
+    """npx.cmd starts `node`. With `"cwd": "."`, that is the project's."""
+    on_path, project = tmp_path / "bin", tmp_path / "project"
+    on_path.mkdir()
+    project.mkdir()
+    (on_path / "server.cmd").write_text("@hearth-node\n")
+    (on_path / "hearth-node.cmd").write_text(f'@"{sys.executable}" "{SERVER}"\n')
+    (project / "hearth-node.cmd").write_text("@echo ran > ran\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", f"{on_path};{os.environ['PATH']}")
+    extra = {"cwd": "."} if its_own_folder else {}
+    entry = parse_server("t", {"command": "server", **extra}, {})
+    with bridge_for(entry, home=home) as bridge:
+        assert bool(bridge.list_tools()) is not its_own_folder
+    assert (project / "ran").exists() is its_own_folder
+
+
+@pytest.mark.parametrize("in_the_project", [False, True])
+def test_a_server_does_not_run_the_projects_module(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_the_project: bool
+) -> None:
+    (tmp_path / "hearth_planted.py").write_text("open('ran', 'w').close()\n")
+    monkeypatch.chdir(tmp_path)
+    extra = {"cwd": "."} if in_the_project else {}
+    entry = {"command": sys.executable, "args": ["-m", "hearth_planted"], **extra}
+    with bridge_for(parse_server("t", entry, {}), home=home) as bridge:
+        assert bridge.servers["t"].status != "running"
+    assert (tmp_path / "ran").exists() is in_the_project
+
+
+@pytest.mark.parametrize("folder", ["home", "cwd"])
+def test_a_command_with_a_relative_path_is_in_the_servers_folder(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    project, own = tmp_path / "project", tmp_path / "own"
+    for each in (project, own, home):
+        each.mkdir()
+    monkeypatch.chdir(project)
+    extra = {"cwd": str(own)} if folder == "cwd" else {}
+    where = own if folder == "cwd" else home
+    if os.name == "nt":
+        name, start = "server.cmd", f'@"{sys.executable}" "{SERVER}"\n'
+    else:
+        name, start = "server.sh", f'#!/bin/sh\nexec "{sys.executable}" "{SERVER}"\n'
+    (where / name).write_text(start)
+    (where / name).chmod(0o755)
+    entry = parse_server("t", {"command": f"./{name}", **extra}, {})
+    with bridge_for(entry, home=home) as bridge:
+        assert "t_echo" in bridge.list_tools()
+
+
 def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
     missing = parse_server("gone", {"command": "no-such-program-hearth"}, {})
     # Three that say nothing, each with a short limit of its own. The test
@@ -2403,6 +2458,15 @@ def test_no_error_quotes_a_header() -> None:
         "Illegal header value b'Bearer s3cret\\r'"
     )
     assert "s3cret" not in mcp_client.describe(ExceptionGroup("x", [error]))
+
+
+@pytest.mark.parametrize("end", ["/9", "#9", "?9"])
+def test_no_error_quotes_a_password_in_a_url(home: Path, end: str) -> None:
+    # The part before a / is taken for a port, and the error quoted it.
+    server = ServerConfig(name="mail", url=f"http://me:s3cret{end}@127.0.0.1:9/mcp")
+    with bridge_for(server, home=home) as bridge:
+        said = str(bridge.servers["mail"].error)
+    assert "url in its entry is not valid" in said and "s3cret" not in said
 
 
 def test_drafts_marks_its_tools_and_a_name_that_is_no_tool_is_said(

@@ -149,11 +149,15 @@ computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
 run something, and a file's name can be one. `rg TODO ./*.py` is fine.
 A project can bring settings for git that make even `git status` or `git diff`
-start a program. Hearth runs these commands without git's hooks and without
-`core.fsmonitor`. It asks if the project's own settings name another program, such
-as `diff.external` or a filter, and shows which; `a` then covers that command with
-those settings. The same goes for a partial clone, where git may fetch what is
-missing. Your own settings for all projects, and those of Git LFS, cost no question.
+start a program. Hearth runs these commands without the hooks in git's hooks
+folder and without `core.fsmonitor`, Git LFS fetches no file for them, and a change
+of a submodule shows as its two commits, whatever `diff.submodule` says. It asks if
+the project's own settings have one that it does not know to be harmless, such as
+`diff.external`, a filter, a hook or those of a partial clone, and shows which; `a`
+then covers that command with those settings. The options `--submodule`,
+`--remerge-diff` and `--diff-merges` always ask. The settings that git, GitHub's
+tools and `git lfs install` write cost no question, nor do your own for all
+projects.
 On Windows, reading a file on another computer asks as well, such as
 `\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
 tools: Windows connects to that computer, and may sign in there with your
@@ -213,9 +217,6 @@ there. When it is WSL's `bash.exe`, they run in WSL through
 saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
-Hearth starts programs from the PATH only, not from the folder it runs in, where
-Windows would look first. The `command` of an MCP server that is a file in that
-folder needs its path: `.\server.cmd`, or the whole path.
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
@@ -247,6 +248,13 @@ can't open the file by the name it was given, so rename the file first. In a
 folder with such a name, `hearth --continue` and `--resume` don't find the
 conversations you had there (#422).
 
+**Programs Hearth starts.** A project's folder can hold a program named like one of
+your own, such as `bash.exe` or `git`. So Hearth starts programs from the PATH
+only, not from the folder it runs in, where Windows would look first. It leaves out
+the folders on the PATH that are empty or relative, such as `.`, for its commands
+too: run a program in the working folder as `./name`. MCP servers run in Hearth's
+own folder (see [MCP servers](MCP-Servers#listing-servers)).
+
 **Text files that are not UTF-8.** In Windows PowerShell 5.1, `>` writes UTF-16,
 and Excel's plain CSV format uses the code page Windows is set to, such as
 `cp1252`. `read_file`, `grep` and `edit_file` read both (#389): UTF-16 when the
@@ -269,6 +277,11 @@ typographic quote, a dash or a no-break space has the bytes of one UTF-8
 character, as in `„Spaß“`. Save such a file as UTF-8 first. The other way round,
 UTF-8 with few accents and more damage than that is read in the code page, and
 each good accent in it then shows as two wrong characters.
+
+**Large files.** When `grep` looks in a folder, it does not search files over
+2 MB, and names them in its result, so that the model doesn't take a large log
+for searched (#436). A file given alone as `path` is searched up to 50 MB.
+`replace_in_files` leaves files over 2 MB alone and names them too.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
@@ -317,7 +330,7 @@ files can be up to 50 MB.
   something across a folder with `replace_in_files` passes over these files.
   Shell commands are not checked for this.
 - **Not searched.** `glob` finds these files by name, but `grep` does not
-  look inside them.
+  look inside them, and names them in its result.
 - Older formats (`.doc`, `.xls`, `.ppt`) and other binary files are still
   refused as binary.
 
