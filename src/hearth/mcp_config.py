@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import decode_text
+
 # Keys an entry may have: the server's own, then Hearth's.
 _STDIO_KEYS = {"command", "args", "env", "cwd"}
 _HTTP_KEYS = {"url", "headers"}
@@ -114,11 +116,18 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> McpConfig:
     env = os.environ if env is None else env
     config = McpConfig(path=path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = decode_text(path.read_bytes())
     except FileNotFoundError:
         return config
     except OSError as exc:
         config.errors.append(f"{path}: cannot read it: {exc.strerror or exc}")
+        return config
+    except UnicodeDecodeError:
+        # Such as the Windows code page, which PowerShell's plain Set-Content
+        # writes: it ended Hearth with a traceback (#394).
+        config.errors.append(
+            f"{path}: not saved as UTF-8; open it in an editor and save it as UTF-8"
+        )
         return config
     try:
         data = json.loads(text)

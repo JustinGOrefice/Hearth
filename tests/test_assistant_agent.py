@@ -4205,6 +4205,29 @@ def test_read_limited(tmp_path: Path) -> None:
     assert read_limited(tmp_path / "missing", 4) == ""
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        "Say café.\r\nThen stop.\r\n".encode(),
+        b"\xef\xbb\xbf" + "Say café.\r\nThen stop.\r\n".encode(),
+        # Windows PowerShell's > (#394): every letter reached the model with a
+        # NUL beside it.
+        b"\xff\xfe" + "Say café.\r\nThen stop.\r\n".encode("utf-16-le"),
+    ],
+    ids=["utf-8", "utf-8 with a mark", "utf-16"],
+)
+def test_read_limited_reads_what_windows_writes(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "AGENTS.md"
+    path.write_bytes(data)
+    assert read_limited(path, 100) == "Say café.\nThen stop."
+
+
+def test_read_limited_keeps_what_it_can_of_another_encoding(tmp_path: Path) -> None:
+    path = tmp_path / "AGENTS.md"
+    path.write_bytes("Say café.".encode("cp1252"))
+    assert read_limited(path, 100) == "Say caf\ufffd."
+
+
 # -- settings --------------------------------------------------------------------
 
 
