@@ -7,7 +7,7 @@ window's title.
 | Command | What it does |
 |---|---|
 | `/models` | list downloaded Lemonade models |
-| `/model NAME` | switch model (NPU models end in `-NPU`) |
+| `/model NAME` | switch model (NPU models end in `-NPU`); if it is not downloaded, or you stop its load with Ctrl-C, the old one stays |
 | `/mode ask\|auto\|readonly` | change permissions |
 | `/image PATH [question]` | attach an image to your next message, or ask about it now (see [Images](#images)) |
 | `/image clear` | take back the images attached |
@@ -23,7 +23,7 @@ window's title.
 | `/reset` | start a new conversation |
 | `/sessions` | list saved conversations, newest first |
 | `/resume [N]` | go back to a saved conversation: the one `/sessions` numbers N, or pick from the list |
-| `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply) |
+| `/exit` | quit (Ctrl-D also works; Ctrl-C stops a reply, or the wait for a model to load) |
 
 **Messages of several lines.** Enter sends a message. To give one more lines:
 

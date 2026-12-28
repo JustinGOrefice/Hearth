@@ -7,6 +7,7 @@ import argparse
 import codecs
 import contextlib
 import dataclasses
+import difflib
 import io
 import json
 import locale
@@ -21,7 +22,7 @@ import sys
 import time
 import traceback
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple, TextIO
@@ -112,7 +113,7 @@ Commands:
   /sessions        list saved conversations
   /resume [N]      go back to a saved conversation
   /exit            quit (Ctrl-D works too)
-Ctrl-C stops the current reply.
+Ctrl-C stops the current reply, or the wait for a model to load.
 Several lines in one message: end a line with \\ to go on in the next, or
 write the lines between two lines of \"\"\"."""
 
@@ -1205,9 +1206,7 @@ def check_server(
             ui.info(f"Downloaded models: {len(models)} ({len(npu)} for the NPU)")
         else:
             ui.info(f"Downloaded models: {len(models)}")
-        names = {m.get("id") for m in models}
-        # Ollama names a model without a tag as its :latest.
-        if not {settings.model, f"{settings.model}:latest"} & names:
+        if not is_downloaded(settings.model, (m.get("id") for m in models)):
             ui.error(
                 f"Model {settings.model} is not downloaded. Pull it with "
                 f"`{client.pull_command(settings.model)}`, or pick one with --model."
@@ -1344,11 +1343,40 @@ def on_cpu_warning(client: ChatClient, settings: Settings) -> str | None:
     )
 
 
-def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
-    """load_model, then return the window; if the load fails, carry on without."""
+def is_downloaded(model: str, names: Iterable[Any]) -> bool:
+    # Ollama names a model without a tag as its :latest.
+    return not {model, f"{model}:latest"}.isdisjoint(names)
+
+
+def not_there_note(client: ChatClient, model: str) -> str | None:
+    """What to say when the server has no model of this name, with the names
+    close to it; None when it has, or cannot list them."""
+    try:
+        names = [str(m.get("id")) for m in client.list_models()]
+    except ServerError:
+        return None
+    if is_downloaded(model, names):
+        return None
+    by_lower = {name.lower(): name for name in names}
+    close = difflib.get_close_matches(model.lower(), by_lower)
+    meant = f" Did you mean {' or '.join(by_lower[c] for c in close)}?" if close else ""
+    return (
+        f"It is not downloaded.{meant} `{client.pull_command('NAME')}` downloads one."
+    )
+
+
+def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int | None:
+    """load_model, then return the window; if the load fails, carry on without.
+
+    None when it failed and the server has no such model. The list is asked only
+    then: Lemonade downloads a model it knows as it loads it.
+    """
     try:
         load_model(client, settings, ui)
     except ServerError as exc:
+        if note := not_there_note(client, settings.model):
+            ui.error(f"Could not load {settings.model}: {exc}\n{note}")
+            return None
         ui.error(
             f"Could not load {settings.model} with a context window of "
             f"{context_window(settings):,} tokens: {exc}\n{client.name} will choose the "
@@ -2021,8 +2049,18 @@ def handle_command(
         if not arg:
             ui.info(f"Current model: {agent.settings.model}")
         else:
-            agent.settings.model = arg
-            agent.context_tokens = load_or_warn(client, agent.settings, ui)
+            old, agent.settings.model = agent.settings.model, arg
+            try:
+                window = load_or_warn(client, agent.settings, ui)
+            except KeyboardInterrupt:
+                agent.settings.model = old
+                ui.info(f"Stopped. Still on {old}.")
+                return True
+            if window is None:
+                agent.settings.model = old
+                ui.info(f"Still on {old}.")
+                return True
+            agent.context_tokens = window
             agent.reads_images = reads_images(client, arg) is not False
             ui.info(f"Switched to {arg}.")
             if note := small_window_note(agent):
@@ -2967,13 +3005,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     with client, contextlib.ExitStack() as stack:
         stack.callback(close_mcp, bridge)
         policy = PermissionPolicy(mode=settings.permission_mode, confirm=ui.confirm)
+        try:
+            window = load_or_warn(client, settings, ui)
+        except KeyboardInterrupt:
+            if args.prompt:
+                ui.info("Stopped.")
+                return 1
+            ui.info(
+                f"Stopped. {client.name} loads {settings.model} with your first "
+                "message. /model NAME switches."
+            )
+            window = None
         agent = Agent(
             client=client,
             settings=settings,
             policy=policy,
             cwd=cwd,
             ui=ui,
-            context_tokens=load_or_warn(client, settings, ui),
+            context_tokens=window or context_length(client, settings.model),
             mcp=bridge,
             reads_images=reads_images(client, settings.model) is not False,
         )
