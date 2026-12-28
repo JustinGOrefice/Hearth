@@ -765,6 +765,108 @@ def test_repl_says_when_the_prompt_limit_leaves_no_room_for_hearth(
     assert "reads only the last 2,048 tokens" in " ".join(output(ui)[shown:].split())
 
 
+def ctrl_c_as_it_loads() -> LemonadeClient:
+    lemonade = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/load"):
+            raise KeyboardInterrupt
+        return lemonade.handle_request(request)
+
+    transport = httpx.MockTransport(handler)
+    return LemonadeClient("http://lemonade.test/v1", transport=transport)
+
+
+def without_the_model() -> LemonadeClient:
+    lemonade = fake_lemonade(load_error="model not found")
+    return LemonadeClient("http://lemonade.test/v1", transport=lemonade)
+
+
+def uninterrupted[T](call: Callable[[], T]) -> T:
+    """What call gives. A Ctrl-C it lets out fails the test, not the whole run."""
+    try:
+        return call()
+    except KeyboardInterrupt:
+        raise AssertionError("Ctrl-C came out as a traceback") from None
+
+
+def test_model_keeps_the_old_one_when_the_name_is_not_there(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, _ = make_agent(settings, tmp_path, ui)
+    old, window = settings.model, agent.context_tokens
+    client = without_the_model()
+    assert cli.handle_command("/model qwen3.5-4b", agent, client, ui)
+    assert agent.settings.model == old and agent.context_tokens == window
+    text = output(ui)
+    assert "Could not load qwen3.5-4b: " in text and "model not found" in text
+    assert "It is not downloaded. Did you mean Qwen3.5-4B-NPU?" in text
+    assert "`lemonade pull NAME`" in text and f"Still on {old}." in text
+    assert "Switched" not in text and "will choose the window" not in text
+    # Nothing like it is there.
+    assert cli.handle_command("/model zzz", agent, client, ui)
+    assert "Did you mean" not in output(ui)[len(text) :]
+
+
+def test_model_switches_to_a_model_that_is_there_though_its_load_failed(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # It may still answer, in the window the server chooses (#45).
+    agent, _ = make_agent(settings, tmp_path, ui)
+    client = without_the_model()
+    assert cli.handle_command("/model Phi-4-NPU", agent, client, ui)
+    assert agent.settings.model == "Phi-4-NPU"
+    assert "Switched to Phi-4-NPU." in output(ui)
+    assert "will choose the window" in " ".join(output(ui).split())
+
+
+def test_ctrl_c_while_a_switch_loads_keeps_the_old_model(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    agent, _ = make_agent(settings, tmp_path, ui)
+    old, window = settings.model, agent.context_tokens
+    client = ctrl_c_as_it_loads()
+    assert uninterrupted(
+        lambda: cli.handle_command("/model Phi-4-NPU", agent, client, ui)
+    )
+    assert agent.settings.model == old and agent.context_tokens == window
+    text = " ".join(output(ui).split())
+    assert (
+        f"Stopped. Still on {old}. If the server has dropped it, "
+        f"/model {old} loads it again."
+    ) in text
+    assert "Switched" not in output(ui)
+
+
+@pytest.mark.parametrize(("args", "code"), [([], 0), (["-p", "hi"], 1)])
+def test_ctrl_c_while_the_model_loads_at_start_up(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+    code: int,
+) -> None:
+    monkeypatch.setattr(cli, "connect", lambda settings: ctrl_c_as_it_loads())
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/exit")
+    # The chat goes on to its prompt, where /model can switch; -p stops.
+    assert uninterrupted(lambda: cli.main([*args, "--cwd", str(tmp_path)])) == code
+    text = capsys.readouterr().out
+    assert "Stopped." in text and "Hello from the NPU" not in text
+    again = f"/model {settings.model} loads it again. /model NAME switches."
+    assert (again in " ".join(text.split())) == (not args)
+
+
+def test_start_up_says_when_the_model_is_not_there(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    settings.model = "qwen3.5-4b"
+    client = without_the_model()
+    assert cli.load_or_warn(client, settings, ui) is None
+    assert "It is not downloaded. Did you mean Qwen3.5-4B-NPU?" in output(ui)
+    assert "will choose the window" not in output(ui)
+
+
 def test_repl_exits_on_eof(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
