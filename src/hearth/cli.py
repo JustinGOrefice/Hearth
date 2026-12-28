@@ -1523,22 +1523,13 @@ def close_mcp(bridge: McpSource | None) -> None:
 
 
 def show_mcp(agent: Agent, ui: TerminalUI) -> None:
-    """/mcp: each server, whether it runs, and its tools."""
+    """/mcp: each entry in mcp.json, whether it runs, and its tools."""
     bridge = agent.mcp
     path = agent.settings.mcp_config_path
-    if bridge is None or not getattr(bridge, "servers", None):
-        # A file that could not be used is not one without servers (#394).
-        errors = load_config(path).errors
-        for error in errors:
-            ui.error(error)
-        if path.exists() and not extra_installed():
-            ui.info(f"{INSTALL_HINT}.")
-        elif not errors:
-            ui.info(f"No MCP servers. List them in {path} (see the wiki's MCP page).")
-        return
     agent.sync_mcp_tools()
     tools = [t for t in agent.tools.values() if isinstance(t, McpTool)]
-    for name, state in bridge.servers.items():  # type: ignore[attr-defined]
+    started = getattr(bridge, "servers", None) or {}
+    for name, state in started.items():
         status = state.status + (f": {state.error}" if state.error else "")
         ui.info(f"{_visible(name)} · {status} · {_visible(state.config.where())}")
         for tool in (t for t in tools if t.server == name):
@@ -1554,6 +1545,22 @@ def show_mcp(agent: Agent, ui: TerminalUI) -> None:
             ]
             extra = f"  [{', '.join(marks)}]" if marks else ""
             ui.info(f"  {tool.name}{extra}")
+    # The bridge has only what was started: the rest is in the file (#416).
+    config = load_config(path)
+    waiting = [server for server in config.enabled if server.name not in started]
+    installed = not waiting or extra_installed()
+    for server in config.servers:
+        if server in waiting:
+            why = "not started" + (": restart Hearth to start it" if installed else "")
+            ui.info(f"{server.name} · {why} · {_visible(server.where())}")
+        elif not server.enabled and server.name not in started:
+            ui.info(f'{server.name} · off · "enabled": false')
+    for error in config.errors:
+        ui.error(error)
+    if not installed:
+        ui.info(f"{INSTALL_HINT}.")
+    elif not started and not config.servers and not config.errors:
+        ui.info(f"No MCP servers. List them in {path} (see the wiki's MCP page).")
 
 
 def mcp_command(args: argparse.Namespace, settings: Settings, ui: TerminalUI) -> int:

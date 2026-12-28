@@ -14,7 +14,7 @@ window's title.
 | `/voice` | turn [voice](Voice) on or off: with it on, Enter on an empty line records what you say, and replies are read aloud |
 | `/combat` | turn combat mode on or off: with it on, replies swear, joke and roast you |
 | `/todos` | show the current checklist |
-| `/mcp` | list the MCP servers, whether each runs, and their tools (see [MCP servers](MCP-Servers)) |
+| `/mcp` | list the MCP servers, whether each runs, is turned off or has a mistake in its entry, and their tools (see [MCP servers](MCP-Servers)) |
 | `/memory` | list what it remembers about you, numbered |
 | `/memory edit` | open those facts in your editor |
 | `/forget N` | remove fact N, as `/memory` numbers them |
