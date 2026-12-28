@@ -1240,8 +1240,20 @@ def test_nothing_secret_is_shown_or_logged_when_a_renewal_fails(
             with pytest.raises(ToolError, match="was not renewed") as failed:
                 bridge.call_tool("mail", "echo", {"text": "hi"})
             shown += str(failed.value) + " ".join(bridge.take_notices())
+    # Nor in an answer with no access token where one belongs.
+    access, refresh = secret[1:]
+    for answer in ({"data": access, "refresh_token": refresh},
+                   {"access_token": {"v": access}, "token_type": "Bearer"}):  # fmt: skip
+        auth.renewal_answer = (200, json.dumps(answer).encode())
+        shown += doctor(settings)[1]
+        with bridge_for(
+            server, home=settings.home, debug_log=settings.debug_log
+        ) as bridge:
+            shown += " ".join(bridge.not_renewed())
     shown += settings.debug_log.read_text(encoding="utf-8")
     assert "Token refresh failed: 401" in shown  # the SDK's own line
+    assert "Invalid refresh response (ValidationError)\n" in shown
+    assert [s for s in secret if s[:9] in shown or s[-9:] in shown] == []
     assert [s for s in secret if s in shown] == []
 
 
@@ -2378,6 +2390,19 @@ def test_from_others_marks_its_tools_and_a_name_that_is_no_tool_is_said(
             "one of its tools, so no result is marked as someone else's text "
             "for it. Did you mean 'echo'? `hearth --doctor` lists its tools."
         ]
+
+
+def test_from_others_is_known_of_a_server_that_does_not_run(home: Path) -> None:
+    bridge = McpBridge(McpConfig(servers=[stdio(from_others=["echo"])]), home)
+    assert bridge.list_tools() == {}
+    assert bridge.from_others() == {"t_echo"}
+
+
+def test_no_error_quotes_a_header() -> None:
+    error = mcp_client.httpx2.LocalProtocolError(
+        "Illegal header value b'Bearer s3cret\\r'"
+    )
+    assert "s3cret" not in mcp_client.describe(ExceptionGroup("x", [error]))
 
 
 def test_drafts_marks_its_tools_and_a_name_that_is_no_tool_is_said(
