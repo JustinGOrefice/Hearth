@@ -149,11 +149,13 @@ computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
 run something, and a file's name can be one. `rg TODO ./*.py` is fine.
 A project can bring settings for git that make even `git status` or `git diff`
-start a program. Hearth runs these commands without git's hooks and without
-`core.fsmonitor`. It asks if the project's own settings name another program, such
-as `diff.external` or a filter, and shows which; `a` then covers that command with
-those settings. The same goes for a partial clone, where git may fetch what is
-missing. Your own settings for all projects, and those of Git LFS, cost no question.
+start a program. Hearth runs these commands without the hooks in git's hooks
+folder and without `core.fsmonitor`, and Git LFS fetches no file for them. It asks
+if the project's own settings name another program, such as `diff.external`, a filter
+or a hook, and shows which; `a` then covers that command with those settings. The
+same goes for a partial clone, where git may fetch what is missing, also for `git
+branch`. Your own settings for all projects, and those that `git lfs install`
+writes, cost no question.
 On Windows, reading a file on another computer asks as well, such as
 `\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
 tools: Windows connects to that computer, and may sign in there with your
@@ -215,7 +217,9 @@ model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
 Hearth starts programs from the PATH only, not from the folder it runs in, where
 Windows would look first. The `command` of an MCP server that is a file in that
-folder needs its path: `.\server.cmd`, or the whole path.
+folder needs its path: `.\server.cmd`, or the whole path. The same goes for what
+the server's start file starts, as `npx.cmd` starts `node`, unless the server has a
+`cwd` of its own.
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,

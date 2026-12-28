@@ -293,44 +293,33 @@ READ_ONLY_GIT_LISTING = {
 # Settings of git that name a program which one of READ_ONLY_GIT can start, and
 # the two of a partial clone, in which it fetches what is not there yet.
 _GIT_STARTS = re.compile(
-    r"diff\.external|diff\..+\.(?:command|textconv)|merge\..+\.driver"
-    r"|filter\..+\.(?:clean|smudge|process)|gpg\.(?:.+\.)?program"
-    r"|core\.alternaterefscommand|extensions\.partialclone|remote\..+\.promisor",
-    re.DOTALL,
+    r"diff\.external|diff\..*\.(?:command|textconv)|merge\..*\.driver"
+    r"|filter\..*\.(?:clean|smudge|process)|gpg\.(?:.*\.)?program"
+    r"|hook\..*\.command|lfs\.extension\..*\.(?:clean|smudge)"
+    r"|core\.alternaterefscommand|extensions\.partialclone|remote\..*\.promisor",
+    re.DOTALL | re.IGNORECASE,
 )
 # What `git lfs install --local` writes.
 _GIT_LFS = re.compile(r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?")
-# Before a git command that only reads, so that it starts no hook, and no program
-# to learn which files have changed.
+# Before a git command that only reads, so that it starts no hook of a file, no
+# program to learn which files have changed, and none to fetch a file of Git LFS.
 _GIT_QUIET = (
+    "export GIT_LFS_SKIP_SMUDGE=1\n"
     "__gf_n=${GIT_CONFIG_COUNT:-0}\n"
     'export "GIT_CONFIG_KEY_$__gf_n=core.hooksPath" '
     '"GIT_CONFIG_VALUE_$__gf_n=/dev/null" '
     '"GIT_CONFIG_KEY_$((__gf_n+1))=core.fsmonitor" '
     '"GIT_CONFIG_VALUE_$((__gf_n+1))=false" "GIT_CONFIG_COUNT=$((__gf_n+2))"\n'
 )
-# Prints git's settings for each folder given, each after the scope it is from,
-# and then the files it knows, among which are the repositories inside this one.
-_GIT_SETTINGS = (
-    _GIT_QUIET
-    + r"""
-export GIT_ALLOW_PROTOCOL=none
-command -v git >/dev/null || exit
-for folder; do
-  (
-    if [ "$folder" ] && ! { cd "./$folder" && [ -e .git ]; } 2>/dev/null; then
-      printf 'absent\0\0files\0'  # a submodule that was not cloned
-    elif git config --show-scope --list -z; then
-      printf 'files\0'
-      git -c core.fsmonitor=false ls-files --stage -z :/ 2>/dev/null
-    fi
-  )
-  printf 'end\0'
-done
-"""
-)
-# Repositories inside repositories that git_starts looks into.
+# Repositories inside repositories that git_starts looks into, and the seconds it
+# takes at most.
 _MOST_REPOSITORIES = 200
+_MOST_SECONDS = 30
+# A name that Windows does not have, or has for another folder. In WSL it can be
+# a folder's, and git in Windows knows any name.
+_NO_WINDOWS_NAME = re.compile(
+    r'[\x00-\x1f"*:<>?\\|\udc80-\udcff]|(?:^|/)(?!\.\.?(?:/|$))[^/]*[. ](?:/|$)'
+)
 # Options of `git log` that take no value from the next word.
 _GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
@@ -1367,8 +1356,10 @@ class BashTool(Tool):
     def _reads_git(self, args: dict[str, Any]) -> bool:
         # Read as is_read_only_command reads it, so that it can be split.
         command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
+        # `git branch -v` reads commits, which a partial clone may have to fetch.
+        looks = READ_ONLY_GIT | {"branch"}
         return self.kind(args) == "read" and any(
-            words[:1] == ["git"] and not READ_ONLY_GIT.isdisjoint(words[1:2])
+            words[:1] == ["git"] and not looks.isdisjoint(words[1:2])
             for words in map(shlex.split, _SEGMENTS.split(command))
         )
 
@@ -1539,7 +1530,7 @@ class BashTool(Tool):
 
 
 # With this set, whatever its value, Windows looks for a program on the PATH only.
-_PATH_ONLY = "NoDefaultCurrentDirectoryInExePath"
+PATH_ONLY = "NoDefaultCurrentDirectoryInExePath"
 _SET_BY_HEARTH = "hearth"
 
 
@@ -1551,24 +1542,32 @@ def start_only_programs_on_the_path() -> None:
     readonly mode among them, and one with an npx.cmd in place of an MCP server.
     """
     if _WINDOWS:
-        os.environ.setdefault(_PATH_ONLY, _SET_BY_HEARTH)
+        os.environ.setdefault(PATH_ONLY, _SET_BY_HEARTH)
 
 
 def users_environment() -> dict[str, str]:
     """The environment for what the user runs: as Hearth was started with.
 
-    With _PATH_ONLY, a batch file no longer finds the one beside it.
+    With PATH_ONLY, a batch file no longer finds the one beside it.
     """
     env = dict(os.environ)
     if (
-        env.get(_PATH_ONLY.upper()) == _SET_BY_HEARTH
+        env.get(PATH_ONLY.upper()) == _SET_BY_HEARTH
     ):  # Windows' names, as Python gives them
-        del env[_PATH_ONLY.upper()]
+        del env[PATH_ONLY.upper()]
     return env
 
 
-def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+def run_shell(
+    argv: list[str],
+    cwd: Path,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    exact: bool = False,
+) -> tuple[int, str, str]:
     """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
+    env: more variables for it. exact: the output holds names of files, so none
+    of it may change.
 
     A background job it starts, such as `python -m http.server &`, keeps the
     output pipes open. Waiting for them to close would wait for the job
@@ -1589,7 +1588,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
-        env={**users_environment(), _RUN_TAG: tag},
+        env={**users_environment(), **(env or {}), _RUN_TAG: tag},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1601,7 +1600,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     except subprocess.TimeoutExpired:
         _stop_tree(proc, tag)
         raise ToolError(
-            f"command timed out after {timeout}s, and was stopped along "
+            f"command timed out after {timeout:g}s, and was stopped along "
             "with everything it started"
         ) from None
     except BaseException:  # Ctrl+C
@@ -1609,7 +1608,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
         raise
     finally:
         # Whatever happened, keep what has come; nothing after it is kept.
-        stdout, stderr = out.take(), err.take()
+        stdout, stderr = out.take(exact), err.take()
     return returncode, stdout, stderr
 
 
@@ -1642,7 +1641,7 @@ class _Drain:
             self.pipe.close()
             self.done.set()
 
-    def take(self) -> str:
+    def take(self, exact: bool = False) -> str:
         """What has come so far, once the pipe has ended or gone quiet.
 
         Without a background job the pipe ends with bash. With one, what bash
@@ -1661,6 +1660,8 @@ class _Drain:
             self.keep = False
             data = b"".join(self.chunks)
             self.chunks.clear()
+        if exact:  # as Python writes the names of files
+            return data.decode(sys.getfilesystemencoding(), "surrogateescape")
         # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
         encoding = None
         if os.name == "nt":
@@ -1767,43 +1768,86 @@ def git_starts(folder: Path) -> str | None:
     that was cloned. The user's own settings for all projects are their choice.
     Git looks into the repositories inside this one as well, with their settings.
     """
-    argv = [*bash_launcher().argv, "-c", _GIT_SETTINGS, "bash"]
     found: set[str] = set()
     folders, looked = [""], 0
+    until = time.monotonic() + _MOST_SECONDS
     while folders:
-        looked += len(folders)
+        name = folders.pop()
+        if name and not os.path.lexists(folder / name / ".git"):
+            continue  # a submodule that was not cloned
+        looked += 1
         if looked > _MOST_REPOSITORIES:
             return "settings of too many repositories to read"
         try:
-            _, out, _ = run_shell([*argv, *folders], folder, 30)
+            listed = _git_prints("config --show-scope --list -z", folder, name, until)
+            files = _git_prints("ls-files --stage -z :/", folder, name, until)
         except ToolError:
             return "settings that could not be read in time"
         except OSError:
-            return None  # no bash, or no such folder: the command cannot run either
-        inside = []
-        for name, printed in zip(folders, out.split("\0end\0"), strict=False):
-            listed, _, files = printed.partition("\0files\0")
-            settings = listed.split("\0")
-            pairs = list(zip(settings[::2], settings[1::2], strict=False))
-            # Not there with a git too old for _GIT_QUIET (2.31).
-            quiet = ("command", "core.fsmonitor\nfalse") in pairs
-            if listed and not quiet and pairs != [("absent", "")]:
-                return "settings that could not be read"
-            for scope, setting in pairs:
-                key, _, value = setting.partition("\n")
-                if (
-                    scope in ("local", "worktree")
-                    and _GIT_STARTS.fullmatch(key)
-                    and not _GIT_LFS.fullmatch(value)
+            listed = files = ""  # no git, or no such folder
+        if not listed and not _bash_has_git(folder):
+            return None  # so the command cannot run either
+        settings = listed.split("\0")
+        pairs = list(zip(settings[::2], settings[1::2], strict=False))
+        # Not there with a git too old for _GIT_QUIET (2.31).
+        if ("command", "core.fsmonitor\nfalse") not in pairs:
+            return "settings that could not be read"
+        for scope, setting in pairs:
+            key, _, value = setting.partition("\n")
+            if (
+                scope in ("local", "worktree")
+                and _GIT_STARTS.fullmatch(key)
+                and not _GIT_LFS.fullmatch(value)
+            ):
+                found.add(_printable(f"{key}={value}"))
+        for file in files.split("\0"):
+            if file.startswith("160000 "):
+                path = file.partition("\t")[2]
+                # The second: it takes a folder around it for its repository.
+                if (_WINDOWS and _NO_WINDOWS_NAME.search(path)) or (
+                    name and path.startswith(("./", "../"))
                 ):
-                    found.add(f"{key}={value}")
-            inside += [
-                f"{name}/{file.partition(chr(9))[2]}".lstrip("/")
-                for file in files.split("\0")
-                if file.startswith("160000 ")
-            ]
-        folders = inside
+                    return "settings that could not be read"
+                folders.append(f"{name}/{path}".lstrip("/"))
     return "; ".join(sorted(found)) or None
+
+
+def _git_prints(command: str, folder: Path, name: str, until: float) -> str:
+    """What git prints for the repository in a folder's folder, without bash: on
+    Windows, each program that bash starts takes 0.2 s. Git itself starts none
+    here, and gets a setting as _GIT_QUIET gives it, which shows whether it can."""
+    launcher = bash_launcher()
+    git = shutil.which("git")
+    if not (launcher.wsl or git):
+        raise FileNotFoundError("git")
+    argv = [*launcher.argv[:-1], "git"] if launcher.wsl else [str(git)]
+    count = os.environ.get("GIT_CONFIG_COUNT", "")
+    at = int(count) if count.isdecimal() else 0
+    env = {
+        "GIT_CONFIG_COUNT": str(at + 1),
+        f"GIT_CONFIG_KEY_{at}": "core.fsmonitor",
+        f"GIT_CONFIG_VALUE_{at}": "false",
+        "GIT_ALLOW_PROTOCOL": "none",
+    }
+    if launcher.wsl:  # it takes over only the variables that this one names
+        env["WSLENV"] = ":".join([*env, *filter(None, [os.environ.get("WSLENV")])])
+    left = max(until - time.monotonic(), 0.1)
+    argv += ["-C", f"./{name}", *command.split()]
+    return run_shell(argv, folder, left, env, exact=True)[1]
+
+
+def _bash_has_git(folder: Path) -> bool:
+    try:
+        argv = [*bash_launcher().argv, "-c", "command -v git"]
+        return run_shell(argv, folder, _MOST_SECONDS)[0] == 0
+    except (OSError, ToolError):
+        return False
+
+
+def _printable(text: str) -> str:
+    """Text from run_shell(exact=True), with bytes of no character as `\\xe9`."""
+    data = text.encode(sys.getfilesystemencoding(), "surrogateescape")
+    return data.decode(sys.getfilesystemencoding(), "backslashreplace")
 
 
 def bash_reads_otherwise(command: str) -> bool:
