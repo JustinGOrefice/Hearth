@@ -1365,6 +1365,15 @@ def not_there_note(client: ChatClient, model: str) -> str | None:
     )
 
 
+def stopped_note(model: str) -> str:
+    """What to say when Ctrl-C stops a load. Lemonade holds one model, so model
+    may be gone; a message would load it with a window that Lemonade chooses."""
+    return (
+        f"Stopped. Still on {model}. If the server has dropped it, "
+        f"/model {model} loads it again."
+    )
+
+
 def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int | None:
     """load_model, then return the window; if the load fails, carry on without.
 
@@ -2054,7 +2063,7 @@ def handle_command(
                 window = load_or_warn(client, agent.settings, ui)
             except KeyboardInterrupt:
                 agent.settings.model = old
-                ui.info(f"Stopped. Still on {old}.")
+                ui.info(stopped_note(old))
                 return True
             if window is None:
                 agent.settings.model = old
@@ -3011,10 +3020,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.prompt:
                 ui.info("Stopped.")
                 return 1
-            ui.info(
-                f"Stopped. {client.name} loads {settings.model} with your first "
-                "message. /model NAME switches."
-            )
+            ui.info(f"{stopped_note(settings.model)} /model NAME switches.")
             window = None
         agent = Agent(
             client=client,

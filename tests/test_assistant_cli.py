@@ -830,7 +830,11 @@ def test_ctrl_c_while_a_switch_loads_keeps_the_old_model(
         lambda: cli.handle_command("/model Phi-4-NPU", agent, client, ui)
     )
     assert agent.settings.model == old and agent.context_tokens == window
-    assert f"Stopped. Still on {old}." in output(ui)
+    text = " ".join(output(ui).split())
+    assert (
+        f"Stopped. Still on {old}. If the server has dropped it, "
+        f"/model {old} loads it again."
+    ) in text
     assert "Switched" not in output(ui)
 
 
@@ -849,6 +853,8 @@ def test_ctrl_c_while_the_model_loads_at_start_up(
     assert uninterrupted(lambda: cli.main([*args, "--cwd", str(tmp_path)])) == code
     text = capsys.readouterr().out
     assert "Stopped." in text and "Hello from the NPU" not in text
+    again = f"/model {settings.model} loads it again. /model NAME switches."
+    assert (again in " ".join(text.split())) == (not args)
 
 
 def test_start_up_says_when_the_model_is_not_there(
