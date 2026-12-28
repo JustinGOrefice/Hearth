@@ -75,16 +75,16 @@ class _Saved(NamedTuple):
     text: str  # without the mark
     mark: bytes = b""
     encoding: str = "utf-8"  # of the text, going by the mark
-    # Whether the file is in that encoding. If not, the text has U+FFFD for the
-    # bytes that are not, and must not be written back: it would be saved so,
-    # losing what the user wrote.
+    # Whether all of the file is in that encoding. If not, the text has U+FFFD
+    # or NULs for what is not, and must not be written back: it would be saved
+    # so, losing what the user wrote.
     known: bool = True
 
     @property
     def wide(self) -> bool:
-        """Whether it is in UTF-32, or in UTF-16 without the mark: the text
-        has a NUL beside each letter."""
-        return not self.known and "\0" in self.text
+        """Whether it is in UTF-32, or in UTF-16 without the mark, if only from
+        some line on: the text has a NUL beside each letter there."""
+        return "\0" in self.text
 
 
 def _read(path: Path) -> _Saved:
@@ -95,10 +95,15 @@ def _read(path: Path) -> _Saved:
         return _Saved("")
     mark, encoding = text_encoding(data)
     try:
-        return _Saved(decode_text(data), mark, encoding)
+        text = decode_text(data)
     except UnicodeDecodeError:
         text = decode_text(data, errors="replace")
         return _Saved(text, mark, encoding, known=False)
+    # A NUL anywhere counts, not only at the start, where decode_text looks:
+    # Windows PowerShell's >> adds lines in UTF-16 to a file in UTF-8. Taking
+    # out the fact before them brought the NULs to the start, and remember,
+    # refused only then, had lost the old fact and the new one (#417).
+    return _Saved(text, mark, encoding, known="\0" not in text)
 
 
 def encoding_note(path: Path) -> str | None:
@@ -292,7 +297,7 @@ def add(path: Path, fact: str, date: str) -> None:
         raise NotUtf8(path)
     # A file edited by hand may end without a line break.
     start = "\n" if saved.text and not saved.text.endswith(("\n", "\r")) else ""
-    # Without a NUL, which could make the file look like UTF-16 (decode_text).
+    # Without a NUL, which would make the file look like UTF-16 (_read).
     line = f"{start}- {fact} ({date})\n".replace("\0", "")
     # Not refused for half an emoji: the fact this one replaces is gone (#395).
     with path.open("ab") as handle:
@@ -325,8 +330,8 @@ def for_prompt(path: Path, limit: int = MEMORY_LIMIT) -> tuple[str, int]:
     go in, each of them whole: cutting at a character count left the first
     line of the prompt's list as the tail end of a fact.
 
-    Nothing goes in of a file with a NUL beside each letter, which the user is
-    told of at startup (encoding_note).
+    Nothing goes in of a file with NULs in it, which the user is told of at
+    startup (encoding_note).
     """
     saved = _read(path)
     if saved.wide:

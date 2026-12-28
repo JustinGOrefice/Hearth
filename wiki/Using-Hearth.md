@@ -388,11 +388,12 @@ asks first in `ask` mode, and so does removing one.
   in the encoding it has. No other encoding is read, such as what PowerShell's
   plain `Set-Content` writes for an accented letter: Hearth and `hearth serve`
   say so when they start, and the model gets a `�` for each such letter. From
-  a file in UTF-32, or in UTF-16 without a byte order mark, it gets no facts
-  at all. Hearth removes nothing from a file it cannot read, and refuses a new
-  fact that would leave the file in two encodings: one in plain ASCII still
-  goes into a file like `Set-Content`'s. Save the file as UTF-8 to put it
-  right.
+  a file in UTF-32, in UTF-16 without a byte order mark, or in UTF-8 with a
+  line in UTF-16, as PowerShell's `>>` adds it, the model gets no facts at all.
+  Hearth removes nothing from a file it cannot read, and refuses a new fact
+  that would leave the file in two encodings: one in plain ASCII still goes
+  into a file like `Set-Content`'s. Save the file as UTF-8 to put it right,
+  and type a line again that `>>` added.
 - **How much the model sees.** Only the newest 3,000 characters go into the
   system prompt, as whole facts. Once the file is longer than that, the
   oldest facts no longer reach the model: Hearth says so when it starts, and

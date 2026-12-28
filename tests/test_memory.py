@@ -426,16 +426,22 @@ def test_a_file_in_a_code_page_takes_facts_in_ascii_alone(
         "• I use npm\r\n".encode("utf-16-le"),
         "- I use npm\r\n".encode("utf-32-le"),
         "- I use npm\r\n".encode("utf-32-be"),
+        # The first NUL may come later than the first letters. Windows
+        # PowerShell's >> adds UTF-16 to a file in UTF-8,
+        b"- Likes tea (2026-12-01)\n" + "- I use npm\r\n".encode("utf-16-le"),
+        b"\xef\xbb\xbf- Likes tea\n" + "- I use npm\r\n".encode("utf-16-le"),
+        # and Cyrillic letters in UTF-16 are two characters of UTF-8 each.
+        "Живу в Бонне\r\n- I use npm\r\n".encode("utf-16-le"),
+        b"- Likes \0tea (2026-12-01)\n- I use npm\n",
     ],
     ids=[
         "utf-16 le", "utf-16 be", "utf-32 le with a mark", "utf-32 be with a mark",
         "ascii utf-16 le", "ascii utf-16 be", "bullet utf-16 le", "ascii utf-32 le",
-        "ascii utf-32 be",
+        "ascii utf-32 be", "utf-16 le after utf-8", "utf-16 le after marked utf-8",
+        "cyrillic utf-16 le", "one nul",
     ],
 )  # fmt: skip
-def test_a_file_with_a_nul_beside_each_letter_is_left_out_and_alone(
-    path: Path, data: bytes
-) -> None:
+def test_a_file_with_nuls_is_left_out_and_alone(path: Path, data: bytes) -> None:
     path.write_bytes(data)
     assert memory.for_prompt(path) == ("", 0)
     assert memory.encoding_note(path) == (
@@ -450,6 +456,16 @@ def test_a_file_with_a_nul_beside_each_letter_is_left_out_and_alone(
     with pytest.raises(memory.NotUtf8, match="is not saved as UTF-8"):
         memory.add(path, "Uses WSL", "2026-12-28")
     assert path.read_bytes() == data
+
+
+def test_a_file_with_the_mark_of_utf32_alone_gets_no_fact(path: Path) -> None:
+    # It starts as UTF-16's mark does, and a fact was added in that (#417).
+    path.write_bytes(b"\xff\xfe\0\0")
+    assert memory.for_prompt(path) == ("", 0)
+    assert "is not saved as UTF-8" in (memory.encoding_note(path) or "")
+    with pytest.raises(memory.NotUtf8):
+        memory.add(path, "Uses WSL", "2026-12-28")
+    assert path.read_bytes() == b"\xff\xfe\0\0"
 
 
 def test_utf16_that_is_cut_off_is_read_as_far_as_it_goes(path: Path) -> None:
