@@ -164,7 +164,8 @@ def _removes_everything(command: str, inside: int = 0) -> bool:
         if not re.search(r"[\s;|&()<>]", word):
             return word
         texts.append(word)
-        return "_"
+        name = re.match(r"\w+=", word)  # as in `X="a b" rm`
+        return f"{name[0] if name else ''}_"
 
     command = _REDIRECT.sub(" ", _WORD.sub(plain, command))
     for one in _COMMAND_ENDS.split(command):
