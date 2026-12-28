@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import memory
-from .config import is_wsl
+from .config import decode_text, is_wsl
 
 PROJECT_FILES = ("HEARTH.md", "AGENTS.md", "CLAUDE.md")
 PROJECT_LIMIT = 4000
@@ -207,9 +207,11 @@ def read_project_instructions(cwd: Path) -> tuple[str, str] | None:
 def read_limited(path: Path, limit: int) -> str:
     """Read a file, cut to its first limit characters."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        text = decode_text(path.read_bytes(), errors="replace")
     except OSError:
         return ""
+    # Bytes keep a file's own line endings: the model gets \n for each.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if len(text) <= limit:
         return text
     return text[:limit].rstrip() + "\n[... truncated]"

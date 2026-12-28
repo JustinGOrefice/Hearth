@@ -41,6 +41,8 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
+from .config import decode_text
+
 VERSION = 1
 FILE_NAME = "reminders.json"
 WATCH_FILE = "watch.json"
@@ -611,10 +613,10 @@ def _stamp(moment: datetime) -> str:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    raw = ""
+    raw = b""
     for attempt in range(20):
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
             break
         except FileNotFoundError:
             return {"version": VERSION, "next": 1, "reminders": []}
@@ -628,8 +630,15 @@ def _read(path: Path) -> dict[str, Any]:
                 f"could not read {path}: {exc.strerror or exc}"
             ) from exc
     try:
-        data = json.loads(raw) if raw.strip() else {}
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        text = decode_text(raw)
+        data = json.loads(text) if text.strip() else {}
+    except UnicodeDecodeError as exc:
+        # Read outside this try, it ended a session with a traceback (#394).
+        raise ReminderFileError(
+            f"{path} is not saved as UTF-8, so Hearth has left it as it is. "
+            "Open it in an editor and save it as UTF-8."
+        ) from exc
+    except json.JSONDecodeError as exc:
         raise ReminderFileError(
             f"{path} is not valid JSON ({exc}), so Hearth has left it as it is. "
             "Fix it in an editor, or delete it to start again."
