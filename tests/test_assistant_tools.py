@@ -1762,6 +1762,7 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
     assert replace(ctx, "old_name", "new_name") == [
         "Replaced old_name with new_name in 2 places in 1 file:",
         "win.txt: 2",
+        "Left alone, not UTF-8: latin.txt. Change them with edit_file.",
     ]
     assert (ctx.cwd / "win.txt").read_bytes() == b"new_name\r\nnew_name\r\n"
     for name, data in untouched.items():
