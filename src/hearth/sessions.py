@@ -162,7 +162,9 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
             Path(temporary).unlink(missing_ok=True)
             raise
         session.path, session.digest = path, _digest(data)
-    prune(folder, keep, spare=path)
+        # Also with the lock, or one that another Hearth saves just now could
+        # be deleted as an old one.
+        prune(folder, keep, spare=path)
     return path
 
 
@@ -205,9 +207,11 @@ def files(folder: Path) -> list[Path]:
 
 
 def prune(folder: Path, keep: int = KEEP, spare: Path | None = None) -> None:
-    """Delete all but the newest keep session files, never spare."""
+    """Delete all but the newest keep session files, never spare. One that is
+    open in another program on Windows is left for a later save."""
     for path in [p for p in files(folder) if p != spare][max(keep - 1, 0) :]:
-        path.unlink(missing_ok=True)
+        with contextlib.suppress(PermissionError):
+            path.unlink(missing_ok=True)
 
 
 def load(path: Path, wait: bool = True) -> Session:

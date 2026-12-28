@@ -845,3 +845,53 @@ def test_a_lock_that_is_not_let_go_does_not_stop_a_save(
     # What the other Hearth saved is still seen, and the lock is its own.
     add_turn(path, "order the seeds")
     assert sessions.save(session, tmp_path / "s") != path and lock.exists()
+
+
+def test_a_turn_saved_while_old_conversations_are_deleted_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another Hearth goes on with the oldest conversation just when this one
+    # has listed the files and is about to delete that one.
+    folder = tmp_path / "s"
+    oldest, path = open_conversation(folder)
+    os.utime(path, (1, 1))
+    oldest.messages.append({"role": "user", "content": "buy soil"})
+    listed = sessions.files
+    other = threading.Thread(target=sessions.save, args=(oldest, folder))
+
+    def files(where: Path) -> list[Path]:
+        found = listed(where)
+        if threading.current_thread() is not other and other.ident is None:
+            other.start()
+            other.join(0.3)
+        return found
+
+    monkeypatch.setattr(sessions, "files", files)
+    new = sessions.Session(cwd=folder, messages=[{"role": "user", "content": "hi"}])
+    sessions.save(new, folder, keep=1)
+    other.join(10)
+    assert user_texts(sessions.load(path).messages) == ["plan the garden", "buy soil"]
+
+
+@pytest.mark.parametrize("busy", ["the lock", "an old conversation"])
+def test_a_file_that_cannot_be_deleted_does_not_fail_the_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: str
+) -> None:
+    # The conversation is on disk by then, so "Could not save" would be untrue.
+    folder = tmp_path / "s"
+    _, old = open_conversation(folder)
+    held = old if busy == "an old conversation" else tmp_path / "s.lock"
+    unlink = Path.unlink
+
+    def refuse_held(path: Path, missing_ok: bool = False) -> None:
+        if path == held:
+            raise PermissionError(13, "Permission denied")
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(reminders, "WINDOWS", True)
+    monkeypatch.setattr(reminders.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(Path, "unlink", refuse_held)
+    new = sessions.Session(cwd=folder, messages=[{"role": "user", "content": "hi"}])
+    path = sessions.save(new, folder, keep=1)
+    assert user_texts(sessions.load(path).messages) == ["hi"]
+    assert held.exists()

@@ -35,15 +35,15 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, TypeVar
 
-T = TypeVar("T")
-
 from .config import decode_text
+
+T = TypeVar("T")
 
 VERSION = 1
 FILE_NAME = "reminders.json"
@@ -758,7 +758,10 @@ def locked(
             os.close(handle)
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        # What the lock was for is done, so one that cannot be deleted is no
+        # error. It is taken for left behind after LOCK_STALE seconds.
+        with suppress(PermissionError):
+            once_free(lambda: lock.unlink(missing_ok=True))
 
 
 def once_free(action: Callable[[], T]) -> T:
