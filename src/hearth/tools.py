@@ -638,7 +638,10 @@ def _refuse_colon(given: str, new: bool) -> None:
     """
     if os.name != "nt" or (other := _without_colons(given)) == given:
         return
-    hint = f". Use another name, such as {other}" if new else ""
+    # Only another name in the same folder: for /C:/Users/me/a.md it would be
+    # /C-/Users/me/a.md, in a new folder that nobody meant.
+    same_folder = ntpath.dirname(other) == ntpath.dirname(given)
+    hint = f". Use another name, such as {other}" if new and same_folder else ""
     raise ToolError(
         "a file name on Windows can't have a colon, so nothing was written to "
         f"{given}{hint}"

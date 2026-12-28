@@ -1083,6 +1083,18 @@ def test_a_name_with_a_colon_is_not_one_to_write_on_windows(ctx: ToolContext) ->
             with pytest.raises(ToolError) as error:
                 tool.check_args({"path": name, **args}, ctx)
             assert str(error.value) == says + name
+    # With the colon in a folder's name, or a drive or an address inside the
+    # path, the other name would put the file in a folder nobody meant.
+    for name in [
+        "/C:/Users/me/x.md",
+        "file:///C:/x.md",
+        "https://example.com/a.md",
+        "C:\\C:\\x: y.md",
+        "Plan: May/a.md",
+    ]:
+        with pytest.raises(ToolError) as error:
+            WriteFileTool().check_args({"path": name, **write}, ctx)
+        assert str(error.value) == says + name
     assert os.listdir(ctx.cwd) == ["a.py"]
 
 
