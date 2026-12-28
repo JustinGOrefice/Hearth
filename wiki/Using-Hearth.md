@@ -62,6 +62,10 @@ conversation and keeps the old one saved.
 
 - **Where.** In `~/.hearth/sessions` (under `HEARTH_HOME`), a JSON file per
   conversation. Only the newest 100 are kept.
+- **In two terminals.** A chat left open in one terminal can be picked up with
+  `hearth -c` in another. From then on they are two conversations: the first to
+  save a turn goes on in the file there was. The other goes on in a new one and
+  says so once, so no turn is lost. `hearth --resume` lists both.
 - **What they hold.** Everything the model saw: your requests, its replies,
   and the files, command output and web pages it read, which can include a
   key from a file it opened. Also the ids behind the short names in an MCP

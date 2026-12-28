@@ -39,7 +39,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 from .config import decode_text
 
@@ -712,13 +714,17 @@ def _write(path: Path, data: dict[str, Any]) -> None:
 
 @contextmanager
 def locked(
-    path: Path, error: Callable[[str], Exception] = ReminderFileError
+    path: Path,
+    error: Callable[[str], Exception] = ReminderFileError,
+    wait: float | None = None,
 ) -> Iterator[None]:
     """Hold the file's lock, reminders.lock for reminders.json, while it is read
-    and written back. `error` is raised if another process does not let go."""
+    and written back. `error` is raised if another process does not let go
+    within `wait` seconds, or LOCK_WAIT."""
+    wait = LOCK_WAIT if wait is None else wait
     lock = path.with_name(path.stem + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + LOCK_WAIT
+    deadline = time.monotonic() + wait
     while True:
         try:
             handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -739,7 +745,7 @@ def locked(
                 continue
             if time.monotonic() > deadline:
                 raise error(
-                    f"{lock} has been held for over {LOCK_WAIT:g} seconds. If no "
+                    f"{lock} has been held for over {wait:g} seconds. If no "
                     "other Hearth is running, delete it."
                 ) from None
         time.sleep(0.02)
@@ -753,6 +759,17 @@ def locked(
         yield
     finally:
         lock.unlink(missing_ok=True)
+
+
+def once_free(action: Callable[[], T]) -> T:
+    """Windows does not read, replace or delete a file in the moment another
+    process has it open: try for a second."""
+    for _ in range(20 if WINDOWS else 0):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
 
 
 def _change(path: Path, change: Callable[[dict[str, Any]], Any]) -> Any:
