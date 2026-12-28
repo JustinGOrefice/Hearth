@@ -145,9 +145,13 @@ class BenchPolicy(PermissionPolicy):
     calls: Path | None = None
 
     def check(
-        self, tool: Tool, args: dict[str, Any], outside: str | None = None
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        outside: str | None = None,
+        cwd: Path | None = None,
     ) -> Decision:
-        decision = super().check(tool, args, outside)
+        decision = super().check(tool, args, outside, cwd)
         if not decision.allowed and self.calls and isinstance(tool, McpTool):
             record_call(self.calls, tool.bare_name, args, refused=decision.reason)
         return decision
