@@ -787,7 +787,7 @@ def uninterrupted[T](call: Callable[[], T]) -> T:
     try:
         return call()
     except KeyboardInterrupt:
-        pytest.fail("Ctrl-C came out as a traceback")
+        raise AssertionError("Ctrl-C came out as a traceback") from None
 
 
 def test_model_keeps_the_old_one_when_the_name_is_not_there(
