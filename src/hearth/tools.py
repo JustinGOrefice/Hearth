@@ -3647,10 +3647,18 @@ class RememberTool(Tool):
     )
     default_kind = "memory"
 
+    # The fact that the call being checked takes out, to show in the question.
+    _takes_out = ""
+
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
-        return _whole_fact(args, "replaces", ctx), ""
+        self._takes_out = ""
+        self._takes_out = _whole_fact(args.get("replaces"), ctx)
+        return args, ""
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This replaces: {self._takes_out}" if self._takes_out else ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         """Add the fact, and take out the one it corrects.
@@ -3781,14 +3789,14 @@ def _replaceable(old: str, fact: str) -> bool:
     return bool(memory.known([old], fact) or memory.alike([old], fact))
 
 
-def _whole_fact(args: dict[str, Any], key: str, ctx: ToolContext) -> dict[str, Any]:
-    """The arguments with the whole fact in place of the piece of it that args
-    gives, so that the user is asked about what will be taken out."""
+def _whole_fact(text: Any, ctx: ToolContext) -> str:
+    """The fact that a piece of its text names, with each of its copies, or
+    nothing where that names none or several."""
     facts = memory.read_facts(ctx.memory_path)
-    found = memory.find(facts, str(args.get(key) or ""))
+    found = memory.find(facts, str(text or ""))
     if not found or not memory.same(facts, found):
-        return args
-    return {**args, key: memory.text_of(facts[found[0]])}
+        return ""
+    return "; ".join(memory.shown(facts[i]) for i in found)
 
 
 class ForgetTool(Tool):
@@ -3797,10 +3805,18 @@ class ForgetTool(Tool):
     parameters = _obj(["fact"], fact=_str("Text of the fact to remove"))
     default_kind = "memory"
 
+    # The fact that the call being checked takes out, to show in the question.
+    _takes_out = ""
+
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
-        return _whole_fact(args, "fact", ctx), ""
+        self._takes_out = ""
+        self._takes_out = _whole_fact(args.get("fact"), ctx)
+        return args, ""
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        return f"This fact: {self._takes_out}" if self._takes_out else ""
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         text = " ".join(str(args["fact"]).split())

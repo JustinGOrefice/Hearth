@@ -109,19 +109,32 @@ def test_replace_in_files_names_the_folder_and_stays_in_it(
 def test_what_is_forgotten_or_cancelled_is_shown(ctx: ToolContext) -> None:
     for fact in ("Allergic to penicillin", "Works at Acme as a nurse"):
         memory.add(ctx.memory_path, fact, "2026-12-01")
-    assert '"fact": "Allergic to penicillin"' in question(
-        "forget", {"fact": "penic"}, ctx
-    )
+    out = question("forget", {"fact": "penic"}, ctx)
+    assert "This fact: Allergic to penicillin (2026-12-01)\n" in out
     out = question("remember", {"fact": "Works at Acme", "replaces": "nurse"}, ctx)
-    assert '"replaces": "Works at Acme as a nurse"' in out
-    # One that names no fact, or several, is shown as the model gave it.
-    assert '"fact": "a"' in question("forget", {"fact": "a"}, ctx)
+    assert "This replaces: Works at Acme as a nurse (2026-12-01)\n" in out
+    # One that names no fact, or several, takes out none, and none is shown.
+    for text in ("a", "Luna", ""):
+        assert "This fact" not in question("forget", {"fact": text}, ctx)
     due = datetime.now().astimezone() + timedelta(days=1)
     set_ = reminders.add(ctx.reminders_file, "take the insulin", due, "", due)
     for number in (set_.id, f"#{set_.id}", f" 0{set_.id}"):
         out = question("reminders", {"cancel": number}, ctx)
         assert "This reminder: take the insulin\n" in out
     assert "insulin" not in question("reminders", {"cancel": set_.id + 1}, ctx)
+
+
+def test_a_fact_named_with_its_date_is_still_the_one_that_goes(
+    ctx: ToolContext,
+) -> None:
+    # Without the date, "Likes tea" is in the second one as well.
+    memory.add(ctx.memory_path, "Likes tea", "2026-12-01")
+    memory.add(ctx.memory_path, "Likes tea and coffee", "2026-12-05")
+    args = {"fact": "Likes tea (2026-12-01)"}
+    assert "This fact: Likes tea (2026-12-01)\n" in question("forget", args, ctx)
+    args, _ = TOOLS["forget"].repair(args, ctx)
+    TOOLS["forget"].run(args, ctx)
+    assert memory.read_facts(ctx.memory_path) == ["- Likes tea and coffee (2026-12-05)"]
 
 
 def test_letters_that_are_drawn_as_nothing_are_shown() -> None:
