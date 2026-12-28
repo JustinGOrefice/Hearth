@@ -3930,11 +3930,17 @@ class RemindersTool(Tool):
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
         self._cancels = ""
-        with contextlib.suppress(reminders.ReminderFileError, OSError):
+        with contextlib.suppress(reminders.ReminderFileError, OSError, ValueError):
+            number = self._number(args.get("cancel"))
             for reminder in reminders.pending(ctx.reminders_file):
-                if str(args.get("cancel")).strip().lstrip("#") == str(reminder.id):
+                if reminder.id == number:
                     self._cancels = f"{reminder.text}{repeats(reminder)}"
         return args, ""
+
+    @staticmethod
+    def _number(cancel: Any) -> int:
+        """The reminder's number, as `3`, `"#3"` or `"03"`. ValueError if none."""
+        return int(str(cancel).strip().lstrip("#"))
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         return f"This reminder: {self._cancels}" if self._cancels else ""
@@ -3953,7 +3959,7 @@ class RemindersTool(Tool):
             if cancel in (None, ""):
                 return list_reminders(reminders.pending(path), reminders.now())
             try:
-                number = int(str(cancel).strip().lstrip("#"))
+                number = self._number(cancel)
             except ValueError:
                 raise ToolError(
                     f"cancel takes a reminder's number, not {cancel!r}"

@@ -118,8 +118,9 @@ def test_what_is_forgotten_or_cancelled_is_shown(ctx: ToolContext) -> None:
     assert '"fact": "a"' in question("forget", {"fact": "a"}, ctx)
     due = datetime.now().astimezone() + timedelta(days=1)
     set_ = reminders.add(ctx.reminders_file, "take the insulin", due, "", due)
-    out = question("reminders", {"cancel": set_.id}, ctx)
-    assert "This reminder: take the insulin\n" in out
+    for number in (set_.id, f"#{set_.id}", f" 0{set_.id}"):
+        out = question("reminders", {"cancel": number}, ctx)
+        assert "This reminder: take the insulin\n" in out
     assert "insulin" not in question("reminders", {"cancel": set_.id + 1}, ctx)
 
 
