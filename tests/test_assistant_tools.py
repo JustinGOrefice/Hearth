@@ -533,6 +533,9 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "rm -rf build ~", "rm -r ~ build", "rm build -rf ~", "rm -rf build $HOME/*",
      "rm --recursive build /", "/bin/rm -rf build ~", "docker run --rm img rm -rf x /",
      "rm -rf build \\\n  ~", "cd x && rm -rf build ~; ls",
+     # A redirect or a substitution does not end the command.
+     "rm -rf build 2>/dev/null ~", "rm -rf build >log /", "rm -rf build 2>&1 ~",
+     "rm -rf build &>/dev/null /", 'rm -rf "$(pwd)/x" ~', "rm -rf ~ 2>/dev/null",
      # A drive of Windows, as Git Bash, WSL and Windows itself name it.
      "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
      "rm -rf //",
@@ -641,7 +644,8 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      # An option named rm, and options of another program.
      "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
      "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
-     "docker rm -f web && ls -R /", "find / -name x.rm -print"],
+     "docker rm -f web && ls -R /", "find / -name x.rm -print",
+     "rm -rf build 2>/dev/null; ls /", "rm -rf build > / ", "rm -rf build 2>&1 | tee ~/x"],
 )  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:
     assert BashTool().blocked_reason({"command": command}) is None
@@ -3920,6 +3924,8 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("docker-compose ps", "docker-compose down -v"),
         ("docker-compose exec db ls", "docker-compose exec db dropdb app"),
         ("bundle exec rspec", "bundle exec rake"),
+        ("mise x node@20 -- node --version", "mise x node@20 -- rm -rf src"),
+        ("mise exec node@20 -- node -v", "mise exec node@20 -- rm -rf src"),
         ("bunx eslint", "bunx rimraf"),
         ("terraform plan", "terraform apply"),
         ("terraform state list", "terraform state rm x"),
@@ -3975,6 +3981,15 @@ def test_always_covers_the_program_a_subcommand_runs(first: str, later: str) -> 
     assert policy.check(BashTool(), {"command": first}).allowed
     assert policy.check(BashTool(), {"command": later}).allowed
     assert asked == ["bash"]
+
+
+def test_a_long_chain_of_runners_is_asked_about() -> None:
+    confirm, asked = answers("a", "n")
+    policy = PermissionPolicy("ask", confirm)
+    chain = {"command": "npx " * 5_000 + "eslint"}
+    assert policy.check(BashTool(), chain).allowed
+    assert not policy.check(BashTool(), chain).allowed
+    assert asked == ["bash", "bash"]
 
 
 @pytest.mark.parametrize(

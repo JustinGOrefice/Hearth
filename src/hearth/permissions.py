@@ -153,6 +153,7 @@ RUN_ANYTHING = {
     ("git", "submodule", "foreach"), ("git", "filter-branch"), ("npm", "explore"),
     ("yarn", "workspace"), ("yarn", "workspaces"), ("pipx", "runpip"),
     ("kubectl", "debug"), ("podman", "machine", "ssh"), ("gh", "codespace", "ssh"),
+    ("mise", "exec"), ("mise", "x"),
 }  # fmt: skip
 # Each word after them is one more thing to make, or a variable. A variable can
 # name the shell that everything runs in.
@@ -193,13 +194,14 @@ def _program_name(word: str) -> str:
     return "pip3" if re.fullmatch(r"pip3?\.\d+", name) else name
 
 
-def _covered(words: list[str]) -> int | None:
+def _covered(words: list[str], runners: int = 0) -> int | None:
     """How many words at the start of a command an "always" for it covers, or
     None if it can cover nothing more: the program, with its subcommand if it has
     those, and after one that runs a program (also one level down, as in
-    `uv tool run ruff`) as much of that one."""
+    `uv tool run ruff`) as much of that one. runners: how many of those came
+    before; nobody needs more than a few, and a command can hold thousands."""
     program = _program_name(words[0])
-    if program in WRAPPER_PROGRAMS:
+    if program in WRAPPER_PROGRAMS or runners > 3:
         return None
     if program not in SUBCOMMAND_PROGRAMS:
         return 1
@@ -220,7 +222,7 @@ def _covered(words: list[str]) -> int | None:
     if runs:
         # `uv run bash -c ...` is bash again, with uv in front, and
         # `uv run git push` is not `uv run git status`.
-        more = _covered(words[runs:]) if words[runs:] else 0
+        more = _covered(words[runs:], runners + 1) if words[runs:] else 0
         return None if more is None else runs + more
     named = 2
     path: tuple[str, ...] = (program,)

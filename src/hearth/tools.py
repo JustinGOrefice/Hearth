@@ -101,7 +101,9 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
-_COMMAND_ENDS = re.compile(r"[\n;|&()<>]|\s#")
+# A redirect with its file, after which a command's arguments go on.
+_REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
+_COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
 _REMOVE = re.compile(_RM + r"\s")
 # Among rm's options, so not the -print of a `find` that is further on.
 _RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
@@ -111,7 +113,7 @@ _AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
 def _removes_everything(text: str) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
     the names it is given, as in `rm -rf build ~`."""
-    for command in _COMMAND_ENDS.split(text):
+    for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
         if rm := _REMOVE.search(command):
             names = command[rm.end() - 1 :]
             if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
