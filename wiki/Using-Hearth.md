@@ -150,12 +150,14 @@ computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 run something, and a file's name can be one. `rg TODO ./*.py` is fine.
 A project can bring settings for git that make even `git status` or `git diff`
 start a program. Hearth runs these commands without the hooks in git's hooks
-folder and without `core.fsmonitor`, and Git LFS fetches no file for them. It asks
-if the project's own settings name another program, such as `diff.external`, a filter
-or a hook, and shows which; `a` then covers that command with those settings. The
-same goes for a partial clone, where git may fetch what is missing, also for `git
-branch`. Your own settings for all projects, and those that `git lfs install`
-writes, cost no question.
+folder and without `core.fsmonitor`, Git LFS fetches no file for them, and a change
+of a submodule shows as its two commits, whatever `diff.submodule` says. It asks if
+the project's own settings have one that it does not know to be harmless, such as
+`diff.external`, a filter, a hook or those of a partial clone, and shows which; `a`
+then covers that command with those settings. The options `--submodule`,
+`--remerge-diff` and `--diff-merges` always ask. The settings that git, GitHub's
+tools and `git lfs install` write cost no question, nor do your own for all
+projects.
 On Windows, reading a file on another computer asks as well, such as
 `\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
 tools: Windows connects to that computer, and may sign in there with your

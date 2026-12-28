@@ -262,8 +262,16 @@ UNSAFE_OPTIONS = {
     "rg": ("--pre", "--hostname-bin"),
     "tree": ("-o", "-R"),
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
-    # `git log --help` opens the manual, on Windows in a web browser.
-    "git": ("--output", "--help"),
+    # `git log --help` opens the manual, on Windows in a web browser. The last
+    # three make git go into submodules, also those that only the history has,
+    # with their settings.
+    "git": (
+        "--output",
+        "--help",
+        "--submodule",
+        "--remerge-diff",
+        "--diff-merges",
+    ),
 }
 # Options that make a program open the files that a list names, from a file or
 # from a pipe. On Windows these can be on another computer (computer_named), and
@@ -290,26 +298,61 @@ READ_ONLY_GIT_LISTING = {
                "--show-current", "--list"},
     "remote": {"-v", "--verbose"},
 }  # fmt: skip
-# Settings of git that name a program which one of READ_ONLY_GIT can start, and
-# the two of a partial clone, in which it fetches what is not there yet.
-_GIT_STARTS = re.compile(
-    r"diff\.external|diff\..*\.(?:command|textconv)|merge\..*\.driver"
-    r"|filter\..*\.(?:clean|smudge|process)|gpg\.(?:.*\.)?program"
-    r"|hook\..*\.command|lfs\.extension\..*\.(?:clean|smudge)"
-    r"|core\.alternaterefscommand|extensions\.partialclone|remote\..*\.promisor",
+# The settings of a project with which one of READ_ONLY_GIT starts no program and
+# fetches nothing: those that git and common tools write, and that people set for
+# one project. Any other asks. A list of the harmful ones instead was never
+# complete, and one that was missing there started a program.
+_GIT_HARMLESS = re.compile(
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|symlinks"
+    r"|ignorecase|precomposeunicode|autocrlf|eol|safecrlf|whitespace|longpaths"
+    r"|protectntfs|protecthfs|hidedotfiles|abbrev|quotepath|sparsecheckout"
+    r"|sparsecheckoutcone|untrackedcache|fscache|preloadindex|splitindex"
+    r"|commitgraph|multipackindex|checkstat|trustctime|compression|bigfilethreshold"
+    r"|sharedrepository|commentchar|editor|pager|sshcommand"
+    r"|hookspath|fsmonitor)"  # _GIT_QUIET switches these two off
+    r"|extensions\.(?:worktreeconfig|objectformat|refstorage|relativeworktrees)"
+    r"|remote\.(?:pushdefault"
+    r"|.*\.(?:url|pushurl|fetch|push|mirror|prune|prunetags|tagopt|gh-resolved))"
+    r"|submodule\.(?:.*\.)?(?:url|active|branch|ignore|recurse|fetchjobs)"
+    r"|diff\.(?:algorithm|colormoved|colormovedws|renames|renamelimit|noprefix"
+    r"|mnemonicprefix|context|interhunkcontext|indentheuristic|ignoresubmodules"
+    r"|tool|guitool|.*\.(?:binary|xfuncname|funcname|wordregex))"
+    r"|merge\.(?:ff|tool|guitool|conflictstyle|renames|stat|log|.*\.name)"
+    r"|log\.(?:date|decorate|abbrevcommit|follow|showroot)"
+    r"|status\.(?:showuntrackedfiles|short|branch|aheadbehind|renames|relativepaths)"
+    r"|gpg\.(?:format|mintrustlevel)|filter\..*\.required|include\.path"
+    r"|lfs\.(?:repositoryformatversion|url|locksverify|fetchinclude|fetchexclude"
+    r"|allowincompletepush|concurrenttransfers|https?://.*\.(?:access|locksverify))"
+    # All of a section: none of them has a part in these commands.
+    r"|(?:user|author|committer|branch|commit|tag|pull|push|fetch|rebase|rerere"
+    r"|cherrypick|revert|color|advice|alias|init|gc|maintenance|index|pack|feature|url"
+    r"|http|credential|gui|gitk|difftool|mergetool|sendemail|format|svn|svn-remote"
+    r"|github|gitlab|hub|gerrit|gitflow|git-town|oh-my-zsh)\..*",
     re.DOTALL | re.IGNORECASE,
 )
 # What `git lfs install --local` writes.
-_GIT_LFS = re.compile(r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?")
-# Before a git command that only reads, so that it starts no hook of a file, no
-# program to learn which files have changed, and none to fetch a file of Git LFS.
+_GIT_LFS = re.compile(
+    r"filter\.lfs\.(?:clean|smudge|process)\n"
+    r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?"
+)
+# With these a git command that only reads starts no hook of a file, no program to
+# learn which files have changed, and none in a submodule it need not go into.
+_GIT_SWITCHES = {
+    "core.hooksPath": "/dev/null",
+    "core.fsmonitor": "false",
+    "diff.submodule": "short",
+    "status.submoduleSummary": "false",
+    "log.diffMerges": "separate",
+}
+# Before such a command. Git LFS fetches no file for it either.
 _GIT_QUIET = (
-    "export GIT_LFS_SKIP_SMUDGE=1\n"
-    "__gf_n=${GIT_CONFIG_COUNT:-0}\n"
-    'export "GIT_CONFIG_KEY_$__gf_n=core.hooksPath" '
-    '"GIT_CONFIG_VALUE_$__gf_n=/dev/null" '
-    '"GIT_CONFIG_KEY_$((__gf_n+1))=core.fsmonitor" '
-    '"GIT_CONFIG_VALUE_$((__gf_n+1))=false" "GIT_CONFIG_COUNT=$((__gf_n+2))"\n'
+    "export GIT_LFS_SKIP_SMUDGE=1\n__gf_n=${GIT_CONFIG_COUNT:-0}\n"
+    + "".join(
+        f'export "GIT_CONFIG_KEY_$((__gf_n+{at}))={key}" '
+        f'"GIT_CONFIG_VALUE_$((__gf_n+{at}))={value}"\n'
+        for at, (key, value) in enumerate(_GIT_SWITCHES.items())
+    )
+    + f'export "GIT_CONFIG_COUNT=$((__gf_n+{len(_GIT_SWITCHES)}))"\n'
 )
 # Repositories inside repositories that git_starts looks into, and the seconds it
 # takes at most.
@@ -1366,7 +1409,7 @@ class BashTool(Tool):
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         if settings := self.starts(args, cwd):
             return (
-                "This only reads, but the git settings of this project make it "
+                "This only reads, but the git settings of this project may make it "
                 f"start a program or fetch: {truncate(settings, 300)}"
             )
         return super().confirm_note(args, cwd)
@@ -1761,8 +1804,8 @@ def _signal(pids: Iterable[int], signum: int) -> None:
 
 
 def git_starts(folder: Path) -> str | None:
-    """The settings of the repository a folder is in that name a program which a
-    git command that only reads can start, or None.
+    """The settings of the repository a folder is in with which a git command that
+    only reads may start a program: all but the _GIT_HARMLESS ones. Or None.
 
     They come with a project that was unpacked or copied, or in a folder of one
     that was cloned. The user's own settings for all projects are their choice.
@@ -1792,13 +1835,14 @@ def git_starts(folder: Path) -> str | None:
         # Not there with a git too old for _GIT_QUIET (2.31).
         if ("command", "core.fsmonitor\nfalse") not in pairs:
             return "settings that could not be read"
-        for scope, setting in pairs:
+        own = [setting for scope, setting in pairs if scope in ("local", "worktree")]
+        if name and not own:  # git does not trust its owner here, but may there
+            return "settings that could not be read"
+        for setting in own:
             key, _, value = setting.partition("\n")
-            if (
-                scope in ("local", "worktree")
-                and _GIT_STARTS.fullmatch(key)
-                and not _GIT_LFS.fullmatch(value)
-            ):
+            if key == "core.worktree" and _is_work_tree(folder, name, until):
+                continue
+            if not (_GIT_HARMLESS.fullmatch(key) or _GIT_LFS.fullmatch(setting)):
                 found.add(_printable(f"{key}={value}"))
         for file in files.split("\0"):
             if file.startswith("160000 "):
@@ -1812,10 +1856,23 @@ def git_starts(folder: Path) -> str | None:
     return "; ".join(sorted(found)) or None
 
 
+def _is_work_tree(folder: Path, name: str, until: float) -> bool:
+    """Whether the files of a folder's repository are in that folder, as those of
+    a submodule are, whose settings name it. The first may also be further up."""
+    try:
+        said = _git_prints(
+            "rev-parse --is-inside-work-tree --show-cdup", folder, name, until
+        )
+    except (OSError, ToolError):
+        return False
+    return said.startswith("true\n") and (not name or said == "true\n\n")
+
+
 def _git_prints(command: str, folder: Path, name: str, until: float) -> str:
     """What git prints for the repository in a folder's folder, without bash: on
     Windows, each program that bash starts takes 0.2 s. Git itself starts none
-    here, and gets a setting as _GIT_QUIET gives it, which shows whether it can."""
+    here, whatever the settings are, and gets one as _GIT_QUIET gives it, which
+    shows whether it can."""
     launcher = bash_launcher()
     git = shutil.which("git")
     if not (launcher.wsl or git):
@@ -1824,9 +1881,13 @@ def _git_prints(command: str, folder: Path, name: str, until: float) -> str:
     count = os.environ.get("GIT_CONFIG_COUNT", "")
     at = int(count) if count.isdecimal() else 0
     env = {
-        "GIT_CONFIG_COUNT": str(at + 1),
+        "GIT_CONFIG_COUNT": str(at + 2),
         f"GIT_CONFIG_KEY_{at}": "core.fsmonitor",
         f"GIT_CONFIG_VALUE_{at}": "false",
+        # In Windows a project's could take the variables below away from git.
+        f"GIT_CONFIG_KEY_{at + 1}": "core.unsetenvvars",
+        f"GIT_CONFIG_VALUE_{at + 1}": "PERL5LIB",
+        "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "none",
     }
     if launcher.wsl:  # it takes over only the variables that this one names
