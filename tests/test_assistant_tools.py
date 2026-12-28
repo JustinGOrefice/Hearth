@@ -526,6 +526,15 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # Long options and quoting must not slip past the block.
      "rm --recursive --force /", "rm --no-preserve-root -rf /", "rm -rf -- /",
      "rm -rf ~/", 'rm -rf "$HOME"', "rm -rf ${HOME}/*",
+     # The shell ends the word at these too, with no space before them.
+     "rm -rf ~; ls", "rm -rf /;", "rm -rf ~&& ls", "(rm -rf ~)", "rm -rf $HOME;",
+     "rm -rf /|cat", "echo `rm -rf ~`", "sh -c 'rm -rf ~;'",
+     # Among other names, before the options, and on the next line of the same command.
+     "rm -rf build ~", "rm -r ~ build", "rm build -rf ~", "rm -rf build $HOME/*",
+     "rm --recursive build /", "rm -rf build \\\n  ~", "cd x && rm -rf build ~; ls",
+     # A drive of Windows, as Git Bash, WSL and Windows itself name it.
+     "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
+     "rm -rf //",
      # mkfs is blocked wherever it could run, not only first in a command (#80).
      "sudo mkfs.ext4 /dev/sdb1", "mkfs -t ext4 /dev/sdb", "/sbin/mkfs.vfat /dev/sdc1",
      "grep -q x f && mkfs.ext4 /dev/sda", "echo mkfs.ext4 /dev/sda | sh",
@@ -621,10 +630,24 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
 
 
 @pytest.mark.parametrize(
-    "command", ["rm -rf build/", "rm -rf /tmp/build", "rm -rf ~/project/build"]
-)
+    "command",
+    ["rm -rf build/", "rm -rf /tmp/build", "rm -rf ~/project/build",
+     "rm -rf ~/a ~/b", "rm -rf a/ b/", "rm -rf /c/project/build", "rm -rf C:/x/build",
+     # The other name belongs to another command, or to none.
+     "rm -rf build\nls /", "rm -rf build; ls /", "rm -rf build && ls ~",
+     "rm -rf build # not /", "rm notes.txt && ls ~",
+     "git commit -m 'rm the old files in / now'"],
+)  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:
     assert BashTool().blocked_reason({"command": command}) is None
+
+
+@pytest.mark.parametrize("words", ["rm -r ", "x rm ", "-r "])
+def test_a_long_command_is_looked_at_once(words: str) -> None:
+    # Reading to its end from each rm took minutes for a text this long.
+    started = time.perf_counter()
+    assert BashTool().blocked_reason({"command": "rm " + words * 20_000}) is None
+    assert time.perf_counter() - started < 5
 
 
 @pytest.mark.parametrize(
@@ -3860,9 +3883,47 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("pytest", "pytest $ARGS"),
         # With a parenthesis it defines a function.
         ("pytest", "pytest () (rm notes)"),
-        # These two are bash's own, and run the program after them.
+        # These are bash's own, and run the program, or the file, after them.
         ("! make", "! rm -rf src"),
         ("coproc make", "coproc rm -rf src"),
+        ("source ./env.sh", "source ./other.sh"),
+        (". ./env.sh", ". ./other.sh"),
+        ("trap 'echo bye' EXIT", "trap 'rm -rf src' EXIT"),
+        ("winpty node", "winpty rm -rf src"),
+        ("ssh-agent -h", "ssh-agent rm -rf src"),
+        # The program behind a runner has subcommands as it does in front.
+        ("uv run git status", "uv run git push --force"),
+        ("uv run pip list", "uv run pip install x"),
+        ("poetry run pip list", "poetry run pip uninstall x"),
+        ("uv run npx eslint", "uv run npx rimraf"),
+        ("npx npm ls", "npx npm publish"),
+        ("npx npm@10 ls", "npx npm@10 publish"),
+        ("uv run gh pr view 1", "uv run gh pr merge 1"),
+        ("uv run git -C x status", "uv run git -C x push"),
+        # These run any command, or the package that is named.
+        ("git submodule foreach 'git status'", "git submodule foreach 'rm -rf src'"),
+        ("npm explore a", "npm explore a -- rm -rf src"),
+        ("yarn workspace a test", "yarn workspace a run deploy"),
+        ("npm init -y", "npm init other"),
+        ("npm create vite", "npm create other"),
+        ("yarn create vite", "yarn create other"),
+        # Other spellings of the same programs, and more of their kind.
+        ("npm.cmd test", "npm.cmd publish"),
+        ("npx.cmd eslint .", "npx.cmd rimraf ."),
+        ("C:/node/NPM.CMD test", "C:/node/NPM.CMD publish"),
+        ("pip3.12 list", "pip3.12 install x"),
+        ("docker-compose ps", "docker-compose down -v"),
+        ("docker-compose exec db ls", "docker-compose exec db dropdb app"),
+        ("bundle exec rspec", "bundle exec rake"),
+        ("bunx eslint", "bunx rimraf"),
+        ("terraform plan", "terraform apply"),
+        ("terraform state list", "terraform state rm x"),
+        # Each word after make is one more target, or a variable.
+        ("make test", "make test deploy"),
+        ("make test", "make test SHELL=./x.sh"),
+        ("make CC=clang test", "make CC=clang deploy"),
+        ("just test", "just test deploy"),
+        ("uv run make test", "uv run make test deploy"),
     ],
 )  # fmt: skip
 def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None:
@@ -3889,6 +3950,14 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("docker compose logs web", "docker compose logs db"),
         ("gh repo deploy-key list", "gh repo deploy-key list -R x/y"),
         ("gh repo view x/y", "gh repo view a/b"),
+        ("uv run git diff", "uv run git diff --stat"),
+        ("uv run make test", "uv run make test"),
+        ("npm create vite a", "npm create vite b"),
+        ("npm.cmd test", "npm.cmd test -- --watch"),
+        ("npx eslint@9 .", "npx eslint@9 src"),
+        ("make", "make"),
+        ("bundle exec rspec a", "bundle exec rspec b"),
+        ("terraform plan", "terraform plan -out x"),
         # Quoted, these are text. A wildcard in an argument picks no program.
         ("git commit -m x", "git commit -m 'Fix f(a) for {b,c} at $5'"),
         ("git add *.py", "git add src/*.py ?.txt"),

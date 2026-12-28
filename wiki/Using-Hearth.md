@@ -182,20 +182,24 @@ also shown in words above them, as `Friday, December 25, 2026, 1:00 PM to
 2:00 PM`: see [Dates and times](MCP-Servers#dates-and-times). For `bash`, `a` covers one program (or one subcommand,
 such as `git commit`; for a subcommand that is a group, such as `gh pr view`
 or `docker compose ps`, the word after it too; for a subcommand that runs a
-program, such as `uv run pytest`, that program too). It never covers a command that chains,
+program, such as `uv run pytest`, that program too, with its own subcommand if it
+has them, as in `uv run git status`; for `make`, one target). It never covers a command that chains,
 pipes, redirects or nests others, one with a variable, a list in braces or a
 parenthesis outside quotes, one with a wildcard in its program or subcommand, one
 with a path on another computer as an argument or as an option's value, one with
 an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
-`env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
+`env`, also as `/usr/bin/sudo` or behind `uv run`), `source` and `trap`, a
+subcommand that runs any command (`git submodule foreach`), `make` with several
+targets or a variable, or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
 everything, but for the MCP servers' tools that ask every time (see [MCP
 servers](MCP-Servers#permissions)), among them every one that acts once an
 email is read (see "Text from outside" below); `readonly` refuses all
-changes, and on Windows reading on another computer. Commands such as
-`rm -rf /`, `mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are
-always blocked, with the device quoted or not
+changes, and on Windows reading on another computer. Some commands are always
+blocked: `rm -rf` of `/`, of your home folder or of a whole drive (`/c`, `C:/`),
+also with other names beside it, `mkfs`, and `dd` onto a disk or output sent to
+one (`> /dev/sda`), with the device quoted or not
 (a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
 terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
