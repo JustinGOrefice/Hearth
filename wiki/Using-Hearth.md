@@ -217,11 +217,6 @@ there. When it is WSL's `bash.exe`, they run in WSL through
 saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
-Hearth starts programs from the PATH only, not from the folder it runs in, where
-Windows would look first. The `command` of an MCP server that is a file in that
-folder needs its path: `.\server.cmd`, or the whole path. The same goes for what
-the server's start file starts, as `npx.cmd` starts `node`, unless the server has a
-`cwd` of its own.
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,
@@ -252,6 +247,13 @@ the terminal shows `?`. Such a name used to end the session (#395). The model
 can't open the file by the name it was given, so rename the file first. In a
 folder with such a name, `hearth --continue` and `--resume` don't find the
 conversations you had there (#422).
+
+**Programs Hearth starts.** A project's folder can hold a program named like one of
+your own, such as `bash.exe` or `git`. So Hearth starts programs from the PATH
+only, not from the folder it runs in, where Windows would look first. It leaves out
+the folders on the PATH that are empty or relative, such as `.`, for its commands
+too: run a program in the working folder as `./name`. MCP servers run in Hearth's
+own folder (see [MCP servers](MCP-Servers#listing-servers)).
 
 **Text files that are not UTF-8.** In Windows PowerShell 5.1, `>` writes UTF-16,
 and Excel's plain CSV format uses the code page Windows is set to, such as

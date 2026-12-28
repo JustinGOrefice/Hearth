@@ -342,7 +342,7 @@ def test_an_error_that_says_closed_from_a_live_server_is_a_tool_error(
 def test_a_servers_start_file_starts_no_program_of_the_project(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, its_own_folder: bool
 ) -> None:
-    """npx.cmd starts `node`. A folder given for the server is looked in."""
+    """npx.cmd starts `node`. With `"cwd": "."`, that is the project's."""
     on_path, project = tmp_path / "bin", tmp_path / "project"
     on_path.mkdir()
     project.mkdir()
@@ -351,12 +351,45 @@ def test_a_servers_start_file_starts_no_program_of_the_project(
     (project / "hearth-node.cmd").write_text("@echo ran > ran\n")
     monkeypatch.chdir(project)
     monkeypatch.setenv("PATH", f"{on_path};{os.environ['PATH']}")
-    monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "hearth")
-    extra = {"cwd": str(project)} if its_own_folder else {}
+    extra = {"cwd": "."} if its_own_folder else {}
     entry = parse_server("t", {"command": "server", **extra}, {})
     with bridge_for(entry, home=home) as bridge:
         assert bool(bridge.list_tools()) is not its_own_folder
     assert (project / "ran").exists() is its_own_folder
+
+
+@pytest.mark.parametrize("in_the_project", [False, True])
+def test_a_server_does_not_run_the_projects_module(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_the_project: bool
+) -> None:
+    (tmp_path / "hearth_planted.py").write_text("open('ran', 'w').close()\n")
+    monkeypatch.chdir(tmp_path)
+    extra = {"cwd": "."} if in_the_project else {}
+    entry = {"command": sys.executable, "args": ["-m", "hearth_planted"], **extra}
+    with bridge_for(parse_server("t", entry, {}), home=home) as bridge:
+        assert bridge.servers["t"].status != "running"
+    assert (tmp_path / "ran").exists() is in_the_project
+
+
+@pytest.mark.parametrize("folder", ["home", "cwd"])
+def test_a_command_with_a_relative_path_is_in_the_servers_folder(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    project, own = tmp_path / "project", tmp_path / "own"
+    for each in (project, own, home):
+        each.mkdir()
+    monkeypatch.chdir(project)
+    extra = {"cwd": str(own)} if folder == "cwd" else {}
+    where = own if folder == "cwd" else home
+    if os.name == "nt":
+        name, start = "server.cmd", f'@"{sys.executable}" "{SERVER}"\n'
+    else:
+        name, start = "server.sh", f'#!/bin/sh\nexec "{sys.executable}" "{SERVER}"\n'
+    (where / name).write_text(start)
+    (where / name).chmod(0o755)
+    entry = parse_server("t", {"command": f"./{name}", **extra}, {})
+    with bridge_for(entry, home=home) as bridge:
+        assert "t_echo" in bridge.list_tools()
 
 
 def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
