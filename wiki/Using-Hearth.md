@@ -283,6 +283,7 @@ else's text](MCP-Servers#after-someone-elses-text).
 
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
+It is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time. After the date it lists the
@@ -487,7 +488,8 @@ mode; listing them does not.
   The reminder then counts as shown, so no session shows it again (tried from
   WSL on Windows 11, #214). Where there is no way to show one
   (Linux without `notify-send`), the watcher does not start.
-  `hearth --doctor` says whether the watcher is running.
+  `hearth --doctor` says whether the watcher is running, and what is wrong
+  with the file of reminders if it cannot be read.
 - **When a repeat is missed.** It shows once, late, with the last time it was
   due, however many days it missed. Then it goes on from there. If a
   notification fails, the next session shows it, or the watcher shows the

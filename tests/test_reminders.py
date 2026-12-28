@@ -432,6 +432,58 @@ def test_a_file_that_is_not_json_is_left_alone(tmp_path: Path) -> None:
     assert path.read_text(encoding="utf-8") == "{ not json"
 
 
+CAFE = (
+    '{"version": 1, "next": 5, "reminders": [{"id": 4, "text": "café", '
+    '"due": "2026-12-10T09:00:00-05:00"}]}\r\n'
+)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # What Windows PowerShell 5.1 writes (#394): Set-Content -Encoding utf8,
+        b"\xef\xbb\xbf" + CAFE.encode("utf-8"),
+        # and > or Out-File.
+        b"\xff\xfe" + CAFE.encode("utf-16-le"),
+        b"\xfe\xff" + CAFE.encode("utf-16-be"),
+    ],
+    ids=["utf-8 with a mark", "utf-16 le", "utf-16 be"],
+)
+def test_a_file_with_a_byte_order_mark_is_read_and_written_back_without(
+    tmp_path: Path, data: bytes
+) -> None:
+    path = tmp_path / "reminders.json"
+    path.write_bytes(data)
+    assert [r.text for r in reminders.pending(path)] == ["café"]
+    assert path.read_bytes() == data  # only a change writes it back
+    reminders.add(path, "later", AT + timedelta(days=1), "", AT)
+    written = path.read_bytes()
+    assert written.startswith(b"{")
+    entries = json.loads(written.decode("utf-8"))["reminders"]
+    assert [entry["text"] for entry in entries] == ["café", "later"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        CAFE.encode("cp1252"),  # PowerShell's plain Set-Content
+        b"\xff\xfe" + CAFE.encode("utf-16-le")[:-1],  # cut off within a letter
+    ],
+    ids=["code page", "cut utf-16"],
+)
+def test_a_file_in_another_encoding_is_left_alone(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "reminders.json"
+    path.write_bytes(data)
+    problem = re.escape(f"{path} is not saved as UTF-8, so Hearth has left it as it is")
+    with pytest.raises(reminders.ReminderFileError, match=problem):
+        reminders.pending(path)
+    with pytest.raises(reminders.ReminderFileError, match=problem):
+        reminders.take_due(path, AT)
+    with pytest.raises(reminders.ReminderFileError, match=problem):
+        reminders.add(path, "x", AT + timedelta(hours=1), "", AT)
+    assert path.read_bytes() == data
+
+
 def test_a_lock_that_cannot_be_written_is_closed_and_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

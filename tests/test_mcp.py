@@ -297,6 +297,51 @@ def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) 
     assert "mcpServers" in load_config(path).errors[0]
 
 
+CAFE = '{"mcpServers": {"notes": {"command": "x", "instructions": "Café"}}}\r\n'
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        CAFE.encode("utf-8"),
+        # What Windows PowerShell 5.1 writes (#394): Set-Content -Encoding utf8,
+        b"\xef\xbb\xbf" + CAFE.encode("utf-8"),
+        # and > or Out-File.
+        b"\xff\xfe" + CAFE.encode("utf-16-le"),
+        b"\xfe\xff" + CAFE.encode("utf-16-be"),
+    ],
+    ids=["utf-8", "utf-8 with a mark", "utf-16 le", "utf-16 be"],
+)
+def test_a_file_is_read_with_or_without_a_byte_order_mark(
+    tmp_path: Path, data: bytes
+) -> None:
+    path = tmp_path / "mcp.json"
+    path.write_bytes(data)
+    config = load_config(path, {})
+    assert config.errors == []
+    assert [(s.name, s.instructions) for s in config.servers] == [("notes", "Café")]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        CAFE.encode("cp1252"),  # PowerShell's plain Set-Content
+        b"\xff\xfe" + CAFE.encode("utf-16-le")[:-1],  # cut off within a letter
+    ],
+    ids=["code page", "cut utf-16"],
+)
+def test_a_file_in_another_encoding_is_an_error_that_says_what_to_do(
+    tmp_path: Path, data: bytes
+) -> None:
+    path = tmp_path / "mcp.json"
+    path.write_bytes(data)
+    config = load_config(path, {})
+    assert config.servers == []
+    assert config.errors == [
+        f"{path}: not saved as UTF-8; open it in an editor and save it as UTF-8"
+    ]
+
+
 def test_without_the_extra_hearth_starts_and_names_the_install_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2978,6 +3023,35 @@ def test_slash_mcp_with_no_servers(settings: Settings, tmp_path: Path) -> None:
     agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui)
     cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
     assert "No MCP servers. List them in" in ui.out.getvalue()  # type: ignore[attr-defined]
+
+
+def test_all_that_reads_a_file_in_another_encoding_says_so(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEARTH_HOME", str(settings.home))
+    settings.home.mkdir(parents=True)
+    settings.mcp_config_path.write_bytes(CAFE.encode("cp1252"))
+    out = io.StringIO()
+    ui = cli.TerminalUI(out=out, color=False)
+    monkeypatch.setattr(cli, "TerminalUI", lambda: ui)
+
+    def said() -> str:
+        text = out.getvalue()
+        out.seek(0)
+        out.truncate()
+        return text
+
+    problem = f"{settings.mcp_config_path}: not saved as UTF-8"
+    assert cli.open_mcp(settings, ui) is None  # started without the servers
+    assert problem in said()
+    agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui)
+    cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
+    text = said()
+    assert problem in text and "No MCP servers" not in text
+    assert cli.main(["mcp", "login", "notes"]) == 1
+    assert problem in said()
+    assert cli.doctor_mcp(settings, ui) == 1
+    assert problem in said()
 
 
 def test_mcp_command_needs_a_known_oauth_server(
