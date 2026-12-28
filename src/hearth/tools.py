@@ -126,7 +126,7 @@ _QUOTES = re.compile(
     r"""\$?'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL
 )
 # Opens a heredoc, with the line that closes it.
-_HEREDOC_CLOSES = re.compile(r"(?<!<)<<-?[^\S\n]*[\"'\\]?(\w+)")
+_HEREDOC_CLOSES = re.compile(r"(?<!<)<<-?[^\S\n]*([\"'\\]?)(\w+)")
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
 _COMMAND_ENDS = re.compile(r"[\n;|&]")
@@ -135,12 +135,15 @@ _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
 _RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
 _ALL_OF_IT = re.compile(_EVERYTHING)
-# A program that takes a text and runs it.
-_RUNS_TEXT = re.compile(
-    r"(?<![\w.$-])((ba|da|z|k|a|c|tc|fi|pw|power)?sh|powershell|cmd|eval|su|trap|watch"
-    r"|wsl)(\.exe)?(?![\w./-])"
-)
-# After one of these, also with other words between, an rm in any other text counts.
+# Commands that only keep or print a text they are given. In no other text may an
+# rm be what it is about: a shell, `python -c` and `ssh` run theirs.
+_KEEPS_TEXT = {
+    "echo", "printf", "cat", "grep", "cd", "git add", "git commit", "git tag",
+    "git push", "git status", "git log", "gh pr", "gh issue",
+}  # fmt: skip
+# What bash runs inside a text, unless that is in single quotes.
+_RUNS_INSIDE = re.compile(r"(?<!\\)(\$\(|`)")
+# After one of these, also with other words between, an rm in such a text counts too.
 # After another word it is what the text is about: "Say that rm -r takes / too".
 _RUN_RM = WRAPPER_PROGRAMS | {
     "find", "docker", "podman", "kubectl", "docker-compose", "then", "do", "else",
@@ -156,9 +159,10 @@ def _unquoted(word: str) -> str:
     )
 
 
-def _heredocs(command: str) -> tuple[str, list[str]]:
-    """A command without the texts of its heredocs, and those texts. One that is
-    never closed stays in, as does a second one on the same line."""
+def _heredocs(command: str) -> tuple[str, list[tuple[str, bool]]]:
+    """A command without the texts of its heredocs, and those texts, each with
+    whether bash runs something in it. One that is never closed stays in, as
+    does a second one on the same line."""
     lines = command.split("\n")
     last = {line.strip("\t\r"): at for at, line in enumerate(lines)}
     kept, texts, at = [], [], 0
@@ -166,11 +170,12 @@ def _heredocs(command: str) -> tuple[str, list[str]]:
         kept.append(lines[at])
         at += 1
         opened = _HEREDOC_CLOSES.search(kept[-1])
-        if opened and last.get(opened[1], -1) >= at:
+        if opened and last.get(opened[2], -1) >= at:
             start = at
-            while lines[at].strip("\t\r") != opened[1]:
+            while lines[at].strip("\t\r") != opened[2]:
                 at += 1
-            texts.append("\n".join(lines[start:at]))
+            text = "\n".join(lines[start:at])
+            texts.append((text, not opened[1] and bool(_RUNS_INSIDE.search(text))))
             at += 1
     return "\n".join(kept), texts
 
@@ -185,14 +190,17 @@ def _removes_everything(command: str, about: bool = False, inside: int = 0) -> b
         word = _unquoted(found[1] or "")
         if not re.search(r"[\s;|&()<>]", word):
             return word
-        texts.append(word)
+        runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", found[1]))
+        texts.append((word, runs is not None))
         name = re.match(r"\w+=", word)  # as in `X="a b" rm`
         return f"{name[0] if name else ''}_"
 
-    command = _WORD.sub(plain, command)
-    runs_text = _RUNS_TEXT.search(command) is not None
-    for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
+    keeps_text = True
+    command = _REDIRECT.sub(" ", _WORD.sub(plain, command))
+    for one in _COMMAND_ENDS.split(command):
         words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
+        if words and _KEEPS_TEXT.isdisjoint((words[0], " ".join(words[:2]))):
+            keeps_text = False
         for at, word in enumerate(words):
             if not (rm := _RM_WORD.fullmatch(word)):
                 continue
@@ -207,7 +215,8 @@ def _removes_everything(command: str, about: bool = False, inside: int = 0) -> b
             break
     # Nobody writes a command in quotes inside quotes more than a few times.
     return inside < 4 and any(
-        _removes_everything(one, not runs_text, inside + 1) for one in texts
+        _removes_everything(text, (about or keeps_text) and not runs, inside + 1)
+        for text, runs in texts
     )
 
 

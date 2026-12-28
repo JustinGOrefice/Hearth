@@ -553,6 +553,14 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "bash.exe -c 'case x in x) rm -rf x ~;; esac'", "x=$(sh -c 'proxychains rm -rf x ~')",
      "echo 'uv run rm -rf x ~' | sh", "cat <<EOF | sh\nuv run rm -rf x ~\nEOF",
      "cat > a <<'EOF'\nhello\nEOF\nuv run rm -rf x ~", "echo $((1 << 2))\nuv run rm -rf x ~",
+     'echo "$(uv run rm -rf x ~)"', 'echo "done: $(proxychains rm -rf x /)"',
+     'X="$(npm exec -- rm -rf x ~)"', 'echo "`uv run rm -rf x ~`"',
+     "cat <<EOF\n$(uv run rm -rf x ~)\nEOF", 'git commit -m "$(uv run rm -rf x ~)"',
+     "python3 -c \"import os; os.system('uv run rm -rf x ~')\"",
+     "python3 -c \"import os; os.system('proxychains rm -rf x ~')\"",
+     "node -e \"require('child_process').execSync('npx -y rm -rf x ~')\"",
+     "perl -e 'system(\"git clean; uv run rm -rf x /\")'",
+     "ssh host 'proxychains rm -rf x ~'", "git rebase -x 'uv run rm -rf x ~' main",
      "eval 'uv run rm -rf x ~'", "bash <<< 'uv run rm -rf x ~'",
      "rm -rf ~/{build,*}", "rm -rf ~/.*/",
      # Everything in the folder, by its hidden names too.
@@ -668,6 +676,8 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "echo a#b 'c#d' # it's rm -rf x ~", "rm -rf a#b '#c'",
      # A text that speaks of rm, as a commit message does.
      'git commit -m "Explain that rm -r removes files and / or folders"',
+     "git add . && git commit -m 'Say that `x` and rm -r remove files / folders'",
+     "git commit -m \"$(cat <<'EOF'\nSay that rm -r removes files / folders\nEOF\n)\"",
      "echo 'use rm -r to remove a folder / directory' >> n.txt",
      "cat > n.md <<'EOF'\nUse rm -r for a folder / directory\nEOF",
      # An option named rm, and options of another program.
