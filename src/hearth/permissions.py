@@ -35,6 +35,7 @@ from .config import validate_mode
 from .tools import (
     COMPOUND,
     WILDCARD_MARK,
+    WRAPPER_PROGRAMS,
     Tool,
     bash_reads_otherwise,
     mark_wildcards,
@@ -173,22 +174,7 @@ SCRIPT_SUBCOMMANDS = {"run", "run-script", "rum", "urn"}
 CONTAINER_PROGRAMS = {
     "docker", "podman", "kubectl", "docker-compose", "podman-compose",
 }  # fmt: skip
-# Programs that only run the command given to them. "Always" for one of them
-# would cover every command there is, so it covers nothing. The list cannot
-# be complete: it holds the ones in common use. The first line is bash's own.
-WRAPPER_PROGRAMS = {
-    "!", "coproc", "source", ".", "trap",
-    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
-    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
-    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
-    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
-    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
-    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
-    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
-    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
-    "winpty", "gsudo", "runas", "forfiles", "conhost",
-}  # fmt: skip
-# Of those, the ones that only the shell runs. After `go run`, `.` is a folder,
+# Of WRAPPER_PROGRAMS, the ones that only the shell runs. After `go run`, `.` is a folder,
 # and after `bun run`, start is a script.
 SHELL_ONLY = {"!", "coproc", "source", ".", "trap", "start"}
 # These run a program with no subcommand: `pnpm bash` is `pnpm exec bash`. The

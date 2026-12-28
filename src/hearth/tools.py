@@ -101,54 +101,86 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
-# A quoted part of a command, also one that is never closed, or an escaped
-# character. A `;` in one ends no command.
-_QUOTED_PART = re.compile(r"""'([^']*)'?|"((?:\\.|[^"\\])*)"?|\\(.)""", re.DOTALL)
+# Programs that only run the command given to them. "Always" for one of them
+# would cover every command there is, so it covers nothing. The list cannot
+# be complete: it holds the ones in common use. The first line is bash's own.
+WRAPPER_PROGRAMS = {
+    "!", "coproc", "source", ".", "trap",
+    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
+    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
+    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
+    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
+    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
+    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
+    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
+    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
+    "winpty", "gsudo", "runas", "forfiles", "conhost",
+}  # fmt: skip
+# A comment, or a word of a command: quoted and plain parts with no space between
+# them. A quote may be left open.
+_WORD = re.compile(
+    r"""(?<!\S)\#[^\n]* | ( (?: '[^']*'? | "(?:\\.|[^"\\])*"? | \\. | [^\s\\'";|&()<>] )+ )""",
+    re.DOTALL | re.VERBOSE,
+)
+_QUOTES = re.compile(r"""'([^']*)'?|"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""", re.DOTALL)
+_HEREDOC = re.compile(r"<<(?!<)[^\n]*\n")
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
-_COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
-_RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
-_ALL_OF_IT = re.compile(_EVERYTHING)
+_COMMAND_ENDS = re.compile(r"[\n;|&]")
 _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 # rm, also as /bin/rm, and what it begins after when that is no space: `$(rm`.
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
-# What rm still runs after, with other words between. After any other program it
-# is part of a text, as in `git commit -m "Say that rm -r takes / too"`.
-_RUN_OTHERS = {
-    "sudo", "doas", "env", "xargs", "nohup", "time", "timeout", "nice", "ionice",
-    "command", "exec", "eval", "busybox", "find", "docker", "podman", "kubectl",
-    "docker-compose", "ssh", "wsl", "then", "do", "else", "if", "elif", "while",
-    "until",
+_RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
+_ALL_OF_IT = re.compile(_EVERYTHING)
+# After one of these, also with other words between, an rm in a text runs. After
+# another word it is what the text is about: "Say that rm -r takes / too".
+_RUN_RM = WRAPPER_PROGRAMS | {
+    "find", "docker", "podman", "kubectl", "docker-compose", "then", "do", "else",
+    "if", "elif", "while", "until",
 }  # fmt: skip
 
 
-def _removes_everything(text: str) -> bool:
-    """Whether an rm that takes folders has the whole disk or home folder among
-    the names it is given, as in `rm -rf build ~`."""
-    inside: list[str] = []
+def _unquoted(word: str) -> str:
+    """A word of a command as bash hands it on."""
+    return _QUOTES.sub(
+        lambda part: part[1] or re.sub(r"\\(.)", r"\1", part[2] or "") or part[3] or "",
+        word,
+    )
 
-    def unquoted(part: re.Match[str]) -> str:
-        words = part[1] or part[2] or part[3] or ""
-        if not re.search(r"[\s;|&()<>#]", words):
-            return words
-        inside.append(words)  # it may be a command itself, as after `sh -c`
+
+def _removes_everything(command: str, inside: int = 0) -> bool:
+    """Whether an rm that takes folders has the whole disk or home folder among
+    the names it is given, as in `rm -rf build ~`. inside: how many quotes or
+    heredocs the text is in. It may be a command too, as after `sh -c`."""
+    texts: list[str] = []
+    if not inside and (here := _HEREDOC.search(command)):
+        texts.append(command[here.end() :])
+        command = command[: here.end()]
+
+    def plain(found: re.Match[str]) -> str:
+        word = _unquoted(found[1] or "")
+        if not re.search(r"[\s;|&()<>]", word):
+            return word
+        texts.append(word)
         return "_"
 
-    text = _QUOTED_PART.sub(unquoted, text)
-    for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
-        words = [w for w in command.split() if not _ASSIGNMENT.fullmatch(w)]
+    command = _REDIRECT.sub(" ", _WORD.sub(plain, command))
+    for one in _COMMAND_ENDS.split(command):
+        words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
         for at, word in enumerate(words):
             if not (rm := _RM_WORD.fullmatch(word)):
                 continue
             before = words[at - 1] if at else "{"
-            others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_OTHERS
-            if rm[1] or others or before[-1] in "({`!":
-                names = words[at + 1 :]
-                if any(map(_RECURSIVE.match, names)):
-                    if any(map(_ALL_OF_IT.match, names)):
-                        return True
-                break
-    return any(map(_removes_everything, inside))
+            others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_RM
+            if inside and not (rm[1] or others or before[-1] in "({`!"):
+                continue
+            names = words[at + 1 :]
+            if any(map(_RECURSIVE.match, names)):
+                if any(map(_ALL_OF_IT.match, names)):
+                    return True
+            break
+    # Nobody writes a command in quotes inside quotes more than a few times.
+    return inside < 4 and any(_removes_everything(one, inside + 1) for one in texts)
 
 
 # mkfs formats a disk, so it is never run either. A command that only reads,
@@ -1394,8 +1426,11 @@ class BashTool(Tool):
         if any(
             p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
         ) or (
-            _removes_everything(command)
-            or (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            (
+                _removes_everything(command)
+                or _FORMATS_DISK.search(command)
+                or _FORMATS_DISK.search(bare)
+            )
             and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"

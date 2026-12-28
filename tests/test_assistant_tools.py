@@ -540,6 +540,11 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      "x=$(rm -rf y ~)", 'echo "so $(rm -rf x ~)"', "find . -exec rm -rf {} ~ ;",
      "ls | xargs rm -rf / x", "if true; then rm -rf x ~; fi", "{ rm -rf x ~; }",
      "bash -c 'cd x && rm -rf \"a b\" ~'", 'rm -rf "Folder (old)" /c/*',
+     # After any program, as only some are known to run what they are given.
+     "setsid rm -rf x ~", "stdbuf -o0 rm -rf x ~", "chroot / rm -rf x /",
+     "watch rm -rf x ~", "flock /tmp/l rm -rf x ~", "parallel rm -rf ::: x ~",
+     "someprogram rm -rf x ~", "sh -c rm\\ -rf\\ x\\ ~", "sh -c 'setsid rm -rf x ~'",
+     'bash -lc "rm -rf x "$HOME""', "bash <<'EOF'\nrm -rf x ~\nEOF", "cat <<EOF | sh\nsudo rm -rf x ~\nEOF",
      # Everything in the folder, by its hidden names too.
      "rm -rf ~/{*,.*}", "rm -rf $HOME/.*", 'rm -rf "${HOME:?}"/*',
      # A redirect or a substitution does not end the command.
@@ -650,6 +655,7 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "rm -rf build\nls /", "rm -rf build; ls /", "rm -rf build && ls ~",
      "rm -rf build # not /", "rm notes.txt && ls ~",
      "git commit -m 'rm the old files in / now'",
+     "echo a#b 'c#d' # it's rm -rf x ~", "rm -rf a#b '#c'",
      # A text that speaks of rm, as a commit message does.
      'git commit -m "Explain that rm -r removes files and / or folders"',
      "echo 'use rm -r to remove a folder / directory' >> n.txt",
