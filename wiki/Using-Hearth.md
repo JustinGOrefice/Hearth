@@ -42,7 +42,8 @@ A block or a paste that begins with `/`, such as a path, is a message:
 commands are one line on their own. Code pasted into a block keeps its
 docstrings: an indented `"""` does not end the block, and neither does one
 with more of the paste after it. Ctrl-C drops a message that is not sent
-yet. Lines piped to `hearth` are still a turn each.
+yet. Lines piped to `hearth` are still a turn each, and are read in the same
+encodings as text piped to `hearth -p`, below.
 
 **Picking a conversation up again.** Each conversation is saved after every
 turn, so quitting does not lose it:
@@ -92,7 +93,11 @@ The first 4,000 and the last 2,000 are kept. Twice as much was tried: with
 it, Qwen3.5-4B-NPU answered wrongly in 3 of the 9 logs whose error was in
 the text it got. At 6,000 it was right in all 7 such logs. When the error
 was in the part left out, it said so (#185).
-The text is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+The text is read as UTF-8, with or without a byte order mark, or as UTF-16 when
+it starts with that mark, whatever the system's own encoding is. On Windows, a
+line that is not UTF-8 is read in the system's code page, as older programs
+write it. UTF-8 with a character cut in two, as `head -c 6000 log.txt` can leave
+it, is still read as UTF-8.
 
 - **Permissions.** With the input piped in, nobody can answer a permission
   prompt, so in `ask` mode whatever would ask is refused, and the model goes

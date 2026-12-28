@@ -1,23 +1,28 @@
 """Tests for the terminal interface."""
 
+import codecs
 import io
 import json
+import locale
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
 import httpx
 import pytest
 
-from hearth import cli
+from hearth import cli, sessions
 from hearth.agent import Agent
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ServerError
+from hearth.mcp_tools import Form, FormField
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import COMBAT_SECTION
 from hearth.tools import BashTool, WebSearchTool, WriteFileTool, search_backend
@@ -1249,7 +1254,11 @@ def test_a_typed_byte_that_is_not_utf8_does_not_end_the_session(
     typed = io.BytesIO(b"read caf\xe9.txt\nthanks\n")
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(typed, encoding="utf-8"))
     assert cli.main(["--cwd", str(tmp_path)]) == 0
-    assert asked == ["read caf\ufffd.txt", "thanks"]
+    # On Windows such a line is in the system's code page (#401).
+    name = "caf\ufffd.txt"
+    if os.name == "nt":
+        name = b"caf\xe9.txt".decode(locale.getencoding(), "replace")
+    assert asked == [f"read {name}", "thanks"]
 
 
 # Messages of several lines (#162)
@@ -1683,8 +1692,14 @@ class Unreadable(io.StringIO):
         # Windows PowerShell's > writes UTF-16 with a byte order mark.
         (as_stdin("café\r\nline 2\r\n".encode("utf-16")), "café\r\nline 2"),
         (as_stdin(b"\xfe\xff" + "café".encode("utf-16-be")), "café"),
-        # Bytes that are no text are shown as such, not a reason to stop.
-        (as_stdin(b"ok \xff\xfa end"), "ok �� end"),
+        # Bytes that are no text are shown as such, not a reason to stop. On
+        # Windows they are taken for the system's code page (#401).
+        (
+            as_stdin(b"ok \xff\xfa end"),
+            b"ok \xff\xfa end".decode(locale.getencoding(), "replace")
+            if os.name == "nt"
+            else "ok �� end",
+        ),
         # A stand-in with no bytes under it gives its text.
         (io.StringIO("plain text\n"), "plain text"),
     ],
@@ -1772,6 +1787,324 @@ def test_main_one_shot_without_piped_input_sends_the_prompt_alone(
     monkeypatch.setattr(sys, "stdin", Terminal("y\n"))
     assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
     assert asked == ["hi"]
+
+
+def test_piped_input_in_the_code_page_is_read_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As `type notes.txt | hearth -p "sum it up"` sends an older file.
+    on_windows(monkeypatch, "cp1252")
+    data = "● café\r\n".encode() + "“café”\r\n".encode("cp1252")
+    assert cli.piped_input(as_stdin(data)) == "● café\r\n“café”"
+
+
+@pytest.mark.parametrize("code_page", ["cp1252", "cp932"])
+@pytest.mark.parametrize(
+    ("data", "text"),
+    [
+        # `head -c`: the last line can be a short one.
+        ("ok\n東京都".encode()[:-1], "ok\n東京\ufffd"),
+        ("Un café crème".encode()[:-3], "Un café cr\ufffd"),
+        # `tail -c`, and a stray byte in a long line.
+        ("東京都の天気は晴れです。".encode()[2:], "\ufffd京都の天気は晴れです。"),
+        (b"\xff".join(["東京都の天気".encode()] * 2), "東京都の天気\ufffd東京都の天気"),
+    ],
+)
+def test_piped_utf8_with_a_character_cut_in_two_is_still_utf8(
+    monkeypatch: pytest.MonkeyPatch, code_page: str, data: bytes, text: str
+) -> None:
+    # One bad byte had its whole line read in the code page, and garbled.
+    on_windows(monkeypatch, code_page)
+    assert cli.piped_input(as_stdin(data)) == text
+
+
+@pytest.mark.parametrize("end", ["", "\n"])
+@pytest.mark.parametrize(
+    ("code_page", "line"),
+    [
+        ("cp1252", "Un café"),
+        # The first two bytes are a character of UTF-8 too.
+        ("cp949", "찾기"),
+        ("cp936", "一次"),
+        # All but the first byte are UTF-8.
+        ("cp932", "どれか"),
+    ],
+)
+def test_a_short_piped_line_in_the_code_page_is_not_taken_for_utf8(
+    monkeypatch: pytest.MonkeyPatch, code_page: str, line: str, end: str
+) -> None:
+    on_windows(monkeypatch, code_page)
+    data = f"{line}{end}".encode(code_page)
+    assert cli.piped_input(as_stdin(data)) == line
+
+
+# Lines piped in without -p (#401)
+
+
+class Pipe(io.RawIOBase):
+    """A pipe that hands over at most step bytes at each read."""
+
+    def __init__(self, data: bytes, step: int) -> None:
+        self.data, self.step = data, step
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        chunk = self.data[: min(self.step, len(buffer))]
+        self.data = self.data[len(chunk) :]
+        buffer[: len(chunk)] = chunk
+        return len(chunk)
+
+
+def pipe_in(
+    monkeypatch: pytest.MonkeyPatch, data: bytes, step: int = io.DEFAULT_BUFFER_SIZE
+) -> None:
+    """Pipe data to Hearth where Python reads a pipe as cp1252."""
+    stream = io.TextIOWrapper(io.BufferedReader(Pipe(data, step)), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", stream)
+
+
+def on_windows(monkeypatch: pytest.MonkeyPatch, code_page: str) -> None:
+    """Decode lines as on Windows with this code page, on any system."""
+    monkeypatch.setattr("locale.getencoding", lambda: code_page)
+    monkeypatch.setattr(cli, "decode_line", partial(cli.decode_line, windows=True))
+
+
+@pytest.fixture
+def asked(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What main() sends to a fake Lemonade: the last message of each request."""
+    asked: list[str] = []
+    lemonade = fake_lemonade(asked=asked)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    return asked
+
+
+@pytest.mark.parametrize("step", [1, io.DEFAULT_BUFFER_SIZE])
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [
+        (b"", "utf-8"),
+        (codecs.BOM_UTF8, "utf-8"),
+        # What Windows PowerShell's > writes, and the other byte order.
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ],
+)
+def test_piped_lines_are_read_whatever_the_systems_encoding(
+    settings: Settings,
+    asked: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mark: bytes,
+    encoding: str,
+    step: int,
+) -> None:
+    # `Résumé` reached the model as `RÃ©sumÃ©`, and the closing curly quote,
+    # whose last byte is nothing in cp1252, ended the session. In UTF-16, both
+    # bytes of the ਊ are those of a line break. The long line ends in a later
+    # read than it starts in.
+    lines = ["Résumé", "the “end”", "日本 ● ਊ", "é" * 9_000, "thanks"]
+    data = mark + "".join(f"{line}\r\n" for line in lines).encode(encoding)
+    pipe_in(monkeypatch, data, step)
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    assert asked == lines
+    [path] = sessions.files(settings.sessions_path)
+    messages = sessions.load(path).messages
+    assert [m["content"] for m in messages if m["role"] == "user"] == lines
+
+
+@pytest.mark.parametrize(
+    ("code_page", "line"),
+    [
+        ("cp1252", "the “café”"),
+        # The second byte of 表 and of ソ is a backslash's.
+        ("cp932", "表示 ソフト ソ"),
+    ],
+)
+def test_a_piped_line_that_is_not_utf8_is_in_the_code_page_on_windows(
+    asked: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code_page: str,
+    line: str,
+) -> None:
+    # As `type notes.txt | hearth` sends it. The lines around it stay UTF-8.
+    on_windows(monkeypatch, code_page)
+    data = b"\n".join(["● one".encode(), line.encode(code_page), "● two".encode()])
+    pipe_in(monkeypatch, data)
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    assert asked == ["● one", line, "● two"]
+
+
+def test_a_byte_that_no_encoding_has(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = b"caf\xe9 \x9d\n"
+    # As Python gives it in a file's name (#395).
+    kept = cli.decode_line(line, "surrogateescape", windows=False)
+    assert kept == "caf\udce9 \udc9d\n"
+    monkeypatch.setattr("locale.getencoding", lambda: "cp1252")
+    assert cli.decode_line(line, "surrogateescape", windows=True) == "café \ufffd\n"
+    cut = "東京".encode()[:-1]
+    assert cli.decode_line(cut, "surrogateescape", windows=True) == "東\ufffd"
+
+
+def test_a_byte_order_mark_counts_only_at_the_start() -> None:
+    late = cli.PipedDecoder("replace")
+    assert late.decode(b"one\n") == "one\n"
+    line = codecs.BOM_UTF16_LE + b"two\n"
+    assert late.decode(line) == cli.decode_line(line, "replace")
+    wide = cli.PipedDecoder("replace")
+    assert wide.decode("\ufeffone\n".encode("utf-16-le")) == "one\n"
+    assert wide.decode("\ufefftwo\n".encode("utf-16-le")) == "\ufefftwo\n"
+
+
+PIPED_SCRIPT = """
+import sys
+
+from hearth import cli
+from hearth.llm import LemonadeClient
+from tests.test_assistant_cli import fake_lemonade
+
+asked = []
+lemonade = fake_lemonade(asked=asked)
+cli.connect = lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade)
+code = cli.main([])
+print("ASKED", ascii(asked))
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+def test_a_program_can_wait_for_each_answer_before_it_writes(
+    settings: Settings, tmp_path: Path, encoding: str
+) -> None:
+    # The pipe stays open all the while. Read before the prompt is there, or
+    # for more than one line, it would leave both sides waiting for ever.
+    script = tmp_path / "piped.py"
+    script.write_text(PIPED_SCRIPT, encoding="utf-8")
+    root = str(Path(__file__).parents[1])
+    child = subprocess.Popen(
+        [sys.executable, str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        cwd=tmp_path,
+        # A pipe is cp1252 on every system then, as it is on Windows.
+        env={**os.environ, "PYTHONPATH": root, "PYTHONIOENCODING": "cp1252"},
+    )
+    assert child.stdin and child.stdout
+    stop = threading.Timer(60, child.kill)
+    stop.start()
+    prompt = "› ".encode()
+    mark = "\ufeff" if encoding == "utf-16-le" else ""
+    lines = ["Résumé", "the “end”", "thanks"]
+    try:
+        for number, line in enumerate(lines):
+            shown = b""
+            while not shown.endswith(prompt) and (byte := child.stdout.read(1)):
+                shown += byte
+            assert shown.endswith(prompt), (line, shown.decode())
+            assert (b"Hello from the NPU" in shown) == (number > 0)
+            child.stdin.write(f"{mark}{line}\r\n".encode(encoding))
+            child.stdin.flush()
+            mark = ""
+        rest = child.communicate()[0].decode()
+    finally:
+        stop.cancel()
+        child.kill()
+    assert child.returncode == 0, rest
+    assert f"ASKED {ascii(lines)}" in rest
+
+
+def test_piped_input_is_not_read_before_a_line_is_asked_for(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `hearth --doctor` can be started with a pipe that nobody writes to.
+    class Silent(Pipe):
+        def readinto(self, buffer: Any) -> int:
+            raise AssertionError("standard input was read")
+
+    silent = io.TextIOWrapper(io.BufferedReader(Silent(b"", 1)), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", silent)
+    monkeypatch.setattr(cli, "doctor", lambda settings, ui: 0)
+    assert cli.main(["--doctor"]) == 0
+
+
+def test_piped_lines_answer_what_hearth_asks(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The --resume menu, a permission question and the messages each take
+    # their line from the same pipe.
+    asked: list[str] = []
+    plain = fake_lemonade(asked=asked)
+    note = json.dumps({"path": "note.txt", "content": "hi"})
+    write = {
+        "index": 0,
+        "id": "c1",
+        "function": {"name": "write_file", "arguments": note},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = plain.handle_request(request)
+        chat = request.url.path.endswith("/chat/completions")
+        if not chat or asked[-1] != "Write a note":
+            return answer
+        chunk = {"choices": [{"index": 0, "delta": {"tool_calls": [write]}}]}
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n")
+
+    lemonade = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=lemonade),
+    )
+    pipe_in(monkeypatch, b"hello\n")
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    pipe_in(monkeypatch, "1\r\nWrite a note\r\ny\r\nthanks\r\n".encode("utf-16"))
+    assert cli.main(["--cwd", str(tmp_path), "--resume"]) == 0
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hi"
+    [path] = sessions.files(settings.sessions_path)
+    messages = sessions.load(path).messages
+    texts = [m["content"] for m in messages if m["role"] == "user"]
+    assert texts == ["hello", "Write a note", "thanks"]
+
+
+def test_piped_lines_fill_in_a_form(
+    ui: cli.TerminalUI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe_in(monkeypatch, "Zoë\r\ny\r\n".encode("utf-16"))
+    cli.set_up_stdin()
+    form = Form("srv", "book", "Who for?", (FormField("name", "Name", "text"),))
+    assert ui.ask_form(form) == {"name": "Zoë"}
+
+
+def test_a_terminal_keeps_its_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Typed(io.TextIOWrapper):
+        def isatty(self) -> bool:
+            return True
+
+    stream = Typed(io.BytesIO(b"caf\xe9\n"), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", stream)
+    cli.set_up_stdin()
+    assert sys.stdin is stream and stream.encoding == "cp1252"
+    assert stream.readline() == "café\n"
+
+
+def test_main_without_a_real_standard_input(
+    asked: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Résumé\nthanks\n"))
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    assert asked == ["Résumé", "thanks"]
+    # None at all, as with `hearth <&-`: input() raised "lost sys.stdin".
+    for args in ([], ["-p", "hi"]):
+        monkeypatch.setattr(sys, "stdin", None)
+        assert cli.main(["--cwd", str(tmp_path), *args]) == 0
+    assert asked == ["Résumé", "thanks", "hi"]
 
 
 # -- reminders (#166) ----------------------------------------------------------
