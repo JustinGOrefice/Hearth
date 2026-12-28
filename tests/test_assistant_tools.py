@@ -35,7 +35,10 @@ from hearth.tools import (
     WebFetchTool,
     WebSearchTool,
     WriteFileTool,
+    _clean_pattern,
     _expand_braces,
+    _is_root,
+    _split_pattern,
     _walk_files,
     _without_colons,
     bash_folder,
@@ -2551,6 +2554,404 @@ def test_glob_takes_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
     ]:
         out = GlobTool().run({"pattern": pattern, "path": path}, ctx)
         assert out == "No files matched.", (pattern, path)
+
+
+def call_as_the_agent(tool: Tool, args: dict[str, Any], ctx: ToolContext) -> str:
+    """The result of a call that is corrected and checked before it is run."""
+    args, _ = tool.repair(args, ctx)
+    tool.check_args(args, ctx)
+    return tool.run(args, ctx)
+
+
+# A pattern as a model writes it, with WORK for the working directory, and the
+# one that found those files before #388.
+SAME_PATTERNS = [
+    ("./src/*.py", "src/*.py"),
+    ("././src/app.py", "src/app.py"),
+    ("./**/*.py", "**/*.py"),
+    ("./*.py", "*.py"),
+    ("./{src,docs}/a*.py", "src/a*.py"),
+    ("{./src,./docs}/a*.py", "src/a*.py"),
+    ("WORK/src/*.py", "src/*.py"),
+    ("WORK/src/app.py", "src/app.py"),
+    ("WORK/**/*.py", "**/*.py"),
+    *([(r"src\*.py", "src/*.py"), (r".\src\**\*.py", "src/**/*.py"),
+       (r"WORK\src\*.py", "src/*.py")] if os.name == "nt" else []),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("pattern", "same"),
+    [
+        *SAME_PATTERNS,
+        ("src/../*.py", "*.py"),
+        ("/src/*.py", "src/*.py"),  # made up: there is no /src
+        ("../work/src/*.py", "src/*.py"),
+    ],
+)
+def test_glob_reads_a_pattern_as_models_write_it(
+    pattern: str, same: str, ctx: ToolContext
+) -> None:
+    # They found nothing, and the model could say there are no such files (#388).
+    make_tree(ctx.cwd, "top.py", "src/app.py", "src/pkg/mod.py", "docs/b.md")
+    pattern = pattern.replace("WORK", str(ctx.cwd))
+    expected = GlobTool().run({"pattern": same}, ctx)
+    assert expected != NO_FILES
+    assert call_as_the_agent(GlobTool(), {"pattern": pattern}, ctx) == expected
+
+
+@pytest.mark.parametrize(
+    ("include", "same"), [*SAME_PATTERNS, ("**/*.{py,md}", "*.{py,md}")]
+)
+def test_grep_reads_include_as_glob_reads_its_pattern(
+    include: str, same: str, ctx: ToolContext
+) -> None:
+    # With a slash in it, it was compared with the file's name alone (#388).
+    make_tree(ctx.cwd, "top.py", "src/app.py", "src/pkg/mod.py", "docs/b.md")
+    include = include.replace("WORK", str(ctx.cwd))
+    listed = GlobTool().run({"pattern": same}, ctx).splitlines()[:-1]
+    out = GrepTool().run({"pattern": "x", "include": include}, ctx)
+    assert listed and sorted(out.splitlines()) == sorted(
+        f"{f}:1: x = 1" for f in listed
+    )
+
+
+@pytest.mark.parametrize(
+    ("include", "path", "expected"),
+    [
+        # From the folder searched, or from the names a search of it gives...
+        ("pkg/*.py", "src", ["src/pkg/mod.py"]),
+        ("src/pkg/*.py", "src", ["src/pkg/mod.py"]),
+        ("NOTES/lists/*.md", "NOTES", ["NOTES/lists/todo.md"]),
+        # ...but only when it begins as those do, and no file matches inside.
+        ("*/app.py", "src", []),
+        ("in/in/*.py", "in/in", ["in/in/in/in/deep.py"]),
+        # One file.
+        ("src/app.py", "src/app.py", ["src/app.py"]),
+        ("*.py", "src/app.py", ["src/app.py"]),
+        ("src/**/*.py", "src/pkg/mod.py", ["src/pkg/mod.py"]),
+        ("WORK/src/*.py", "src/app.py", ["src/app.py"]),
+        ("docs/*.py", "src/app.py", []),
+        ("*.md", "src/app.py", []),
+    ],
+)  # fmt: skip
+def test_grep_include_with_a_path(
+    include: str, path: str, expected: list[str], ctx: ToolContext
+) -> None:
+    make_tree(ctx.cwd, "top.py", "src/app.py", "src/pkg/mod.py")
+    make_tree(ctx.cwd, "in/in/a.py", "in/in/in/in/deep.py")
+    notes = ctx.cwd.parent / "notes"
+    make_tree(notes, "todo.md", "lists/todo.md")
+
+    def named(text: str) -> str:
+        return text.replace("WORK", ctx.cwd.as_posix()).replace(
+            "NOTES", notes.as_posix()
+        )
+
+    args = {"pattern": "x", "include": named(include), "path": named(path)}
+    out = GrepTool().run(args, ctx)
+    if expected:
+        assert out.splitlines() == [f"{named(name)}:1: x = 1" for name in expected]
+    else:
+        assert out.startswith("No matches in 0 files.")
+
+
+def test_grep_include_with_a_whole_path_as_the_model_was_shown_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A project reached through a link, a path as bash prints it, and ~/. The
+    # files were compared with where the folder really is, and none matched.
+    real, link = tmp_path / "real [1]", tmp_path / "link"
+    make_tree(real, "top.py", "src/app.py", "src/pkg/app.py")
+    if os.name == "nt":  # a symlink needs a right that few users have there
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(link))
+    ctx = ToolContext(cwd=link, memory_path=tmp_path / "memory.md")
+    starts = [link.as_posix(), str(link), "~", f"{link.as_posix()}/src/.."]
+    if os.name == "nt":
+        starts.append(f"/{link.drive[0].lower()}{link.as_posix()[2:]}")
+    for start in starts:
+        for include, names in [
+            ("src/*.py", ["src/app.py", "src/pkg/app.py"]),
+            ("src/app.py", ["src/app.py"]),  # one file, and no other of its name
+            ("nowhere/*.py", []),
+        ]:
+            args = {"pattern": "x", "include": f"{start}/{include}"}
+            out = GrepTool().run(args, ctx).splitlines()
+            wanted = [f"{name}:1: x = 1" for name in names]
+            assert out == wanted if names else out[0].startswith("No matches in 0")
+
+
+@pytest.mark.parametrize(
+    ("args", "moved", "expected"),
+    [
+        ({"pattern": "../*.pdf"}, {"pattern": "*.pdf", "path": ".."},
+         ["docs/a.pdf", "docs/old/b.pdf"]),
+        ({"pattern": "../docs/a.pdf"}, {"pattern": "a.pdf", "path": "../docs"},
+         ["docs/a.pdf"]),
+        ({"pattern": "../docs/**/b.*"}, {"pattern": "**/b.*", "path": "../docs"},
+         ["docs/old/b.pdf"]),
+        ({"pattern": "OUT/docs/{a,c}.pdf"}, {"pattern": "{a,c}.pdf", "path": "OUT/docs"},
+         ["docs/a.pdf"]),
+        ({"pattern": "~/docs/a*"}, {"pattern": "a*", "path": "~/docs"}, ["docs/a.pdf"]),
+        # From the path given, unless the pattern is a whole path.
+        ({"pattern": "../../docs/a*", "path": "src"},
+         {"pattern": "a*", "path": "src/../../docs"}, ["docs/a.pdf"]),
+        ({"pattern": "OUT/docs/a*", "path": "src"},
+         {"pattern": "a*", "path": "OUT/docs"}, ["docs/a.pdf"]),
+        ({"pattern": "~/docs/a*", "path": "src"},
+         {"pattern": "a*", "path": "~/docs"}, ["docs/a.pdf"]),
+    ],
+)  # fmt: skip
+def test_glob_searches_the_folder_a_pattern_leads_to(
+    args: dict[str, Any],
+    moved: dict[str, Any],
+    expected: list[str],
+    ctx: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Before the permission check, so that it sees the folder, as the user does.
+    outside = ctx.cwd.parent
+    make_tree(outside, "docs/a.pdf", "docs/old/b.pdf", "work/src/app.py")
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(outside))
+    args, moved = (
+        {k: v.replace("OUT", outside.as_posix()) for k, v in given.items()}
+        for given in (args, moved)
+    )
+    assert GlobTool().repair(args, ctx) == (moved, "")
+    assert GlobTool().repair(moved, ctx) == (moved, "")
+    assert GlobTool().summary(moved) == f"{moved['pattern']} in {moved['path']}"
+    *found, _ = call_as_the_agent(GlobTool(), args, ctx).splitlines()
+    assert sorted(found) == [f"{outside.as_posix()}/{name}" for name in expected]
+
+
+def test_glob_corrects_or_reports_the_folder_a_pattern_leads_to(
+    ctx: ToolContext,
+) -> None:
+    make_tree(ctx.cwd, "src/app.py")
+    glob = GlobTool()
+    note = "(There is no folder at /x/src; used src instead.)"
+    for args in (
+        {"pattern": "/x/src/*.py"},
+        {"pattern": "/x/src/*.py", "path": "/x/src"},
+    ):
+        assert glob.repair(args, ctx) == ({"pattern": "*.py", "path": "src"}, note)
+    for pattern in ("../gone/*.py", f"{ctx.cwd.as_posix()}/gone/*.py"):
+        with pytest.raises(ToolError, match="no such folder: .*gone"):
+            call_as_the_agent(glob, {"pattern": pattern}, ctx)
+    # One inside the folder searched is part of the pattern.
+    assert call_as_the_agent(glob, {"pattern": "gone/*.py"}, ctx) == NO_FILES
+    assert glob.summary({"pattern": "gone/*.py"}) == "gone/*.py"
+
+
+@pytest.mark.parametrize(
+    "path", ["backend", "WORK/backend", "OUT/other", "/x/gone", "//server/share"]
+)
+@pytest.mark.parametrize("folder", ["/src", "/x/src", "WORK/gone/src"])
+def test_glob_does_not_leave_the_path_given_for_a_made_up_folder(
+    folder: str, path: str, ctx: ToolContext
+) -> None:
+    # /src beside backend was corrected to the project's own src, and the model
+    # was not told that the path it gave was left out.
+    outside = ctx.cwd.parent
+    make_tree(ctx.cwd, "src/app.py", "backend/src/server.py")
+    make_tree(outside, "other/src/main.py")
+    folder, path = (
+        text.replace("WORK", ctx.cwd.as_posix()).replace("OUT", outside.as_posix())
+        for text in (folder, path)
+    )
+    for rest in ("*.py", "**/*.py"):
+        args = {"pattern": f"{folder}/{rest}", "path": path}
+        moved = {"pattern": rest, "path": folder}
+        assert GlobTool().repair(args, ctx) == (moved, "")
+        with pytest.raises(ToolError, match="no such folder: .*src"):
+            call_as_the_agent(GlobTool(), args, ctx)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "used"),
+    [
+        ("/src/*.py", ".", "src"),
+        ("/src/*.py", "WORK", "src"),
+        ("/src/*.py", "src", "src"),
+        ("/x/backend/src/*.py", "backend", "backend/src"),
+        ("/x/backend/src/*.py", "/x/backend", "backend/src"),  # corrected as well
+        ("../backend/*.py", "/x/src", "backend"),  # leads out of the path itself
+    ],
+)
+def test_glob_corrects_a_folder_that_a_path_given_allows(
+    pattern: str, path: str, used: str, ctx: ToolContext
+) -> None:
+    make_tree(ctx.cwd, "src/app.py", "backend/src/server.py")
+    args = {"pattern": pattern, "path": path.replace("WORK", str(ctx.cwd))}
+    fixed, note = GlobTool().repair(args, ctx)
+    assert fixed == {"pattern": "*.py", "path": used}
+    assert f"used {used} instead" in note
+
+
+def test_glob_leaves_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
+    # Beside the folder it begins with, it is matched as before (#355). Split,
+    # t*.md would find lists/old/todo.md too, and not lists/tx/a.md.
+    notes = ctx.cwd.parent / "notes"
+    make_tree(notes, "lists/todo.md", "lists/tx/a.md", "lists/old/todo.md")
+    whole = notes.as_posix()
+    either = f"{ctx.cwd.parent.as_posix()}/{{notes,gone}}"
+    for pattern in (f"{whole}/lists/t*.md", f"{either}/lists/t*.md"):
+        args = {"pattern": pattern, "path": str(notes)}
+        assert GlobTool().repair(args, ctx) == (args, "")
+        *found, _ = call_as_the_agent(GlobTool(), args, ctx).splitlines()
+        assert sorted(found) == [f"{whole}/lists/todo.md", f"{whole}/lists/tx/a.md"]
+
+
+@pytest.mark.parametrize("path", [None, "src"])
+@pytest.mark.parametrize(
+    "pattern",
+    ["/**/*.py", "/*.py", "/app.py", "/{src,docs}/*.py", "/src/../*.py",
+     "../" * 60 + "*.py", "~/../*.py",
+     *(["C:/*.py", r"C:\**\*.py", "C:/src/../*.py", "/.../*.py", "C:/.../*.py",
+        "C:/ /*.py", "/mnt/c/**/*.py", "/mnt/*.py", "/c/.../*.py"]
+       if os.name == "nt" else [])],
+)  # fmt: skip
+def test_glob_does_not_search_the_whole_disk_for_a_pattern(
+    pattern: str, path: str | None, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, "src/app.py")
+    monkeypatch.setattr("hearth.tools._walk_files", Mock(side_effect=AssertionError))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, f"{ctx.cwd.anchor}home")
+    args = {"pattern": pattern} | ({"path": path} if path else {})
+    assert GlobTool().repair(args, ctx) == (args, "")
+    with pytest.raises(
+        ToolError, match="whole disk. Give the folder to search in path"
+    ):
+        GlobTool().check_args(args, ctx)
+
+
+@pytest.mark.parametrize(
+    ("folder", "root"),
+    [
+        ("/", True),
+        ("/src/..", True),
+        ("/src", False),
+        ("/.../src", False),
+        # Windows drops dots and spaces from the end of a name...
+        ("/...", os.name == "nt"),
+        ("/. .", os.name == "nt"),
+        ("/src/../ ", os.name == "nt"),
+        # ...and WSL's bash has its drives there. Elsewhere it is a folder.
+        ("/mnt", os.name == "nt"),
+        ("/mnt/c", os.name == "nt"),
+        ("/mnt/D/Users/..", os.name == "nt"),
+        ("/mnt/c/...", os.name == "nt"),
+        ("/mnt/...", os.name == "nt"),
+        ("/d/...", os.name == "nt"),
+        ("/mnt/c/Users", False),
+        ("/mnt/data", False),
+        ("/c/mnt", False),
+        ("/c", False),  # more likely the project's folder c
+    ],
+)
+def test_which_folders_are_the_top_of_a_disk(
+    folder: str, root: bool, ctx: ToolContext
+) -> None:
+    assert _is_root(f"{folder}/", ctx.cwd) is root
+
+
+@pytest.mark.parametrize("pattern", ["~/", "../", "../docs/"])
+def test_glob_does_not_look_where_no_file_can_match(
+    ctx: ToolContext, pattern: str
+) -> None:
+    # Only a folder is named, and ~/ would go through all of the user's files.
+    args = {"pattern": pattern}
+    assert GlobTool().repair(args, ctx) == (args, "")
+    assert GlobTool().run(args, ctx) == "No files matched."
+
+
+def test_glob_refuses_a_pattern_only_not_a_path(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    GlobTool().check_args({"pattern": "*.py", "path": "/"}, ctx)
+    # A path that cannot be read is for run to report.
+    monkeypatch.setattr(ToolContext, "resolve", Mock(side_effect=OSError))
+    GlobTool().check_args({"pattern": "/*.py", "path": "src"}, ctx)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["//server/share/*.py", r"\\server\share\*.py", r"/\server/share/*.py",
+     "//server/../*.py", r"\\server/../*.py", "//*.py", ".//server/share/*.py"],
+)  # fmt: skip
+def test_a_pattern_never_leads_to_another_computer(
+    pattern: str, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A folder there has to be named in path.
+    args = {"pattern": pattern}
+    assert GlobTool().repair(args, ctx) == (args, "")
+    assert call_as_the_agent(GlobTool(), args, ctx) == NO_FILES
+    # Nor does one make a path out of two slashes, or look at such a path.
+    monkeypatch.setattr(ToolContext, "resolve", Mock(side_effect=AssertionError))
+    for given in ("//", "\\\\", "//server"):
+        joined = {"pattern": "share/../x/*.py", "path": given}
+        assert GlobTool()._leads_to(joined, ctx) == ("", "")
+        whole = {"pattern": "/x/*.py", "path": given}
+        assert GlobTool()._leads_to(whole, ctx) == ("/x/", "*.py")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="bash's paths are Windows' own elsewhere")
+def test_a_pattern_may_begin_with_a_path_bash_printed(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hearth.tools.bash_folder", lambda: None)
+    make_tree(ctx.cwd, "src/app.py")
+    for name in bash_names(ctx.cwd):
+        for args in ({"pattern": f"{name}/src/*.py"},
+                     {"pattern": f"{name}/src/*.py", "path": name},
+                     {"pattern": "../src/*.py", "path": f"{name}/src"}):  # fmt: skip
+            assert call_as_the_agent(GlobTool(), args, ctx) == "src/app.py\n(1 file)"
+        args = {"pattern": f"{name}/gone/src/*.py", "path": "docs"}
+        gone = f"{ctx.cwd.as_posix()}/gone/src"
+        assert GlobTool().repair(args, ctx) == ({"pattern": "*.py", "path": gone}, "")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "windows", "clean", "split"),
+    [
+        ("src/*.py", True, "src/*.py", None),
+        (".//./src/*.py", False, "src/*.py", None),
+        (".github/*.yml", False, ".github/*.yml", None),
+        ("..x/*.py", False, "..x/*.py", None),
+        ("*/../a.py", False, "*/../a.py", None),
+        ("..", False, "..", None),
+        ("../a.py", False, "../a.py", ("../", "a.py")),
+        ("./../a?/b.py", False, "../a?/b.py", ("../", "a?/b.py")),
+        ("a/../[bc]/d.py", False, "a/../[bc]/d.py", ("a/../", "[bc]/d.py")),
+        ("~/a/*", False, "~/a/*", ("~/a/", "*")),
+        ("~a/*", False, "~a/*", None),
+        ("/a/b/*", False, "/a/b/*", ("/a/b/", "*")),
+        ("/a/b/*", True, "/a/b/*", ("/a/b/", "*")),
+        # A backslash and a drive mean something on Windows alone.
+        (r".\src\*.py", True, "src/*.py", None),
+        (r".\src\*.py", False, r".\src\*.py", None),
+        (r"..\a\*.py", True, "../a/*.py", ("../a/", "*.py")),
+        (r"..\a\*.py", False, r"..\a\*.py", None),
+        ("C:/a/*.py", True, "C:/a/*.py", ("C:/a/", "*.py")),
+        ("C:/a/*.py", False, "C:/a/*.py", None),
+        ("C:a/*.py", True, "C:a/*.py", None),
+        ("//a/b/*.py", False, "//a/b/*.py", None),
+        (r"\\a\b\*.py", True, "//a/b/*.py", None),
+        (r"\\a/../b/*.py", False, r"\\a/../b/*.py", None),
+    ],
+)  # fmt: skip
+def test_how_a_pattern_is_read_on_each_system(
+    pattern: str, windows: bool, clean: str, split: tuple[str, str] | None
+) -> None:
+    assert _clean_pattern(pattern, windows) == clean
+    assert _split_pattern(pattern, windows) == (split or ("", pattern))
 
 
 def test_a_search_inside_a_linked_working_directory_is_still_inside(
