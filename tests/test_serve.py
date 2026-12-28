@@ -2793,7 +2793,7 @@ def test_a_dropped_connection_prints_no_traceback(
 
 def test_serve_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
-    settings = Settings(base_url="http://lemonade.test/v1")
+    settings = Settings(base_url="http://lemonade.test/v1", home=tmp_path / "home")
     transport = httpx.MockTransport(lemonade())
     served: list[ProxyServer] = []
 
@@ -2814,11 +2814,17 @@ def test_serve_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         f"hearth-agent works in {tmp_path.resolve()} · permissions: readonly" in shown
     )
     assert "--mode auto lets it change files" in shown
+    assert "is not saved as UTF-8" not in shown
 
+    # What the agent remembers is in an encoding Hearth does not read (#417).
+    settings.home.mkdir()
+    settings.memory_path.write_bytes("- Uses WSL\r\n".encode("utf-16-le"))
     settings.permission_mode = "auto"
     assert cli.serve(settings, ui, "127.0.0.1", 0, transport) == 0
     assert served[1].cwd == Path.cwd().resolve()
-    assert ui.out.getvalue().rstrip().endswith("permissions: auto\nCtrl-C to stop")
+    shown = ui.out.getvalue()
+    assert shown.rstrip().endswith("permissions: auto\nCtrl-C to stop")
+    assert shown.count(f"{settings.memory_path} is not saved as UTF-8") == 1
 
     # A port that is taken, and a Lemonade that is down.
     with socket.socket() as taken:

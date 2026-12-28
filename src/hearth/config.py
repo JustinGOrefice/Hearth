@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import math
 import os
 import re
@@ -287,6 +288,19 @@ def candidate_base_urls(port: int = DEFAULT_PORT) -> list[str]:
     return urls
 
 
+def text_encoding(data: bytes) -> tuple[bytes, str]:
+    """The byte order mark that data starts with, if any, and the encoding of
+    what follows it: UTF-8 where there is none."""
+    for mark, encoding in (
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ):
+        if data.startswith(mark):
+            return mark, encoding
+    return b"", "utf-8"
+
+
 def decode_text(data: bytes, errors: str = "strict") -> str:
     """The text of a file or of piped input that something else wrote: UTF-8,
     with or without its byte order mark, or UTF-16 when the bytes start with
@@ -295,8 +309,16 @@ def decode_text(data: bytes, errors: str = "strict") -> str:
     No other encoding is guessed at. With errors="strict" it is a
     UnicodeDecodeError, for the caller to say which file it was.
     """
-    wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")
-    return data.decode("utf-16" if wide else "utf-8-sig", errors=errors)
+    mark, encoding = text_encoding(data)
+    text = data[len(mark) :].decode(encoding, errors=errors)
+    # UTF-32, and UTF-16 without the mark, are read without an error, as text
+    # with a NUL beside each letter: mcp.json was then called invalid JSON
+    # (#417). NULs alone are no encoding's text: a crash of the computer can
+    # leave a file so.
+    if errors == "strict" and {"\0"} < set(text[:4]):
+        reason = "a NUL beside a letter, as in UTF-32 or in UTF-16 without its mark"
+        raise UnicodeDecodeError(encoding, data, 0, len(data), reason)
+    return text
 
 
 def encode_text(text: str) -> bytes:

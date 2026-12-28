@@ -619,6 +619,28 @@ def test_main_one_shot(
     assert loads == [{"model_name": "Qwen3.5-4B-NPU", "ctx_size": 20096}]
 
 
+@pytest.mark.parametrize("args", [[], ["-p", "hi"]], ids=["chat", "one prompt"])
+def test_main_says_once_that_memory_is_not_utf8(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path,
+    args: list[str],
+) -> None:  # fmt: skip
+    # The letter reached the model garbled, and only a change to the file said
+    # why (#417).
+    settings.home.mkdir(parents=True)
+    settings.memory_path.write_bytes("- Lives in Köln\n".encode("cp1252"))
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=fake_lemonade()),
+    )
+    lines = iter(["hi", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    assert cli.main([*args, "--cwd", str(tmp_path)]) == 0
+    text = capsys.readouterr().out
+    assert "Hello from the NPU" in text
+    assert text.count(f"{settings.memory_path} is not saved as UTF-8") == 1
+
+
 def test_main_carries_on_when_the_load_fails(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
 ) -> None:
