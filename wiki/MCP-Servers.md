@@ -49,9 +49,9 @@ server's README:
   the file. A variable that is not set is an error that names it.
 
 Save the file as UTF-8. The UTF-16 that Windows PowerShell's `>` and `Out-File`
-write is read too, but not what its plain `Set-Content` writes for an accented
-letter: Hearth then says that the file is not UTF-8, and starts without its
-servers.
+write is read too, but no other encoding is, such as UTF-32 or what its plain
+`Set-Content` writes for an accented letter: Hearth then says that the file is
+not UTF-8, and starts without its servers.
 
 Hearth's own keys, per server:
 
