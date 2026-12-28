@@ -6,6 +6,8 @@ import pytest
 
 from hearth import memory
 
+from .symlinks import make_symlink
+
 FACTS = [
     "- Name is Sam (2026-01-02)",
     "- I use npm (2026-03-04)",
@@ -268,6 +270,29 @@ def test_add_and_remove_leave_the_other_lines_as_they_are(path: Path) -> None:
     assert path.read_bytes() == (
         b"\r\n- Name is Sam\r\nlast line\n- Uses WSL (2026-12-09)\n"
     )
+
+
+def test_a_fact_takes_the_place_of_others_in_one_write(path: Path) -> None:
+    path.write_bytes(b"- Name is Sam\r\n- I use npm\r\nlast line")
+    assert memory.add(path, "Uses pnpm", "2026-12-28", [1]) == ["- I use npm"]
+    assert path.read_bytes() == (
+        b"- Name is Sam\r\nlast line\n- Uses pnpm (2026-12-28)\n"
+    )
+
+
+def test_a_change_keeps_the_link_and_the_permissions(path: Path) -> None:
+    # A file kept with the user's other settings, and for them alone.
+    kept = path.parent / "settings" / "facts.md"
+    kept.parent.mkdir()
+    path.unlink(missing_ok=True)
+    kept.write_bytes(b"- Name is Sam\n- I use npm\n")
+    kept.chmod(0o640)
+    mode = kept.stat().st_mode
+    make_symlink(path, kept)
+    memory.remove(path, [1])
+    memory.add(path, "Name is Kim", "2026-12-28", [0])
+    assert path.is_symlink() and kept.stat().st_mode == mode
+    assert kept.read_bytes() == b"- Name is Kim (2026-12-28)\n"
 
 
 def test_add_makes_the_folder_and_the_file(tmp_path: Path) -> None:

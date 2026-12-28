@@ -382,7 +382,8 @@ asks first in `ask` mode, and so does removing one.
 
 - **Correcting a fact.** Say what has changed ("I've moved from npm to pnpm").
   The model saves the new fact with `remember` and names the old one as the
-  fact it `replaces`, which is removed in the same call. The tool tells it
+  fact it `replaces`, which is removed in the same call. Both are done in one
+  write, so when the file can't be written, neither is (#432). The tool tells it
   that `replaces` is only for a fact the new one makes untrue, never one that
   is still true: a second cat goes beside the first. For a fact that is
   simply no longer true, it uses `forget`. Both find the old fact by its text,
