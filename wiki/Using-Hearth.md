@@ -240,7 +240,8 @@ file starts with a byte order mark, and otherwise the code page. On Linux, in
 WSL and on macOS the code page is always taken to be `cp1252`. `edit_file` saves
 the file in the encoding it had, and so does `write_file` when it replaces one, so
 Excel still reads it. If the code page lacks a character of the new text, such as
-`→`, `edit_file` changes nothing and tells the model which one it is, and
+`→`, or Hearth could not read the new text in it again (see the next paragraph),
+`edit_file` changes nothing and tells the model which characters those are, and
 `write_file` saves the file as UTF-8 and says so. New files are UTF-8. A byte
 order mark is kept, and the model does not see it. `replace_in_files` changes
 UTF-8 files only, and names the others that have the old name in them.
@@ -248,8 +249,11 @@ UTF-8 files only, and names the others that have the old name in them.
 A file that is not valid UTF-8 but has some UTF-8 characters outside ASCII in it
 counts as damaged UTF-8, not as a code page. `read_file` and `grep` show `�` for
 its bad bytes, and `edit_file` refuses it and names the first line that has one.
-Chinese, Japanese and Korean text in a code page often looks like that too, and
-so does some Russian text: save such a file as UTF-8 first.
+Text in a code page can look like that too. Chinese, Japanese and Korean text
+often does, and some Russian text. In Western European text one pair of
+characters is enough: `ß` or an accented capital such as `É` right before a
+typographic quote, a dash or a no-break space, as in `„Spaß“`. Save such a file as
+UTF-8 first.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps

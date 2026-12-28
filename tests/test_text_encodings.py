@@ -247,6 +247,50 @@ def test_an_edit_with_a_character_the_encoding_lacks_is_refused(
         assert path.read_bytes() == utf16(ROWS.replace("5 \u20ac", new))
 
 
+# Text that cp1252 has bytes for, which Hearth would read as something else, and
+# the characters that do it. The first two pairs are a UTF-8 character each.
+MISREAD = {
+    "a quote after a sharp s": ("\u201eSpa\u00df\u201c", "'\u00df\u201c'"),
+    "a no-break space after a capital": ("CAF\u00c9\u00a0: 3", "'\u00c9\\xa0'"),
+    "a UTF-8 mark": ("\u00ef\u00bb\u00bfName", "'\u00ef\u00bb\u00bf'"),
+    "a UTF-16 mark": ("\u00ff\u00feName", "'\u00ff\u00fe'"),
+    "a NUL": ("Zo\u00eb\0", "'\\x00'"),
+}
+every_misread = pytest.mark.parametrize(
+    ("text", "named"), MISREAD.values(), ids=MISREAD.keys()
+)
+
+
+@every_misread
+def test_an_edit_that_could_not_be_read_again_is_refused(
+    ctx: ToolContext, text: str, named: str
+) -> None:
+    path = ctx.cwd / "b.csv"
+    path.write_bytes(SAVED["cp1252"])
+    with pytest.raises(ToolError) as error:
+        edit(ctx, "b.csv", "Name", text)
+    assert str(error.value) == (
+        f"the file is saved in the encoding cp1252, in which Hearth could not read "
+        f"{named} again, so nothing was written. Write something else in its place, "
+        "or leave it out"
+    )
+    assert path.read_bytes() == SAVED["cp1252"]
+
+
+@pytest.mark.parametrize("code_page", ["cp932"], indirect=True)
+def test_an_edit_in_a_code_page_with_two_bytes_to_a_character(ctx: ToolContext) -> None:
+    path = ctx.cwd / "b.csv"
+    path.write_bytes("\u65e5\u672c,1\r\n".encode("cp932"))
+    edit(ctx, "b.csv", "1", "\u8a9e")
+    changed = "\u65e5\u672c,\u8a9e\r\n".encode("cp932")
+    assert path.read_bytes() == changed
+    # The second byte of the one and the first of the other are a UTF-8 character.
+    assert "\u3068\u3042".encode("cp932") == b"\x82\xc6\x82\xa0"
+    with pytest.raises(ToolError, match="could not read '\u3068\u3042' again"):
+        edit(ctx, "b.csv", "\u8a9e", "\u3068\u3042")
+    assert path.read_bytes() == changed
+
+
 @pytest.mark.parametrize("name", ["utf-16-le", "cp1252"])
 def test_half_an_emoji_is_refused_in_every_encoding(
     ctx: ToolContext, name: str
@@ -273,8 +317,13 @@ def test_an_edit_of_bytes_that_are_no_known_text_says_so(
 
 def test_the_line_of_the_damage_is_named(ctx: ToolContext) -> None:
     (ctx.cwd / "c.txt").write_bytes(DAMAGED)
-    with pytest.raises(ToolError, match=r"\(line 3 has the byte 0xC3\)"):
+    with pytest.raises(ToolError) as error:
         edit(ctx, "c.txt", "Name", "Title")
+    assert str(error.value) == (
+        f"{ctx.cwd / 'c.txt'} is not valid UTF-8 (line 3 has the byte 0xC3), and "
+        "Hearth can't tell what encoding it is in, so nothing was changed. Tell the "
+        "user so"
+    )
 
 
 # -- write_file ----------------------------------------------------------------
@@ -320,6 +369,19 @@ def test_contents_that_do_not_fit_are_written_as_utf8(ctx: ToolContext) -> None:
         "'\u2192' (U+2192), so it is UTF-8 now"
     )
     assert path.read_bytes() == "Zo\u00eb \u2192 9\r\n".encode()
+
+
+@every_misread
+def test_contents_that_could_not_be_read_again_are_written_as_utf8(
+    ctx: ToolContext, text: str, named: str
+) -> None:
+    path = ctx.cwd / "b.csv"
+    path.write_bytes(SAVED["cp1252"])
+    assert write(ctx, "b.csv", f"{text}\n") == (
+        f"Replaced {path} (1 lines). It was saved as cp1252, in which Hearth could "
+        f"not read {named} again, so it is UTF-8 now"
+    )
+    assert path.read_bytes() == f"{text}\r\n".encode()
 
 
 def test_a_file_without_a_known_encoding_is_written_as_utf8(ctx: ToolContext) -> None:
@@ -368,7 +430,7 @@ def test_a_rename_names_the_files_it_left_alone(ctx: ToolContext) -> None:
     named = [
         "Left alone, not UTF-8: b.csv, log.txt. Change them with edit_file.",
         (
-            "Left alone, not UTF-8 and in no encoding Hearth can write: torn.txt. "
+            "Left alone, not UTF-8, and Hearth can't tell the encoding: torn.txt. "
             "Tell the user so."
         ),
     ]
@@ -420,3 +482,22 @@ def test_a_refused_value_names_the_files_that_are_not_utf8(ctx: ToolContext) -> 
         "It is also in files that are not UTF-8: b.csv",
         "Change each line you mean with edit_file.",
     ]
+
+
+def test_a_value_in_other_files_is_not_to_be_changed_there(ctx: ToolContext) -> None:
+    (ctx.cwd / "a.py").write_text("A = 10\n")
+    (ctx.cwd / "b.csv").write_bytes(b"Zo\xeb;10\n")
+    # A name means the same in every file, and this may be another 10.
+    assert rename(ctx, "10") == [
+        "Replaced 10 with new_name in 1 place in 1 file:",
+        "a.py: 1",
+        "Left alone, not UTF-8: b.csv.",
+    ]
+    # With nothing changed, the model still needs to know how.
+    with pytest.raises(ToolError) as error:
+        rename(ctx, "10")
+    assert str(error.value) == (
+        "10 was not found in 1 file. Left alone, not UTF-8: b.csv. "
+        "Change each line you mean with edit_file"
+    )
+    assert (ctx.cwd / "b.csv").read_bytes() == b"Zo\xeb;10\n"

@@ -1993,14 +1993,10 @@ class WriteFileTool(Tool):
         if encoding.mark:  # encode writes it, and one is enough
             content = content.removeprefix("\ufeff")
         now = ""
-        try:
-            data = encoding.encode(content)
-        except UnicodeEncodeError as error:
-            data = _encoded(content)  # before a folder is made, too
-            now = (
-                f". It was saved as {encoding.codec}, which has no {_missing(error)}, "
-                "so it is UTF-8 now"
-            )
+        if why := _unfit(content, encoding):
+            now = f". It was saved as {encoding.codec}, {why}, so it is UTF-8 now"
+            encoding = _UTF8
+        data = _encoded(content, encoding)  # before a folder is made, too
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         verb = "Replaced" if existed else "Created"
@@ -2183,13 +2179,17 @@ class ReplaceInFilesTool(Tool):
         if in_hidden:
             left.append(f"Left alone: {_count(in_hidden, 'place')} in hidden folders.")
         if other:
-            left.append(
-                f"Left alone, not UTF-8: {', '.join(self._first(other))}. "
-                "Change them with edit_file."
-            )
+            line = f"Left alone, not UTF-8: {', '.join(self._first(other))}."
+            if _holds_a_name(old):
+                line += " Change them with edit_file."
+            elif not hits:
+                line += " Change each line you mean with edit_file."
+            # Else a value was changed in its one place, and the 10 in another
+            # file may be something else, as in _not_a_name.
+            left.append(line)
         if damaged:
             left.append(
-                "Left alone, not UTF-8 and in no encoding Hearth can write: "
+                "Left alone, not UTF-8, and Hearth can't tell the encoding: "
                 f"{', '.join(self._first(damaged))}. Tell the user so."
             )
         left += [f"Could not write {line}" for line in failed]
@@ -2782,16 +2782,39 @@ def _not_known(path: Path, data: bytes) -> ToolError:
         line = data.count(b"\n", 0, error.start) + 1
         place = f" (line {line} has the byte 0x{data[error.start]:02X})"
     return ToolError(
-        f"{path} is not valid UTF-8{place}, and not text in another encoding "
-        "that Hearth can write, so nothing was changed. Tell the user so"
+        f"{path} is not valid UTF-8{place}, and Hearth can't tell what encoding "
+        "it is in, so nothing was changed. Tell the user so"
     )
 
 
-def _missing(error: UnicodeEncodeError) -> str:
-    """The character that an encoding does not have. With its code, as it may
-    be a space that looks like any other."""
-    character = error.object[error.start]
-    return f"{character!r} (U+{ord(character):04X})"
+def _reads_back(text: str, encoding: _Encoding) -> bool:
+    known = _decoded(encoding.encode(text))
+    return known is not None and known[0] == text
+
+
+def _unfit(text: str, encoding: _Encoding) -> str:
+    """Why text can't be saved in an encoding and read again, to follow the
+    encoding's name, or "" when it can.
+
+    In cp1252, ß and a closing quote have the two bytes of one UTF-8 character.
+    A file with them counts as damaged UTF-8 (see _in_code_page), so Hearth
+    could save it once, and then neither read its accents nor edit it again.
+    """
+    if encoding.codec == "utf-8":
+        return ""
+    try:
+        if _reads_back(text, encoding):
+            return ""
+    except UnicodeEncodeError as error:
+        character = text[error.start]
+        if "\ud800" <= character <= "\udfff":
+            return ""  # half an emoji, which _encoded refuses in every encoding
+        # With its code, as it may be a space that looks like any other.
+        return f"which has no {character!r} (U+{ord(character):04X})"
+    runs = re.findall(r"[^\0-\x7f]+", text)
+    # When each of them can be read, a NUL makes the file a binary one.
+    part = next((run for run in runs if not _reads_back(run, encoding)), "\0")
+    return f"in which Hearth could not read {part!r} again"
 
 
 def _encoded(text: str, encoding: _Encoding = _UTF8) -> bytes:
@@ -2800,15 +2823,14 @@ def _encoded(text: str, encoding: _Encoding = _UTF8) -> bytes:
     Opening a file to write empties it, so with half of an emoji in the text,
     which has no bytes in UTF-8, the old contents were lost (#387).
     """
+    if why := _unfit(text, encoding):
+        raise ToolError(
+            f"the file is saved in the encoding {encoding.codec}, {why}, so nothing "
+            "was written. Write something else in its place, or leave it out"
+        )
     try:
         return encoding.encode(text)
     except UnicodeEncodeError as error:
-        if not "\ud800" <= text[error.start] <= "\udfff":
-            raise ToolError(
-                f"the file is saved in the encoding {encoding.codec}, which has no "
-                f"{_missing(error)}, so nothing was written. Write something else "
-                "in its place, or leave it out"
-            ) from error
         # By its code: the character itself can't be sent or printed either.
         raise ToolError(
             f"the text has U+{ord(text[error.start]):04X} in it, which is only half "

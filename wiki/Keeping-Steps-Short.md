@@ -472,8 +472,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   model sent `10` as the text to replace, and another setting's `10` fifteen
   lines up changed with it. Text with no name in it (a number, a quoted
   number, or a word such as `True` or `null`) is replaced only when it stands
-  in one place. In several, nothing is changed, and the model is shown each
-  line to pick from with `edit_file`.
+  in one place, not counting the files it leaves alone. In several, nothing
+  is changed, and the model is shown each line to pick from with `edit_file`.
+  When it was in one place and is also in files that are not UTF-8, those are
+  named, but the model is not told to change them.
 
 Less text in the conversation means less to read on every step:
 
