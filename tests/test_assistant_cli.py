@@ -254,6 +254,40 @@ def test_doctor_reports_a_failed_load(settings: Settings, ui: cli.TerminalUI) ->
     assert "Lower HEARTH_CONTEXT_BUDGET" in text
 
 
+def failing(part: str) -> httpx.MockTransport:
+    """A Lemonade that answers HTTP 500 to a request with part in its path."""
+    real = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if part in request.url.path:
+            return httpx.Response(500, json={"error": "out of order"})
+        return real.handle_request(request)
+
+    return httpx.MockTransport(handler)
+
+
+def test_doctor_reports_a_server_that_cannot_list_its_models(
+    settings: Settings, ui: cli.TerminalUI
+) -> None:
+    # It answers its health check, so it was found; then a traceback (#400).
+    assert cli.doctor(settings, ui, failing("/models")) == 1
+    assert "Could not list the models: " in output(ui)
+    assert "out of order" in output(ui)
+
+
+def test_a_debug_log_that_cannot_be_written_does_not_stop_the_load(
+    settings: Settings, tmp_path: Path, ui: cli.TerminalUI
+) -> None:
+    # Loading writes to it only when Lemonade can't give the model's details,
+    # and that ended Hearth with FileNotFoundError (#400).
+    settings.debug_log = tmp_path / "missing" / "debug.log"
+    settings.base_url = "http://localhost:13305/v1"
+    client = cli.connect(settings, failing("/models/"))
+    cli.load_or_warn(client, settings, ui)
+    assert f"Could not write to {settings.debug_log}" in " ".join(output(ui).split())
+    assert cli.doctor(settings, ui, failing("/models/")) == 1
+
+
 def test_doctor_passes_when_lemonade_does_not_report_the_window(
     settings: Settings, ui: cli.TerminalUI
 ) -> None:

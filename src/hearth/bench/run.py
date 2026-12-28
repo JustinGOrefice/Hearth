@@ -878,11 +878,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         settings = Settings.from_env()
+        if args.base_url:
+            settings.base_url = normalize_base_url(args.base_url)
     except ValueError as exc:  # a bad HEARTH_ setting (#93)
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.base_url:
-        settings.base_url = normalize_base_url(args.base_url)
     if args.backend:
         settings.backend = args.backend
     # Not HEARTH_CONTEXT_BUDGET (#137): the option, or else the server's

@@ -19,6 +19,7 @@ import httpx
 DEFAULT_MODEL = "Qwen3.5-4B-NPU"
 DEFAULT_PORT = 13305
 OLLAMA_PORT = 11434
+MAX_PORT = 65535
 # Servers Hearth can run on; with none set, it uses the first that answers.
 BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
@@ -116,9 +117,10 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
         settings = cls()
-        base_url = env.get("HEARTH_BASE_URL") or env.get("LEMONADE_BASE_URL")
-        if base_url:
-            settings.base_url = normalize_base_url(base_url)
+        for name in ("HEARTH_BASE_URL", "LEMONADE_BASE_URL"):
+            if base_url := env.get(name):
+                settings.base_url = normalize_base_url(base_url, name)
+                break
         if backend := env.get("HEARTH_BACKEND"):
             settings.backend = validate_backend(backend)
         if model := env.get("HEARTH_MODEL"):
@@ -225,20 +227,26 @@ def normalize_search_url(url: str) -> str:
     return url.removesuffix("/search")
 
 
-def parse_search_url(value: str) -> str:
-    """HEARTH_SEARCH_URL, refused at start-up when it cannot be a URL, so a
-    typo is not first seen as every web_search failing."""
+def check_url(name: str, value: str, url: str, give: str) -> None:
+    """Refuse a url, made from the value of the setting `name`, that no request
+    can go to, so a typo is seen at start-up and not as every request failing."""
     reason = "it needs an http or https URL with a host"
     try:
-        url = httpx.URL(normalize_search_url(value))
-        if url.scheme in ("http", "https") and url.host:
-            return value.strip()
+        parsed = httpx.URL(url)
+        if parsed.port is not None and parsed.port > MAX_PORT:
+            reason = f"Invalid port: {parsed.port} is above {MAX_PORT}"
+        elif parsed.scheme in ("http", "https") and parsed.host:
+            return
     except httpx.InvalidURL as exc:
         reason = str(exc)
-    raise ValueError(
-        f"HEARTH_SEARCH_URL={value!r}: {reason}. Give your SearXNG's address, "
-        "such as localhost:8888"
-    )
+    raise ValueError(f"{name}={value!r}: {reason}. Give {give}")
+
+
+def parse_search_url(value: str) -> str:
+    """HEARTH_SEARCH_URL, refused at start-up when it cannot be a URL."""
+    give = "your SearXNG's address, such as localhost:8888"
+    check_url("HEARTH_SEARCH_URL", value, normalize_search_url(value), give)
+    return value.strip()
 
 
 def validate_mode(mode: str) -> str:
@@ -258,11 +266,14 @@ def validate_backend(backend: str) -> str:
     return backend
 
 
-def normalize_base_url(url: str) -> str:
-    """Accept `host:port`, `http://host:port` or a URL that already ends in /v1."""
-    url = url.strip().rstrip("/")
+def normalize_base_url(value: str, name: str = "--base-url") -> str:
+    """Accept `host:port`, `http://host:port` or a URL that already ends in /v1.
+
+    Anything else is a ValueError that names the setting it came from."""
+    url = value.strip().rstrip("/")
     if "://" not in url:
         url = f"http://{url}"
+    check_url(name, value, url, "the server's address, such as localhost:13305")
     if url.endswith("/api/v1") or url.endswith("/v1"):
         return url
     return f"{url}/v1"

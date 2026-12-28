@@ -1,7 +1,7 @@
 | Variable | Default | Purpose |
 |---|---|---|
 | `HEARTH_BACKEND` | whichever answers first | `lemonade` or `ollama` |
-| `HEARTH_BASE_URL` | probe `localhost` (Lemonade on 13305, then Ollama on 11434), then the same on the Windows host | server URL |
+| `HEARTH_BASE_URL` | probe `localhost` (Lemonade on 13305, then Ollama on 11434), then the same on the Windows host | server URL. A value that is not an http or https URL, such as one with a typo in the port, stops Hearth at start-up |
 | `HEARTH_MODEL` | `Qwen3.5-4B-NPU` on Lemonade, `bonsai-2:27b` on Ollama | model to use |
 | `HEARTH_PERMISSION_MODE` | `ask` | `ask`, `auto` or `readonly` |
 | `HEARTH_TEMPERATURE` | `0` | sampling temperature |

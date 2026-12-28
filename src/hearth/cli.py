@@ -50,6 +50,7 @@ from .config import (
     CONTEXT_MARGIN,
     DEFAULT_MODEL,
     DEFAULT_PORT,
+    MAX_PORT,
     OLLAMA_PORT,
     PERMISSION_MODES,
     Settings,
@@ -975,6 +976,19 @@ def _cut(value: Any) -> Any:
     return value if more <= 0 else f"{str(value)[:200]}... ({more:,} more characters)"
 
 
+def port_number(value: str) -> int:
+    """--port: 0, for any free one, to 65535."""
+    try:
+        port = int(value)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= MAX_PORT:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a port: give a number from 0 to {MAX_PORT}"
+        )
+    return port
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="hearth",
@@ -1048,7 +1062,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--host", default=SERVE_HOST, help="with serve: address to listen on"
     )
     parser.add_argument(
-        "--port", type=int, default=SERVE_PORT, help="with serve: port to listen on"
+        "--port",
+        type=port_number,
+        default=SERVE_PORT,
+        help="with serve: port to listen on",
     )
     parser.add_argument("--version", action="version", version=f"hearth {__version__}")
     return parser.parse_args(argv)
@@ -1198,9 +1215,13 @@ def check_server(
         ui.error(str(exc))
         return 1
     with client:
-        health = client.health()
-        ui.info(f"{client.name} {health.get('version', '?')} at {client.base_url}")
-        models = client.list_models()
+        try:
+            health = client.health()
+            ui.info(f"{client.name} {health.get('version', '?')} at {client.base_url}")
+            models = client.list_models()
+        except ServerError as exc:
+            ui.error(f"Could not list the models: {exc}")
+            return 1
         if isinstance(client, LemonadeClient):
             npu = [m["id"] for m in models if str(m.get("id", "")).endswith("-NPU")]
             ui.info(f"Downloaded models: {len(models)} ({len(npu)} for the NPU)")
@@ -1307,11 +1328,16 @@ def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
     model's chat template, #349); then it keeps the bigger window.
     """
     needed = context_window(settings)
-    window = client.loaded_window(settings.model)
-    if window < needed or not client.loaded_as_hearth_loads(settings.model):
-        needed = max(needed, window)
-        ui.info(f"Loading {settings.model} with a context window of {needed:,} tokens…")
-        client.load(settings.model, needed)
+    try:
+        window = client.loaded_window(settings.model)
+        if window < needed or not client.loaded_as_hearth_loads(settings.model):
+            needed = max(needed, window)
+            ui.info(
+                f"Loading {settings.model} with a context window of {needed:,} tokens…"
+            )
+            client.load(settings.model, needed)
+    except OSError as exc:  # the client's only file here is the debug log
+        raise ServerError(f"Could not write to {settings.debug_log}: {exc}") from exc
 
 
 def on_cpu_warning(client: ChatClient, settings: Settings) -> str | None:

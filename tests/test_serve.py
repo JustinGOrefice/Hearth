@@ -2863,3 +2863,14 @@ def test_main_runs_serve(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert calls[0][1:] == ("127.0.0.1", 13315, None)
     assert calls[1] == ("x", "0.0.0.0", 8080, Path("/p"))
+
+
+@pytest.mark.parametrize("port", ["99999", "-1", "http"])
+def test_serve_refuses_a_port_that_is_none(
+    port: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Listening on 99999 ended in OverflowError (#400).
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["serve", "--port", port])
+    assert stopped.value.code == 2
+    assert f"'{port}' is not a port" in capsys.readouterr().err
