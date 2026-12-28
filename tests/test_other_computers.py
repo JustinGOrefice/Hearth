@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-import hearth.tools as tools
+from hearth import tools
 from hearth.agent import Agent, AgentUI
 from hearth.cli import TerminalUI
 from hearth.config import Settings
