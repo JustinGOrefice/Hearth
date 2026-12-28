@@ -236,14 +236,45 @@ def test_a_night_goes_on_after_midnight(
 
 
 @pytest.mark.parametrize(
-    "text",
-    ["tonight at 12", "tonight at 1", "2 tonight", "tonight at 3:30",
-     "friday night at 12", "tomorrow night at 4", "12 at night"],
-)  # fmt: skip
-def test_an_hour_that_is_not_at_night_is_asked_about_once_too(text: str) -> None:
+    ("text", "expected"),
+    [
+        ("feb 29", (2028, 2, 29, 9, 0)),
+        ("feb 29 at 9am", (2028, 2, 29, 9, 0)),
+        ("29 february at 15:00", (2028, 2, 29, 15, 0)),
+        ("feb 29 at night at 1am", (2028, 3, 1, 1, 0)),
+        ("dec 31 at night at 1am", (2027, 1, 1, 1, 0)),
+    ],
+)
+def test_on_new_years_day_last_evening_was_in_another_year(
+    text: str, expected: tuple[int, ...]
+) -> None:
+    """The 29th of February was refused: 2028 has one, but the look at last
+    evening's night began in 2026 and went only as far as 2027 (#392)."""
+    found = parse_when(text, datetime(2027, 1, 1, 0, 30, tzinfo=AT.tzinfo), AT.tzinfo)
+    assert (found.year, *wall(found)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "with_am"),
+    [
+        ("tonight at 12", (11, 0, 0)),
+        ("tonight at 1", (11, 1, 0)),
+        ("2 tonight", (11, 2, 0)),
+        ("tonight at 3:30", (11, 3, 30)),
+        ("friday night at 12", (12, 0, 0)),
+        ("tomorrow night at 4", (12, 4, 0)),
+        ("12 at night", (11, 0, 0)),
+    ],
+)
+def test_an_hour_that_is_not_at_night_is_asked_about_once_too(
+    text: str, with_am: tuple[int, int, int]
+) -> None:
     """As it is for a repeat (#325): these were noon and the afternoon."""
     with pytest.raises(TimeError, match="if the time is am or pm") as refused:
         read_at((10, 9, 0), text)
+    # Not "with the day": "friday at 12am" is a day before "friday night at 12am".
+    assert "then add it to the same words, as in " in str(refused.value)
+    assert read_at((10, 9, 0), re.sub(r"\d[\d:]*", r"\g<0>am", text)) == with_am
     [shown] = re.findall(r"as in '([^']+)'", str(refused.value))
     assert read_at((10, 9, 0), shown) == (11, 0, 0)
 
@@ -310,6 +341,11 @@ def test_a_night_and_a_duration_across_a_clock_change() -> None:
     assert wall(when("saturday night at 2:30am", (2026, 3, 7, 12, 0))) == (3, 8, 3, 30)
     assert wall(when("tonight at 2:30am", (2026, 3, 8, 0, 30))) == (3, 8, 3, 30)
     assert wall(when("in 1:30", (2026, 3, 8, 1, 0))) == (3, 8, 3, 30)
+    # In Greenland 28 March ends at 23:00, so its 23:30 is 00:30 on the 29th.
+    # That is not the 23:30 of the 29th, asked about at 00:10.
+    nuuk = ZoneInfo("America/Nuuk")
+    at = datetime(2026, 3, 29, 0, 10, tzinfo=nuuk)
+    assert wall(parse_when("today at 23:30", at, nuuk)) == (3, 29, 23, 30)
 
 
 @needs_zones

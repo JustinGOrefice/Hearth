@@ -282,7 +282,9 @@ def _absolute(
     today = local_now.date()
     hours = _hours(clock, part, bool(day_match), original)
     if part in _NIGHT:
-        _ask_am_or_pm(clock, original, "with the day, as in 'tonight at 12am'")
+        # The same words: without "night" the time would be a day earlier.
+        how = "add it to the same words, as in 'tonight at 12am'"
+        _ask_am_or_pm(clock, original, how)
     if not day_match:
         # The next time the clock shows one of the hours: today, or tomorrow.
         for day in (today, today + timedelta(days=1)):
@@ -305,7 +307,14 @@ def _absolute(
         today -= timedelta(days=1)
     day, may_roll = _day(day_match, today, original)
     last_evening = today - timedelta(days=1)
-    goes_on = _day(day_match, last_evening, original)[0] == last_evening
+    try:
+        # Only if late: a time before midnight is one of the evening to come,
+        # also where a clock change has moved last evening's past midnight.
+        goes_on = late and _day(day_match, last_evening, original)[0] == last_evening
+    except TimeError:
+        # On 1 January 2027 "feb 29" is in 2028. Seen from last evening it is
+        # no date: neither 2026 nor 2027 has one.
+        goes_on = False
     if goes_on and _utc(on(last_evening)) > _utc(local_now):
         # At 00:30, "tonight at 1am" is in half an hour. "tonight at 12am" is
         # not refused as passed then: it is the midnight still to come, at the
@@ -352,11 +361,11 @@ def _hours(
 
 def _ask_am_or_pm(clock: re.Match[str] | None, original: str, how: str) -> None:
     """Refuse a night's "at 12" or "at 1": Hearth can do it once it knows which
-    is meant. how: the way to give the time then."""
+    is meant. how: what to do with the answer."""
     if clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT:
         raise TimeError(
             f"{original!r} is not clear. Ask the user if the time is am or pm, "
-            f"then give it {how}."
+            f"then {how}."
         )
 
 
@@ -555,7 +564,7 @@ def parse_repeat(text: str) -> Repeat | None:
     part = parts[0] if parts else None
     [(hour, minute)] = _hours(clock, part, True, original)
     if part in ("evening", "night"):
-        how = "with the days alone, as in 'every day at 12am'"
+        how = "give it with the days alone, as in 'every day at 12am'"
         _ask_am_or_pm(clock, original, how)
     return Repeat(frozenset().union(*named) or _EVERY_DAY, hour, minute)
 
