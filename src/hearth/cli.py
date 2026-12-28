@@ -2473,6 +2473,21 @@ def read_message(
     return "\n".join(lines), len(lines) == 1 and not block
 
 
+def damaged_utf8(line: bytes, exc: UnicodeDecodeError) -> bool:
+    """Whether a line that is not UTF-8, for the reason in exc, was UTF-8 before
+    something cut a character in two, as `head -c 6000 log.txt` can.
+
+    It was when the input ends inside a character, with a whole one beyond
+    ASCII before it. Any other bad byte needs ten of those in its line: in a
+    code page such as cp936, a few characters in a row can look like UTF-8.
+    """
+    text = line.decode(errors="ignore")
+    whole = len(text) - len(text.encode("ascii", errors="ignore"))
+    bad = len(line) - len(text.encode())
+    cut = exc.reason == "unexpected end of data"
+    return whole >= (1 if cut else 10 * bad)
+
+
 def decode_line(line: bytes, errors: str, windows: bool = os.name == "nt") -> str:
     """One line of what is piped to Hearth: UTF-8, or on Windows the system's
     code page when it is not that, as `type notes.txt | hearth` sends a file.
@@ -2483,9 +2498,10 @@ def decode_line(line: bytes, errors: str, windows: bool = os.name == "nt") -> st
     """
     try:
         return line.decode()
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
         if windows:
-            return line.decode(locale.getencoding(), errors="replace")
+            encoding = "utf-8" if damaged_utf8(line, exc) else locale.getencoding()
+            return line.decode(encoding, errors="replace")
         return line.decode(errors=errors)
 
 

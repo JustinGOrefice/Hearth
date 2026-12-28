@@ -1776,6 +1776,46 @@ def test_piped_input_in_the_code_page_is_read_on_windows(
     assert cli.piped_input(as_stdin(data)) == "● café\r\n“café”"
 
 
+@pytest.mark.parametrize("code_page", ["cp1252", "cp932"])
+@pytest.mark.parametrize(
+    ("data", "text"),
+    [
+        # `head -c`: the last line can be a short one.
+        ("ok\n東京都".encode()[:-1], "ok\n東京\ufffd"),
+        ("Un café crème".encode()[:-3], "Un café cr\ufffd"),
+        # `tail -c`, and a stray byte in a long line.
+        ("東京都の天気は晴れです。".encode()[2:], "\ufffd京都の天気は晴れです。"),
+        (b"\xff".join(["東京都の天気".encode()] * 2), "東京都の天気\ufffd東京都の天気"),
+    ],
+)
+def test_piped_utf8_with_a_character_cut_in_two_is_still_utf8(
+    monkeypatch: pytest.MonkeyPatch, code_page: str, data: bytes, text: str
+) -> None:
+    # One bad byte had its whole line read in the code page, and garbled.
+    on_windows(monkeypatch, code_page)
+    assert cli.piped_input(as_stdin(data)) == text
+
+
+@pytest.mark.parametrize("end", ["", "\n"])
+@pytest.mark.parametrize(
+    ("code_page", "line"),
+    [
+        ("cp1252", "Un café"),
+        # The first two bytes are a character of UTF-8 too.
+        ("cp949", "찾기"),
+        ("cp936", "一次"),
+        # All but the first byte are UTF-8.
+        ("cp932", "どれか"),
+    ],
+)
+def test_a_short_piped_line_in_the_code_page_is_not_taken_for_utf8(
+    monkeypatch: pytest.MonkeyPatch, code_page: str, line: str, end: str
+) -> None:
+    on_windows(monkeypatch, code_page)
+    data = f"{line}{end}".encode(code_page)
+    assert cli.piped_input(as_stdin(data)) == line
+
+
 # Lines piped in without -p (#401)
 
 
@@ -1886,6 +1926,8 @@ def test_a_byte_that_no_encoding_has(monkeypatch: pytest.MonkeyPatch) -> None:
     assert kept == "caf\udce9 \udc9d\n"
     monkeypatch.setattr("locale.getencoding", lambda: "cp1252")
     assert cli.decode_line(line, "surrogateescape", windows=True) == "café \ufffd\n"
+    cut = "東京".encode()[:-1]
+    assert cli.decode_line(cut, "surrogateescape", windows=True) == "東\ufffd"
 
 
 def test_a_byte_order_mark_counts_only_at_the_start() -> None:

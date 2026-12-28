@@ -96,7 +96,8 @@ was in the part left out, it said so (#185).
 The text is read as UTF-8, with or without a byte order mark, or as UTF-16 when
 it starts with that mark, whatever the system's own encoding is. On Windows, a
 line that is not UTF-8 is read in the system's code page, as older programs
-write it.
+write it. UTF-8 with a character cut in two, as `head -c 6000 log.txt` can leave
+it, is still read as UTF-8.
 
 - **Permissions.** With the input piped in, nobody can answer a permission
   prompt, so in `ask` mode whatever would ask is refused, and the model goes
