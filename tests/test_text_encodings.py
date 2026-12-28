@@ -381,7 +381,8 @@ def test_new_contents_keep_the_encoding_and_line_endings(
     assert known is not None
     path = ctx.cwd / "b.csv"
     path.write_bytes(data)
-    assert write(ctx, "b.csv", "Zo\u00eb\n9 \u20ac\n") == f"Replaced {path} (2 lines)"
+    result = write(ctx, "b.csv", "Zo\u00eb\n9 \u20ac\n")
+    assert result == f"Replaced {path} (2 lines)"
     assert path.read_bytes() == known[1].encode("Zo\u00eb\r\n9 \u20ac\r\n")
 
 
@@ -404,7 +405,8 @@ def test_a_mark_in_the_new_contents_is_not_written_twice(ctx: ToolContext) -> No
 def test_contents_that_do_not_fit_are_written_as_utf8(ctx: ToolContext) -> None:
     path = ctx.cwd / "b.csv"
     path.write_bytes(SAVED["cp1252"])
-    assert write(ctx, "b.csv", "Zo\u00eb \u2192 9\n") == (
+    result = write(ctx, "b.csv", "Zo\u00eb \u2192 9\n")
+    assert result == (
         f"Replaced {path} (1 lines). It was saved as cp1252, which has no "
         "'\u2192' (U+2192), so it is UTF-8 now"
     )
@@ -417,7 +419,8 @@ def test_contents_that_could_not_be_read_again_are_written_as_utf8(
 ) -> None:
     path = ctx.cwd / "b.csv"
     path.write_bytes(NAMED)
-    assert write(ctx, "b.csv", f"{text}\n") == (
+    result = write(ctx, "b.csv", f"{text}\n")
+    assert result == (
         f"Replaced {path} (1 lines). It was saved as cp1252, in which Hearth could "
         f"not read {named} again, so it is UTF-8 now"
     )
@@ -432,7 +435,8 @@ def test_a_file_without_a_known_encoding_is_written_as_utf8(ctx: ToolContext) ->
         if data is not None:
             path.write_bytes(data)
         verb = "Created" if data is None else "Replaced"
-        assert write(ctx, path.name, "Zo\u00eb\n") == f"{verb} {path} (1 lines)", name
+        result = write(ctx, path.name, "Zo\u00eb\n")
+        assert result == f"{verb} {path} (1 lines)", name
         end = b"\r\n" if data and b"\r\n" in data else b"\n"
         assert path.read_bytes() == "Zo\u00eb".encode() + end, name
 
