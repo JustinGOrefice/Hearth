@@ -97,6 +97,18 @@ def test_lists_and_calls_tools_over_stdio(
     assert "ValueError: nope" in log.read_text(encoding="utf-8")
 
 
+def test_an_argument_with_half_an_emoji_does_not_stop_the_server(
+    home: Path, ctx: ToolContext
+) -> None:
+    # Nor one with a file's name that is not UTF-8. The connection ended, and
+    # every later call was told that the server is not running (#395).
+    with bridge_for(stdio(), home=home) as bridge:
+        echo = bridge.list_tools(["bash"])["t_echo"]
+        said = echo.run({"text": "caf\udce9 \ud83d caf\u00e9 \U0001f600"}, ctx)
+        assert said == "echo: caf\ufffd \ufffd caf\u00e9 \U0001f600"
+        assert echo.run({"text": "and on"}, ctx) == "echo: and on"
+
+
 def test_the_bridge_gives_each_entrys_instructions(home: Path) -> None:
     # Read from the entries, so a server that has not started has them too.
     bridge = McpBridge(

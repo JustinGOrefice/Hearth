@@ -333,3 +333,11 @@ def test_for_prompt_gives_the_end_of_one_fact_longer_than_the_limit(
         memory.OMITTED + "\n" + "x" * 92 + " the end",
         1,
     )
+
+
+def test_a_fact_with_half_an_emoji_is_remembered(tmp_path: Path) -> None:
+    # remember had taken the old fact out by then, so neither was left (#395).
+    path = tmp_path / "memory.md"
+    memory.add(path, "Uses pnpm \ud83d, lives in K\u00f6ln", "2026-12-28")
+    line = "- Uses pnpm \ufffd, lives in K\u00f6ln (2026-12-28)\n"
+    assert path.read_bytes() == line.encode("utf-8")

@@ -2490,6 +2490,8 @@ def test_any_other_request_is_sent_as_httpx_sends_json(
         options={"top_p": 1e-9, "stop": [], "seed": None},
     )
     client.list_models()
+    with pytest.raises(ValueError):  # not JSON, so not sent
+        client.chat([], model="m", temperature=float("nan"))
     assert [request.method for request in sent] == ["POST", "POST", "GET"]
     with httpx.Client() as plain:
         for request in sent[:2]:
