@@ -143,6 +143,17 @@ Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to anothe
 computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
 run something, and a file's name can be one. `rg TODO ./*.py` is fine.
+On Windows, reading a file on another computer asks as well, such as
+`\\nas\share\notes.txt` or `//nas/share/notes.txt`, in `bash` and in the file
+tools: Windows connects to that computer, and may sign in there with your
+account. Hearth does not open such a path, or check that it is there, before you
+have allowed the call. In a file tool, `a` covers that tool and that computer
+only; in `bash` each such command asks. `\\wsl.localhost` is your own computer.
+Files on the computer that your home folder is on, or the folder Hearth is working
+in (`cd` changes it), are read without a question. So are those on a mapped drive
+(`Z:`) or behind a link: only the path's text tells. In Git Bash a search for
+`//TODO` looks like such a path and asks too; `// TODO` does not. An option that
+reads the names of files from a list, such as `wc --files0-from`, asks as well.
 File writes, commands that can change things, web requests and saving
 to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
@@ -158,15 +169,17 @@ or `docker compose ps`, the word after it too; for a subcommand that runs a
 program, such as `uv run pytest`, that program too). It never covers a command that chains,
 pipes, redirects or nests others, one with a variable, a list in braces or a
 parenthesis outside quotes, one with a wildcard in its program or subcommand, one
-with an option before its subcommand
+with a path on another computer as an argument or as an option's value, one with
+an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
 everything, but for the MCP servers' tools that ask every time (see [MCP
 servers](MCP-Servers#permissions)), among them every one that acts once an
 email is read (see "Text from outside" below); `readonly` refuses all
-changes. Commands such as `rm -rf /`, `mkfs`, `dd` onto a disk or output
-sent to one (`> /dev/sda`) are always blocked, with the device quoted or not
+changes, and on Windows reading on another computer. Commands such as
+`rm -rf /`, `mkfs`, `dd` onto a disk or output sent to one (`> /dev/sda`) are
+always blocked, with the device quoted or not
 (a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
 terminal or Git Bash's `/dev/clipboard`, is not), but that list is a

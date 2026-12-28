@@ -111,6 +111,16 @@ UNSAFE_OPTIONS = {
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
     "git": ("--output",),
 }
+# Options that make a program open the files that a list names, from a file or
+# from a pipe. On Windows these can be on another computer (computer_named), and
+# no word of the command shows it.
+_NAME_LISTS = {
+    "file": ("-f", "--files-from"),
+    "wc": ("--files0-from",),
+    "du": ("--files0-from",),
+    "find": ("-files0-from",),
+    "git": ("--stdin",),
+}
 # One-letter options that take what follows them in the same word as their
 # value: `date -Iseconds` asks for a format, and has no `-s` in it.
 _VALUE_OPTIONS = {"date": "dfIr"}
@@ -126,6 +136,8 @@ READ_ONLY_GIT_LISTING = {
                "--show-current", "--list"},
     "remote": {"-v", "--verbose"},
 }  # fmt: skip
+# Options of `git log` that take no value from the next word.
+_GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
 # job makes a command not read-only, whatever its program.
 _UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
@@ -141,6 +153,11 @@ _HARMLESS_REDIRECT = re.compile(
     r"[ \t]*/dev/null(?=$|[ \t;|&)])"
     r"|(?<!\\)(?:(?<![^ \t;|&()])[0-9])?>&[12](?=$|[ \t;|&)])"
 )
+# A command with any of these does more than run one program, so an "always" for
+# its program must not cover it.
+COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
+# What stands between the simple commands of one that counts as read-only.
+_SEGMENTS = re.compile(r"&&|\|\||;|\|")
 # A whole command in which each `$` is plain text: in single quotes, after a
 # backslash, or before one of the characters named here, as in `grep "foo$"`.
 # Before anything else it starts an expansion, or might.
@@ -163,9 +180,17 @@ _WILDCARD = re.compile(_QUOTED.pattern + r"|([*?\[])", re.DOTALL)
 WILDCARD_MARK = "\0"
 # Reading from these, as in `cat < /dev/tcp/HOST/PORT`, makes bash connect.
 _NETWORK_FILES = ("/dev/tcp/", "/dev/udp/")
-_CWD_MARKER = "__HEARTH_CWD__"
+# How a path on another computer begins, wherever it stands in a word. The name
+# of none begins with a space, as in `// TODO`.
+_COMPUTER_BEGINS = re.compile(r"[\\/]{2,}(?=[^\\/\s])|[\\/]\?\?[\\/]")
+# Git Bash shows Windows' own names for things in /proc/sys, and the folders of
+# other computers are among them: /proc/sys/Device/Mup/HOST/share. Its /dev/fd
+# is in /proc too. In the folder /, a path can begin with proc, also straight
+# after an option, as in `-fproc/sys/x`.
+_WINDOWS_NAMES = re.compile(r"(?:^-\w*|^|[/=:])(?:proc|fd)/(?:.*/)?sys(?:/|\Z)")
+# The folder bash is in, or was in, which can be /: `~+/HOST/x` is //HOST/x there.
+_FOLDER_BASH_IS_IN = re.compile(r"~[-+\d]")
 _CWD_END = "__HEARTH_CWD_END__"
-_CWD_LINE = re.compile(rf"\n?{_CWD_MARKER}(.*?){_CWD_END}", re.DOTALL)
 # A word of a command that ends in a dot, such as `inventory.` or "inventory.".
 # It may still be inside a quoted message (`-m "Update the README. Fix typos"`):
 # `_starts_an_argument` tells (#79).
@@ -189,6 +214,61 @@ class ToolError(Exception):
     """A tool failed in a way the model should hear about and can recover from."""
 
 
+class OtherComputerError(ToolError, OSError):
+    """A path on another computer that no call was allowed to use.
+
+    An OSError too: what looks at a path before the user is asked passes over
+    one, as over any path it cannot read.
+    """
+
+
+# Only Windows reads //HOST/share as a folder on another computer: elsewhere it is
+# a folder of this one.
+_WINDOWS = os.name == "nt"
+# Windows' two names for the folders of the Linux systems on this computer.
+_WSL_COMPUTERS = {"wsl.localhost", "wsl$"}
+# A drive of this computer by its long name, as in \\?\C:\Users.
+_LONG_DRIVE = re.compile(r"\\\\[?.]\\[A-Za-z]:(?:\\|\Z)")
+
+
+def computer_named(path: str) -> str | None:
+    r"""The other computer whose files a path names, or None if it names none.
+
+    To open \\HOST\share\x, or only to ask whether it is there, Windows connects
+    to HOST and may sign in there as the user. So the text alone has to tell.
+    Windows has some twenty spellings of such a path, so one that begins like
+    them counts as another computer's unless it is known to be here.
+
+    Where the text does not say for sure which computer it is, the whole text
+    stands for it, so that a yes to one path is no yes to another's: the longer
+    spellings, as \\?\UNC\HOST, and any path with a `..`, as \\A\..\B\x
+    is on B to Git Bash and \\.\C:\..\UNC\HOST leaves the drive it names.
+    """
+    if not _WINDOWS:
+        return None
+    text = path.strip().replace("/", "\\")
+    if text.startswith("\\??\\"):
+        text = f"\\\\?\\{text[4:]}"
+    if not text.startswith("\\\\"):
+        return None
+    names = text.strip("\\").split("\\")
+    if ".." in names:
+        return text
+    if names[0].lower() in _WSL_COMPUTERS or _LONG_DRIVE.match(text):
+        return None
+    # `;` begins the name of a part of Windows: \\;LanmanRedirector\HOST\x.
+    return text if names[0][:1] in ("", "?", ".", ";") else names[0].lower()
+
+
+def other_computer(path: str, cwd: Path | None = None) -> str | None:
+    """As computer_named, but None also for the computer that the working or the
+    home directory is on: Hearth reads there already. A relative path is on the
+    computer of the folder it starts from."""
+    named = computer_named(os.path.expanduser(path))
+    own = (str(cwd or ""), os.path.expanduser("~"))
+    return None if named in map(computer_named, own) else named
+
+
 @dataclass
 class ToolContext:
     cwd: Path
@@ -203,12 +283,21 @@ class ToolContext:
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     # The names the model has for long ids in MCP servers' results (#251).
     short_ids: ShortIds = field(default_factory=ShortIds)
+    # The other computer whose files the call that is running was allowed to use.
+    computer: str | None = None
 
     @property
     def reminders_file(self) -> Path:
         return self.reminders_path or self.memory_path.with_name(reminders.FILE_NAME)
 
     def resolve(self, path: str) -> Path:
+        """The whole path. OtherComputerError for one on another computer, unless
+        the call that is running was allowed to use it: resolving it connects to
+        that computer, and paths are looked at before the user is asked and
+        after a no."""
+        computer = other_computer(path, self.cwd)
+        if computer and computer != self.computer:
+            raise OtherComputerError(f"{path} is on another computer, {computer}")
         candidate = Path(os.path.expanduser(path))
         if not candidate.is_absolute():
             candidate = self.cwd / candidate
@@ -226,8 +315,10 @@ class ToolContext:
         A file that is only where Windows reads the path, such as a real
         C:/tmp/x.py, is the one meant, unless the path may be for a new file.
         """
-        if os.name != "nt" or not path.startswith("/") or path.startswith("//"):
+        if os.name != "nt" or path[:1] != "/":
             return path
+        if path[1:2] in ("/", "\\") or computer_named(path):
+            return path  # Windows' own, as //HOST/share is
         named = posixpath.normpath(path)  # /tmp//x.py is /tmp/x.py
         if drive := _BASH_DRIVE.match(named):
             top = f"{drive[1].upper()}:/"
@@ -239,12 +330,13 @@ class ToolContext:
                 return path
             name, folder = own
             inside = named[len(name) :]
-            meant = Path(folder, inside)
+            # Joined as text: Path(folder, "\\\\HOST\\x") is \\HOST\x.
+            meant = Path(f"{folder}/{inside}")
             # In WSL's / the first folder has to be there: /testbed is made up.
             # It may be a link, as /lib is, which Windows does not follow.
             first = inside.split("/")[0]
             known = name != "/" or (
-                first != "" and os.path.lexists(Path(folder, first))
+                first != "" and os.path.lexists(f"{folder}/{first}")
             )
         if not known:
             return path
@@ -281,10 +373,11 @@ class ToolContext:
         folder on the way. Nor does one at the root, such as /home, unless the
         path is directly in it: made-up paths begin with those.
         """
-        named = self.cwd / os.path.expanduser(path)
+        given = Path(os.path.expanduser(path))
+        named = self.cwd / given
         if ".." in named.parts:
             # Outside Windows, made-up/../notes is no folder, though notes is.
-            named = self.resolve(str(named.parent)) / named.name
+            named = self.resolve(str(given.parent)) / named.name
         above = (named, *named.parents)
         folder = next((p for p in above if os.path.isdir(p)), None)
         if folder is None or (folder not in above[:2] and len(folder.parts) <= 2):
@@ -419,10 +512,20 @@ class Tool(ABC):
         a web page would make coding in auto mode ask after every fetch."""
         return False
 
-    def always_covers(self, args: dict[str, Any]) -> str | None:
+    def computer(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
+        """The other computer whose files this call names, or None."""
+        path = args.get("path")
+        if "path" not in self.parameters.get("properties", {}):
+            return None
+        return other_computer(path, cwd) if isinstance(path, str) else None
+
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
         """What an "always" answer to this call covers when that is less than
         the whole tool, in words for the prompt. None for the whole tool."""
-        return None
+        computer = self.computer(args, cwd)
+        return f"files on {computer}" if computer else None
 
     def summary(self, args: dict[str, Any]) -> str:
         """One line for the terminal: what this call is about to do."""
@@ -436,8 +539,13 @@ class Tool(ABC):
         """True when this call was a search and its result says it found nothing."""
         return False
 
-    def confirm_note(self, args: dict[str, Any]) -> str:
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         """A line for the permission prompt: what this call sends, and where."""
+        if computer := self.computer(args, cwd):
+            return (
+                f"This may use files on another computer, {computer}. Windows "
+                "would connect to it, and may sign in there as you."
+            )
         return ""
 
     def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
@@ -618,9 +726,12 @@ def _refuse_document(given: str, ctx: ToolContext) -> None:
         # "new.docx." makes new.docx. resolve keeps them on a file that is not
         # there yet, and abspath gives the name Windows will use.
         path = Path(os.path.abspath(ctx.resolve(given)))
+        folder = path.is_dir()
+    except OtherComputerError:  # not looked at before the user is asked
+        path, folder = Path(os.path.abspath(given)), False
     except (OSError, ValueError):  # a broken path, for run to report
         return
-    if is_document(path) and not path.is_dir():
+    if is_document(path) and not folder:
         raise ToolError(
             f"Hearth can read {path.suffix.lower()} files but not write them, so "
             f"nothing was written to {path.name}. Tell the user so; to save text, "
@@ -992,6 +1103,43 @@ class BashTool(Tool):
     def kind(self, args: dict[str, Any]) -> Kind:
         return "read" if is_read_only_command(str(args.get("command", ""))) else "exec"
 
+    def computer(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
+        """The first other computer named in the command's words, once unquoted.
+
+        Not for a command that chains, pipes or redirects, unless it only reads:
+        it is asked about each time, and can hold a file's text, where `n // 2`
+        names nothing.
+        """
+        if not _WINDOWS:
+            return None
+        # Read as is_read_only_command reads it, so that no word is lost here.
+        command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
+        if self.kind(args) == "read":
+            if bash_launcher().wsl:
+                return None  # //HOST/share is a folder of Linux to its programs
+        elif COMPOUND.search(command):
+            return None
+        for segment in _SEGMENTS.split(command):
+            try:
+                words = shlex.split(segment)
+            except ValueError:
+                continue  # not read-only, and no "always" covers it
+            for word, colon in zip(words, _paths_after_a_colon(words), strict=True):
+                # Listing // alone goes through the computers of the network. To
+                # these it is most often text: `grep -c // a.js`.
+                if word.replace("\\", "/") == "//" and (
+                    words[0] not in ("grep", "rg", "echo")
+                ):
+                    return word
+                if found := _computer_in_word(word, colon, cwd):
+                    return found
+        return None
+
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
+        return None  # PermissionPolicy._key says it for commands
+
     # gpt-oss runs a command through its container.exec as a program's
     # arguments: {"cmd": ["bash", "-lc", "sed -n '1,200p' a.py"]} (#172).
     _SHELLS = {"bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/usr/bin/bash"}
@@ -1102,20 +1250,23 @@ class BashTool(Tool):
         command = str(args["command"])
         timeout = int(args.get("timeout") or 120)
         launcher = bash_launcher()
+        # Made up for each run: a file that a command prints could hold a fixed
+        # one, with a folder on another computer after it for Hearth to look at.
+        marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
         script = (
             f"{command}\n__gf_status=$?\n"
-            f"printf '\\n{_CWD_MARKER}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
+            f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
         returncode, out, stderr = run_shell(
             [*launcher.argv, "-c", script], ctx.cwd, timeout
         )
         # A background job can still write after bash has exited, so the
         # folder is found by its markers, not as whatever comes last.
-        found = list(_CWD_LINE.finditer(out))
         stdout, new_cwd = out, ""
-        if found:
-            last = found[-1]
-            stdout, new_cwd = out[: last.start()] + out[last.end() :], last.group(1)
+        before, marked, rest = out.rpartition(marker)
+        folder, ended, after = rest.partition(_CWD_END)
+        if marked and ended:
+            stdout, new_cwd = before.removesuffix("\n") + after, folder
         if new_cwd and Path(new_cwd).is_dir():
             ctx.cwd = Path(new_cwd)
 
@@ -1353,6 +1504,51 @@ def bash_reads_otherwise(command: str) -> bool:
     return False
 
 
+def _paths_after_a_colon(words: list[str]) -> list[bool]:
+    """For each word of a command, whether its program looks for a path after a
+    colon in it: `git show HEAD://HOST/x`, `file -m a://HOST/x`.
+
+    To other programs a web address is no path. Nor is it one in what `git log`
+    searches for, as in `git log -S https://a.test`. That is only sure of a word
+    after options that take no value: in `git log -O -S HEAD://HOST/x` the `-S`
+    is a file's name.
+    """
+    git = words[:1] == ["git"] and not READ_ONLY_GIT.isdisjoint(words[1:2])
+    colons = [git or words[:1] == ["file"]] * len(words)
+    if git and words[1] == "log":
+        at = 2
+        while at < len(words) and _GIT_LOG_FLAG.fullmatch(words[at]):
+            at += 1
+        for index, word in enumerate(words):
+            if word.startswith(("-S", "-G", "--grep=")) or (
+                index == at + 1 and words[at] in ("-S", "-G", "--grep")
+            ):
+                colons[index] = False
+    return colons
+
+
+def _computer_in_word(word: str, colon: bool, cwd: Path | None) -> str | None:
+    """The other computer that a word of a command names, or None.
+
+    A path can begin the word or follow an option, as in `-f//HOST/x` and
+    `--file=//HOST/x`. Where colon says so it can follow a colon too, and what
+    git reads there first: `:!//HOST/x`, `:^//HOST/x`, `:(literal)//HOST/x`. A
+    search pattern such as `//TODO` looks the same, and costs a question.
+    """
+    word = word.lstrip("<")
+    if _FOLDER_BASH_IS_IN.match(word) or _WINDOWS_NAMES.search(word.replace("\\", "/")):
+        return word
+    for begins in _COMPUTER_BEGINS.finditer(word):
+        before = word[: begins.start()]
+        if before.endswith((":", ")", "!", "^")):
+            path = colon
+        else:
+            path = not before or before.startswith("-") or before.endswith("=")
+        if path and (found := other_computer(word[begins.start() :], cwd)):
+            return found
+    return None
+
+
 def mark_wildcards(command: str) -> str:
     """The command with WILDCARD_MARK for each wildcard that bash would fill in."""
     return _WILDCARD.sub(lambda m: WILDCARD_MARK if m[1] else m[0], command)
@@ -1368,7 +1564,7 @@ def is_read_only_command(command: str) -> bool:
         or bash_reads_otherwise(command)
     ):
         return False
-    for segment in re.split(r"&&|\|\||;|\|", mark_wildcards(command)):
+    for segment in _SEGMENTS.split(mark_wildcards(command)):
         try:
             words = shlex.split(segment)
         except ValueError:
@@ -1459,6 +1655,10 @@ def _is_read_only_program(words: list[str]) -> bool:
         _is_unsafe_option(a, u, takes_value)
         for a in _option_words(program, args)
         for u in unsafe
+    ):
+        return False
+    if (_WINDOWS and not bash_launcher().wsl) and any(
+        _is_unsafe_option(a, o) for a in args for o in _NAME_LISTS.get(program, ())
     ):
         return False
     # Given a time with no option, `date 010100002030` sets the clock (#104).
@@ -2765,7 +2965,7 @@ class WebSearchTool(Tool):
     def __init__(self, backend: SearchBackend) -> None:
         self.backend = backend
 
-    def confirm_note(self, args: dict[str, Any]) -> str:
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         return f"The query goes to {self.backend.where()}."
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:

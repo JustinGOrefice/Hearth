@@ -580,7 +580,9 @@ def test_the_tool_runs_through_its_host_by_its_bare_name(tmp_path: Path) -> None
 
 
 def answering(answer: str, asked: list[str]) -> Any:
-    def confirm(tool: Any, args: dict[str, Any], outside: str | None) -> str:
+    def confirm(
+        tool: Any, args: dict[str, Any], outside: str | None, cwd: Path | None
+    ) -> str:
         asked.append(tool.name)
         return answer
 
@@ -633,7 +635,9 @@ def asking(answer: str, asked: list[tuple[str, str | None]]) -> Any:
     """A confirm that answers `answer`, keeping each tool asked about with
     the tool whose text from someone else is why it asked, if it is."""
 
-    def confirm(tool: Any, args: dict[str, Any], outside: str | None) -> str:
+    def confirm(
+        tool: Any, args: dict[str, Any], outside: str | None, cwd: Path | None
+    ) -> str:
         asked.append((tool.name, outside))
         return answer
 
@@ -720,7 +724,7 @@ def test_with_nobody_to_ask_such_a_call_is_refused_saying_why() -> None:
         "here. Tell the user what it would have done, and do not try it again."
     )
     # Input piped in that has run out has nobody behind it either.
-    piped = PermissionPolicy("auto", confirm=lambda tool, args, outside: None)
+    piped = PermissionPolicy("auto", confirm=lambda tool, args, outside, cwd: None)
     assert piped.check(forward, {}, OUTSIDE).reason == refused.reason
     # Read-only mode refuses it as before, without asking.
     asked: list[tuple[str, str | None]] = []

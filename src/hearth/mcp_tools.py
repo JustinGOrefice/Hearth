@@ -11,6 +11,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from .llm import read_text_value
@@ -144,7 +145,13 @@ class McpTool(Tool):
         that writes a draft from one that sends: their names do not."""
         return self.kind(args) != "read" and not self.draft
 
-    def always_covers(self, args: dict[str, Any]) -> str | None:
+    def computer(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
+        """None: what a path means is up to the server, which may be elsewhere."""
+        return None
+
+    def always_covers(
+        self, args: dict[str, Any], cwd: Path | None = None
+    ) -> str | None:
         return self.spared(args) if self.always_ask else None
 
     def unless_note(self) -> str:
