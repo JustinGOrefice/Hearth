@@ -63,7 +63,7 @@ from .mcp_tools import (
     tool_name,
     unique_names,
 )
-from .tools import PATH_ONLY, Tool, ToolError
+from .tools import Tool, ToolError
 
 T = TypeVar("T")
 # Seconds between checks for Ctrl-C while a call waits.
@@ -414,17 +414,19 @@ class McpBridge:
         if self.ask is not None:
             common["elicitation_callback"] = self._questions(state)
         if config.command:
-            env = dict(config.env)
-            if PATH_ONLY in os.environ and not config.cwd:
-                # Its start file, such as npx.cmd, may start `node`, and the
-                # folder it runs in is the project's. mcp hands on only a few
-                # variables of the environment, and not this one.
-                env.setdefault(PATH_ONLY, "1")
+            # Not the project's folder: `npx NAME`, `python -m NAME` and, on
+            # Windows, what npx.cmd starts all look in the folder they run in.
+            folder = Path(config.cwd or self.home).absolute()
+            if not config.cwd:
+                folder.mkdir(parents=True, exist_ok=True)
+            command = config.command
+            if os.path.dirname(command):  # else a name, for the PATH
+                command = str(folder / command)
             params = StdioServerParameters(
-                command=config.command,
+                command=command,
                 args=config.args,
-                env=env or None,
-                cwd=config.cwd,
+                env=config.env or None,
+                cwd=str(folder),
             )
             from mcp.client.stdio import stdio_client
 
