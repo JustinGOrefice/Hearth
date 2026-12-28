@@ -586,7 +586,10 @@ def _refuse_document(given: str, ctx: ToolContext) -> None:
     check_args, so the user is not asked to allow what cannot be done.
     """
     try:
-        path = ctx.resolve(given)
+        # Windows drops dots and spaces from the end of a name, so writing
+        # "new.docx." makes new.docx. resolve keeps them on a file that is not
+        # there yet, and abspath gives the name Windows will use.
+        path = Path(os.path.abspath(ctx.resolve(given)))
     except (OSError, ValueError):  # a broken path, for run to report
         return
     if is_document(path) and not path.is_dir():

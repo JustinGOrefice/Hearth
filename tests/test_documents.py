@@ -6,6 +6,7 @@ benchmark's hand-written make_pdf.
 """
 
 import importlib.util
+import os
 import re
 import shutil
 import zipfile
@@ -243,6 +244,17 @@ def test_a_document_is_not_one_to_write(ctx: ToolContext, name: str) -> None:
         for tool, args in calls:
             with pytest.raises(ToolError, match=says):
                 tool.check_args({"path": name, **args}, ctx)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a name like any other elsewhere")
+@pytest.mark.parametrize("name", ["new.docx.", "new.docx ", "new.docx. ."])
+def test_a_document_named_with_a_dot_or_space_after_is_not_one_to_write(
+    ctx: ToolContext, name: str
+) -> None:
+    # Windows leaves them out of the name, so write_file made new.docx (#385).
+    args = {"path": name, "content": "Dear Sam"}
+    with pytest.raises(ToolError, match=r"nothing was written to new\.docx\. Tell"):
+        WriteFileTool().check_args(args, ctx)
 
 
 def test_a_link_to_a_document_is_not_one_to_write(ctx: ToolContext) -> None:
