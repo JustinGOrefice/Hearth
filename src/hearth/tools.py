@@ -640,8 +640,9 @@ def _refuse_colon(given: str, new: bool) -> None:
         return
     # Only another name in the same folder: for /C:/Users/me/a.md it would be
     # /C-/Users/me/a.md, in a new folder that nobody meant.
-    same_folder = ntpath.dirname(other) == ntpath.dirname(given)
-    hint = f". Use another name, such as {other}" if new and same_folder else ""
+    folder = re.sub(r"[^\\/]*\Z", "", given)
+    same = new and other.startswith(folder)
+    hint = f". Use another name, such as {other}" if same else ""
     raise ToolError(
         "a file name on Windows can't have a colon, so nothing was written to "
         f"{given}{hint}"
@@ -652,6 +653,8 @@ def _without_colons(given: str) -> str:
     """A Windows path with no colon after its drive: "Plan - May.md" for
     "Plan: May.md". The same path, when it has none there."""
     drive, rest = ntpath.splitdrive(given)
+    if re.fullmatch(r"[^A-Za-z]:", drive):
+        drive, rest = "", given  # "9:30 meeting.md": no drive is called 9:
     return drive + re.sub(r" *: +", " - ", rest).replace(":", "-")
 
 

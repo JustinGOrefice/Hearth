@@ -1044,6 +1044,8 @@ def test_edit_and_write_keep_windows_line_endings(ctx: ToolContext) -> None:
         ("C:x:y", "C:x-y"),
         ("\\\\?\\C:\\x:y", "\\\\?\\C:\\x-y"),
         ("//host/share/x:y", "//host/share/x-y"),
+        # Not a drive, which is a letter. Windows said "cannot find the path 9:".
+        ("9:30 meeting.md", "9-30 meeting.md"),
         # No colon after the drive.
         *[
             (path, path)
@@ -1073,6 +1075,7 @@ def test_a_name_with_a_colon_is_not_one_to_write_on_windows(ctx: ToolContext) ->
     for name, other in [
         ("new/Recipe: Lentil soup.md", "new/Recipe - Lentil soup.md"),
         ("new.docx::$DATA", "new.docx--$DATA"),
+        ("9:30 meeting.md", "9-30 meeting.md"),
         (f"{ctx.cwd}\\a.py:12", f"{ctx.cwd}\\a.py-12"),
     ]:
         with pytest.raises(ToolError) as error:
