@@ -395,6 +395,7 @@ _FORMAT_TOKEN = re.compile(
     | \[ (?P<test> <= | >= | <> | < | > | = ) (?P<limit> {_NUMBER} ) \]
     | \[ [^\]]* \]?  # a colour, a currency or a language
     | AM/PM | A/P
+    | (?P<day> D{{1,2}} (?! D ) )  # of the month: 3 and more are of the week
     | (?P<date> Y+ | D+ | M{{3,}} )
     | (?P<m> M{{1,2}} )  # a month, or minutes
     | (?P<percent> % )
@@ -432,7 +433,9 @@ class _Section(NamedTuple):
 
     test: str
     limit: float
-    kind: str  # date, time, duration, percent, or empty for any other number
+    # date, day (no month or year), day and time, time, duration, percent, or
+    # empty for any other number.
+    kind: str
     seconds: bool  # shown even when they are 0
 
 
@@ -499,7 +502,10 @@ def _section_kind(tokens: list[re.Match[str]]) -> tuple[str, bool]:
             names[at] = "minutes" if after_hours or before_seconds else "date"
     if "date" in names:
         return "date", False
-    if not any(name in _CLOCK for name in names):
+    clock = any(name in _CLOCK for name in names)
+    if "day" in names:
+        return "day and time" if clock else "day", False
+    if not clock:
         return "", False
     # Five minutes in mm:ss are given as 00:05:00: 00:05 would look like 5
     # seconds beside 00:04:50.
@@ -524,27 +530,35 @@ def _shown_number(sections: tuple[_Section, ...], first_day: int, value: str) ->
         # 0.28999999999999998. Not cut to the format's: 19.5% in 0% isn't 20%.
         percent = Decimal(f"{number:.15g}").scaleb(2)
         return f"{percent:f}%"
-    if section.kind in ("date", "time", "duration") and 0 <= number < _LAST_DAY + 1:
+    if section.kind and 0 <= number < _LAST_DAY + 1:
         return _shown_time(section, first_day, number) or value
     return value
 
 
 def _shown_time(section: _Section, first_day: int, number: float) -> str:
-    """A count of days as a date, a time or both; empty if Excel has no such day."""
+    """A count of days as a date, a time or both; empty if it is better as stored."""
     day, rest = divmod(round(number * _DAY_SECONDS), _DAY_SECONDS)
     hours, seconds = divmod(rest, 60 * 60)
     minutes, seconds = divmod(seconds, 60)
     after = f":{minutes:02}"
     if seconds or section.seconds:
         after += f":{seconds:02}"
+    kind = section.kind
+    # A day without a month or year mostly counts days, as in d" days "h:mm. So
+    # less than a year of them is no date in 1900: 12 stays 12 days, and with a
+    # time they are given in hours, as below.
+    if number < 366 and kind == "day":
+        return ""
+    if number < 366 and kind == "day and time":
+        kind = "time"
     # A time of day (h:mm) leaves out whole days without a sign of it, and a
     # reader should know of them. Less than a year of them is taken for hours
     # added up, and all are given: 37:30, where the cell shows 13:30. More is a
     # moment, given with the date the cell leaves out.
-    if section.kind == "duration" or (section.kind == "time" and 1 <= number < 366):
+    if kind == "duration" or (kind == "time" and 1 <= number < 366):
         return f"{day * 24 + hours}{after}"
     clock = f"{hours:02}{after}"
-    if section.kind == "time" and number < 1:
+    if kind == "time" and number < 1:
         return clock
     day += first_day
     if day > _LAST_DAY:
@@ -557,7 +571,7 @@ def _shown_time(section: _Section, first_day: int, number: float) -> str:
         # So its days before that one are counted from a day later.
         start = date(1899, 12, 31 if day < 60 else 30)
         shown = (start + timedelta(day)).isoformat()
-    return f"{shown} {clock}" if rest or section.kind == "time" else shown
+    return f"{shown} {clock}" if rest or kind == "time" else shown
 
 
 # -- PowerPoint ----------------------------------------------------------------

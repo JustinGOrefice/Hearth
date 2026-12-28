@@ -663,6 +663,29 @@ def test_a_time_that_hides_whole_days_gives_them(ctx: ToolContext) -> None:
     assert shown(ctx, "h:mm", "46388") == "2027-01-01 00:00"
 
 
+def test_a_count_of_days_is_no_date_in_1900(ctx: ToolContext) -> None:
+    """d is the day of the month, and also how formats show days added up."""
+    for code in ('d" days"', "d", "dd", "d\\d"):
+        for value in ("0", "0.5", "1.5625", "12", "45", "365.5"):
+            assert shown(ctx, code, value) == value, code
+        assert shown(ctx, code, "366") == "1900-12-31", code
+        assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30", code
+    for code in ('d" days "h:mm', "dd:hh:mm", "d.hh:mm:ss", 'h:mm" and "d" days"'):
+        assert shown(ctx, code, "0.5625") == "13:30", code
+        assert shown(ctx, code, "1.5625") == "37:30", code
+        assert shown(ctx, code, "12") == "288:00", code
+        assert shown(ctx, code, "45.5") == "1092:00", code
+        assert shown(ctx, code, "46388") == "2027-01-01", code
+        assert shown(ctx, code, "46388.604166666664") == "2027-01-01 14:30", code
+    # The 1904 setting moves dates, not amounts.
+    settings = '<workbookPr date1904="1"/>'
+    assert shown(ctx, 'd" days"', "12", settings) == "12"
+    assert shown(ctx, 'd" days "h:mm', "0.5", settings) == "12:00"
+    # A month, a year or a day of the week makes it a date.
+    for code in ("d/m", "d-mmm h:mm", "yy d", "ddd d"):
+        assert shown(ctx, code, "12") == "1900-01-12", code
+
+
 @pytest.mark.parametrize(
     ("code", "value", "percent"),
     [
