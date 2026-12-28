@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,72 @@ def test_a_program_that_the_projects_settings_name_is_asked_about(
     assert "diff.external=" in asked[0]
 
 
+def git_alone_runs_it(folder: Path, command: str, ran: Path) -> bool:
+    os.utime(folder / "a.txt", (1, 1))  # so that git looks at the file again
+    subprocess.run(["bash", "-c", command], cwd=folder, capture_output=True)
+    found = ran.exists()
+    ran.unlink(missing_ok=True)
+    return found
+
+
+@pytest.mark.parametrize(
+    "attribute, setting, command",
+    [
+        ("filter=", "filter..clean", "git status"),
+        ("diff=", "diff..command", "git diff"),
+        ("diff=", "diff..textconv", "git diff"),
+        ("text", "hook.x.command", "git status"),
+        ("filter=lfs", "lfs.extension.x.clean", "git status"),
+    ],
+)
+def test_a_program_under_a_less_usual_name_is_asked_about(
+    project: Path,
+    program: str,
+    tmp_path: Path,
+    attribute: str,
+    setting: str,
+    command: str,
+) -> None:
+    git(project, "config", "--global", "filter.lfs.clean", "git-lfs clean -- %f")
+    git(project, "config", "hook.x.event", "post-index-change")
+    (project / ".gitattributes").write_text(f"*.txt {attribute}\n")
+    if setting.startswith("hook"):
+        (project / "a.txt").write_text("a\n")  # not changed after all
+    assert decide(project, command) == (True, "")
+    git(project, "config", setting, program)
+    if not git_alone_runs_it(project, command, tmp_path / "ran"):
+        assert setting.startswith(("hook", "lfs"))
+        pytest.skip("a git without hooks in its settings, or no Git LFS")
+    allowed, reason = decide(project, command)
+    assert not allowed
+    assert f"{setting}={program}" in reason
+
+
+@pytest.mark.skipif(not shutil.which("git-lfs"), reason="no Git LFS")
+def test_git_lfs_fetches_nothing_and_costs_no_question(
+    project: Path, program: str, tmp_path: Path
+) -> None:
+    """To fetch a file, it can start a program that the project's settings name."""
+    for name, value in {
+        "filter.lfs.smudge": "git-lfs smudge -- %f",
+        "diff.shown.textconv": "cat",
+    }.items():
+        git(project, "config", "--global", name, value)
+    git(project, "config", "lfs.standalonetransferagent", "x")
+    git(project, "config", "lfs.customtransfer.x.path", "sh")
+    git(project, "config", "lfs.customtransfer.x.args", program.partition(" ")[2])
+    (project / ".gitattributes").write_text("*.txt filter=lfs diff=shown\n")
+    (project / "a.txt").write_text(
+        f"version https://git-lfs.github.com/spec/v1\noid sha256:{'1' * 64}\nsize 5\n"
+    )
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "two")
+    assert git_alone_runs_it(project, "git show", tmp_path / "ran")
+    assert decide(project, "git show") == (True, "")
+    assert "size 5" in run(project, "git show")
+    assert not (tmp_path / "ran").exists()
+
+
 def test_hooks_and_fsmonitor_do_not_run_and_cost_no_question(
     project: Path, program: str, tmp_path: Path
 ) -> None:
@@ -146,6 +213,88 @@ def test_settings_are_found_wherever_git_reads_them(
     assert f"diff.external={program}" in reason
 
 
+def add_inside(project: Path, name: str, program: str) -> None:
+    """A repository inside the project's, with a program in its settings."""
+    shutil.copytree(project, project.parent / "inner")
+    shutil.move(project.parent / "inner", project / name)
+    git(project / name, "config", "diff.external", program)
+    git(project, "add", name)
+
+
+@pytest.mark.parametrize("name", ["lib", "lib é", "lib\udce9"])
+def test_a_byte_that_is_no_character_hides_no_repository(
+    project: Path, program: str, name: str
+) -> None:
+    if name == "lib\udce9" and sys.platform != "linux":
+        pytest.skip("no file can have this name")
+    add_inside(project, name, program)
+    with (project / ".git" / "config").open("ab") as config:
+        config.write(b"[user]\n\tname = Jos\xe9\n[diff]\n\texternal = caf\xe9\n")
+    allowed, reason = decide(project, "git status")
+    assert not allowed
+    assert f"diff.external={program}" in reason
+    assert "diff.external=caf\\xe9" in reason  # which any terminal can print
+
+
+@pytest.mark.parametrize(
+    "name", ["lib\udce9", "a/lib.", "lib /x", "a:b", "a\\b", "lib::$INDEX_ALLOCATION"]
+)
+def test_a_name_that_windows_does_not_have_is_asked_about(
+    name: str, printed: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    printed(listing(), f"160000 0 0\t{name}\0")
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    assert tools.git_starts(Path.cwd()) == "settings that could not be read"
+    monkeypatch.setattr(tools, "_WINDOWS", False)
+    assert tools.git_starts(Path.cwd()) is None
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    printed(listing(), "160000 0 0\t../../.a.b/lib c\0")
+    assert tools.git_starts(Path.cwd()) is None
+
+
+def test_git_in_wsl_gets_its_settings_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """wsl.exe hands on only the variables that WSLENV names."""
+    launcher = tools.BashLauncher(("wsl.exe", "--exec", "bash"), wsl=True)
+    monkeypatch.setattr(tools, "bash_launcher", lambda: launcher)
+    monkeypatch.setenv("WSLENV", "MINE/p")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    calls = []
+
+    def run_shell(
+        argv: list[str], cwd: Path, timeout: float, env: dict[str, str], exact: bool
+    ) -> tuple[int, str, str]:
+        calls.append((argv, env))
+        return 0, listing("diff.external=x"), ""
+
+    monkeypatch.setattr(tools, "run_shell", run_shell)
+    assert tools.git_starts(Path.cwd()) == "diff.external=x"
+    argv, env = calls[0]
+    assert argv[:5] == ["wsl.exe", "--exec", "git", "-C", "./"]
+    assert env["GIT_CONFIG_COUNT"] == "3"
+    assert env["GIT_CONFIG_KEY_2"] == "core.fsmonitor"
+    assert set(env["WSLENV"].split(":")) == {*env, "MINE/p"} - {"WSLENV"}
+
+
+def test_many_repositories_are_all_looked_into(project: Path) -> None:
+    names = [f"lib{at}" for at in range(6)]
+    for name in names:
+        shutil.copytree(project / ".git", project / name / ".git")
+        with (project / name / ".git" / "config").open("a") as config:
+            config.write(f'[diff "{name}"]\n\tcommand = x\n')
+    git(project, "add", *names)
+    found = tools.git_starts(project)
+    assert found == "; ".join(f"diff.{name}.command=x" for name in names)
+
+
+def test_a_repository_that_takes_the_folder_around_it_is_asked_about(
+    project: Path,
+) -> None:
+    entry = f"160000,{'1' * 40},lib"
+    git(project, "update-index", "--add", "--cacheinfo", entry)
+    (project / "lib" / ".git").mkdir(parents=True)  # no repository: git goes up
+    assert "settings that could not be read" in decide(project, "git status")[1]
+
+
 def test_a_submodule_that_was_not_cloned_costs_no_question(project: Path) -> None:
     for name in ("one", "two"):
         entry = f"160000,{'1' * 40},{name}"
@@ -159,18 +308,21 @@ def test_the_users_own_settings_cost_no_question(project: Path, program: str) ->
     assert decide(project, "git diff") == (True, "")
 
 
-# What git prints, as pairs of a scope and a setting.
 def listing(*settings: str, scope: str = "local", quiet: bool = True) -> str:
+    """What git prints for its settings, as pairs of a scope and a setting."""
     found = [(scope, s.replace("=", "\n", 1)) for s in settings]
     if quiet:
         found.append(("command", "core.fsmonitor\nfalse"))
-    return "".join(f"{a}\0{b}\0" for a, b in found) + "files\0" + "end\0"
+    return "".join(f"{a}\0{b}\0" for a, b in found)
 
 
 @pytest.fixture
-def printed(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
-    def put(out: str) -> None:
-        monkeypatch.setattr(tools, "run_shell", lambda *a: (0, out, ""))
+def printed(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    def put(settings: str, files: str = "") -> None:
+        def run_shell(argv: list[str], *_: Any, **__: Any) -> tuple[int, str, str]:
+            return 0, settings if "config" in argv else files, ""
+
+        monkeypatch.setattr(tools, "run_shell", run_shell)
 
     return put
 
@@ -182,11 +334,14 @@ def printed(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
         "filter.y.clean=x", "filter.y.smudge=x", "filter.y.process=x",
         "filter.lfs.clean=git-lfs clean -- %f; x", "merge.m.driver=x",
         "gpg.program=x", "gpg.ssh.program=x", "core.alternaterefscommand=x",
+        "diff..command=x", "diff..textconv=x", "filter..process=x", "merge..driver=x",
+        "hook.x.command=x", "hook..command=x", "lfs.extension.x.smudge=x",
+        "lfs.Extension.x.clean=x",
         "extensions.partialclone=origin", "remote.origin.promisor=true",
     ],
 )  # fmt: skip
 def test_settings_that_start_something(
-    setting: str, printed: Callable[[str], None]
+    setting: str, printed: Callable[..., None]
 ) -> None:
     printed(listing("user.name=Sam", setting))
     assert tools.git_starts(Path.cwd()) == setting
@@ -201,26 +356,29 @@ def test_settings_that_start_something(
         "filter.lfs.clean=git-lfs clean -- %f",
         "filter.lfs.process=git-lfs filter-process --skip",
         "remote.origin.url=https://example.test/x", "diff.renames=true",
-        "filter.lfs.required=true", "gpg.format=ssh",
+        "filter.lfs.required=true", "gpg.format=ssh", "hook.x.event=pre-commit",
+        "lfs.standalonetransferagent=x", "lfs.customtransfer.x.path=x",
     ],
 )  # fmt: skip
 def test_settings_that_start_nothing(
-    setting: str, printed: Callable[[str], None]
+    setting: str, printed: Callable[..., None]
 ) -> None:
     printed(listing(setting))
     assert tools.git_starts(Path.cwd()) is None
 
 
 def test_settings_that_cannot_be_read_are_asked_about(
-    printed: Callable[[str], None], monkeypatch: pytest.MonkeyPatch
+    printed: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # git before 2.31 does not take the settings that keep it quiet.
     printed(listing("user.name=Sam", quiet=False))
     assert tools.git_starts(Path.cwd()) == "settings that could not be read"
-    printed("")  # no git there
+    printed("")
+    assert tools.git_starts(Path.cwd()) == "settings that could not be read"
+    monkeypatch.setattr(tools, "_bash_has_git", lambda folder: False)
     assert tools.git_starts(Path.cwd()) is None
 
-    def too_slow(*args: Any) -> None:
+    def too_slow(*args: Any, **kwargs: Any) -> None:
         raise tools.ToolError("command timed out after 30s")
 
     monkeypatch.setattr(tools, "run_shell", too_slow)
@@ -228,14 +386,15 @@ def test_settings_that_cannot_be_read_are_asked_about(
 
 
 def test_a_repository_that_holds_itself_ends_the_look(
-    printed: Callable[[str], None],
+    printed: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    printed(listing().replace("end\0", "160000 0 0\tsub\0end\0"))
+    monkeypatch.setattr(tools.os.path, "lexists", lambda path: True)
+    printed(listing(), "160000 0 0\tsub\0")
     assert tools.git_starts(Path.cwd()) == "settings of too many repositories to read"
 
 
 def test_always_covers_the_settings_it_was_answered_for(
-    printed: Callable[[str], None],
+    printed: Callable[..., None],
 ) -> None:
     answers = iter("an")
     policy = PermissionPolicy("ask", lambda *a: next(answers))
@@ -247,22 +406,25 @@ def test_always_covers_the_settings_it_was_answered_for(
     assert policy.check(bash, status).declined
 
 
-@pytest.mark.parametrize(
-    "command", ["ls", "git remote -v", "git branch -a", "echo git"]
-)
+@pytest.mark.parametrize("command", ["ls", "git remote -v", "echo git"])
 def test_other_commands_do_not_look(
     command: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(tools, "run_shell", lambda *a: pytest.fail("looked"))
+    monkeypatch.setattr(tools, "git_starts", lambda folder: pytest.fail("looked"))
     assert PermissionPolicy("readonly").check(bash, {"command": command}).allowed
 
 
 @pytest.mark.parametrize(
     "command",
-    ["git status 2>/dev/null", "cat 'a >|/dev/null b' && git diff", "ls; git log"],
+    [
+        "git status 2>/dev/null",
+        "cat 'a >|/dev/null b' && git diff",
+        "ls; git log",
+        "git branch -v",
+    ],
 )
 def test_git_is_found_wherever_it_stands(
-    command: str, printed: Callable[[str], None]
+    command: str, printed: Callable[..., None]
 ) -> None:
     printed(listing("diff.external=x"))
     assert not PermissionPolicy("readonly").check(bash, {"command": command}).allowed
