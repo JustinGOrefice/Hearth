@@ -2588,11 +2588,24 @@ class GlobTool(Tool):
         Patterns are matched inside the folder searched, so that one and a whole
         path found nothing. The folder becomes the path here, for the permission
         check and the user to see, and is corrected if wrong as any path is.
+
+        One exception: a whole path beside a path given is not corrected to a
+        folder outside that one. /src beside backend may well mean backend/src,
+        and files from the project's own src are no answer. run reports /src.
         """
         folder, rest = self._leads_to(args, ctx)
-        if folder and not _is_root(folder, ctx.cwd):
-            args = {**args, "path": folder.rstrip("/"), "pattern": rest}
-        return super().repair(args, ctx)
+        if not folder or _is_root(folder, ctx.cwd):
+            return super().repair(args, ctx)
+        moved = {**args, "path": folder.rstrip("/"), "pattern": rest}
+        fixed, note = super().repair(moved, ctx)
+        own, _ = _split_pattern(str(args["pattern"]), os.name == "nt")
+        # A folder with a .. was joined to the path given, so it is not own.
+        if note and args.get("path") and folder == own:
+            given = self._given(args, ctx)
+            used = ctx.resolve(str(fixed["path"]))
+            if given is None or not used.is_relative_to(given):
+                return {**moved, "path": ctx.from_bash(moved["path"])}, ""
+        return fixed, note
 
     def check_args(self, args: dict[str, Any], ctx: ToolContext | None = None) -> None:
         """Refuse a pattern such as /**/*.py as well, which repair leaves alone:
@@ -2619,11 +2632,10 @@ class GlobTool(Tool):
         windows = os.name == "nt"
         folder, rest = _split_pattern(pattern, windows)
         if folder.startswith("~/") or _is_whole(folder, windows):
-            if given and not _TWO_SLASHES.match(given):
+            if beside := self._given(args, ctx):
                 # Beside a path outside the working directory, it may begin as
                 # the names found there do. run matches such a one (#355).
-                fixed, _ = super().repair(args, ctx)
-                shown = _folder_shown(ctx.resolve(str(fixed["path"])), ctx)
+                shown = _folder_shown(beside, ctx)
                 if shown and any(q.startswith(shown) for q in _patterns(pattern)):
                     return "", ""
         elif folder:
@@ -2631,6 +2643,15 @@ class GlobTool(Tool):
             if _TWO_SLASHES.match(folder):  # see _split_pattern
                 return "", ""
         return folder, rest
+
+    def _given(self, args: dict[str, Any], ctx: ToolContext) -> Path | None:
+        """The folder given as the path, corrected if wrong. None without one, or
+        for one on another computer, which is not looked at here."""
+        path = str(args.get("path") or "")
+        if not path or _TWO_SLASHES.match(path):
+            return None
+        fixed, _ = super().repair(args, ctx)
+        return ctx.resolve(str(fixed["path"]))
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
@@ -2735,10 +2756,25 @@ def _split_pattern(pattern: str, windows: bool) -> tuple[str, str]:
     return folder, text[end:]
 
 
+# Where WSL's bash has the drives: /mnt/c is all of C:, and /mnt all of them.
+_WSL_DRIVES = re.compile(r"mnt(?:\\[A-Za-z])?")
+
+
 def _is_root(folder: str, cwd: Path) -> bool:
-    """Whether a folder is the top of a disk, by its text alone."""
-    path = os.path.normpath(os.path.join(cwd, os.path.expanduser(folder)))
-    return not os.path.splitdrive(path)[1].strip(os.sep)
+    """Whether a folder is the top of a disk, by its text alone.
+
+    abspath reads the text as the system does: Windows drops dots and spaces
+    from the end of a name, so C:/... is C:/ there. The top of a drive as bash
+    names it counts on Windows too, but not /c alone (see _BASH_DRIVE).
+    """
+    windows, named = os.name == "nt", posixpath.normpath(folder)
+    if windows and (drive := _BASH_DRIVE.match(named)):  # as from_bash reads it
+        folder = f"{drive[1]}:/{named[drive.end() :]}"
+    path = os.path.abspath(os.path.join(cwd, os.path.expanduser(folder)))
+    inside = os.path.splitdrive(path)[1].strip(os.sep)
+    if windows and folder.startswith("/") and _WSL_DRIVES.fullmatch(inside):
+        return True
+    return not inside
 
 
 def _folder_shown(folder: Path, ctx: ToolContext) -> str:

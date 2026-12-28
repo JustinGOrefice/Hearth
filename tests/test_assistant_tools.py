@@ -37,6 +37,7 @@ from hearth.tools import (
     WriteFileTool,
     _clean_pattern,
     _expand_braces,
+    _is_root,
     _split_pattern,
     _walk_files,
     _without_colons,
@@ -2718,6 +2719,51 @@ def test_glob_corrects_or_reports_the_folder_a_pattern_leads_to(
     assert glob.summary({"pattern": "gone/*.py"}) == "gone/*.py"
 
 
+@pytest.mark.parametrize(
+    "path", ["backend", "WORK/backend", "OUT/other", "/x/gone", "//server/share"]
+)
+@pytest.mark.parametrize("folder", ["/src", "/x/src", "WORK/gone/src"])
+def test_glob_does_not_leave_the_path_given_for_a_made_up_folder(
+    folder: str, path: str, ctx: ToolContext
+) -> None:
+    # /src beside backend was corrected to the project's own src, and the model
+    # was not told that the path it gave was left out.
+    outside = ctx.cwd.parent
+    make_tree(ctx.cwd, "src/app.py", "backend/src/server.py")
+    make_tree(outside, "other/src/main.py")
+    folder, path = (
+        text.replace("WORK", ctx.cwd.as_posix()).replace("OUT", outside.as_posix())
+        for text in (folder, path)
+    )
+    for rest in ("*.py", "**/*.py"):
+        args = {"pattern": f"{folder}/{rest}", "path": path}
+        moved = {"pattern": rest, "path": folder}
+        assert GlobTool().repair(args, ctx) == (moved, "")
+        with pytest.raises(ToolError, match="no such folder: .*src"):
+            call_as_the_agent(GlobTool(), args, ctx)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "used"),
+    [
+        ("/src/*.py", ".", "src"),
+        ("/src/*.py", "WORK", "src"),
+        ("/src/*.py", "src", "src"),
+        ("/x/backend/src/*.py", "backend", "backend/src"),
+        ("/x/backend/src/*.py", "/x/backend", "backend/src"),  # corrected as well
+        ("../backend/*.py", "/x/src", "backend"),  # leads out of the path itself
+    ],
+)
+def test_glob_corrects_a_folder_that_a_path_given_allows(
+    pattern: str, path: str, used: str, ctx: ToolContext
+) -> None:
+    make_tree(ctx.cwd, "src/app.py", "backend/src/server.py")
+    args = {"pattern": pattern, "path": path.replace("WORK", str(ctx.cwd))}
+    fixed, note = GlobTool().repair(args, ctx)
+    assert fixed == {"pattern": "*.py", "path": used}
+    assert f"used {used} instead" in note
+
+
 def test_glob_leaves_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
     # Beside the folder it begins with, it is matched as before (#355). Split,
     # t*.md would find lists/old/todo.md too, and not lists/tx/a.md.
@@ -2737,7 +2783,9 @@ def test_glob_leaves_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None
     "pattern",
     ["/**/*.py", "/*.py", "/app.py", "/{src,docs}/*.py", "/src/../*.py",
      "../" * 60 + "*.py", "~/../*.py",
-     *(["C:/*.py", r"C:\**\*.py", "C:/src/../*.py"] if os.name == "nt" else [])],
+     *(["C:/*.py", r"C:\**\*.py", "C:/src/../*.py", "/.../*.py", "C:/.../*.py",
+        "C:/ /*.py", "/mnt/c/**/*.py", "/mnt/*.py", "/c/.../*.py"]
+       if os.name == "nt" else [])],
 )  # fmt: skip
 def test_glob_does_not_search_the_whole_disk_for_a_pattern(
     pattern: str, path: str | None, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
@@ -2752,6 +2800,36 @@ def test_glob_does_not_search_the_whole_disk_for_a_pattern(
         ToolError, match="whole disk. Give the folder to search in path"
     ):
         GlobTool().check_args(args, ctx)
+
+
+@pytest.mark.parametrize(
+    ("folder", "root"),
+    [
+        ("/", True),
+        ("/src/..", True),
+        ("/src", False),
+        ("/.../src", False),
+        # Windows drops dots and spaces from the end of a name...
+        ("/...", os.name == "nt"),
+        ("/. .", os.name == "nt"),
+        ("/src/../ ", os.name == "nt"),
+        # ...and WSL's bash has its drives there. Elsewhere it is a folder.
+        ("/mnt", os.name == "nt"),
+        ("/mnt/c", os.name == "nt"),
+        ("/mnt/D/Users/..", os.name == "nt"),
+        ("/mnt/c/...", os.name == "nt"),
+        ("/mnt/...", os.name == "nt"),
+        ("/d/...", os.name == "nt"),
+        ("/mnt/c/Users", False),
+        ("/mnt/data", False),
+        ("/c/mnt", False),
+        ("/c", False),  # more likely the project's folder c
+    ],
+)
+def test_which_folders_are_the_top_of_a_disk(
+    folder: str, root: bool, ctx: ToolContext
+) -> None:
+    assert _is_root(f"{folder}/", ctx.cwd) is root
 
 
 def test_glob_refuses_a_pattern_only_not_a_path(
@@ -2795,6 +2873,9 @@ def test_a_pattern_may_begin_with_a_path_bash_printed(
                      {"pattern": f"{name}/src/*.py", "path": name},
                      {"pattern": "../src/*.py", "path": f"{name}/src"}):  # fmt: skip
             assert call_as_the_agent(GlobTool(), args, ctx) == "src/app.py\n(1 file)"
+        args = {"pattern": f"{name}/gone/src/*.py", "path": "docs"}
+        gone = f"{ctx.cwd.as_posix()}/gone/src"
+        assert GlobTool().repair(args, ctx) == ({"pattern": "*.py", "path": gone}, "")
 
 
 @pytest.mark.parametrize(

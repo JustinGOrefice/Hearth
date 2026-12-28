@@ -98,9 +98,12 @@ Small models waste steps in a few regular ways, and the agent handles each:
   a `/`. When what stands before the first wildcard of `glob`'s pattern is a
   whole path, begins with `~/` or has a `..` in it, it becomes the folder to
   search. You see it as `glob *.pdf in ../docs`, and a wrong one is corrected
-  or reported as above. A pattern that would search the whole disk, such as
-  `/**/*.py`, is refused, and one that begins with `//` finds nothing: a folder
-  on another computer has to be given as the path.
+  or reported as above. When the model gave a path too, a wrong whole path is
+  only corrected to a folder inside that one: `/src/*.py` with `backend` as the
+  path does not list the project's own `src`. A pattern that would search the
+  whole disk, such as `/**/*.py` or, on Windows, `/mnt/c/**/*.py`, is refused,
+  and one that begins with `//` finds nothing: a folder on another computer has
+  to be given as the path.
 - **True or false as a string.** The model sends `"ignore_case": "False"`,
   which as text used to count as true: `grep` ignored case, and `edit_file`
   with `"replace_all": "false"` replaced every match. A boolean argument given
