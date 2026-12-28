@@ -2832,6 +2832,16 @@ def test_which_folders_are_the_top_of_a_disk(
     assert _is_root(f"{folder}/", ctx.cwd) is root
 
 
+@pytest.mark.parametrize("pattern", ["~/", "../", "../docs/"])
+def test_glob_does_not_look_where_no_file_can_match(
+    ctx: ToolContext, pattern: str
+) -> None:
+    # Only a folder is named, and ~/ would go through all of the user's files.
+    args = {"pattern": pattern}
+    assert GlobTool().repair(args, ctx) == (args, "")
+    assert GlobTool().run(args, ctx) == "No files matched."
+
+
 def test_glob_refuses_a_pattern_only_not_a_path(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:

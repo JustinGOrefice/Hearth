@@ -2594,7 +2594,8 @@ class GlobTool(Tool):
         and files from the project's own src are no answer. run reports /src.
         """
         folder, rest = self._leads_to(args, ctx)
-        if not folder or _is_root(folder, ctx.cwd):
+        # With nothing left, as of ~/, no file could match in there.
+        if not folder or not rest or _is_root(folder, ctx.cwd):
             return super().repair(args, ctx)
         moved = {**args, "path": folder.rstrip("/"), "pattern": rest}
         fixed, note = super().repair(moved, ctx)
