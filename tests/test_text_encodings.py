@@ -202,7 +202,7 @@ def test_a_file_with_a_nul_is_binary_unless_it_is_utf16(
     (ctx.cwd / "x").write_bytes(UNKNOWN[name])
     with pytest.raises(ToolError, match="looks like a binary file"):
         read(ctx, "x")
-    assert grep(ctx, ".").startswith("No matches in 1 file.")
+    assert grep(ctx, ".").startswith("No matches in 0 files.")
 
 
 def test_a_file_with_nothing_but_a_mark_is_empty(ctx: ToolContext) -> None:

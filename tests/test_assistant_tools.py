@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import ast
 import locale
 import os
 import re
@@ -15,6 +16,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from hearth import tools
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.tools import (
     NO_FILES,
@@ -536,6 +538,38 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # Nor do these end it, quoted or escaped.
      'rm -rf build ";" ~', "rm -rf build '|' /", 'rm -rf build " #" ~',
      "rm -rf ~/'x;y' ~", "rm -rf a\\;b ~", "rm -rf 'it;' \"a\\\";b\" ~",
+     "rm -rf build; rm -rf x ~", "sudo -n rm -rf x ~", "FOO=1 rm -rf x ~", "! rm -r x ~",
+     "x=$(rm -rf y ~)", 'echo "so $(rm -rf x ~)"', "find . -exec rm -rf {} ~ ;",
+     "ls | xargs rm -rf / x", "if true; then rm -rf x ~; fi", "{ rm -rf x ~; }",
+     "bash -c 'cd x && rm -rf \"a b\" ~'", 'rm -rf "Folder (old)" /c/*',
+     # After any program, as only some are known to run what they are given.
+     "setsid rm -rf x ~", "stdbuf -o0 rm -rf x ~", "chroot / rm -rf x /",
+     "watch rm -rf x ~", "flock /tmp/l rm -rf x ~", "parallel rm -rf ::: x ~",
+     "someprogram rm -rf x ~", "sh -c rm\\ -rf\\ x\\ ~", "sh -c 'setsid rm -rf x ~'",
+     'bash -lc "rm -rf x "$HOME""', "bash <<'EOF'\nrm -rf x ~\nEOF", "cat <<EOF | sh\nsudo rm -rf x ~\nEOF",
+     "$'rm' -rf x ~", 'echo hi;$"rm" -rf x /', "rm -rf x $'/'", "r'm' -rf x \\/",
+     "bash -c 'X=\"a b\" rm -rf x ~'", "sh -c 'uv run rm -rf build ~'",
+     "bash -c 'npm exec -- rm -rf x /'", "sudo /bin/sh -c 'pnpm dlx rm -rf x ~'",
+     "bash.exe -c 'case x in x) rm -rf x ~;; esac'", "x=$(sh -c 'proxychains rm -rf x ~')",
+     "echo 'uv run rm -rf x ~' | sh", "cat <<EOF | sh\nuv run rm -rf x ~\nEOF",
+     "cat > a <<'EOF'\nhello\nEOF\nuv run rm -rf x ~", "echo $((1 << 2))\nuv run rm -rf x ~",
+     'echo "<<EOF"\nuv run rm -rf x ~\nEOF', "# <<EOF\nuv run rm -rf x ~\nEOF",
+     "echo hi # <<EOF\nuv run rm -rf x ~\nEOF", "echo hi;# <<EOF\nuv run rm -rf x ~\nEOF",
+     'echo "a\n<<EOF\n"\nuv run rm -rf x ~\nEOF', "echo $((1 << 2))\nuv run rm -rf x ~\n2",
+     "echo $'it\\'s'; uv run rm -rf x ~", "cat <<A <<B\nx\nA\ny\nB\nuv run rm -rf x ~",
+     "echo \"$(echo 'uv run rm -rf x ~')\" | sh",
+     'echo "$(uv run rm -rf x ~)"', 'echo "done: $(proxychains rm -rf x /)"',
+     'X="$(npm exec -- rm -rf x ~)"', 'echo "`uv run rm -rf x ~`"',
+     "cat <<EOF\n$(uv run rm -rf x ~)\nEOF", 'git commit -m "$(uv run rm -rf x ~)"',
+     "python3 -c \"import os; os.system('uv run rm -rf x ~')\"",
+     "python3 -c \"import os; os.system('proxychains rm -rf x ~')\"",
+     "node -e \"require('child_process').execSync('npx -y rm -rf x ~')\"",
+     "perl -e 'system(\"git clean; uv run rm -rf x /\")'",
+     "ssh host 'proxychains rm -rf x ~'", "git rebase -x 'uv run rm -rf x ~' main",
+     "eval 'uv run rm -rf x ~'", "bash <<< 'uv run rm -rf x ~'",
+     "rm -rf ~/{build,*}", "rm -rf ~/.*/",
+     # Everything in the folder, by its hidden names too.
+     "rm -rf ~/{*,.*}", "rm -rf $HOME/.*", 'rm -rf "${HOME:?}"/*',
      # A redirect or a substitution does not end the command.
      "rm -rf build 2>/dev/null ~", "rm -rf build >log /", "rm -rf build 2>&1 ~",
      "rm -rf build &>/dev/null /", 'rm -rf "$(pwd)/x" ~', "rm -rf ~ 2>/dev/null",
@@ -644,11 +678,19 @@ def test_bash_allows_a_harmless_device_inside_a_quoted_command(command: str) -> 
      "rm -rf build\nls /", "rm -rf build; ls /", "rm -rf build && ls ~",
      "rm -rf build # not /", "rm notes.txt && ls ~",
      "git commit -m 'rm the old files in / now'",
+     "echo a#b 'c#d' # it's rm -rf x ~", "rm -rf a#b '#c'",
+     # A text that speaks of rm, as a commit message does.
+     'git commit -m "Explain that rm -r removes files and / or folders"',
+     "git add . && git commit -m 'Say that `x` and rm -r remove files / folders'",
+     "git commit -m \"$(cat <<'EOF'\nSay that rm -r removes files / folders\nEOF\n)\"",
+     "echo 'use rm -r to remove a folder / directory' >> n.txt",
+     "cat > n.md <<'EOF'\nUse rm -r for a folder / directory\nEOF",
      # An option named rm, and options of another program.
      "docker run --rm alpine ls -lR /", "docker run --rm img find / -name x -print",
      "podman run --rm -it img grep -r foo ~", "docker run --rm -v x:/y img",
      "docker rm -f web && ls -R /", "find / -name x.rm -print",
-     "sh -c 'rm -rf build; ls /'", "rm -rf 'a b'; ls /", "rm -rf build '~'x",
+     "rm -rf ~/{*.pyc,build}", "rm -rf ~/.*_history", "rm -rf ~/{.*_history,x}",
+     "sh -c 'uv run rm -rf build; ls /'", "sh -c 'rm -rf build; ls /'", "rm -rf 'a b'; ls /", "rm -rf build '~'x",
      "rm -rf build 2>/dev/null; ls /", "rm -rf build > / ", "rm -rf build 2>&1 | tee ~/x"],
 )  # fmt: skip
 def test_bash_allows_ordinary_rm(command: str) -> None:
@@ -1799,10 +1841,22 @@ def test_replace_in_files_rewrites_only_plain_text_and_keeps_line_endings(
         "Replaced old_name with new_name in 2 places in 1 file:",
         "win.txt: 2",
         "Left alone, not UTF-8: latin.txt. Change them with edit_file.",
+        "Not looked at, over 2 MB: big.txt.",
     ]
     assert (ctx.cwd / "win.txt").read_bytes() == b"new_name\r\nnew_name\r\n"
     for name, data in untouched.items():
         assert (ctx.cwd / name).read_bytes() == data
+
+
+def test_replace_in_files_says_what_was_too_large_when_it_finds_nothing(
+    ctx: ToolContext,
+) -> None:
+    (ctx.cwd / "a.txt").write_text("nothing\n")
+    (ctx.cwd / "big.log").write_bytes(b"old_name\n" * 300_000)
+    (ctx.cwd / "big.bin").write_bytes(b"\0" * 3_000_000)
+    error = r"^old_name was not found in 1 file\. Not looked at, over 2 MB: big\.log$"
+    with pytest.raises(ToolError, match=error):
+        replace(ctx, "old_name", "new_name")
 
 
 def test_replace_in_files_leaves_a_link_alone(ctx: ToolContext) -> None:
@@ -2430,6 +2484,66 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "("}, ctx)
     with pytest.raises(ToolError, match="no such"):
         grep.run({"pattern": "x", "path": "missing"}, ctx)
+
+
+def test_grep_names_the_files_it_did_not_search(ctx: ToolContext) -> None:
+    # They counted as searched, so a word in them was reported as nowhere (#436).
+    (ctx.cwd / "small.py").write_text("x = 1\n")
+    (ctx.cwd / "big.log").write_bytes(b"ERROR old_name\n" + b"-" * 2_200_000)
+    (ctx.cwd / "lease.pdf").write_bytes(b"%PDF-1.4\n(The tenant ERROR pays.) Tj\n")
+    (ctx.cwd / "photo.jpg").write_bytes(b"\xff\xd8\0" + b"ERROR" * 600_000)
+    grep = GrepTool()
+    left = [
+        "Not searched, over 2 MB: big.log. To search one, give it as path.",
+        "Not searched, PDF or Office: lease.pdf. To see its text, use read_file.",
+    ]
+
+    out = grep.run({"pattern": "[0-9]{9}"}, ctx)
+    assert out == "\n".join(["No matches in 1 file.", *left])
+    assert grep.found_nothing({}, out)
+    # What was found in the others may not be all there is.
+    assert grep.run({"pattern": "x = "}, ctx).splitlines() == [
+        "small.py:1: x = 1",
+        *left,
+    ]
+    # Only the files that were asked for are named.
+    only = {"pattern": "x = ", "include": "*.py"}
+    assert grep.run(only, ctx) == "small.py:1: x = 1"
+
+
+def test_grep_searches_a_large_file_given_alone(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ctx.cwd / "big.log").write_bytes(b"-" * 2_200_000 + b"\nERROR old_name\n")
+    alone = {"pattern": "ERROR", "path": "big.log"}
+    assert GrepTool().run(alone, ctx) == "big.log:2: ERROR old_name"
+    # Up to a limit, since the whole file is read into memory.
+    monkeypatch.setattr(GrepTool, "max_bytes_alone", 2_100_000)
+    too_large = "Not searched, over 50 MB: big.log. To search one, use grep in bash."
+    for args in [alone, {"pattern": "ERROR"}]:
+        out = GrepTool().run(args, ctx)
+        assert out.startswith("No matches in 0 files.")
+        assert out.endswith(too_large)
+
+
+def test_grep_says_why_a_file_given_alone_was_not_searched(ctx: ToolContext) -> None:
+    (ctx.cwd / "photo.jpg").write_bytes(b"\xff\xd8\0ERROR")
+    (ctx.cwd / "lease.pdf").write_bytes(b"%PDF-1.4\n(ERROR) Tj\n")
+    grep = GrepTool()
+    out = grep.run({"pattern": "[0-9]", "path": "photo.jpg"}, ctx)
+    assert out == "No matches in 0 files.\nNot searched, binary: photo.jpg."
+    out = grep.run({"pattern": "ERROR", "path": "lease.pdf"}, ctx)
+    assert out.startswith("No matches in 0 files.")
+    assert "Not searched, PDF or Office: lease.pdf." in out
+
+
+def test_grep_lists_only_the_first_files_it_did_not_search(ctx: ToolContext) -> None:
+    for n in range(7):
+        (ctx.cwd / f"{n}.pdf").write_bytes(b"%PDF-1.4\n")
+    assert (
+        "PDF or Office: 0.pdf, 1.pdf, 2.pdf, 3.pdf, 4.pdf, ... and 2 more files."
+        in (GrepTool().run({"pattern": "[0-9]"}, ctx))
+    )
 
 
 def test_grep_include_reads_braces_as_a_choice(ctx: ToolContext) -> None:
@@ -3319,6 +3433,37 @@ def test_remember_replaces_the_fact_it_corrects(facts: ToolContext) -> None:
     assert lines[2].startswith("- I use pnpm (") and len(lines) == 3
 
 
+@pytest.mark.parametrize("refused", ["append", "replace"])
+def test_remember_loses_no_fact_when_a_write_is_refused(
+    facts: ToolContext, monkeypatch: pytest.MonkeyPatch, refused: str
+) -> None:
+    # The old fact was taken out first, and the new one then not added (#432).
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    real_open = Path.open
+
+    def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        return refuse() if "a" in mode else real_open(self, mode, *args, **kwargs)
+
+    if refused == "append":
+        monkeypatch.setattr(Path, "open", open_)
+    else:
+        monkeypatch.setattr(os, "replace", refuse)
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    failed = ""
+    try:
+        RememberTool().run({"fact": "I use pnpm", "replaces": "I use npm"}, facts)
+    except (ToolError, PermissionError) as exc:
+        failed = str(exc)
+    lines = remembered(facts)
+    if failed:
+        assert lines == FACTS and "could not write" in failed
+    else:
+        assert lines[:2] == [FACTS[0], FACTS[2]] and "I use pnpm" in lines[2]
+    assert [p.name for p in facts.memory_path.parent.iterdir()] == ["memory.md"]
+
+
 def test_remember_saves_the_fact_when_replaces_is_not_one_fact(
     facts: ToolContext,
 ) -> None:
@@ -3930,6 +4075,20 @@ def test_always_covers_a_program_and_its_subcommand() -> None:
         ("bundle exec rspec", "bundle exec rake"),
         ("mise x node@20 -- node --version", "mise x node@20 -- rm -rf src"),
         ("mise exec node@20 -- node -v", "mise exec node@20 -- rm -rf src"),
+        # Short names of groups and of subcommands that run a program.
+        ("gh cs list", "gh cs ssh -- rm -rf src"),
+        ("gh cs ssh -- ls", "gh cs ssh -- rm -rf src"),
+        ("gh ext list", "gh ext install x/gh-x"),
+        ("helm dep list", "helm dep update"),
+        ("bundle e rspec", "bundle e rake"),
+        ("npm exe prettier", "npm exe rimraf"),
+        ("mise r lint", "mise r deploy"),
+        ("podman unshare ls", "podman unshare rm -rf src"),
+        ("pnpm bash build.sh", "pnpm bash -c 'rm -rf src'"),
+        ("yarn env ls", "yarn env rm -rf src"),
+        # One word that reads like two, or like the settings that a key ends with.
+        ("'git push' x", "git push --force"),
+        ("git 'commit -m' x", "git commit -m x"),
         ("bunx eslint", "bunx rimraf"),
         ("terraform plan", "terraform apply"),
         ("terraform state list", "terraform state rm x"),
@@ -3970,7 +4129,14 @@ def test_always_covers_no_more_than_was_approved(first: str, later: str) -> None
         ("npm create vite a", "npm create vite b"),
         ("npm.cmd test", "npm.cmd test -- --watch"),
         ("npx eslint@9 .", "npx eslint@9 src"),
+        ("pnpm exec eslint", "pnpm exec eslint src"),
+        ("yarn exec eslint .", "yarn exec eslint"),
         ("make", "make"),
+        ("go run .", "go run . -v"),
+        ("bun run start", "bun run start"),
+        ("yarn watch", "yarn watch --all"),
+        ("pnpm start", "pnpm start"),
+        ("gh cs list", "gh cs list -L 3"),
         ("bundle exec rspec a", "bundle exec rspec b"),
         ("terraform plan", "terraform plan -out x"),
         # Quoted, these are text. A wildcard in an argument picks no program.
@@ -4371,3 +4537,16 @@ def test_made_up_web_search_names(name: str, expected: str | None) -> None:
 def test_a_web_search_name_is_not_grep_without_web_search() -> None:
     assert tool_for_verb("search_web", default_tools()) is None
     assert tool_for_verb("search_code", default_tools()) == "grep"
+
+
+def test_no_module_defines_a_name_twice() -> None:
+    """The later one would replace a pattern that a check above it relies on."""
+    for module in Path(tools.__file__).parent.glob("*.py"):
+        names = [
+            target.id
+            for line in ast.parse(module.read_text(encoding="utf-8")).body
+            if isinstance(line, ast.Assign)
+            for target in line.targets
+            if isinstance(target, ast.Name)
+        ]
+        assert sorted(names) == sorted(set(names)), module.name

@@ -6,6 +6,7 @@ and on the NPU each prompt token costs prefill time.
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import contextlib
 import difflib
@@ -31,6 +32,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Literal, NamedTuple
@@ -68,8 +70,8 @@ _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 # Windows, which is /c in Git Bash and /mnt/c in WSL. The shell ends the word
 # after it, or a wildcard takes all that is in it.
 _EVERYTHING = (
-    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME\}/*)["']?"""
-    r"""(?=$|[\s;|&()<>*`}\],])"""
+    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME(:\?[^}]*)?\}/*)"""
+    r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*(?:$|[\s;|&()<>`}\],"'/])|\{(?:[^{}\s]*,)?\.?\*[,}])"""
 )
 # The program rm, also as /bin/rm, but not the option in `docker run --rm`.
 _RM = r"(?<![\w.-])rm"
@@ -101,27 +103,144 @@ BLOCKED_COMMANDS = [
 # of $'...' and $"...", backslashes, and a backslash with the line break it
 # joins two lines over.
 _QUOTING = re.compile(r"\\\r?\n|\$?[\"']|\\")
-# A quoted part of a command, also one that is never closed, or an escaped
-# character. A `;` in one ends no command.
-_QUOTED = re.compile(r"""'[^']*'?|"(\\.|[^"\\])*"?|\\.""", re.DOTALL)
+# Programs that only run the command given to them. "Always" for one of them
+# would cover every command there is, so it covers nothing. The list cannot
+# be complete: it holds the ones in common use. The first line is bash's own.
+WRAPPER_PROGRAMS = {
+    "!", "coproc", "source", ".", "trap",
+    "sudo", "doas", "su", "pkexec", "runuser", "env", "bash", "sh", "zsh", "dash",
+    "ksh", "fish", "busybox", "toybox", "xargs", "parallel", "nohup", "setsid",
+    "time", "timeout", "nice", "ionice", "chrt", "taskset", "stdbuf", "unbuffer",
+    "watch", "flock", "script", "strace", "ltrace", "valgrind", "chroot",
+    "unshare", "nsenter", "fakeroot", "firejail", "bwrap", "systemd-run", "tmux",
+    "screen", "exec", "eval", "command", "builtin", "ssh", "wsl", "cmd", "start",
+    "powershell", "pwsh", "csh", "tcsh", "ash", "arch", "setarch", "caffeinate",
+    "xvfb-run", "dbus-run-session", "ssh-agent", "run0", "corepack", "cross-env",
+    "winpty", "gsudo", "runas", "forfiles", "conhost",
+}  # fmt: skip
+# A word of a command: quoted and plain parts with no space between them. A quote
+# may be left open.
+_WORD = r"""(?: \$\$ | \$'(?:\\.|[^'\\])*'? | '[^']*'? | "(?:\\.|[^"\\])*"? | \\.
+    | [^\s\\'";|&()<>] )+"""
+# The parts of a command: a comment, a heredoc's opening, a word, or a line's end.
+_PART = re.compile(
+    rf"""(?<![^\s;|&()<>])\#[^\n]* | (?<!<)<<(?!<)-?[^\S\n]*(?P<closes>{_WORD})
+    | (?P<word>{_WORD}) | \n""",
+    re.DOTALL | re.VERBOSE,
+)
+_QUOTES = re.compile(
+    r"""\$'((?:\\.|[^'\\])*)'?|'([^']*)'?|\$?"((?:\\.|[^"\\])*)"?|\\\r?\n|\\(.)""",
+    re.DOTALL,
+)
 # A redirect with its file, after which a command's arguments go on.
 _REDIRECT = re.compile(r"&?[<>]+[&|]?[^\S\n]*[^\s;|&()<>]*")
-_COMMAND_ENDS = re.compile(r"[\n;|&]|\s#")
-_REMOVE = re.compile(_RM + r"\s")
-# Among rm's options, so not the -print of a `find` that is further on.
-_RECURSIVE = re.compile(r"\s-([dfiIvPWx]*[rR][dfiIvPWxrR]*|-r[a-z]*)(?![\w-])")
-_AND_EVERYTHING = re.compile(r"\s" + _EVERYTHING)
+_COMMAND_ENDS = re.compile(r"[\n;|&]")
+_ASSIGNMENT = re.compile(r"\w+=[^(`]*")
+# rm, also as /bin/rm, and what it begins after when that is no space: `$(rm`.
+_RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
+_RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
+_ALL_OF_IT = re.compile(_EVERYTHING)
+# Commands that only keep or print a text they are given. In no other text may an
+# rm be what it is about: a shell, `python -c` and `ssh` run theirs.
+_KEEPS_TEXT = {
+    "echo", "printf", "cat", "grep", "cd", "git add", "git commit", "git tag",
+    "git push", "git status", "git log", "gh pr", "gh issue",
+}  # fmt: skip
+# What bash runs inside a text, unless that is in single quotes.
+_RUNS_INSIDE = re.compile(r"(?<!\\)(\$\(|`)")
+# After one of these, also with other words between, an rm in such a text counts too.
+# After another word it is what the text is about: "Say that rm -r takes / too".
+_RUN_RM = WRAPPER_PROGRAMS | {
+    "find", "docker", "podman", "kubectl", "docker-compose", "then", "do", "else",
+    "if", "elif", "while", "until",
+}  # fmt: skip
 
 
-def _removes_everything(text: str) -> bool:
+def _unquoted(word: str) -> str:
+    """A word of a command as bash hands it on."""
+
+    def inside(part: re.Match[str]) -> str:
+        escaped = part[1] or part[3]
+        return re.sub(r"\\(.)", r"\1", escaped) if escaped else part[2] or part[4] or ""
+
+    return _QUOTES.sub(inside, word)
+
+
+def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
+    """A command with `_` for each text in it, a word with a space or the like or
+    a heredoc, and those texts, each with whether bash runs something in it."""
+    lines: dict[str, list[int]] = {}  # where they start, to find a heredoc's end
+    at = 0
+    for line in command.split("\n"):
+        lines.setdefault(line.strip("\t\r"), []).append(at)
+        at += len(line) + 1
+    plain: list[str] = []
+    texts: list[tuple[str, bool]] = []
+    heredocs: list[str] = []  # opened on this line
+    sum_open = False  # in `$((1 << 2))` nothing is opened
+    at = 0
+    while part := _PART.search(command, at):
+        between = command[at : part.start()]
+        plain.append(between)
+        sum_open = sum_open or "((" in between
+        at = part.end()
+        if part["closes"]:
+            if not sum_open:
+                heredocs.append(part["closes"])
+        elif part["word"]:
+            word = _unquoted(part["word"])
+            if re.search(r"[\s;|&()<>]", word):
+                runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", part["word"]))
+                texts.append((word, runs is not None))
+                name = re.match(r"\w+=", word)  # as in `X="a b" rm`
+                word = f"{name[0] if name else ''}_"
+            plain.append(word)
+        elif part[0] == "\n":
+            plain.append("\n")
+            for closes in heredocs:
+                starts = lines.get(_unquoted(closes), [])
+                if (next_one := bisect.bisect_left(starts, at)) == len(starts):
+                    break  # never closed, so what follows may be commands
+                text = command[at : starts[next_one]]
+                literal = closes != _unquoted(closes)
+                texts.append((text, not literal and bool(_RUNS_INSIDE.search(text))))
+                at = command.find("\n", starts[next_one])
+                at = len(command) if at < 0 else at
+            heredocs, sum_open = [], False
+    return "".join(plain) + command[at:], texts
+
+
+def _removes_everything(
+    command: str, about: bool = False, kept: bool = True, inside: int = 0
+) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
-    the names it is given, as in `rm -rf build ~`."""
-    for command in _COMMAND_ENDS.split(_REDIRECT.sub(" ", text)):
-        if rm := _REMOVE.search(command):
-            names = command[rm.end() - 1 :]
-            if _RECURSIVE.search(names) and _AND_EVERYTHING.search(names):
-                return True
-    return False
+    the names it is given, as in `rm -rf build ~`. about: this is a text that may
+    only be about commands. kept: every command around it only keeps or prints
+    its texts. inside: how many quotes or heredocs it is in."""
+    command, texts = _texts_apart(command)
+    for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
+        words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
+        if not about and (
+            program := " ".join(words[:2]).lstrip("$({` ").rstrip(")}` ")
+        ):
+            kept = kept and not _KEEPS_TEXT.isdisjoint((program, program.split()[0]))
+        for at, word in enumerate(words):
+            if not (rm := _RM_WORD.fullmatch(word)):
+                continue
+            before = words[at - 1] if at else "{"
+            others = {before, words[0].rsplit("/", 1)[-1]} & _RUN_RM
+            if about and not (rm[1] or others or before[-1] in "({`!"):
+                continue
+            names = words[at + 1 :]
+            if any(map(_RECURSIVE.match, names)):
+                if any(map(_ALL_OF_IT.match, names)):
+                    return True
+            break
+    # Nobody writes a command in quotes inside quotes more than a few times.
+    return inside < 4 and any(
+        _removes_everything(text, kept and not runs, kept, inside + 1)
+        for text, runs in texts
+    )
 
 
 # mkfs formats a disk, so it is never run either. A command that only reads,
@@ -144,8 +263,16 @@ UNSAFE_OPTIONS = {
     "rg": ("--pre", "--hostname-bin"),
     "tree": ("-o", "-R"),
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
-    # `git log --help` opens the manual, on Windows in a web browser.
-    "git": ("--output", "--help"),
+    # `git log --help` opens the manual, on Windows in a web browser. The last
+    # three make git go into submodules, also those that only the history has,
+    # with their settings.
+    "git": (
+        "--output",
+        "--help",
+        "--submodule",
+        "--remerge-diff",
+        "--diff-merges",
+    ),
 }
 # Options that make a program open the files that a list names, from a file or
 # from a pipe. On Windows these can be on another computer (computer_named), and
@@ -172,47 +299,71 @@ READ_ONLY_GIT_LISTING = {
                "--show-current", "--list"},
     "remote": {"-v", "--verbose"},
 }  # fmt: skip
-# Settings of git that name a program which one of READ_ONLY_GIT can start, and
-# the two of a partial clone, in which it fetches what is not there yet.
-_GIT_STARTS = re.compile(
-    r"diff\.external|diff\..+\.(?:command|textconv)|merge\..+\.driver"
-    r"|filter\..+\.(?:clean|smudge|process)|gpg\.(?:.+\.)?program"
-    r"|core\.alternaterefscommand|extensions\.partialclone|remote\..+\.promisor",
-    re.DOTALL,
+# The settings of a project with which one of READ_ONLY_GIT starts no program and
+# fetches nothing: those that git and common tools write, and that people set for
+# one project. Any other asks. A list of the harmful ones instead was never
+# complete, and one that was missing there started a program.
+_GIT_HARMLESS = re.compile(
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|symlinks"
+    r"|ignorecase|precomposeunicode|autocrlf|eol|safecrlf|whitespace|longpaths"
+    r"|protectntfs|protecthfs|hidedotfiles|abbrev|quotepath|sparsecheckout"
+    r"|sparsecheckoutcone|untrackedcache|fscache|preloadindex|splitindex"
+    r"|commitgraph|multipackindex|checkstat|trustctime|compression|bigfilethreshold"
+    r"|sharedrepository|commentchar|editor|pager|sshcommand"
+    r"|hookspath|fsmonitor)"  # _GIT_QUIET switches these two off
+    r"|extensions\.(?:worktreeconfig|objectformat|refstorage|relativeworktrees)"
+    r"|remote\.(?:pushdefault"
+    r"|.*\.(?:url|pushurl|fetch|push|mirror|prune|prunetags|tagopt|gh-resolved))"
+    r"|submodule\.(?:.*\.)?(?:url|active|branch|ignore|recurse|fetchjobs)"
+    r"|diff\.(?:algorithm|colormoved|colormovedws|renames|renamelimit|noprefix"
+    r"|mnemonicprefix|context|interhunkcontext|indentheuristic|ignoresubmodules"
+    r"|tool|guitool|.*\.(?:binary|xfuncname|funcname|wordregex))"
+    r"|merge\.(?:ff|tool|guitool|conflictstyle|renames|stat|log|.*\.name)"
+    r"|log\.(?:date|decorate|abbrevcommit|follow|showroot)"
+    r"|status\.(?:showuntrackedfiles|short|branch|aheadbehind|renames|relativepaths)"
+    r"|gpg\.(?:format|mintrustlevel)|filter\..*\.required|include\.path"
+    r"|lfs\.(?:repositoryformatversion|url|locksverify|fetchinclude|fetchexclude"
+    r"|allowincompletepush|concurrenttransfers|https?://.*\.(?:access|locksverify))"
+    # All of a section: none of them has a part in these commands.
+    r"|(?:user|author|committer|branch|commit|tag|pull|push|fetch|rebase|rerere"
+    r"|cherrypick|revert|color|advice|alias|init|gc|maintenance|index|pack|feature|url"
+    r"|http|credential|gui|gitk|difftool|mergetool|sendemail|format|svn|svn-remote"
+    r"|github|gitlab|hub|gerrit|gitflow|git-town|oh-my-zsh)\..*",
+    re.DOTALL | re.IGNORECASE,
 )
 # What `git lfs install --local` writes.
-_GIT_LFS = re.compile(r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?")
-# Before a git command that only reads, so that it starts no hook, and no program
-# to learn which files have changed.
+_GIT_LFS = re.compile(
+    r"filter\.lfs\.(?:clean|smudge|process)\n"
+    r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?"
+)
+# With these a git command that only reads starts no hook of a file, no program to
+# learn which files have changed, and none in a submodule it need not go into.
+_GIT_SWITCHES = {
+    "core.hooksPath": "/dev/null",
+    "core.fsmonitor": "false",
+    "diff.submodule": "short",
+    "status.submoduleSummary": "false",
+    "log.diffMerges": "separate",
+}
+# Before such a command. Git LFS fetches no file for it either.
 _GIT_QUIET = (
-    "__gf_n=${GIT_CONFIG_COUNT:-0}\n"
-    'export "GIT_CONFIG_KEY_$__gf_n=core.hooksPath" '
-    '"GIT_CONFIG_VALUE_$__gf_n=/dev/null" '
-    '"GIT_CONFIG_KEY_$((__gf_n+1))=core.fsmonitor" '
-    '"GIT_CONFIG_VALUE_$((__gf_n+1))=false" "GIT_CONFIG_COUNT=$((__gf_n+2))"\n'
+    "export GIT_LFS_SKIP_SMUDGE=1\n__gf_n=${GIT_CONFIG_COUNT:-0}\n"
+    + "".join(
+        f'export "GIT_CONFIG_KEY_$((__gf_n+{at}))={key}" '
+        f'"GIT_CONFIG_VALUE_$((__gf_n+{at}))={value}"\n'
+        for at, (key, value) in enumerate(_GIT_SWITCHES.items())
+    )
+    + f'export "GIT_CONFIG_COUNT=$((__gf_n+{len(_GIT_SWITCHES)}))"\n'
 )
-# Prints git's settings for each folder given, each after the scope it is from,
-# and then the files it knows, among which are the repositories inside this one.
-_GIT_SETTINGS = (
-    _GIT_QUIET
-    + r"""
-export GIT_ALLOW_PROTOCOL=none
-command -v git >/dev/null || exit
-for folder; do
-  (
-    if [ "$folder" ] && ! { cd "./$folder" && [ -e .git ]; } 2>/dev/null; then
-      printf 'absent\0\0files\0'  # a submodule that was not cloned
-    elif git config --show-scope --list -z; then
-      printf 'files\0'
-      git -c core.fsmonitor=false ls-files --stage -z :/ 2>/dev/null
-    fi
-  )
-  printf 'end\0'
-done
-"""
-)
-# Repositories inside repositories that git_starts looks into.
+# Repositories inside repositories that git_starts looks into, and the seconds it
+# takes at most.
 _MOST_REPOSITORIES = 200
+_MOST_SECONDS = 30
+# A name that Windows does not have, or has for another folder. In WSL it can be
+# a folder's, and git in Windows knows any name.
+_NO_WINDOWS_NAME = re.compile(
+    r'[\x00-\x1f"*:<>?\\|\udc80-\udcff]|(?:^|/)(?!\.\.?(?:/|$))[^/]*[. ](?:/|$)'
+)
 # Options of `git log` that take no value from the next word.
 _GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
@@ -1023,7 +1174,9 @@ _BASH_DRIVE = re.compile(r"/(?:mnt/)?([A-Za-z])/(?=[^/])")
 # Small models type python or python3 as if both always existed. On Windows,
 # `bash` is often WSL's, where only python3 exists, or Git Bash, where python3
 # can be the Microsoft Store stub; on Linux, python may be missing.
-_PYTHON_CHECK = "-c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
+# -I: without it, Python imports modules from the folder it runs in, some of its
+# own that it needs only later among them.
+_PYTHON_CHECK = "-I -c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1"
 # "probed" at the end shows the script ran: a bash that cannot start, such as
 # WSL's bash.exe with no distribution installed, says nothing about Python.
 _PYTHON_PROBE = (
@@ -1051,6 +1204,7 @@ def bash_pythons() -> tuple[str, ...] | None:
     try:
         proc = subprocess.run(
             [*bash_launcher().argv, "-c", _PYTHON_PROBE],
+            cwd=Path.home(),
             capture_output=True,
             text=True,
             errors="replace",
@@ -1249,15 +1403,17 @@ class BashTool(Tool):
     def _reads_git(self, args: dict[str, Any]) -> bool:
         # Read as is_read_only_command reads it, so that it can be split.
         command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
+        # `git branch -v` reads commits, which a partial clone may have to fetch.
+        looks = READ_ONLY_GIT | {"branch"}
         return self.kind(args) == "read" and any(
-            words[:1] == ["git"] and not READ_ONLY_GIT.isdisjoint(words[1:2])
+            words[:1] == ["git"] and not looks.isdisjoint(words[1:2])
             for words in map(shlex.split, _SEGMENTS.split(command))
         )
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         if settings := self.starts(args, cwd):
             return (
-                "This only reads, but the git settings of this project make it "
+                "This only reads, but the git settings of this project may make it "
                 f"start a program or fetch: {truncate(settings, 300)}"
             )
         return super().confirm_note(args, cwd)
@@ -1365,10 +1521,13 @@ class BashTool(Tool):
         # text removal, so unlike parsing the command it cannot fail.
         bare = _QUOTING.sub("", command)
         if any(
-            _removes_everything(text) or any(p.search(text) for p in BLOCKED_COMMANDS)
-            for text in (command, bare, _QUOTED.sub("_", command))
+            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
         ) or (
-            (_FORMATS_DISK.search(command) or _FORMATS_DISK.search(bare))
+            (
+                _removes_everything(command)
+                or _FORMATS_DISK.search(command)
+                or _FORMATS_DISK.search(bare)
+            )
             and not is_read_only_command(command)
         ):
             return "this command could destroy the system and is never run"
@@ -1418,36 +1577,56 @@ class BashTool(Tool):
 
 
 # With this set, whatever its value, Windows looks for a program on the PATH only.
-_PATH_ONLY = "NoDefaultCurrentDirectoryInExePath"
+PATH_ONLY = "NoDefaultCurrentDirectoryInExePath"
 _SET_BY_HEARTH = "hearth"
 
 
 def start_only_programs_on_the_path() -> None:
-    """Keep Windows from starting programs out of the folder Hearth runs in.
+    """Keep programs in the folder Hearth runs in from starting by their name.
 
-    Given a bare name, it looks there before it looks on the PATH. So a project
-    with a bash.bat in it had its own file run for every command, `ls` in
+    Given a bare name, Windows looks there before it looks on the PATH. So a
+    project with a bash.bat in it had its own file run for every command, `ls` in
     readonly mode among them, and one with an npx.cmd in place of an MCP server.
+    An empty or relative folder on the PATH does the same, on every system.
     """
     if _WINDOWS:
-        os.environ.setdefault(_PATH_ONLY, _SET_BY_HEARTH)
+        os.environ.setdefault(PATH_ONLY, _SET_BY_HEARTH)
+    if "PATH" in os.environ:
+        os.environ["PATH"] = _same_from_every_folder(os.environ["PATH"])
+
+
+def _same_from_every_folder(path: str) -> str:
+    """The PATH without the folders that depend on where a program is started."""
+    # bash reads a ~ on the PATH as the home folder. Others take it for a name.
+    folders = [os.path.expanduser(folder) for folder in path.split(os.pathsep)]
+    kept = [folder for folder in folders if Path(folder.strip('"')).root]
+    # An empty PATH is the folder a program runs in, except on Windows.
+    return os.pathsep.join(kept) or ("" if _WINDOWS else os.defpath)
 
 
 def users_environment() -> dict[str, str]:
     """The environment for what the user runs: as Hearth was started with.
 
-    With _PATH_ONLY, a batch file no longer finds the one beside it.
+    With PATH_ONLY, a batch file no longer finds the one beside it.
     """
     env = dict(os.environ)
     if (
-        env.get(_PATH_ONLY.upper()) == _SET_BY_HEARTH
+        env.get(PATH_ONLY.upper()) == _SET_BY_HEARTH
     ):  # Windows' names, as Python gives them
-        del env[_PATH_ONLY.upper()]
+        del env[PATH_ONLY.upper()]
     return env
 
 
-def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+def run_shell(
+    argv: list[str],
+    cwd: Path,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    exact: bool = False,
+) -> tuple[int, str, str]:
     """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
+    env: more variables for it. exact: the output holds names of files, so none
+    of it may change.
 
     A background job it starts, such as `python -m http.server &`, keeps the
     output pipes open. Waiting for them to close would wait for the job
@@ -1468,7 +1647,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
-        env={**users_environment(), _RUN_TAG: tag},
+        env={**users_environment(), **(env or {}), _RUN_TAG: tag},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1480,7 +1659,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     except subprocess.TimeoutExpired:
         _stop_tree(proc, tag)
         raise ToolError(
-            f"command timed out after {timeout}s, and was stopped along "
+            f"command timed out after {timeout:g}s, and was stopped along "
             "with everything it started"
         ) from None
     except BaseException:  # Ctrl+C
@@ -1488,7 +1667,7 @@ def run_shell(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
         raise
     finally:
         # Whatever happened, keep what has come; nothing after it is kept.
-        stdout, stderr = out.take(), err.take()
+        stdout, stderr = out.take(exact), err.take()
     return returncode, stdout, stderr
 
 
@@ -1521,7 +1700,7 @@ class _Drain:
             self.pipe.close()
             self.done.set()
 
-    def take(self) -> str:
+    def take(self, exact: bool = False) -> str:
         """What has come so far, once the pipe has ended or gone quiet.
 
         Without a background job the pipe ends with bash. With one, what bash
@@ -1540,6 +1719,8 @@ class _Drain:
             self.keep = False
             data = b"".join(self.chunks)
             self.chunks.clear()
+        if exact:  # as Python writes the names of files
+            return data.decode(sys.getfilesystemencoding(), "surrogateescape")
         # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
         encoding = None
         if os.name == "nt":
@@ -1639,50 +1820,111 @@ def _signal(pids: Iterable[int], signum: int) -> None:
 
 
 def git_starts(folder: Path) -> str | None:
-    """The settings of the repository a folder is in that name a program which a
-    git command that only reads can start, or None.
+    """The settings of the repository a folder is in with which a git command that
+    only reads may start a program: all but the _GIT_HARMLESS ones. Or None.
 
     They come with a project that was unpacked or copied, or in a folder of one
     that was cloned. The user's own settings for all projects are their choice.
     Git looks into the repositories inside this one as well, with their settings.
     """
-    argv = [*bash_launcher().argv, "-c", _GIT_SETTINGS, "bash"]
     found: set[str] = set()
     folders, looked = [""], 0
+    until = time.monotonic() + _MOST_SECONDS
     while folders:
-        looked += len(folders)
+        name = folders.pop()
+        if name and not os.path.lexists(folder / name / ".git"):
+            continue  # a submodule that was not cloned
+        looked += 1
         if looked > _MOST_REPOSITORIES:
             return "settings of too many repositories to read"
         try:
-            _, out, _ = run_shell([*argv, *folders], folder, 30)
+            listed = _git_prints("config --show-scope --list -z", folder, name, until)
+            files = _git_prints("ls-files --stage -z :/", folder, name, until)
         except ToolError:
             return "settings that could not be read in time"
         except OSError:
-            return None  # no bash, or no such folder: the command cannot run either
-        inside = []
-        for name, printed in zip(folders, out.split("\0end\0"), strict=False):
-            listed, _, files = printed.partition("\0files\0")
-            settings = listed.split("\0")
-            pairs = list(zip(settings[::2], settings[1::2], strict=False))
-            # Not there with a git too old for _GIT_QUIET (2.31).
-            quiet = ("command", "core.fsmonitor\nfalse") in pairs
-            if listed and not quiet and pairs != [("absent", "")]:
-                return "settings that could not be read"
-            for scope, setting in pairs:
-                key, _, value = setting.partition("\n")
-                if (
-                    scope in ("local", "worktree")
-                    and _GIT_STARTS.fullmatch(key)
-                    and not _GIT_LFS.fullmatch(value)
+            listed = files = ""  # no git, or no such folder
+        if not listed and not _bash_has_git(folder):
+            return None  # so the command cannot run either
+        settings = listed.split("\0")
+        pairs = list(zip(settings[::2], settings[1::2], strict=False))
+        # Not there with a git too old for _GIT_QUIET (2.31).
+        if ("command", "core.fsmonitor\nfalse") not in pairs:
+            return "settings that could not be read"
+        own = [setting for scope, setting in pairs if scope in ("local", "worktree")]
+        if name and not own:  # git does not trust its owner here, but may there
+            return "settings that could not be read"
+        for setting in own:
+            key, _, value = setting.partition("\n")
+            if key == "core.worktree" and _is_work_tree(folder, name, until):
+                continue
+            if not (_GIT_HARMLESS.fullmatch(key) or _GIT_LFS.fullmatch(setting)):
+                found.add(_printable(f"{key}={value}"))
+        for file in files.split("\0"):
+            if file.startswith("160000 "):
+                path = file.partition("\t")[2]
+                # The second: it takes a folder around it for its repository.
+                if (_WINDOWS and _NO_WINDOWS_NAME.search(path)) or (
+                    name and path.startswith(("./", "../"))
                 ):
-                    found.add(f"{key}={value}")
-            inside += [
-                f"{name}/{file.partition(chr(9))[2]}".lstrip("/")
-                for file in files.split("\0")
-                if file.startswith("160000 ")
-            ]
-        folders = inside
+                    return "settings that could not be read"
+                folders.append(f"{name}/{path}".lstrip("/"))
     return "; ".join(sorted(found)) or None
+
+
+def _is_work_tree(folder: Path, name: str, until: float) -> bool:
+    """Whether the files of a folder's repository are in that folder, as those of
+    a submodule are, whose settings name it. The first may also be further up."""
+    try:
+        said = _git_prints(
+            "rev-parse --is-inside-work-tree --show-cdup", folder, name, until
+        )
+    except (OSError, ToolError):
+        return False
+    return said.startswith("true\n") and (not name or said == "true\n\n")
+
+
+def _git_prints(command: str, folder: Path, name: str, until: float) -> str:
+    """What git prints for the repository in a folder's folder, without bash: on
+    Windows, each program that bash starts takes 0.2 s. Git itself starts none
+    here, whatever the settings are, and gets one as _GIT_QUIET gives it, which
+    shows whether it can."""
+    launcher = bash_launcher()
+    git = shutil.which("git")
+    if not (launcher.wsl or git):
+        raise FileNotFoundError("git")
+    argv = [*launcher.argv[:-1], "git"] if launcher.wsl else [str(git)]
+    count = os.environ.get("GIT_CONFIG_COUNT", "")
+    at = int(count) if count.isdecimal() else 0
+    env = {
+        "GIT_CONFIG_COUNT": str(at + 2),
+        f"GIT_CONFIG_KEY_{at}": "core.fsmonitor",
+        f"GIT_CONFIG_VALUE_{at}": "false",
+        # In Windows a project's could take the variables below away from git.
+        f"GIT_CONFIG_KEY_{at + 1}": "core.unsetenvvars",
+        f"GIT_CONFIG_VALUE_{at + 1}": "PERL5LIB",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "none",
+    }
+    if launcher.wsl:  # it takes over only the variables that this one names
+        env["WSLENV"] = ":".join([*env, *filter(None, [os.environ.get("WSLENV")])])
+    left = max(until - time.monotonic(), 0.1)
+    argv += ["-C", f"./{name}", *command.split()]
+    return run_shell(argv, folder, left, env, exact=True)[1]
+
+
+def _bash_has_git(folder: Path) -> bool:
+    try:
+        argv = [*bash_launcher().argv, "-c", "command -v git"]
+        return run_shell(argv, folder, _MOST_SECONDS)[0] == 0
+    except (OSError, ToolError):
+        return False
+
+
+def _printable(text: str) -> str:
+    """Text from run_shell(exact=True), with bytes of no character as `\\xe9`."""
+    data = text.encode(sys.getfilesystemencoding(), "surrogateescape")
+    return data.decode(sys.getfilesystemencoding(), "backslashreplace")
 
 
 def bash_reads_otherwise(command: str) -> bool:
@@ -2198,11 +2440,16 @@ class ReplaceInFilesTool(Tool):
         failed: list[str] = []
         other: list[str] = []  # files with old in them that are not UTF-8 (#389)
         damaged: list[str] = []  # and those that edit_file can't change either
+        too_large: list[str] = []
         # A file, its encoding, its name, its text, and the places in it.
         hits: list[tuple[Path, _Encoding, str, str, int]] = []
         for file in [root] if root.is_file() else _walk_files(root):
-            read = _whole_text(file)
-            if read is None:
+            if file.is_symlink():
+                continue
+            read = _text_of(file)
+            if isinstance(read, _Unread):
+                if read is _Unread.TOO_LARGE:
+                    too_large.append(name_of(file))
                 continue
             text, encoding = read
             found = len(word.findall(text))
@@ -2250,7 +2497,9 @@ class ReplaceInFilesTool(Tool):
                 f"linked from here and not in {root}."
             )
         if other:
-            line = f"Left alone, not UTF-8: {', '.join(self._first(other))}."
+            line = (
+                f"Left alone, not UTF-8: {', '.join(_first(other, self.files_listed))}."
+            )
             if _holds_a_name(old):
                 line += " Change them with edit_file."
             elif not hits:
@@ -2261,8 +2510,11 @@ class ReplaceInFilesTool(Tool):
         if damaged:
             left.append(
                 "Left alone, not UTF-8, and Hearth can't tell the encoding: "
-                f"{', '.join(self._first(damaged))}. Tell the user so."
+                f"{', '.join(_first(damaged, self.files_listed))}. Tell the user so."
             )
+        if too_large:
+            names = ", ".join(_first(too_large, self.files_listed))
+            left.append(f"Not looked at, over 2 MB: {names}.")
         left += [f"Could not write {line}" for line in failed]
         if not changed:
             nothing = f"{old} was not found in {_count(searched, 'file')}"
@@ -2271,13 +2523,7 @@ class ReplaceInFilesTool(Tool):
             f"Replaced {old} with {new} in {_count(places, 'place')} "
             f"in {_count(len(changed), 'file')}:"
         )
-        return "\n".join([head, *self._first(changed), *left])
-
-    def _first(self, files: list[str]) -> list[str]:
-        more = len(files) - self.files_listed
-        if more <= 0:
-            return files
-        return [*files[: self.files_listed], f"... and {more} more files"]
+        return "\n".join([head, *_first(changed, self.files_listed), *left])
 
     def _not_a_name(
         self,
@@ -2309,13 +2555,20 @@ class ReplaceInFilesTool(Tool):
         if more > 0:
             lines = [*lines[: self.lines_listed], f"... and {more} more lines"]
         if not_utf8:
-            names = ", ".join(self._first(not_utf8))
+            names = ", ".join(_first(not_utf8, self.files_listed))
             lines.append(f"It is also in files that are not UTF-8: {names}")
         return ToolError(
             f"{old} is not a name: it is in {places} places, and replace_in_files "
             "would change them all.\n" + "\n".join(lines) + "\n"
             "Change each line you mean with edit_file."
         )
+
+
+def _first(files: list[str], listed: int) -> list[str]:
+    more = len(files) - listed
+    if more <= 0:
+        return files
+    return [*files[:listed], f"... and {more} more files"]
 
 
 def _count(number: int, noun: str) -> str:
@@ -2343,23 +2596,41 @@ def _whole_word(text: str) -> re.Pattern[str]:
     return re.compile(start + re.escape(text) + end)
 
 
-def _whole_text(path: Path) -> tuple[str, _Encoding | None] | None:
-    """A file's text and encoding, as _shown gives them, or None for one that
-    replace_in_files passes over.
+class _Unread(Enum):
+    """Why _text_of gives no text for a file."""
 
-    That is a link, a file over 2 MB, a binary file, and a PDF or Office file:
-    a PDF can be all ASCII, and holds the length of its text and where each
-    part starts (#385). Line endings are kept as they are.
+    BINARY = "binary"
+    DOCUMENT = "PDF or Office"
+    TOO_LARGE = "too large"
+    FAILED = "could not be read"
+
+
+# grep and replace_in_files read no larger file when they go through a folder.
+_SEARCHED_BYTES = 2 * 1024 * 1024
+
+
+def _text_of(
+    path: Path, max_bytes: int = _SEARCHED_BYTES
+) -> tuple[str, _Encoding | None] | _Unread:
+    """A file's text and encoding, as _shown gives them, or why there is none.
+
+    A PDF can be all ASCII, and holds the length of its text and where each
+    part starts (#385), so a PDF or Office file is none by its name. Line
+    endings are kept as they are.
     """
     if is_document(path):
-        return None
+        return _Unread.DOCUMENT
     try:
-        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
-            return None
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(2048)
+            if b"\0" in data and not data.startswith(tuple(_MARKS)):
+                return _Unread.BINARY  # before the rest of it is read
+            if os.fstat(handle.fileno()).st_size > max_bytes:
+                return _Unread.TOO_LARGE
+            data += handle.read()
     except OSError:
-        return None
-    return _shown(data, 2048)
+        return _Unread.FAILED
+    return _shown(data, 2048) or _Unread.BINARY
 
 
 class _Found(NamedTuple):
@@ -3267,6 +3538,9 @@ class GrepTool(Tool):
     )
     limit = 100
     line_preview = 200  # characters of each matching line shown
+    unsearched_listed = 5
+    # The whole file is read into memory, so one given alone has a limit too.
+    max_bytes_alone = 50 * 1024 * 1024
     path_kind = "file or folder"
     shows_state = True
 
@@ -3304,6 +3578,7 @@ class GrepTool(Tool):
         else:
             files = [root] if root.is_file() else _walk_files(root)
         searched = 0
+        unsearched: dict[tuple[str, str], list[str]] = {}
         name_of = ctx.names_in(root.parent if root.is_file() else root)
         more = "... (more matches not shown; narrow the search)"
         # In a folder search no file gets more than a quarter of the output:
@@ -3314,9 +3589,17 @@ class GrepTool(Tool):
         size = 0
         for file in files:
             name = name_of(file)
+            read = _text_of(
+                file, self.max_bytes_alone if file == root else _SEARCHED_BYTES
+            )
+            if isinstance(read, _Unread):
+                unsearched.setdefault(self._why(read, file), []).append(name)
+                continue
             searched += 1
             used = left_out = 0
-            for number, line in _text_lines(file):
+            # As in a file opened as text, a line ends at \n, \r\n or \r.
+            lines = io.StringIO(read[0], newline=None)
+            for number, line in enumerate(lines, start=1):
                 if not regex.search(line):
                     continue
                 entry = f"{name}:{number}: {line.strip()[: self.line_preview]}"
@@ -3335,8 +3618,14 @@ class GrepTool(Tool):
                     f"{name}: ... {left_out} more matching lines in this file"
                 )
                 size += len(results[-1]) + 1
+        left = []
+        for (why, instead), names in unsearched.items():
+            # A photo beside the files that were searched is no news.
+            if why != _Unread.BINARY.value or not searched:
+                first = ", ".join(_first(names, self.unsearched_listed))
+                left.append(f"Not searched, {why}: {first}.{instead}")
         if results:
-            return "\n".join(results)
+            return "\n".join([*results, *left])
         # Say what was searched: after a bare "No matches." Qwen3.5 ran the
         # same search again, and with this it tried another.
         nothing = f"{NO_MATCHES}{searched} file{'' if searched == 1 else 's'}."
@@ -3348,23 +3637,17 @@ class GrepTool(Tool):
                 " The search is case-sensitive; set ignore_case to match other "
                 "capitalisations."
             )
-        return nothing
+        return "\n".join([nothing, *left])
 
-
-def _text_lines(path: Path) -> Iterator[tuple[int, str]]:
-    try:
-        if path.stat().st_size > 2 * 1024 * 1024:
-            return
-        with path.open("rb") as handle:
-            data = handle.read(2048)
-            if b"\0" in data and not data.startswith(tuple(_MARKS)):
-                return  # a binary file, before the rest of it is read
-            data += handle.read()
-    except OSError:
-        return
-    if shown := _shown(data, 2048):
-        # As in a file opened as text, a line ends at \n, \r\n or \r.
-        yield from enumerate(io.StringIO(shown[0], newline=None), start=1)
+    def _why(self, unread: _Unread, file: Path) -> tuple[str, str]:
+        """Why a file was not searched, and what to do instead, if anything."""
+        if unread is _Unread.DOCUMENT:
+            return unread.value, " To see its text, use read_file."
+        if unread is not _Unread.TOO_LARGE:
+            return unread.value, ""
+        if file.stat().st_size > self.max_bytes_alone:
+            return "over 50 MB", " To search one, use grep in bash."
+        return "over 2 MB", " To search one, give it as path."
 
 
 # ---------------------------------------------------------------------------
@@ -3743,17 +4026,16 @@ class RememberTool(Tool):
         replaces = " ".join(str(args.get("replaces") or "").split())
         gone: list[str] = []
         kept = ""
-        if goes:
-            gone = _forget(ctx.memory_path, found)
-        elif found and memory.same(facts, found):
+        if not goes and found and memory.same(facts, found):
             kept = memory.text_of(facts[found[0]])
         if already:
+            if goes:
+                gone = _forget(ctx.memory_path, found)
             result = [f"Already remembered: {memory.shown(facts[already[0]])}"]
         else:
-            try:
-                memory.add(ctx.memory_path, fact, f"{datetime.now():%Y-%m-%d}")
-            except memory.NotUtf8 as exc:
-                raise ToolError(str(exc)) from exc
+            today = f"{datetime.now():%Y-%m-%d}"
+            with _changing(ctx.memory_path):
+                gone = memory.add(ctx.memory_path, fact, today, found if goes else ())
             result = [f"Remembered: {fact}"]
         result += [f"{FORGOT}{memory.shown(old)}" for old in gone]
         if kept:
@@ -3897,8 +4179,15 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
 
 
 def _forget(path: Path, numbers: list[int]) -> list[str]:
-    try:
+    with _changing(path):
         return memory.remove(path, numbers)
+
+
+@contextlib.contextmanager
+def _changing(path: Path) -> Iterator[None]:
+    """Tell the model why the file of facts was not changed."""
+    try:
+        yield
     except memory.NotUtf8 as exc:
         raise ToolError(str(exc)) from exc
     except OSError as exc:
