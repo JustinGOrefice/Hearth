@@ -3690,6 +3690,61 @@ def test_unexpected_tool_failure_becomes_a_result(
     assert tool_results == ["Error: RuntimeError: bug in the tool"]
 
 
+@pytest.mark.parametrize(
+    "made",
+    [
+        call("write_file", path="letter.docx", content="Dear Sam"),
+        call("write_file", path="new.docx", content="Dear Sam"),
+        call("edit_file", path="letter.docx", old_text="Dera", new_text="Dear"),
+        call("replace_in_files", path="letter.docx", old="Dera", new="Dear"),
+    ],
+)
+def test_a_write_to_a_document_is_refused_without_asking(
+    settings: Settings, tmp_path: Path, made: ToolCall
+) -> None:
+    # The user was asked to allow it, and then lost the file (#385).
+    (tmp_path / "letter.docx").write_text("Dera Sam")
+    asked: list[str] = []
+
+    def confirm(tool: Tool, args: dict[str, Any], outside: str | None) -> str:
+        asked.append(tool.name)
+        return "y"
+
+    model = FakeModel(Completion("", tool_calls=[made]), Completion("I can't."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.policy = PermissionPolicy("ask", confirm=confirm)
+
+    assert agent.run("fix the typo in my letter") == "I can't."
+
+    assert asked == []
+    assert ("failed", made.name, "bad-args") in agent.ui.events
+    assert [m["content"] for m in agent.messages if m["role"] == "tool"] == [
+        "Error: Hearth can read .docx files but not write them, so nothing was "
+        f"written to {made.arguments['path']}. Tell the user so; to save text, "
+        "write a .md, .txt or .csv file"
+    ]
+    assert (tmp_path / "letter.docx").read_text() == "Dera Sam"
+    assert not (tmp_path / "new.docx").exists()
+
+
+def test_a_path_that_cannot_be_resolved_does_not_end_the_turn(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check for a document (#385) resolves the path before the call is
+    # run, where only a ToolError is caught.
+    def broken(self: ToolContext, path: str) -> Path:
+        raise ValueError("embedded null byte")
+
+    write = call("write_file", path="a.md", content="x")
+    model = FakeModel(Completion("", tool_calls=[write]), Completion("It failed."))
+    agent = make_agent(model, settings, tmp_path)
+    monkeypatch.setattr(ToolContext, "resolve", broken)
+
+    assert agent.run("write it") == "It failed."
+    tool_results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert tool_results == ["Error: ValueError: embedded null byte"]
+
+
 def test_context_length_reads_model_info() -> None:
     class Info:
         def __init__(self, value: Any) -> None:

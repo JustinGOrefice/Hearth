@@ -1,10 +1,12 @@
-"""read_file on PDF, Word, Excel and PowerPoint files (#165).
+"""PDF, Word, Excel and PowerPoint files: read by read_file (#165), and
+written by no tool (#385).
 
 The fixtures are built here: the Office files with zipfile, the PDF with the
 benchmark's hand-written make_pdf.
 """
 
 import importlib.util
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -13,7 +15,16 @@ import pytest
 
 from hearth import documents
 from hearth.bench.pdf import make_pdf
-from hearth.tools import ReadFileTool, ToolContext, ToolError
+from hearth.tools import (
+    EditFileTool,
+    ReadFileTool,
+    ReplaceInFilesTool,
+    ToolContext,
+    ToolError,
+    WriteFileTool,
+)
+
+from .symlinks import make_symlink
 
 HAS_PYPDF = importlib.util.find_spec("pypdf") is not None
 HAS_PDFTOTEXT = shutil.which("pdftotext") is not None
@@ -206,6 +217,64 @@ def test_the_binary_error_names_the_formats_read(ctx: ToolContext) -> None:
     (ctx.cwd / "old.doc").write_bytes(b"\xd0\xcf\x11\xe0\x00\x00")
     with pytest.raises(ToolError, match=r"binary.*\.pdf, \.docx, \.xlsx, \.pptx"):
         read(ctx, "old.doc")
+
+
+# -- not written ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["a.pdf", "b.docx", "sub/C.XLSX", "d.pptx"])
+def test_a_document_is_not_one_to_write(ctx: ToolContext, name: str) -> None:
+    # There or not: write_file put bare text in place of a Word file, and made
+    # new ones that Word can't open (#385).
+    path = ctx.cwd / name
+    says = re.escape(
+        f"can read {path.suffix.lower()} files but not write them, so nothing "
+        f"was written to {path.name}. Tell the user so"
+    )
+    calls = [
+        (WriteFileTool(), {"content": "Dear Sam"}),
+        (EditFileTool(), {"old_text": "a", "new_text": "b"}),
+        (ReplaceInFilesTool(), {"old": "a", "new": "b"}),
+    ]
+    for there in (False, True):
+        if there:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"PK")
+        for tool, args in calls:
+            with pytest.raises(ToolError, match=says):
+                tool.check_args({"path": name, **args}, ctx)
+
+
+def test_a_link_to_a_document_is_not_one_to_write(ctx: ToolContext) -> None:
+    make_docx(ctx.cwd / "plan.docx")
+    make_symlink(ctx.cwd / "plan.txt", ctx.cwd / "plan.docx")
+    with pytest.raises(ToolError, match=r"nothing was written to plan\.docx"):
+        WriteFileTool().check_args({"path": "plan.txt", "content": "x"}, ctx)
+
+
+def test_a_folder_named_like_a_document_is_only_a_folder(ctx: ToolContext) -> None:
+    (ctx.cwd / "scans.pdf").mkdir()
+    (ctx.cwd / "scans.pdf" / "notes.md").write_text("tenant\n")
+    args = {"old": "tenant", "new": "lodger", "path": "scans.pdf"}
+    ReplaceInFilesTool().check_args(args, ctx)
+    assert ReplaceInFilesTool().run(args, ctx).endswith("notes.md: 1")
+
+
+def test_replace_in_files_passes_over_a_pdf_of_plain_text(ctx: ToolContext) -> None:
+    # All ASCII, so it passed for a text file, and the longer name moved the
+    # parts that its table of offsets points to (#385).
+    pdf = make_pdf([["The tenant pays."]])
+    assert pdf.isascii()
+    (ctx.cwd / "lease.pdf").write_bytes(pdf)
+    (ctx.cwd / "notes.md").write_text("Ask the tenant.\n")
+
+    out = ReplaceInFilesTool().run({"old": "tenant", "new": "leaseholder"}, ctx)
+
+    assert out.splitlines() == [
+        "Replaced tenant with leaseholder in 1 place in 1 file:",
+        "notes.md: 1",
+    ]
+    assert (ctx.cwd / "lease.pdf").read_bytes() == pdf
 
 
 # -- PDF -----------------------------------------------------------------------
