@@ -49,6 +49,7 @@ from .config import (
     PERMISSION_MODES,
     Settings,
     candidate_base_urls,
+    decode_text,
     is_wsl,
     normalize_base_url,
 )
@@ -1104,8 +1105,14 @@ def doctor(
     settings: Settings, ui: TerminalUI, transport: httpx.BaseTransport | None = None
 ) -> int:
     ui.info(watcher_status(settings))
+    failed = 0
+    try:
+        reminders.pending(settings.reminders_path)
+    except reminders.ReminderFileError as exc:
+        ui.error(f"Reminders: {exc}")
+        failed = 1
     servers = doctor_mcp(settings, ui)
-    return max(servers, check_server(settings, ui, transport))
+    return max(failed, servers, check_server(settings, ui, transport))
 
 
 def check_server(
@@ -1380,9 +1387,13 @@ def show_mcp(agent: Agent, ui: TerminalUI) -> None:
     bridge = agent.mcp
     path = agent.settings.mcp_config_path
     if bridge is None or not getattr(bridge, "servers", None):
+        # A file that could not be used is not one without servers (#394).
+        errors = load_config(path).errors
+        for error in errors:
+            ui.error(error)
         if path.exists() and not extra_installed():
             ui.info(f"{INSTALL_HINT}.")
-        else:
+        elif not errors:
             ui.info(f"No MCP servers. List them in {path} (see the wiki's MCP page).")
         return
     agent.sync_mcp_tools()
@@ -2458,8 +2469,7 @@ def piped_input(stream: TextIO | None) -> str:
         data = raw.read()
     except (OSError, ValueError):  # closed, or a test runner's stand-in
         return ""
-    wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")
-    return data.decode("utf-16" if wide else "utf-8-sig", errors="replace").strip()
+    return decode_text(data, errors="replace").strip()
 
 
 def with_piped_input(prompt: str, piped: str) -> str:

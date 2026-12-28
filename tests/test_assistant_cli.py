@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -1833,6 +1834,38 @@ def test_watch_goes_on_after_a_bad_file(settings: Settings, ui: cli.TerminalUI) 
     waits: list[float] = []
     cli.watch_reminders(settings, ui, show=lambda t: None, sleep=waits.append, rounds=2)
     assert len(waits) == 2 and "is not valid JSON" in output(ui)
+
+
+def test_all_that_reads_reminders_in_another_encoding_says_so(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # As Windows PowerShell's Set-Content writes an accented letter (#394).
+    settings.home.mkdir(parents=True, exist_ok=True)
+    path = settings.reminders_path
+    path.write_bytes('{"reminders": [{"text": "café"}]}'.encode("cp1252"))
+    problem = f"{path} is not saved as UTF-8"
+
+    def said(read: Callable[[cli.TerminalUI], object]) -> str:
+        ui = cli.TerminalUI(out=io.StringIO(), color=False)
+        read(ui)
+        return output(ui)
+
+    assert problem in said(lambda ui: cli.show_due(path, ui))
+    assert problem in said(lambda ui: cli.reminders_command("", path, ui))
+    assert problem in said(lambda ui: cli.reminders_command("cancel 1", path, ui))
+    # With nothing else wrong, this is what makes --doctor fail.
+    codes: list[int] = []
+    healthy = fake_lemonade(npu=True)
+    doctor = said(lambda ui: codes.append(cli.doctor(settings, ui, healthy)))
+    assert problem in doctor
+    assert codes == [1]
+    assert problem in said(
+        lambda ui: cli.watch_reminders(
+            settings, ui, show=lambda t: None, sleep=lambda s: None, rounds=1
+        )
+    )
+    assert cli.main(["reminders"]) == 1
+    assert problem in capsys.readouterr().out
 
 
 def test_doctor_says_whether_the_watcher_runs(

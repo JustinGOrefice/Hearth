@@ -287,6 +287,18 @@ def candidate_base_urls(port: int = DEFAULT_PORT) -> list[str]:
     return urls
 
 
+def decode_text(data: bytes, errors: str = "strict") -> str:
+    """The text of a file or of piped input that something else wrote: UTF-8,
+    with or without its byte order mark, or UTF-16 when the bytes start with
+    that mark, as a file written by Windows PowerShell does (#394).
+
+    No other encoding is guessed at. With errors="strict" it is a
+    UnicodeDecodeError, for the caller to say which file it was.
+    """
+    wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")
+    return data.decode("utf-16" if wide else "utf-8-sig", errors=errors)
+
+
 def is_wsl() -> bool:
     try:
         return "microsoft" in Path("/proc/version").read_text().lower()
