@@ -596,12 +596,15 @@ class McpBridge:
                 if state.error != "it stopped":
                     said += f": {state.error_for_model}"
                 raise ToolError(said) from None
+            if exc.code not in _SDK_CODES:
+                raise ToolError(str(exc)) from None
             if said := _in_own_words(str(exc), state.config):
                 raise ToolError(f"{state.config.name} gave no result: {said}") from None
             raise ToolError(_without_values(str(exc), state.config)) from None
-        except ValidationError:  # its text quotes the answer
+        except ValidationError as exc:  # its text quotes the answer
             raise ToolError(
-                f"{state.config.name} gave no result: the answer was not a tool's result"
+                f"{state.config.name} gave no result: the answer was not a tool's "
+                f"result ({_kinds(exc)})"
             ) from None
         finally:
             state.calls.remove(call)
@@ -728,8 +731,7 @@ class _NoSecrets(logging.Formatter):
         if error is not None:
             kind = type(error).__name__
             if isinstance(error, ValidationError):
-                kinds = {e["type"] for e in error.errors(include_input=False)}
-                kind += f": {', '.join(sorted(kinds))}"
+                kind += f": {_kinds(error)}"
             where = "".join(traceback.format_tb(error.__traceback__))
             text = f"{text} ({kind})\n{where}".rstrip()
         server = _SERVER.get()
@@ -776,6 +778,11 @@ def _hide_addresses(text: str) -> str:
     # From the start of a word only, or a long one takes minutes.
     address = r"(?<![a-z0-9+.-])[a-z0-9+.-]+://\S+"
     return re.sub(address, "(address not shown)", text, flags=re.IGNORECASE)
+
+
+def _kinds(error: ValidationError) -> str:
+    """What did not fit, in pydantic's names for it: "list_type, missing"."""
+    return ", ".join(sorted({e["type"] for e in error.errors(include_input=False)}))
 
 
 def _first(exc: BaseException | None) -> BaseException | None:
@@ -891,6 +898,8 @@ def _closest(name: str, offered: list[str]) -> str | None:
 # The SDK's errors that go on to give what the browser came back with, which
 # anything that can reach the listener may have written.
 _REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+# The codes of the errors that the SDK makes up from what a server sent.
+_SDK_CODES = (mcp_types.INVALID_REQUEST, mcp_types.PARSE_ERROR)
 # The SDK's errors that quote the address a server gave. That can hold the value
 # of a ${VAR} in the url: a server often repeats the path it was asked for.
 _REDIRECT = re.compile(
@@ -913,8 +922,9 @@ def _in_own_words(text: str, config: ServerConfig) -> str:
         return ""
     if text.startswith(_OTHER_ISSUER):
         return (
-            "its sign-in service gives another address for itself than the server "
-            "does. The two are not shown, as the url in its entry has a ${VAR} in it"
+            "its sign-in service gives another address for itself than the one it "
+            "was asked at. The two are not shown, as the url in its entry has a "
+            "${VAR} in it"
         )
     if _REDIRECT.match(text) or _ELSEWHERE.match(text):
         return (
@@ -971,7 +981,7 @@ def describe(exc: BaseException, state: ServerState | None = None) -> str:
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
     if isinstance(exc, OAuthFlowError) and text.startswith(_REDIRECT_ERRORS):
         text = text.partition(":")[0]
-    if state:
+    if state and (not isinstance(exc, MCPError) or exc.code in _SDK_CODES):
         if said := _in_own_words(text, state.config):
             return said
         if isinstance(exc, MCPError):

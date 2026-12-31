@@ -3,6 +3,7 @@ against a fake authorization server (#159). They need the `mcp` extra, which
 CI installs; without it they are skipped."""
 
 import _thread
+import asyncio
 import contextlib
 import functools
 import io
@@ -28,6 +29,7 @@ pytest.importorskip("keyring")
 
 from keyring.backend import KeyringBackend  # noqa: E402
 from mcp.client.auth import OAuthClientProvider, OAuthFlowError  # noqa: E402
+from mcp.client.auth._token_request import raise_if_retry_failed  # noqa: E402
 from mcp.client.auth.utils import validate_metadata_issuer  # noqa: E402
 from mcp.shared.auth import OAuthMetadata  # noqa: E402
 from mcp.shared.exceptions import MCPDeprecationWarning  # noqa: E402
@@ -2599,6 +2601,54 @@ def test_only_a_servers_own_error_keeps_its_address_at_the_start() -> None:
         assert described(exc, entry, **env).startswith("it closed the connection too")
 
 
+def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def answers(request: Any) -> Any:
+        result = {"content": "/KEY"}
+        ident = json.loads(request.content)["id"]
+        body = {"jsonrpc": "2.0", "id": ident, "result": result}
+        return moved.httpx2.Response(200, json=body)
+
+    with http_server() as url:
+        moved = Moved(url)
+        moved.patch(monkeypatch)
+        with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
+            moved.answers = answers
+            with pytest.raises(ToolError) as failed:
+                bridge.call_tool("t", "echo", {"text": "hi"})
+    said = str(failed.value)
+    assert said.startswith("t gave no result: the answer was not a tool's result (")
+    assert "list_type" in said and "KEY" not in said
+
+
+def test_a_refused_second_try_of_a_sign_in_is_not_quoted(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK asks again without `client_id`, and its error has both answers."""
+
+    async def two_tries(self: Any, request: Any) -> Any:
+        first = yield request
+        await raise_if_retry_failed(first, (yield request))
+
+    monkeypatch.setattr(OAuthClientProvider, "async_auth_flow", two_tries)
+    httpx2 = mcp_client.httpx2
+    entry = {"url": "http://h/mcp", "auth": "oauth"}
+    provider, _ = mcp_auth.oauth_provider(parse_server("t", entry, {}), settings.home)
+
+    async def sign_in() -> None:
+        asked = provider.async_auth_flow(httpx2.Request("POST", "http://h/token"))
+        sent = await anext(asked)
+        body = {"error": "invalid_request", "error_description": "no path /s3cret"}
+        for _ in range(2):
+            sent = await asked.asend(httpx2.Response(400, json=body, request=sent))
+
+    with pytest.raises(mcp_auth.LoginRefused) as failed:
+        asyncio.run(sign_in())
+    said = "the sign-in service gave no tokens (HTTP 400, invalid_request)"
+    assert str(failed.value) == said
+
+
 def test_a_word_of_a_variables_value_is_not_quoted_either() -> None:
     entry = {"url": "http://h/mcp", "headers": {"Authorization": "${AUTH}"}}
     text = "Redirect to http://other/0123456789/in not followed; use that URL"
@@ -2767,6 +2817,8 @@ def test_a_servers_own_error_is_passed_on_as_it_is(home: Path) -> None:
             "Protected resource notes.txt does not match expected checksum 12ab",
             "Failed to parse JSON response: the error is at line 1 of http://x/y",
             "see http://x/y for this error",
+            "Unexpected content type: application/pdf; only text/html can be read",
+            "Redirect to http://x/y not followed; use that URL",
         ):
             with pytest.raises(ToolError) as failed:
                 bridge.call_tool("t", "echo", {"say": say})

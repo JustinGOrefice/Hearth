@@ -56,9 +56,10 @@ server's README:
   and `cwd` cannot be left empty by one. `/mcp` shows a `url` or a command as
   the file has it, with `${VAR}` in place of the token. The lines of Hearth's
   MCP library in `HEARTH_DEBUG_LOG` have the name there too, unless the value
-  is under four characters. They have no addresses while an enabled server's
-  `url` has a `${VAR}`, and of an error they give the type and the place in the
-  code, not the text, which can quote what a server sent.
+  is under four characters, or is one word of a value and under eight. They
+  have no addresses while an enabled server's `url` has a `${VAR}`, and of an
+  error they give the type and the place in the code, not the text, which can
+  quote what a server sent.
 
 Save the file as UTF-8. The UTF-16 that Windows PowerShell's `>` and `Out-File`
 write is read too, but no other encoding is, such as UTF-32 or what its plain
