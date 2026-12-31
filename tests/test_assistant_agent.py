@@ -3614,6 +3614,18 @@ def test_trimming_shortens_content_sent_as_an_object(
     assert agent._copies_note(first)
 
 
+@pytest.mark.parametrize("name", ["山田太郎さん", "Анна Каренина"])
+def test_trimming_measures_a_list_in_the_characters_it_has(name: str) -> None:
+    # Escaped as JSON, each of them took six (#423).
+    def sent(count: int) -> Any:
+        message = call("make_rows", rows=[name] * count).to_message()
+        shorter = agent_module._without_long_text(message)
+        return json.loads(shorter["function"]["arguments"])["rows"]
+
+    assert sent(14) == [name] * 14
+    assert sent(60) == ARGUMENT_REMOVED
+
+
 def trimmed_once(agent: Agent) -> Agent:
     """The agent after a request so long that text was taken out of its calls."""
     agent._fit_context(writes(12, "x = 1\n" * 980))
@@ -3639,6 +3651,27 @@ def test_the_note_for_removed_text_is_not_accepted_as_text(
     assert (tmp_path / "m0.py").read_text() == "x = 1\n"
     assert tool_results(agent) == [f"Error: {COPIED_NOTE}"]
     assert ("failed", "write_file", "bad-args") in agent.ui.events
+
+
+@pytest.mark.parametrize(
+    ("args", "copied"),
+    [
+        ({"rows": [ARGUMENT_REMOVED]}, True),
+        ({"rows": [{"cells": ["a", ARGUMENT_REMOVED]}]}, True),
+        # Where a mail server's tool takes a draft's text.
+        ({"body": {"subject": "Report", "body": {"content": ARGUMENT_REMOVED}}}, True),
+        # Text to find writes nothing, however deep it is.
+        ({"edits": [{"old_text": ARGUMENT_REMOVED, "new_text": "x"}]}, False),
+        ({"rows": [{"cells": ["a", 1, None]}]}, False),
+    ],
+)
+def test_the_note_is_found_at_every_depth(
+    settings: Settings, tmp_path: Path, args: dict[str, Any], copied: bool
+) -> None:
+    # It can stand for a whole object, so a model may put it in the shape that
+    # the tool asks for (#423).
+    agent = trimmed_once(make_agent(FakeModel(), settings, tmp_path))
+    assert agent._copies_note(args) is copied
 
 
 def test_the_note_is_text_like_any_other_until_one_has_been_sent(
