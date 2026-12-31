@@ -658,6 +658,13 @@ class _Provider(OAuthClientProvider):
                 except OAuthRegistrationError:
                     said = (await what_failed(response)).said
                     raise OAuthRegistrationError(said) from None
+                except OAuthTokenError as exc:
+                    # Of its second try, without `client_id`: quotes both answers.
+                    if not str(exc).startswith("Token exchange failed"):
+                        raise
+                    failed = await what_failed(response)
+                    why = why_not_signed_in(self.store.server, failed)
+                    raise LoginRefused(why) from None
         except StopAsyncIteration:
             return
         finally:

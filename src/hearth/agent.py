@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1932,22 +1932,13 @@ class Agent:
         save the note over the file. That can only happen once a note has been
         sent. It is not what happens when the text is for a file that holds
         the note already, as this one does in ARGUMENT_REMOVED, unless the
-        text is the note and no more. old_text writes nothing: it only has to
-        be found.
+        text is the note and no more. It is looked for at every depth: sent in
+        place of an object, it may come back where a server's tool has the text
+        in one. old_text writes nothing: it only has to be found.
         """
         if not self._sent_note:
             return False
-        fields = list(args.items())
-        for value in args.values():
-            if isinstance(value, dict):  # where McpTool.coerce may have put it
-                fields += value.items()
-        texts = [
-            value
-            for key, value in fields
-            if key != "old_text"
-            and isinstance(value, str)
-            and ARGUMENT_REMOVED in value
-        ]
+        texts = [text for text in _texts_in(args) if ARGUMENT_REMOVED in text]
         if not texts:
             return False
         if any(text.strip() == ARGUMENT_REMOVED for text in texts):
@@ -2447,6 +2438,26 @@ class Agent:
         return estimate_tokens(messages) <= budget
 
 
+def _is_long(value: Any) -> bool:
+    """Whether an argument, as text or as JSON, is worth a note in its place."""
+    # Escaped, each character of a Japanese name would count as six.
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return len(text) > COMPACT_OVER
+
+
+def _texts_in(arguments: dict[str, Any]) -> Iterator[str]:
+    """Every text in a call's arguments, at any depth, but for an old_text."""
+    left: list[Any] = [arguments]
+    while left:
+        value = left.pop()
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            left += [inner for key, inner in value.items() if key != "old_text"]
+        elif isinstance(value, list):
+            left += value
+
+
 def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
     """An assistant message's tool call, with a note for each long argument.
 
@@ -2469,14 +2480,16 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
         # like something the model could send.
         shortened = {"removed": ARGUMENT_REMOVED}
     else:
+        # A plan stays: its result goes first, and then this is the only copy.
+        plan = function.get("name") == "todo_write"
         shortened = {
             key: ARGUMENT_REMOVED
-            if isinstance(value, str) and len(value) > COMPACT_OVER
+            if _is_long(value) and not (plan and isinstance(value, list))
             else value
             for key, value in arguments.items()
         }
         if shortened == arguments:
-            return call  # long only in total, or in a list: nothing to take out
+            return call  # long only in total: nothing to take out
     return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 

@@ -4987,7 +4987,7 @@ def test_a_web_search_name_is_not_grep_without_web_search() -> None:
 
 def test_no_module_defines_a_name_twice() -> None:
     """The later one would replace a pattern that a check above it relies on."""
-    for module in Path(tools.__file__).parent.glob("*.py"):
+    for module in Path(tools.__file__).parent.rglob("*.py"):
         names = [
             target.id
             for line in ast.parse(module.read_text(encoding="utf-8")).body
