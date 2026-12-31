@@ -141,8 +141,9 @@ nothing to go on with. With `hearth -c -p "request"` it is saved, and
 `git log`) and that sends output to no file: `2>/dev/null` and `2>&1` are fine,
 `> file` is not. Nor is one with a variable or a list in braces, such as
 `ls $HOME` or `ls {a,b}`, because bash fills those in, and what runs can be
-something else than what the command shows. The same goes for two backslashes in
-a row, and outside quotes for a parenthesis or a `<` with no space before it.
+something else than what the command shows. The same goes, outside quotes, for a
+parenthesis or a `<` with no space before it. A command with two backslashes in a
+row is asked about too, though bash gets both of them.
 `ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine.
 Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to another
 computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
@@ -201,9 +202,10 @@ everything, but for the MCP servers' tools that ask every time (see [MCP
 servers](MCP-Servers#permissions)), among them every one that acts once an
 email is read (see "Text from outside" below); `readonly` refuses all
 changes, and on Windows reading on another computer. Some commands are always
-blocked: `rm -rf` of `/`, of your home folder or of a whole drive (`/c`, `C:/`),
-also with other names beside it, `mkfs`, and `dd` onto a disk or output sent to
-one (`> /dev/sda`), with the device quoted or not
+blocked: `rm -rf` of `/`, of your home folder or of a whole drive (`/c`, `C:/`, and
+in Git Bash a backslash alone or `\\?\C:\`), also with other names beside it,
+`mkfs`, and `dd` onto a disk or output sent to one (`> /dev/sda`, or
+`\\.\PhysicalDrive0` on Windows), with the device quoted or not
 (a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
 terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
@@ -217,6 +219,16 @@ there. When it is WSL's `bash.exe`, they run in WSL through
 saw the command: exit codes were lost, `cd` did not carry over, and the
 model's own variables came out empty. Either way, `cd` carries over as a
 Windows path, including `\\wsl.localhost\...` after `cd ~` in WSL.
+
+Git Bash used to get one backslash where a command has two in a row, and nothing
+that came after about 8,190 characters: a long file written with `cat > file` was
+cut off, with no more than a warning (#409). Now it gets the whole command. In
+WSL, started from Windows, a command can have about 32,000 characters, and on
+Linux itself about 131,000. The model is told when a longer one did not run, and to
+use `write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
+another charset, such as `en_US`, Git Bash is started with `en_US.UTF-8`, so that it
+finds a file such as `Café.txt`.
+
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
 command: bash reads `pkg\b.py` as `pkgb.py`. Both bashes, and Windows itself,

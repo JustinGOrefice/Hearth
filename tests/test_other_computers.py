@@ -517,6 +517,47 @@ def test_a_project_on_another_computer_is_asked_about_as_any_project(
     assert "another computer" not in first and "another computer, nas" in second
 
 
+@pytest.mark.parametrize(
+    ("command", "computer"),
+    [
+        (r"cp a.txt '\\nas\share\a.txt'", "nas"),
+        (r"cp a.txt \\\\nas\\share\\a.txt", "nas"),
+        (r'cp a.txt "\\\\nas\\share\\a.txt"', "nas"),
+        (r"cp a.txt \\/nas/share/a.txt", "nas"),
+        (r"cp '--target-directory=\\nas\share' a.txt", "nas"),
+        (r"cp a.txt '\\?\UNC\nas\share\a.txt'", r"\\?\UNC\nas\share\a.txt"),
+        (r"cp a.txt '\\.\UNC\nas\share\a.txt'", r"\\.\UNC\nas\share\a.txt"),
+        # Asked about, as every command that redirects is, without the name.
+        (r"cp /dev/stdin a.txt < '\\nas\share\a.txt'", None),
+    ],
+)
+def test_two_backslashes_reach_no_other_computer_unasked(
+    command: str, computer: str | None
+) -> None:
+    # Git Bash got one of the two, which names a folder of this computer, and now
+    # gets both (#409). So what stands before it has to see such a path.
+    bash = default_tools()["bash"]
+    policy, asked = asking("a", "n", "n")
+    assert policy.check(bash, {"command": "cp a.txt b.txt"}).allowed
+    reads = command.replace("cp ", "cat ")
+    for args in ({"command": command}, {"command": reads}):
+        assert bash.computer(args) == computer
+        assert not policy.check(bash, args).allowed
+        assert not PermissionPolicy("readonly").check(bash, args).allowed
+    assert asked == ["bash"] * 3
+
+
+def test_a_path_far_into_a_long_command_is_seen() -> None:
+    # Git Bash got no more than about 8,190 characters of a command (#409).
+    bash = default_tools()["bash"]
+    args = {"command": f"echo {'x' * 9000}; cat //nas/share/x"}
+    assert bash.kind(args) == "read" and bash.computer(args) == "nas"
+    policy, asked = asking("n")
+    assert not policy.check(bash, args).allowed
+    assert not PermissionPolicy("readonly").check(bash, args).allowed
+    assert asked == ["bash"]
+
+
 def test_always_for_a_command_covers_the_projects_own_computer() -> None:
     policy, asked = asking("a", "n", "n")
     bash = default_tools()["bash"]
@@ -590,8 +631,11 @@ def test_a_folder_that_a_commands_output_names_is_not_looked_at(
     # command prints could hold the marker too, when it was the same each time.
     markers = ["__HEARTH_CWD__"]
 
-    def run_shell(argv: list[str], *args: object) -> tuple[int, str, str]:
-        line = re.search(r"printf '\\n(\w+)%s(\w+)'", argv[-1])
+    def run_shell(
+        argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        script = env.get("HEARTH_BASH_SCRIPT", argv[-1])
+        line = re.search(r"printf '\\n(\w+)%s(\w+)'", script)
         assert line
         out = f"{markers[-1]}{SHARE}\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}"
         markers.append(line[1])
