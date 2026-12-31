@@ -56,6 +56,7 @@ CRYPTO_HINT = (
     "install poppler, which has pdftotext"
 )
 NO_TEXT = "no text found: this PDF may be scanned images"
+PDF_LOCKED = "it is a PDF locked with a password"
 
 
 class DocumentError(Exception):
@@ -130,7 +131,7 @@ def _pypdf_pages(path: Path) -> list[str] | None:
     try:
         reader = PdfReader(path)
         if reader.is_encrypted and not reader.decrypt(""):
-            raise DocumentError(f"{path} is a PDF locked with a password")
+            raise DocumentError(f"{path}: {PDF_LOCKED}")
         # Many pages can share one small, compressed stream of text, so a
         # small file can take hours and gigabytes: stop at a size or a time.
         pages = []

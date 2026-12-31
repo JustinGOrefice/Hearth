@@ -28,6 +28,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -44,13 +45,17 @@ import httpx
 
 from . import memory, reminders
 from .config import normalize_search_url
-from .documents import FORMATS as DOCUMENT_FORMATS
 from .documents import (
+    CRYPTO_HINT,
     MAX_DOCUMENT_BYTES,
+    NO_TEXT,
+    PDF_INSTALL_HINT,
+    PDF_LOCKED,
     DocumentError,
     document_text,
     is_document,
 )
+from .documents import FORMATS as DOCUMENT_FORMATS
 from .llm import LINE_RANGES, alias_note, rename_aliases
 from .short_ids import ShortIds
 
@@ -3796,32 +3801,159 @@ class GrepTool(Tool):
 
 
 class _TextExtractor(HTMLParser):
-    SKIP = {"script", "style", "noscript", "svg", "head"}
-    BLOCK = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr", "section", "article"}
+    """A page's text, with its lines and table rows about as a browser shows them.
+
+    White space, new lines and tabs are not written as they come. They wait for
+    the next text, so an empty cell or block at the end leaves nothing behind.
+    """
+
+    SKIP = {"script", "style", "noscript", "svg"}
+    # Every other tag ends a <head>, which a page may leave open (#390).
+    HEAD = {"head", "title", "meta", "link", "base", "template"} | SKIP
+    # Each of these starts a new line, so two in a row leave an empty one.
+    BLOCK = {
+        "p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd",
+        "tr", "section", "article",
+    }  # fmt: skip
+    # These only end the line they stand in.
+    GROUP = {
+        "table", "caption", "pre", "ul", "ol", "dl", "hr", "form", "blockquote",
+        "figcaption", "header", "footer", "nav", "main", "aside",
+    }  # fmt: skip
+    CELL = {"td", "th"}
+    ROWS = {"thead", "tbody", "tfoot", "tr"}
 
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
-        self._skipping = 0
+        self._skipped = ""  # the tag whose contents are left out, and its depth
+        self._depth = 0
+        self._in_head = False
+        self._pre = 0
+        self._pre_starts = False
+        # What waits for the next text: white space, the end of a line, tabs.
+        self._space: list[str] = []
+        self._line_ends = False
+        self._tabs = 0
+        # The place in the innermost table: "between" its cells, at the "start"
+        # of one, in a "cell" with text, or "" for none. Then the same for the
+        # tables around it.
+        self._place = ""
+        self._around: list[str] = []
+        self._first_cell = True
+        self._row_from = 0  # how many parts there were when the row began
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self.SKIP:
-            self._skipping += 1
-        elif tag in self.BLOCK:
-            self.parts.append("\n")
+        if self._skipped:
+            self._depth += tag == self._skipped
+            return
+        self._in_head = tag == "head" or (self._in_head and tag in self.HEAD)
+        if tag in self.SKIP or (self._in_head and tag in ("title", "template")):
+            self._skipped = tag
+            self._depth = 1
+        elif tag in self.CELL:
+            self._end_cell("start")
+            self._tabs += not self._first_cell
+            self._first_cell = False
+        elif tag in self.ROWS:
+            self._end_cell("between")
+            if tag == "tr":
+                self._tabs = 0
+                self._first_cell = True
+                self._space.append("\n")
+                self._row_from = len(self.parts)
+        elif tag == "table":
+            self._line_ends = True
+            self._around.append(self._place)
+            self._place = "between"
+        elif tag == "br" and self._pre:
+            self._write("\n")
+        elif (tag in self.BLOCK or tag in self.GROUP) and self._place != "start":
+            if tag in self.GROUP or self._pre:
+                self._line_ends = True
+            else:
+                self._space.append("\n")
+            if self._place == "between":
+                self._place = ""
+        if tag == "pre":
+            self._pre += 1
+            self._pre_starts = True
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.SKIP and self._skipping:
-            self._skipping -= 1
+        if self._skipped:
+            self._depth -= tag == self._skipped
+            if not self._depth:
+                self._skipped = ""
+            return
+        if tag == "head":
+            self._in_head = False
+        elif tag in self.CELL or tag in self.ROWS:
+            if self._place:
+                self._end_cell("between")
+        elif tag == "table":
+            self._tabs = 0
+            self._line_ends = True
+            around = self._around.pop() if self._around else ""
+            self._place = "cell" if around == "start" else around
+        elif (tag in self.BLOCK or tag in self.GROUP) and self._place != "start":
+            self._line_ends = True
+        if tag == "pre" and self._pre:
+            self._pre -= 1
+            if self.parts:
+                self.parts[-1] = self.parts[-1].rstrip("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self._skipping:
-            self.parts.append(data)
+        if self._skipped:
+            return
+        if self._pre:
+            data = data.replace("\r\n", "\n")
+            if self._pre_starts:  # HTML drops a new line right after the tag
+                data = data.removeprefix("\n")
+                self._pre_starts = False
+            if data:
+                self._write(data)
+            return
+        text = data.strip()
+        if not text:
+            self._wait(data)
+            return
+        self._wait(data[: len(data) - len(data.lstrip())])
+        if self._place in ("start", "cell"):  # a row stays on one line
+            text = text.replace("\n", " ")
+        text = re.sub(r"[ \t\r\f\v]+", " ", text)
+        self._write(re.sub(r"\n\s*\n+", "\n\n", text))
+        self._wait(data[len(data.rstrip()) :])
+
+    def _end_cell(self, place: str) -> None:
+        """Go on to another place in a table, without what ends the cell's text."""
+        if len(self.parts) > self._row_from:
+            self._space.clear()
+            self._line_ends = False
+        self._place = place
+
+    def _wait(self, space: str) -> None:
+        if self._place == "cell":
+            space = space.replace("\n", " ")
+        if self._place not in ("between", "start"):
+            self._space.append(space)
+
+    def _write(self, text: str) -> None:
+        space = "".join(self._space)
+        lines = min(space.count("\n"), 2) or int(self._line_ends)
+        if not self.parts or (self._pre and self.parts[-1].endswith("\n")):
+            lines, space = 0, ""
+        if lines or self._tabs:
+            space = "\n" * lines + "\t" * self._tabs
+        else:
+            space = re.sub(r"[ \t\r\f\v]+", " ", space)
+        self.parts += [space, text]
+        self._space.clear()
+        self._line_ends = False
+        self._tabs = 0
+        self._place = "cell" if self._place in ("start", "cell") else ""
 
     def text(self) -> str:
-        joined = "".join(self.parts)
-        joined = re.sub(r"[ \t\r\f\v]+", " ", joined)
-        return re.sub(r"\n\s*\n+", "\n\n", joined).strip()
+        return "".join(self.parts).rstrip()
 
 
 def html_to_text(html: str) -> str:
@@ -3837,6 +3969,59 @@ def _shows(text: str) -> bool:
     a zero-width space or the mark that some files begin with (a BOM).
     """
     return any(c.isprintable() and not c.isspace() for c in text)
+
+
+# Browsers read these encodings as the larger one that contains them, and pages
+# that name them count on it: a "latin-1" page can have the quotes of cp1252.
+_AS_BROWSERS_READ = {
+    "ascii": "cp1252",
+    "iso8859-1": "cp1252",
+    "gb2312": "gbk",
+    "shift_jis": "cp932",
+    "euc_kr": "cp949",
+}
+_META_CHARSET = re.compile(
+    rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:+-]+)""", re.IGNORECASE
+)
+
+
+def _response_text(body: bytes, header: str | None, html: bool) -> str:
+    """A response decoded as its header says, else as its <meta> tag, else UTF-8."""
+    names = [header]
+    if html:
+        # The tag belongs in the first 1,024 bytes, but not every page has it there.
+        start = re.sub(rb"<!--.*?-->", b"", body[:4096], flags=re.DOTALL)
+        if named := _META_CHARSET.search(start):
+            names.append(named[1].decode("ascii"))
+    for name in filter(None, names):
+        try:
+            codec = codecs.lookup(name).name
+            if name is not header and codec.startswith(("utf-16", "utf-32")):
+                continue  # the tag was found as ASCII, so it is wrong
+            codec = _AS_BROWSERS_READ.get(codec, codec)
+            return body.decode(codec, errors="replace")
+        except (LookupError, UnicodeError):
+            continue  # no encoding, or one for something else than text
+    return body.decode("utf-8", errors="replace")
+
+
+def _fetched_pdf_text(body: bytes) -> str:
+    # In a file, as pdftotext reads nothing else.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        path = Path(folder) / "fetched.pdf"
+        path.write_bytes(body)
+        return document_text(path)
+
+
+def _no_text(url: str, why: str) -> ToolError:
+    # Given the address alone, the model made up what the page said (#452).
+    # This is an error, not a result: a result is marked as text someone else
+    # wrote, which the model is told not to act on. So nothing the site chose
+    # is in it, such as where it redirects.
+    return ToolError(
+        f"found no text at {url} ({why}). Tell the user so, and do not "
+        "guess what the page says."
+    )
 
 
 # web_fetch stops reading a response after this many bytes, or once the
@@ -3889,24 +4074,27 @@ class WebFetchTool(Tool):
                         break
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
-        raw = bytes(body).decode(response.encoding or "utf-8", errors="replace")
-        content_type = response.headers.get("content-type", "")
-        text = html_to_text(raw) if "html" in content_type else raw
+        if body[:1024].lstrip().startswith(b"%PDF-"):
+            if stopped:  # a PDF's index is at its end
+                raise _no_text(url, f"it is a PDF, and {stopped}")
+            try:
+                text = _fetched_pdf_text(bytes(body))
+            except Exception as error:  # noqa: BLE001 - a PDF can break its reader
+                # What the error says can quote the file, so only what is known.
+                for why in (PDF_INSTALL_HINT, CRYPTO_HINT, NO_TEXT, PDF_LOCKED):
+                    if why in str(error):
+                        raise _no_text(url, why) from error
+                raise _no_text(url, "it is a PDF that could not be read") from error
+            return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
+        html = "html" in response.headers.get("content-type", "")
+        raw = _response_text(bytes(body), response.charset_encoding, html)
+        text = html_to_text(raw) if html else raw
         if not _shows(text):
-            # Given the address alone, the model made up what the page said
-            # (#452). This is an error, not a result: a result is marked as
-            # text someone else wrote, which the model is told not to act on.
-            # So nothing the site chose is in it, such as where it redirects.
             if stopped:
-                why = stopped
-            elif not _shows(raw):
-                why = "the response was blank"
-            else:
-                why = "some pages only show their text in a browser"
-            raise ToolError(
-                f"found no text at {url} ({why}). Tell the user so, and do not "
-                "guess what the page says."
-            )
+                raise _no_text(url, stopped)
+            if not _shows(raw):
+                raise _no_text(url, "the response was blank")
+            raise _no_text(url, "some pages only show their text in a browser")
         if stopped:
             text = f"{text}\n[{stopped}]"
         return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
