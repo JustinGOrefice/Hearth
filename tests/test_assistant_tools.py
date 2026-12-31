@@ -1613,6 +1613,27 @@ def test_edit_with_extra_indentation_does_what_an_exact_edit_does(
     assert path.read_bytes().decode() == exact
 
 
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize("start", ["19 b", "1. b", "0", "777", "\\1 b", "g<1> b"])
+def test_edit_with_extra_indentation_takes_lines_that_begin_with_a_digit(
+    ctx: ToolContext, start: str, line_end: str
+) -> None:
+    # The digits were read as part of the pattern's group number (#435).
+    text = f"list:\n  a\n  {start}\n  c\n".replace("\n", line_end)
+    path = ctx.cwd / "notes.md"
+    path.write_bytes(text.encode())
+    out = EditFileTool().run(
+        {
+            "path": "notes.md",
+            "old_text": f"    a\n    {start}\n",
+            "new_text": f"    a\n    2 more\n    {start}\n",
+        },
+        ctx,
+    )
+    assert "matched ignoring indentation" in out
+    assert path.read_bytes().decode() == text.replace("  a", f"  a{line_end}  2 more")
+
+
 DOC = '    """Read sales rows as dicts: region (str) and amount (float)."""\n'
 PARSE = (
     "import csv\n\n\n"
