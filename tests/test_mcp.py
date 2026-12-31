@@ -46,6 +46,9 @@ from hearth.agent import (
 from hearth.config import CONTEXT_MARGIN, Settings
 from hearth.llm import Completion, ToolCall
 from hearth.mcp_config import (
+    _HEARTH_KEYS,
+    _HTTP_KEYS,
+    _STDIO_KEYS,
     INSTALL_HINT,
     ConfigError,
     load_config,
@@ -121,8 +124,10 @@ def test_reads_both_kinds_of_server_with_variables(tmp_path: Path) -> None:
     assert notes.env == {"KEY": "secret"} and notes.tools == ["read_file"]
     assert notes.read_only == {"read_file"} and notes.transport == "stdio"
     assert [s.name for s in config.enabled] == ["home", "notes"]
-    # Where a server runs is shown by /mcp: never a header's value.
+    # Where a server runs is shown by /mcp: never a header's value, nor a
+    # variable's.
     assert "secret" not in home.where()
+    assert notes.where() == "npx -y server-filesystem ${NOTES}"
 
 
 def test_a_headers_value_is_one_a_header_can_hold(tmp_path: Path) -> None:
@@ -174,6 +179,12 @@ def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> 
         ({"command": "x", "timeout": "5"}, "timeout is a number"),
         ({"command": "x", "start_timeout": -1}, "start_timeout must be above 0"),
         ({"command": "x", "start_timeout": True}, "start_timeout is a number"),
+        # JSON has no NaN, but Python reads one. As a limit, it never ends.
+        ({"command": "x", "timeout": float("nan")}, "timeout must be above 0"),
+        ({"command": "x", "timeout": 10**400}, "timeout is too large a number"),
+        ({"command": "x", "type": ["stdio"]}, "not supported; use stdio or http"),
+        ({"command": "x", "type": {"a": "b"}}, "not supported; use stdio or http"),
+        ({"command": "x", "type": ""}, "type '' is not supported"),
         ({"command": "x", "from_others": "a"}, "from_others must be a list"),
         ({"command": "x", "drafts": "a"}, "drafts must be a list"),
         ({"command": "x", "instructions": ["a"]}, "instructions must be a string"),
@@ -253,6 +264,35 @@ def test_a_bad_entry_names_the_key(entry: Any, error: str) -> None:
         parse_server("s", entry, {})
 
 
+@pytest.mark.parametrize("key", sorted(_STDIO_KEYS | _HTTP_KEYS | _HEARTH_KEYS))
+def test_no_value_of_a_key_stops_hearth(tmp_path: Path, key: str) -> None:
+    # A list as `type`, or a very long `timeout`, ended it with a traceback.
+    entry: dict[str, Any] = {"url": "http://h/mcp", "auth": "oauth"}
+    if key in _STDIO_KEYS:
+        entry = {"command": "x"}
+    for value in (None, True, 0, -1, 1.5, float("nan"), float("inf"), 10**400,
+                  -(10**400), "", "x", [], ["x"], [1], [[[]]], {}, {"x": "y"},
+                  {"x": [1]}):  # fmt: skip
+        config = load_config(write_config(tmp_path, {"s": {**entry, key: value}}), {})
+        assert len(config.servers) + len(config.errors) == 1
+        for error in config.errors:
+            assert error.startswith("MCP server 's': ") and key in error
+
+
+def test_a_command_or_cwd_that_a_server_cannot_start_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As a cwd, it would be the folder Hearth was started in.
+    for key in ("command", "cwd"):
+        with pytest.raises(ConfigError, match=f"{key}: the environment variable in it"):
+            parse_server("s", {"command": "x", key: "${NONE}"}, {"NONE": ""})
+    # Windows gives any name a home folder, unless these are not set.
+    for name in ("USERPROFILE", "HOMEPATH"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConfigError, match="cwd: there is no home folder for its ~"):
+        parse_server("s", {"command": "x", "cwd": "~no-such-user-hearth/x"}, {})
+
+
 def test_always_ask_takes_names_and_tools_with_an_unless() -> None:
     server = parse_server(
         "home",
@@ -310,6 +350,11 @@ def test_a_missing_file_is_no_servers_and_a_broken_one_an_error(tmp_path: Path) 
     assert "not valid JSON (line 1" in load_config(path).errors[0]
     path.write_text('{"servers": {}}', encoding="utf-8")
     assert "mcpServers" in load_config(path).errors[0]
+    # Python refuses these in other ways than what is not JSON.
+    path.write_text(f'{{"mcpServers": {"1" * 5000}}}', encoding="utf-8")
+    assert "a number in it has too many digits" in load_config(path).errors[0]
+    path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    assert "in it are nested too deep" in load_config(path).errors[0]
     # Saved as UTF-8, a file of NULs or one with a NUL in its text would still
     # hold them: its encoding is not what is wrong (#417).
     for data in (b"\0" * 40, b'{"mcpServers": {"\0": {}}}'):
@@ -3131,6 +3176,28 @@ def test_slash_mcp_lists_every_entry_of_the_file(
         "new · not started: restart Hearth to start it · new",
         "MCP server 'bad': unknown key 'comand'",
     ]
+
+
+def test_slash_mcp_in_a_running_chat_names_a_mistake_made_since(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # /mcp reads the file again, and a list as `type` ended the chat.
+    bridge = FakeBridge([])
+    config = parse_server("ok", {"command": "ok"}, {})
+    state = SimpleNamespace(status="running", error="", config=config)
+    bridge.servers = {"ok": state}  # type: ignore[assignment]
+    write_config(
+        settings.home,
+        {
+            "ok": {"command": "ok"},
+            "list": {"url": "http://h", "type": ["http"]},
+            "long": {"command": "x", "timeout": 10**400},
+        },
+    )
+    running, wrong_type, too_long = slash_mcp(settings, tmp_path, bridge)
+    assert running == "ok · running · ok"
+    assert wrong_type.startswith("MCP server 'list': type ['http'] is not supported")
+    assert too_long == "MCP server 'long': timeout is too large a number"
 
 
 def test_slash_mcp_without_the_extra_lists_the_servers_too(
