@@ -1,6 +1,7 @@
 """Tests for the agent loop, system prompt and settings."""
 
 import copy
+import itertools
 import json
 import os
 import re
@@ -54,6 +55,8 @@ from hearth.agent import (
     THINKING_NOTE,
     THINKING_NUDGE,
     UNFOUND_NOTE,
+    UNFOUND_NUDGE_END,
+    UNFOUND_NUDGE_END_CUT_SHORT,
     UNREAD_CALL_NOTE,
     UNREAD_CALL_NUDGE,
     WRITTEN_CALL_NOTE,
@@ -2038,6 +2041,42 @@ def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
     assert second.startswith("Your last 3 searches found nothing:\n")
 
 
+def test_searches_are_not_called_hopeless_when_one_was_cut_short(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # *.pdf in the home folder ran out of time, and Desktop and Documents had
+    # none. The file can still be in Downloads (#426).
+    for folder in ("Desktop", "Documents", "Pictures", "Videos"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "a.txt").write_text("a\n")
+    settings.max_steps = 25
+    clock = itertools.count(step=8)
+    monkeypatch.setattr("hearth.tools.time.monotonic", lambda: next(clock))
+    folders = [".", "Desktop", "Documents", "Pictures", "Videos", "Desktop"]
+    model = FakeModel(
+        *(one_call("glob", n, pattern="*.pdf", path=p) for n, p in enumerate(folders)),
+        Completion("Not in the folders I searched."),
+        one_call("glob", 7, pattern="*.pdf", path="Desktop"),
+        one_call("glob", 8, pattern="*.pdf", path="Documents"),
+        one_call("glob", 9, pattern="*.pdf", path="Pictures"),
+        Completion("There is none."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("where is my invoice?")
+    agent.run("and in those three?")
+
+    first, second, third = (
+        text for text in user_messages(agent) if text.startswith("Your last 3 ")
+    )
+    # The rest of the folders is still unsearched after three more.
+    assert first.endswith(f"\n{UNFOUND_NUDGE_END_CUT_SHORT}")
+    assert second.endswith(f"\n{UNFOUND_NUDGE_END_CUT_SHORT}")
+    # Every search of the next turn came to its end.
+    assert third.endswith(f"\n{UNFOUND_NUDGE_END}")
+    assert not is_turn_start({"role": "user", "content": first})
+
+
 def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -3524,8 +3563,12 @@ def test_trimming_takes_tool_output_before_it_shortens_a_call(
     )
 
 
+# gpt-oss puts a namespace before a tool's name, and the history keeps it (#463).
+@pytest.mark.parametrize(
+    "plan_tool", ["todo_write", "container.todo_write", "functions.todo_write"]
+)
 def test_trimming_a_call_leaves_what_is_not_long_text(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, plan_tool: str
 ) -> None:
     settings.max_tokens = 100
     agent = make_agent(FakeModel(), settings, tmp_path)
@@ -3537,7 +3580,7 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     cut_off = '{"path": "big.py", "content": "' + long  # stopped by the token limit
     sent = [
         call("edit_file", "c0", path="a.py", old_text=long, new_text="b", replace_all=True),
-        call("todo_write", "c1", todos=todos),
+        call(plan_tool, "c1", todos=todos),
         ToolCall("c2", "write_file", {}, raw_arguments=cut_off, parse_error="cut"),
         call("read_file", "c3", path="a.py"),
         call("write_file", "c4", path="kept.py", content=long),
@@ -3570,7 +3613,7 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
         "new_text": "b",
         "replace_all": True,
     }
-    # Long only as a whole: there is no one text to take out of it.
+    # The result of a todo_write may be gone: the plan stays in the call.
     assert todo == sent[1].to_message() and odd == {"id": "odd"}
     # What does not parse cannot be shortened, so the note stands for all of it.
     assert sent_arguments(trimmed[6]) == {"removed": ARGUMENT_REMOVED}
@@ -3579,6 +3622,51 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     assert messages[2]["tool_calls"][0] == sent[0].to_message()
     # Trimmed again on the next step, it comes out the same.
     assert agent._fit_context(trimmed) == trimmed
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {f"key{n}": "some value" for n in range(300)},
+        [{"name": f"row {n}", "size": n} for n in range(300)],
+    ],
+)
+def test_trimming_shortens_content_sent_as_an_object(
+    settings: Settings, tmp_path: Path, content: Any
+) -> None:
+    # A .json file's content sent as an object went again with every later
+    # request, where the same content sent as text did not (#423).
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens = 2048 + settings.max_tokens + 5000
+    small = {"indent": 2, "sort": True}
+    messages = writes(4, "")
+    for n in range(4):
+        written = call(
+            "write_file", f"c{n}", path=f"m{n}.json", content=content, options=small
+        )
+        messages[2 + 2 * n]["tool_calls"] = [written.to_message()]
+
+    trimmed = agent._fit_context(messages)
+
+    first = {"path": "m0.json", "content": ARGUMENT_REMOVED, "options": small}
+    assert sent_arguments(trimmed[2]) == first
+    # The newest calls keep theirs, and so does the stored history.
+    assert sent_arguments(trimmed[8])["content"] == content
+    assert sent_arguments(messages[2])["content"] == content
+    # Sent back by the model, the note is refused as it is for text.
+    assert agent._copies_note(first)
+
+
+@pytest.mark.parametrize("name", ["山田太郎さん", "Анна Каренина"])
+def test_trimming_measures_a_list_in_the_characters_it_has(name: str) -> None:
+    # Escaped as JSON, each of them took six (#423).
+    def sent(count: int) -> Any:
+        message = call("make_rows", rows=[name] * count).to_message()
+        shorter = agent_module._without_long_text(message)
+        return json.loads(shorter["function"]["arguments"])["rows"]
+
+    assert sent(14) == [name] * 14
+    assert sent(60) == ARGUMENT_REMOVED
 
 
 def trimmed_once(agent: Agent) -> Agent:
@@ -3606,6 +3694,27 @@ def test_the_note_for_removed_text_is_not_accepted_as_text(
     assert (tmp_path / "m0.py").read_text() == "x = 1\n"
     assert tool_results(agent) == [f"Error: {COPIED_NOTE}"]
     assert ("failed", "write_file", "bad-args") in agent.ui.events
+
+
+@pytest.mark.parametrize(
+    ("args", "copied"),
+    [
+        ({"rows": [ARGUMENT_REMOVED]}, True),
+        ({"rows": [{"cells": ["a", ARGUMENT_REMOVED]}]}, True),
+        # Where a mail server's tool takes a draft's text.
+        ({"body": {"subject": "Report", "body": {"content": ARGUMENT_REMOVED}}}, True),
+        # Text to find writes nothing, however deep it is.
+        ({"edits": [{"old_text": ARGUMENT_REMOVED, "new_text": "x"}]}, False),
+        ({"rows": [{"cells": ["a", 1, None]}]}, False),
+    ],
+)
+def test_the_note_is_found_at_every_depth(
+    settings: Settings, tmp_path: Path, args: dict[str, Any], copied: bool
+) -> None:
+    # It can stand for a whole object, so a model may put it in the shape that
+    # the tool asks for (#423).
+    agent = trimmed_once(make_agent(FakeModel(), settings, tmp_path))
+    assert agent._copies_note(args) is copied
 
 
 def test_the_note_is_text_like_any_other_until_one_has_been_sent(

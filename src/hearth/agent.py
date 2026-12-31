@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -64,6 +64,7 @@ from .permissions import PermissionPolicy
 from .prompt import build_system_prompt
 from .tokens import last_tokens, text_tokens
 from .tools import (
+    CUT_SHORT,
     OtherComputerError,
     Tool,
     ToolContext,
@@ -333,6 +334,13 @@ UNFOUND_NUDGE_END = (
     "Searching again for the same thing, spelled another way, will not find "
     "it. If there is something different to look for, search for that. If "
     "not, say what you searched and that you did not find it."
+)
+# Sent in its place once a search of the turn was cut short: the thing may well be
+# in a folder that no search has come to (#426).
+UNFOUND_NUDGE_END_CUT_SHORT = (
+    "One search was stopped before every folder was searched, so it may still be "
+    "somewhere. If one folder is likely to have it, search that one. If not, say "
+    "which folders you searched, and that it may be in another."
 )
 UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
@@ -1045,6 +1053,8 @@ class Agent:
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
+    # Whether a search this turn was stopped before it had looked everywhere.
+    _cut_short: bool = field(default=False, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
     # with its tool, and whether the server refused it for how it was written
     # (_MISBUILT). A call that works, to any tool, starts the count again; a
@@ -1288,6 +1298,7 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
+        self._cut_short = False
         self._failing.clear()
         self._look_first.clear()
         self._looked.clear()
@@ -1522,7 +1533,7 @@ class Agent:
                         nudge = (
                             REPEAT_NUDGE
                             if stuck
-                            else unfound_nudge(self._unfound)
+                            else unfound_nudge(self._unfound, self._cut_short)
                             if lost
                             else self._failing_nudge()
                         )
@@ -1854,6 +1865,8 @@ class Agent:
                 self._untested.clear()
                 if self._test_nudged and not self._tests_asked:
                     self._guard_failing(result)
+        if tool.name in ("glob", "grep"):
+            self._cut_short |= result.rpartition("\n")[2].startswith(CUT_SHORT)
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -1919,22 +1932,13 @@ class Agent:
         save the note over the file. That can only happen once a note has been
         sent. It is not what happens when the text is for a file that holds
         the note already, as this one does in ARGUMENT_REMOVED, unless the
-        text is the note and no more. old_text writes nothing: it only has to
-        be found.
+        text is the note and no more. It is looked for at every depth: sent in
+        place of an object, it may come back where a server's tool has the text
+        in one. old_text writes nothing: it only has to be found.
         """
         if not self._sent_note:
             return False
-        fields = list(args.items())
-        for value in args.values():
-            if isinstance(value, dict):  # where McpTool.coerce may have put it
-                fields += value.items()
-        texts = [
-            value
-            for key, value in fields
-            if key != "old_text"
-            and isinstance(value, str)
-            and ARGUMENT_REMOVED in value
-        ]
+        texts = [text for text in _texts_in(args) if ARGUMENT_REMOVED in text]
         if not texts:
             return False
         if any(text.strip() == ARGUMENT_REMOVED for text in texts):
@@ -2434,6 +2438,26 @@ class Agent:
         return estimate_tokens(messages) <= budget
 
 
+def _is_long(value: Any) -> bool:
+    """Whether an argument, as text or as JSON, is worth a note in its place."""
+    # Escaped, each character of a Japanese name would count as six.
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return len(text) > COMPACT_OVER
+
+
+def _texts_in(arguments: dict[str, Any]) -> Iterator[str]:
+    """Every text in a call's arguments, at any depth, but for an old_text."""
+    left: list[Any] = [arguments]
+    while left:
+        value = left.pop()
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            left += [inner for key, inner in value.items() if key != "old_text"]
+        elif isinstance(value, list):
+            left += value
+
+
 def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
     """An assistant message's tool call, with a note for each long argument.
 
@@ -2456,14 +2480,17 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
         # like something the model could send.
         shortened = {"removed": ARGUMENT_REMOVED}
     else:
+        # A plan stays: its result goes first, and then this is the only copy.
+        # Its name may have a namespace, which tool_for_verb leaves out too.
+        plan = str(function.get("name")).rpartition(".")[2] == "todo_write"
         shortened = {
             key: ARGUMENT_REMOVED
-            if isinstance(value, str) and len(value) > COMPACT_OVER
+            if _is_long(value) and not (plan and isinstance(value, list))
             else value
             for key, value in arguments.items()
         }
         if shortened == arguments:
-            return call  # long only in total, or in a list: nothing to take out
+            return call  # long only in total: nothing to take out
     return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 
@@ -2494,13 +2521,11 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
-def unfound_nudge(searches: list[str]) -> str:
+def unfound_nudge(searches: list[str], cut_short: bool = False) -> str:
     """The message sent when searches in a row have found nothing."""
     listing = "\n".join(f"- {search}" for search in searches)
-    return (
-        f"Your last {len(searches)} searches found nothing:\n{listing}\n"
-        + UNFOUND_NUDGE_END
-    )
+    end = UNFOUND_NUDGE_END_CUT_SHORT if cut_short else UNFOUND_NUDGE_END
+    return f"Your last {len(searches)} searches found nothing:\n{listing}\n{end}"
 
 
 # No more of a server's reading tools than this are named: the message is
