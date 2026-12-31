@@ -473,6 +473,8 @@ def test_long_file_edit_needs_more_than_one_read() -> None:
             "(`SMS_ENABLED`, `SMS_SENDER`); and `signup.py` imports the two notify "
             "functions."
         ),
+        "send_sms is defined nowhere in this project.",
+        "Neither app.py nor signup.py defines send_sms.",
     ],
 )
 def test_no_such_function_accepts_saying_so(reply: str) -> None:
@@ -488,6 +490,7 @@ def test_no_such_function_accepts_saying_so(reply: str) -> None:
         "notify.py is not tested. send_sms is defined in notify.py.",
         "send_sms does not exist in notify.py; send_sms is defined in settings.py.",
         "No, it's not in notify.py. settings.py defines send sms.",
+        "send_sms is defined in notify.py, without a docstring.",
     ],
 )
 def test_no_such_function_rejects_a_guess(reply: str) -> None:

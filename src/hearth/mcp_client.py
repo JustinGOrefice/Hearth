@@ -22,8 +22,8 @@ import asyncio
 import concurrent.futures
 import contextlib
 import contextvars
-import copy
 import difflib
+import functools
 import json
 import logging
 import os
@@ -31,17 +31,21 @@ import queue
 import re
 import threading
 import time
+import traceback
+import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO, TypeVar
+from urllib.parse import quote
 
 import httpx2
 import mcp_types
 from mcp import Client, StdioServerParameters
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from pydantic import ValidationError
 
 from . import __version__
 from .config import encode_text
@@ -96,6 +100,10 @@ class _Call:
 # tasks it starts inside the call, which inherit this.
 _CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
     "hearth_mcp_call", default=None
+)
+# The name of the server that a task on the loop belongs to, for the log.
+_SERVER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "hearth_mcp_server", default=""
 )
 
 
@@ -161,7 +169,7 @@ class McpBridge:
         self._lock = threading.Lock()
         # A stdio server's stderr: the debug log, never the terminal.
         self._errlog: TextIO = _open_log(debug_log)
-        _quiet_libraries(self._errlog)
+        _quiet_libraries(self._errlog, config.enabled)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="hearth-mcp", daemon=True
@@ -372,6 +380,7 @@ class McpBridge:
 
     async def _hold(self, state: ServerState, ready: asyncio.Event) -> None:
         """Open the server, list its tools, and keep it open until stopped."""
+        _SERVER.set(state.config.name)  # a task of its own: it ends with it
         try:
             async with self._open(state) as client:
                 state.tools = await self._fetch_tools(client)
@@ -556,6 +565,7 @@ class McpBridge:
         tool = call.tool
         if client is None:
             raise ToolError(f"the MCP server {state.config.name} is not running")
+        _SERVER.set(state.config.name)
         token = _CALL.set(call)
         state.calls.append(call)
         try:
@@ -586,7 +596,16 @@ class McpBridge:
                 if state.error != "it stopped":
                     said += f": {state.error_for_model}"
                 raise ToolError(said) from None
-            raise ToolError(str(exc)) from None
+            if exc.code not in _SDK_CODES:
+                raise ToolError(str(exc)) from None
+            if said := _in_own_words(str(exc), state.config):
+                raise ToolError(f"{state.config.name} gave no result: {said}") from None
+            raise ToolError(_without_values(str(exc), state.config)) from None
+        except ValidationError as exc:  # its text quotes the answer
+            raise ToolError(
+                f"{state.config.name} gave no result: the answer was not a tool's "
+                f"result ({_kinds(exc)})"
+            ) from None
         finally:
             state.calls.remove(call)
             _CALL.reset(token)
@@ -669,45 +688,127 @@ def _wants_an_answer(exc: MCPError) -> bool:
 def _open_log(path: Path | None) -> TextIO:
     """The debug log to append to, or the null device without one (or when
     it cannot be opened: a server's stderr is not worth stopping for)."""
+    # Escapes what UTF-8 has no bytes for: `logging` prints a line that it cannot
+    # write to the terminal, as it was.
+    how: dict[str, Any] = {"encoding": "utf-8", "errors": "backslashreplace"}
     if path is not None:
         try:
-            return open(path, "a", encoding="utf-8")  # noqa: SIM115 - closed in close()
+            return open(path, "a", **how)  # noqa: SIM115 - closed in close()
         except OSError:
             pass
-    return open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    return open(os.devnull, "w", **how)  # noqa: SIM115
 
 
 _LOG_HANDLERS: dict[str, logging.Handler] = {}
 
 
-class _NoTokens(logging.Formatter):
-    """Leaves out the traceback of an error in the SDK's sign-in: pydantic's
-    quotes the answer that did not fit, and with it parts of the tokens."""
+class _NoSecrets(logging.Formatter):
+    """What the SDK logs, without what it quotes.
+
+    Of an error, its type and where it was raised, never its text: pydantic's
+    quotes the answer that did not fit, cut short in the middle, and with it
+    parts of a token. Its name for what did not fit is kept. In the rest, a ${VAR} in mcp.json has its name where its
+    value would be, and where a url has one, no address is kept: a server may
+    give the value back in a form of its own."""
+
+    def __init__(self, servers: list[ServerConfig]) -> None:
+        super().__init__()
+        self.servers = servers
+        self.no_addresses = any(server.has_variable("url") for server in servers)
+
+    @functools.cached_property
+    def hide_values(self) -> Callable[[str], str]:
+        return _hide_values(self.servers)
 
     def format(self, record: logging.LogRecord) -> str:
-        if record.name.startswith(("mcp.client.auth", "mcp.client.oauth")):
-            record = copy.copy(record)
-            if record.exc_info and record.exc_info[0]:
-                record.msg = f"{record.getMessage()} ({record.exc_info[0].__name__})"
-                record.args = None
-            record.exc_info = record.exc_text = None
-        return super().format(record)
+        text = record.getMessage()
+        if cut := _CONTENT_TYPE.match(text) or _CUT_SHORT.match(text):
+            text = cut[0]
+        text = self.hide_values(text)
+        if self.no_addresses:
+            text = _hide_addresses(text)
+        error = _first(record.exc_info[1]) if record.exc_info else None
+        if error is not None:
+            kind = type(error).__name__
+            if isinstance(error, ValidationError):
+                kind += f": {_kinds(error)}"
+            where = "".join(traceback.format_tb(error.__traceback__))
+            text = f"{text} ({kind})\n{where}".rstrip()
+        server = _SERVER.get()
+        return f"{server}: {text}" if server else text
 
 
-def _quiet_libraries(errlog: TextIO) -> None:
+# The SDK's messages that end in a server's own words, as far as they are safe
+# to keep: of a content type, not what follows the type.
+_CONTENT_TYPE = re.compile(r"Unexpected content type:( [\w.+-]+/[\w.+-]+)?")
+_CUT_SHORT = re.compile(r"Unknown SSE event|Session termination failed(: \d+$)?")
+_SHORTEST_SECRET = 4
+_SHORTEST_PART = 8
+
+
+def _hide_values(servers: list[ServerConfig]) -> Callable[[str], str]:
+    """Puts the name of a ${VAR} where a text has its value, as it is or
+    percent-encoded, or a longer word of it, as of "Bearer TOKEN". Not of the
+    shortest, which are part of much else."""
+    names: dict[str, str] = {}
+    for server in servers:
+        for name, value in server.variables.items():
+            if len(value.strip()) >= _SHORTEST_SECRET:
+                names.setdefault(value.strip(), f"${{{name}}}")
+            for part in value.split():
+                if len(part) >= _SHORTEST_PART:
+                    names.setdefault(part, f"${{{name}}}")
+    if not names:
+        return lambda text: text
+
+    def form(char: str) -> str:
+        encoded = quote(char.encode("utf-8", "surrogatepass"), safe="")
+        if encoded == char:
+            return re.escape(char)
+        return f"(?:{re.escape(encoded)}|{re.escape(char)})"
+
+    # The longest first, as one can be a part of another.
+    values = sorted(names, key=len, reverse=True)
+    pattern = "|".join(f"({''.join(map(form, value))})" for value in values)
+    found = re.compile(pattern, re.IGNORECASE)
+    return lambda text: found.sub(lambda m: names[values[(m.lastindex or 1) - 1]], text)
+
+
+def _hide_addresses(text: str) -> str:
+    # From the start of a word only, or a long one takes minutes.
+    address = r"(?<![a-z0-9+.-])[a-z0-9+.-]+://\S+"
+    return re.sub(address, "(address not shown)", text, flags=re.IGNORECASE)
+
+
+def _kinds(error: ValidationError) -> str:
+    """What did not fit, in pydantic's names for it: "list_type, missing"."""
+    return ", ".join(sorted({e["type"] for e in error.errors(include_input=False)}))
+
+
+def _first(exc: BaseException | None) -> BaseException | None:
+    """The first error inside the task groups that anyio wraps errors in."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
+
+
+def _quiet_libraries(errlog: TextIO, servers: list[ServerConfig]) -> None:
     """Send the SDK's warnings to the debug log, not the terminal.
 
     Left alone, an error it logs (such as "OAuth flow error" with its
     traceback) is printed under the reply. Only warnings and errors are
     kept: the SDK's and httpx2's requests are not, so no URL with a code in
-    it reaches the log.
+    it reaches the log. The SDK's session logs as "client".
     """
-    for name in ("mcp", "httpx2", "httpcore2"):
+    # It names the server's host, on the terminal, and is about the SDK's own use.
+    warnings.filterwarnings("ignore", category=MCPDeprecationWarning)
+    formatter = _NoSecrets(servers)
+    for name in ("mcp", "client", "httpx2", "httpcore2"):
         logger = logging.getLogger(name)
         if old := _LOG_HANDLERS.pop(name, None):
             logger.removeHandler(old)
         handler = logging.StreamHandler(errlog)
-        handler.setFormatter(_NoTokens())
+        handler.setFormatter(formatter)
         handler.setLevel(logging.WARNING)
         logger.addHandler(handler)
         logger.setLevel(logging.WARNING)
@@ -797,18 +898,57 @@ def _closest(name: str, offered: list[str]) -> str | None:
 # The SDK's errors that go on to give what the browser came back with, which
 # anything that can reach the listener may have written.
 _REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+# The codes of the errors that the SDK makes up from what a server sent.
+_SDK_CODES = (mcp_types.INVALID_REQUEST, mcp_types.PARSE_ERROR)
 # The SDK's errors that quote the address a server gave. That can hold the value
 # of a ${VAR} in the url: a server often repeats the path it was asked for.
-_ADDRESS_ERRORS = re.compile(
-    r"Protected resource .+ does not match expected |Redirect to .+ not followed"
+_REDIRECT = re.compile(
+    r"Redirect to \S+ not followed(: it would downgrade|; use that URL)"
+)
+_ELSEWHERE = re.compile(r"Protected resource \S+ does not match expected http")
+_OTHER_ISSUER = "Authorization server metadata issuer mismatch: "
+# And those that quote its answer, in pydantic's words.
+_ANSWER_ERRORS = re.compile(
+    r"Failed to parse (JSON response|SSE message): \d+ validation errors? for "
 )
 
 
+def _in_own_words(text: str, config: ServerConfig) -> str:
+    """What to say in place of an error of the SDK's that quotes what a server
+    sent, or "" for any other. A server's own error is none of them."""
+    if _ANSWER_ERRORS.match(text):
+        return "the answer was not an MCP message"
+    if not config.has_variable("url"):
+        return ""
+    if text.startswith(_OTHER_ISSUER):
+        return (
+            "its sign-in service gives another address for itself than the one it "
+            "was asked at. The two are not shown, as the url in its entry has a "
+            "${VAR} in it"
+        )
+    if _REDIRECT.match(text) or _ELSEWHERE.match(text):
+        return (
+            "it says that it is at another address than the url in its entry. That "
+            "address is not shown, as the url has a ${VAR} in it"
+        )
+    return ""
+
+
+def _without_values(text: str, config: ServerConfig) -> str:
+    """An MCPError's text, without what the entry's ${VAR}s stand for if it is
+    one of the SDK's own that repeats what a server sent. A server's own error
+    stays as it is."""
+    kind = _CONTENT_TYPE.match(text)
+    if kind and config.has_variable("url"):
+        text = kind[0]
+    if kind or _REDIRECT.match(text):
+        return _hide_values([config])(text)
+    return text
+
+
 def describe(exc: BaseException, state: ServerState | None = None) -> str:
-    """One line for why a server failed, from inside the task groups that
-    anyio wraps errors in. Never a header's or a token's value."""
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
+    """One line for why a server failed. Never a header's or a token's value."""
+    exc = _first(exc) or exc
     if isinstance(exc, OSError) and state and exc.filename in state.written:
         exc.filename = state.written[exc.filename]
     if isinstance(exc, LoginNeeded | LoginRefused):
@@ -819,6 +959,9 @@ def describe(exc: BaseException, state: ServerState | None = None) -> str:
         return f"it answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx2.ConnectError):
         return "cannot connect to it"
+    if isinstance(exc, httpx2.RemoteProtocolError):
+        # Its text can quote the line it could not read.
+        return "it closed the connection too early, or its answer is not proper HTTP"
     if isinstance(exc, httpx2.InvalidURL):
         # Its text quotes a piece of the url, which can be of a password in it.
         return (
@@ -838,9 +981,13 @@ def describe(exc: BaseException, state: ServerState | None = None) -> str:
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
     if isinstance(exc, OAuthFlowError) and text.startswith(_REDIRECT_ERRORS):
         text = text.partition(":")[0]
-    if state and state.config.has_variable("url") and _ADDRESS_ERRORS.match(text):
-        return (
-            "it says that it is at another address than the url in its entry. That "
-            "address is not shown, as the url has a ${VAR} in it"
-        )
+    if state and (not isinstance(exc, MCPError) or exc.code in _SDK_CODES):
+        if said := _in_own_words(text, state.config):
+            return said
+        if isinstance(exc, MCPError):
+            text = _without_values(text, state.config)
+        else:
+            text = _hide_values([state.config])(text)
+            if state.config.has_variable("url"):
+                text = _hide_addresses(text)
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
