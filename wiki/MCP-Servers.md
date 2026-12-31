@@ -127,7 +127,8 @@ on the other server instead.
   server asks you something](#when-a-server-asks-you-something).
 - A server that says its tools changed has them fetched again.
 
-`/mcp` lists the servers, whether each is running, and its tools.
+`/mcp` lists every entry in the file: whether it is running, with its tools,
+turned off, or not usable, with what is wrong.
 `hearth --doctor` starts each server and lists its tools, with the hints the
 server gives (`readOnlyHint`, `destructiveHint`) and about how many tokens
 each tool's schema takes.

@@ -5,6 +5,7 @@ import io
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -3092,6 +3093,57 @@ def test_slash_mcp_with_no_servers(settings: Settings, tmp_path: Path) -> None:
     agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui)
     cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
     assert "No MCP servers. List them in" in ui.out.getvalue()  # type: ignore[attr-defined]
+
+
+def slash_mcp(settings: Settings, tmp_path: Path, bridge: Any = None) -> list[str]:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, ui=ui,
+                  mcp=bridge)  # fmt: skip
+    cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
+    return ui.out.getvalue().splitlines()  # type: ignore[attr-defined,no-any-return]
+
+
+@pytest.mark.parametrize("runs", [True, False])
+def test_slash_mcp_lists_every_entry_of_the_file(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: bool
+) -> None:
+    # One turned off or with a mistake was left out (#416).
+    monkeypatch.setattr(cli, "extra_installed", lambda: True)
+    write_config(
+        settings.home,
+        {
+            "bad": {"comand": "x"},
+            "notes": {"command": "notes", "enabled": False},
+            "new": {"command": "new"},
+            **({"ok": {"command": "ok"}} if runs else {}),
+        },
+    )
+    bridge = None
+    if runs:
+        bridge = FakeBridge([])
+        config = parse_server("ok", {"command": "ok"}, {})
+        state = SimpleNamespace(status="running", error="", config=config)
+        bridge.servers = {"ok": state}  # type: ignore[assignment]
+    lines = slash_mcp(settings, tmp_path, bridge)
+    assert lines[: int(runs)] == ["ok · running · ok"] * runs
+    assert lines[int(runs) :] == [
+        'notes · off · "enabled": false',
+        "new · not started: restart Hearth to start it · new",
+        "MCP server 'bad': unknown key 'comand'",
+    ]
+
+
+def test_slash_mcp_without_the_extra_lists_the_servers_too(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "extra_installed", lambda: False)
+    write_config(settings.home, {"notes": {"command": "n"},
+                                 "off": {"command": "x", "enabled": False}})  # fmt: skip
+    assert slash_mcp(settings, tmp_path) == [
+        "notes · not started · n",
+        'off · off · "enabled": false',
+        f"{cli.INSTALL_HINT}.",
+    ]
 
 
 def test_all_that_reads_a_file_in_another_encoding_says_so(
