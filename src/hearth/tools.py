@@ -17,6 +17,7 @@ import glob
 import io
 import json
 import locale
+import math
 import ntpath
 import os
 import posixpath
@@ -24,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -3281,18 +3283,35 @@ def _walk_files(root: Path) -> Iterator[Path]:
     hidden: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         wanted = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        hidden += [Path(dirpath) / d for d in wanted if d.startswith(".")]
-        dirnames[:] = [d for d in wanted if not d.startswith(".")]
+        last = {d for d in wanted if _is_hidden(Path(dirpath) / d)}
+        hidden += [Path(dirpath) / d for d in wanted if d in last]
+        dirnames[:] = [d for d in wanted if d not in last]
         for filename in sorted(filenames):
             yield Path(dirpath) / filename
     for folder in hidden:
-        if not folder.is_symlink():  # like os.walk, which does not follow links
+        # Like os.walk, which follows no link. A home folder on Windows has hidden
+        # junctions, Application Data for one, that lead back into AppData.
+        if not folder.is_symlink() and not folder.is_junction():
             yield from _walk_files(folder)
+
+
+def _is_hidden(folder: Path) -> bool:
+    """Whether a folder is hidden: by its name, or as Windows hides AppData."""
+    if folder.name.startswith("."):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        attributes = getattr(folder.lstat(), "st_file_attributes", 0)
+    except OSError:  # deleted mid-walk
+        return False
+    return bool(attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
 
 # glob and grep stop after this many seconds and give what they have (#426). A
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
+CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
 
 
 class _Walk:
@@ -3300,22 +3319,28 @@ class _Walk:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.until = math.inf  # a file given alone is always searched
         self.note = ""  # for the model, once files were left out
 
     def __iter__(self) -> Iterator[Path]:
         if self.root.is_file():
             yield self.root
             return
-        until = time.monotonic() + _WALK_SECONDS
+        self.until = time.monotonic() + _WALK_SECONDS
         for file in _walk_files(self.root):
-            if time.monotonic() > until:
-                self.note = (
-                    f"Not complete: stopped after {_WALK_SECONDS} seconds, before "
-                    "every file was looked at. What is not shown here may still "
-                    "exist. To search the rest, give a smaller folder as path."
-                )
+            if self.is_over():
+                self.leave_out()
                 return
             yield file
+
+    def is_over(self) -> bool:
+        return time.monotonic() > self.until
+
+    def leave_out(self) -> None:
+        self.note = (
+            f"{CUT_SHORT}, before every file was looked at. What is not shown here "
+            "may still exist. To search the rest, give a smaller folder as path."
+        )
 
 
 # File names that hold tests: test_x.py and x_test.py (pytest, unittest),
@@ -3441,9 +3466,10 @@ class GlobTool(Tool):
             raise ctx.missing("folder", root)
         name_of = ctx.names_in(root)
         walk = _Walk(root)
-        # Each time is read as its file is found, so that this counts too.
+        # Each time is read as its file is found, so that this counts too. Files
+        # given after the walk are listed without theirs once time is up.
         dated = [
-            (_mtime(file), file)
+            (0.0 if walk.is_over() else _mtime(file), file)
             for file in _matching(walk, _patterns(str(args["pattern"])), ctx)
         ]
         if not dated:
@@ -3461,10 +3487,12 @@ class GlobTool(Tool):
         # The count, so that a question of how many is answered by the tool:
         # gpt-oss read the four files listed here as three, every time (#116).
         total = f"{len(matches)} file{'' if len(matches) == 1 else 's'}"
+        so_far = " found so far" if walk.note else ""
         if len(matches) > len(lines):
-            lines.append(f"... and {len(matches) - len(lines)} more ({total} in all)")
+            total += so_far or " in all"
+            lines.append(f"... and {len(matches) - len(lines)} more ({total})")
         else:
-            lines.append(f"({total})")
+            lines.append(f"({total}{so_far})")
         return "\n".join([*lines, walk.note]).rstrip()
 
 
@@ -3697,6 +3725,10 @@ class GrepTool(Tool):
         results: list[str] = []
         size = 0
         for file in files:
+            # Files given after the walk are read in the same time (#426).
+            if walk.is_over():
+                walk.leave_out()
+                break
             name = name_of(file)
             read = _text_of(
                 file, self.max_bytes_alone if file == root else _SEARCHED_BYTES

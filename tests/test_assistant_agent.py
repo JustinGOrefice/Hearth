@@ -1,6 +1,7 @@
 """Tests for the agent loop, system prompt and settings."""
 
 import copy
+import itertools
 import json
 import os
 import re
@@ -54,6 +55,8 @@ from hearth.agent import (
     THINKING_NOTE,
     THINKING_NUDGE,
     UNFOUND_NOTE,
+    UNFOUND_NUDGE_END,
+    UNFOUND_NUDGE_END_CUT_SHORT,
     UNREAD_CALL_NOTE,
     UNREAD_CALL_NUDGE,
     WRITTEN_CALL_NOTE,
@@ -2036,6 +2039,42 @@ def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
     first, second = user_messages(agent)[1:]
     assert first == FAILED_REPEAT_NUDGE
     assert second.startswith("Your last 3 searches found nothing:\n")
+
+
+def test_searches_are_not_called_hopeless_when_one_was_cut_short(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # *.pdf in the home folder ran out of time, and Desktop and Documents had
+    # none. The file can still be in Downloads (#426).
+    for folder in ("Desktop", "Documents", "Pictures", "Videos"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "a.txt").write_text("a\n")
+    settings.max_steps = 25
+    clock = itertools.count(step=8)
+    monkeypatch.setattr("hearth.tools.time.monotonic", lambda: next(clock))
+    folders = [".", "Desktop", "Documents", "Pictures", "Videos", "Desktop"]
+    model = FakeModel(
+        *(one_call("glob", n, pattern="*.pdf", path=p) for n, p in enumerate(folders)),
+        Completion("Not in the folders I searched."),
+        one_call("glob", 7, pattern="*.pdf", path="Desktop"),
+        one_call("glob", 8, pattern="*.pdf", path="Documents"),
+        one_call("glob", 9, pattern="*.pdf", path="Pictures"),
+        Completion("There is none."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    agent.run("where is my invoice?")
+    agent.run("and in those three?")
+
+    first, second, third = (
+        text for text in user_messages(agent) if text.startswith("Your last 3 ")
+    )
+    # The rest of the folders is still unsearched after three more.
+    assert first.endswith(f"\n{UNFOUND_NUDGE_END_CUT_SHORT}")
+    assert second.endswith(f"\n{UNFOUND_NUDGE_END_CUT_SHORT}")
+    # Every search of the next turn came to its end.
+    assert third.endswith(f"\n{UNFOUND_NUDGE_END}")
+    assert not is_turn_start({"role": "user", "content": first})
 
 
 def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(

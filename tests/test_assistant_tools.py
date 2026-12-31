@@ -2,7 +2,6 @@
 
 import ast
 import errno
-import itertools
 import locale
 import os
 import re
@@ -21,6 +20,7 @@ import pytest
 from hearth import tools
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.tools import (
+    CUT_SHORT,
     NO_FILES,
     NO_RESULTS,
     BashLauncher,
@@ -43,6 +43,7 @@ from hearth.tools import (
     _expand_braces,
     _is_root,
     _split_pattern,
+    _text_of,
     _walk_files,
     _without_colons,
     bash_folder,
@@ -3194,6 +3195,26 @@ def test_glob_corrects_a_folder_that_a_path_given_allows(
     assert f"used {used} instead" in note
 
 
+class SlowFiles:
+    """A clock on which each file walked, or read by grep, takes some seconds."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, walk: int, read: int = 0):
+        self.now = 0
+        monkeypatch.setattr("hearth.tools.time.monotonic", lambda: self.now)
+
+        def walk_files(root: Path) -> Iterator[Path]:
+            for file in _walk_files(root):
+                self.now += walk
+                yield file
+
+        def text_of(file: Path, limit: int) -> Any:
+            self.now += read
+            return _text_of(file, limit)
+
+        monkeypatch.setattr("hearth.tools._walk_files", walk_files)
+        monkeypatch.setattr("hearth.tools._text_of", text_of)
+
+
 @pytest.mark.parametrize("tool", [GlobTool(), GrepTool()])
 def test_a_long_search_stops_and_says_that_it_is_not_complete(
     tool: Tool, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
@@ -3204,8 +3225,7 @@ def test_a_long_search_stops_and_says_that_it_is_not_complete(
 
     def search(letters: str, path: str = ".") -> str:
         # Five seconds pass between two files, so four are looked at in 20.
-        clock = itertools.count(step=5)
-        monkeypatch.setattr("hearth.tools.time.monotonic", lambda: next(clock))
+        SlowFiles(monkeypatch, walk=5)
         named = isinstance(tool, GlobTool)
         pattern = f"[{letters}].txt" if named else f"am [{letters}]"
         return tool.run({"pattern": pattern, "path": path}, ctx)
@@ -3223,6 +3243,41 @@ def test_a_long_search_stops_and_says_that_it_is_not_complete(
     # A search that comes to its end in time says nothing of it.
     for letters in ("g", "x"):
         assert "Not complete" not in search(letters, "sub")
+
+
+def test_a_search_in_files_named_with_their_folder_ends_in_time_too(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # logs/*.log in logs matches by the names that glob and grep give. Those
+    # files are handed out after the walk, and no one looked at the clock then.
+    make_tree(ctx.cwd, *(f"logs/{name}.log" for name in "abcdef"))
+    SlowFiles(monkeypatch, walk=1, read=5)
+    args = {"pattern": "x = 1", "path": "logs", "include": "logs/*.log"}
+    found = GrepTool().run(args, ctx)
+    assert [name for name in "abcdef" if f"{name}.log" in found] == [*"abc"]
+    assert found.splitlines()[-1].startswith(CUT_SHORT)
+    # A list of names loses none of them.
+    SlowFiles(monkeypatch, walk=3)
+    by_name = {"pattern": "logs/*.log", "path": "logs"}
+    *names, total = GlobTool().run(by_name, ctx).splitlines()
+    assert sorted(names) == [f"logs/{name}.log" for name in "abcdef"]
+    assert total == "(6 files)"
+
+
+def test_a_count_of_files_is_not_of_all_when_time_was_up(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, *(f"{name}.py" for name in "abcdef"))
+    glob = GlobTool()
+    for limit, short, whole in [
+        (9, "(4 files found so far)", "(6 files)"),
+        (3, "... and 1 more (4 files found so far)", "... and 3 more (6 files in all)"),
+    ]:
+        monkeypatch.setattr(glob, "limit", limit)
+        SlowFiles(monkeypatch, walk=5)
+        assert glob.run({"pattern": "*.py"}, ctx).splitlines()[-2] == short
+        SlowFiles(monkeypatch, walk=0)
+        assert glob.run({"pattern": "*.py"}, ctx).splitlines()[-1] == whole
 
 
 def test_glob_leaves_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:
@@ -3438,6 +3493,25 @@ def test_a_hidden_link_to_a_folder_is_not_walked(ctx: ToolContext) -> None:
 
     walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
     assert walked == ["z.py", ".github/ci.yml"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="hidden by its name elsewhere")
+def test_a_folder_that_windows_hides_is_walked_last(ctx: ToolContext) -> None:
+    # AppData took up all the time of a search in the home folder, so that
+    # nothing in Documents or Downloads was ever found (#426).
+    make_tree(ctx.cwd, "AppData/Local/a.py", "Downloads/d.py", "z.py")
+    # Application Data is such a junction. Followed, it would be walked for ever.
+    back = ctx.cwd / "AppData" / "Local" / "Application Data"
+    local = ctx.cwd / "AppData" / "Local"
+    for command in (
+        ["cmd", "/c", "mklink", "/J", str(back), str(local)],
+        ["attrib", "+h", str(back), "/l"],
+        ["attrib", "+h", str(ctx.cwd / "AppData")],
+    ):
+        subprocess.run(command, check=True, capture_output=True)
+
+    walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
+    assert walked == ["z.py", "Downloads/d.py", "AppData/Local/a.py"]
 
 
 def test_grep_and_glob_stay_within_the_output_limit(ctx: ToolContext) -> None:

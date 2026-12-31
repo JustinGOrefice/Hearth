@@ -299,7 +299,7 @@ for searched (#436). A file given alone as `path` is searched up to 50 MB.
 look in your whole home folder, and give what they found so far (#426). The result
 says that it is not complete, so that the model doesn't tell you that a file doesn't
 exist, and to name a smaller folder. Files in the folder itself come first and those in
-hidden folders last.
+hidden folders last, `AppData` on Windows too.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
