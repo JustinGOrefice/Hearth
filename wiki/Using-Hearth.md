@@ -295,6 +295,10 @@ each good accent in it then shows as two wrong characters.
 for searched (#436). A file given alone as `path` is searched up to 50 MB.
 `replace_in_files` leaves files over 2 MB alone and names them too.
 
+**Pipes, sockets and devices.** `grep` and `replace_in_files` don't open them, as a
+named pipe can wait forever (#461), and `grep` names them in its result.
+`write_file` refuses to write to one before you are asked.
+
 **Large folders.** `glob` and `grep` stop after 20 seconds, for example when they
 look in your whole home folder, and give what they found so far (#426). The result
 says that it is not complete, so that the model doesn't tell you that a file doesn't

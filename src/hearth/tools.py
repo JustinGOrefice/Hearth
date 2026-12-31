@@ -839,6 +839,7 @@ class Tool(ABC):
             _refuse_other_than_text(args, self.parameters)
             _refuse_document(str(args.get("path") or "."), ctx)
             _refuse_colon(str(args.get("path") or "."), new=self.path_kind is None)
+            _refuse_special(str(args.get("path") or "."), ctx)
 
     def adapt(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Rename arguments a model gives under other names this tool can read.
@@ -1040,6 +1041,23 @@ def _refuse_colon(given: str, new: bool) -> None:
         "a file name on Windows can't have a colon, so nothing was written to "
         f"{given}{hint}"
     )
+
+
+def _refuse_special(given: str, ctx: ToolContext) -> None:
+    """Raise ToolError for a pipe, a socket or a device as the file to write.
+
+    Opening a named pipe waits for a program at its other end (#461).
+    """
+    try:
+        path = ctx.resolve(given)
+        mode = path.stat().st_mode
+    except (OSError, ValueError):  # a new file, or a broken path, for run to report
+        return
+    if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+        raise ToolError(
+            f"{path} is not a regular file, but a pipe, a socket or a device, so "
+            "nothing was written"
+        )
 
 
 def _without_colons(given: str) -> str:
@@ -2355,6 +2373,7 @@ class WriteFileTool(Tool):
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
+        _refuse_special(str(args["path"]), ctx)
         existed = path.exists()
         content = str(args["content"])
         # Excel reads a CSV file in the encoding it saved it in (#389).
@@ -2672,6 +2691,7 @@ class _Unread(Enum):
     BINARY = "binary"
     DOCUMENT = "PDF or Office"
     TOO_LARGE = "too large"
+    SPECIAL = "not a regular file"
     FAILED = "could not be read"
 
 
@@ -2685,12 +2705,15 @@ def _text_of(
     """A file's text and encoding, as _shown gives them, or why there is none.
 
     A PDF can be all ASCII, and holds the length of its text and where each
-    part starts (#385), so a PDF or Office file is none by its name. Line
-    endings are kept as they are.
+    part starts (#385), so a PDF or Office file is none by its name. A pipe or a
+    device is not opened, as that can wait forever (#461). Line endings are kept
+    as they are.
     """
     if is_document(path):
         return _Unread.DOCUMENT
     try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return _Unread.SPECIAL
         with path.open("rb") as handle:
             data = handle.read(2048)
             if b"\0" in data and not data.startswith(tuple(_MARKS)):
