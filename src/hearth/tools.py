@@ -2780,7 +2780,10 @@ def _indent_pattern(old: str) -> re.Pattern[str] | None:
         return None
     common = _shared_indent(lines)
     start, end = _pattern_ends(old)
-    body = (_LINE_BREAK + r"\1").join(re.escape(line[len(common) :]) for line in lines)
+    # In a group of its own: a line can begin with a digit (#435).
+    body = (_LINE_BREAK + r"(?:\1)").join(
+        re.escape(line[len(common) :]) for line in lines
+    )
     return re.compile(start + r"^([ \t]*)" + body + end, re.MULTILINE)
 
 
