@@ -339,9 +339,8 @@ UNFOUND_NUDGE_END = (
 # in a folder that no search has come to (#426).
 UNFOUND_NUDGE_END_CUT_SHORT = (
     "One search was stopped before every folder was searched, so it may still be "
-    "somewhere. Search the folders that were not searched yet, one at a time, with "
-    "each as path. If you stop before that, say which folders you searched, and "
-    "that it may be in another."
+    "somewhere. If one folder is likely to have it, search that one. If not, say "
+    "which folders you searched, and that it may be in another."
 )
 UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "

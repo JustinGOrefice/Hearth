@@ -286,9 +286,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   `glob`, or a `grep` or `find` in `bash`), whatever their arguments, it gets a
   message like one from you that lists them and says to look for something
   different or say it did not find it. When a search of the request was stopped
-  before it had looked everywhere, the message says to search the other folders
-  instead (#426). After two such messages, a third run of empty searches ends
-  the request with a note.
+  before it had looked everywhere, the message says instead to search the one
+  folder that is likely to have it, or to say which folders were searched (#426).
+  After two such messages, a third run of empty searches ends the request with a
+  note.
 - **Calls to a server that keep failing.** A model can go on guessing at a
   tool of an [MCP server](MCP-Servers) the same way. With a fake Home
   Assistant house connected and asked "what's the temperature upstairs?",

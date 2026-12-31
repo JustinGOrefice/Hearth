@@ -3262,6 +3262,12 @@ def test_a_search_in_files_named_with_their_folder_ends_in_time_too(
     *names, total = GlobTool().run(by_name, ctx).splitlines()
     assert sorted(names) == [f"logs/{name}.log" for name in "abcdef"]
     assert total == "(6 files)"
+    # Nor their order, newest first, when time was up before they were listed.
+    for age, name in enumerate("cadb"):
+        os.utime(ctx.cwd / "logs" / f"{name}.log", (1000 - age, 1000 - age))
+    SlowFiles(monkeypatch, walk=5)
+    names = GlobTool().run(by_name, ctx).splitlines()[:4]
+    assert names == [f"logs/{name}.log" for name in "cadb"]
 
 
 def test_a_count_of_files_is_not_of_all_when_time_was_up(
@@ -3500,18 +3506,30 @@ def test_a_folder_that_windows_hides_is_walked_last(ctx: ToolContext) -> None:
     # AppData took up all the time of a search in the home folder, so that
     # nothing in Documents or Downloads was ever found (#426).
     make_tree(ctx.cwd, "AppData/Local/a.py", "Downloads/d.py", "z.py")
-    # Application Data is such a junction. Followed, it would be walked for ever.
-    back = ctx.cwd / "AppData" / "Local" / "Application Data"
-    local = ctx.cwd / "AppData" / "Local"
-    for command in (
-        ["cmd", "/c", "mklink", "/J", str(back), str(local)],
-        ["attrib", "+h", str(back), "/l"],
-        ["attrib", "+h", str(ctx.cwd / "AppData")],
-    ):
-        subprocess.run(command, check=True, capture_output=True)
+    hide = ["attrib", "+h", str(ctx.cwd / "AppData")]
+    subprocess.run(hide, check=True, capture_output=True)
 
     walked = [p.relative_to(ctx.cwd).as_posix() for p in _walk_files(ctx.cwd)]
     assert walked == ["z.py", "Downloads/d.py", "AppData/Local/a.py"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows has junctions")
+@pytest.mark.parametrize("name", [".config", "Settings"])
+def test_files_behind_a_hidden_junction_are_found(
+    name: str, ctx: ToolContext, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # As when .config leads to a folder on another drive (#426).
+    there = tmp_path_factory.mktemp("elsewhere")
+    make_tree(there, "app/a.py")
+    link = ctx.cwd / name
+    for command in (
+        ["cmd", "/c", "mklink", "/J", str(link), str(there)],
+        ["attrib", "+h", str(link), "/l"],
+    ):
+        subprocess.run(command, check=True, capture_output=True)
+
+    assert f"{name}/app/a.py" in GlobTool().run({"pattern": "*.py"}, ctx)
+    assert f"{name}/app/a.py" in GrepTool().run({"pattern": "x = 1"}, ctx)
 
 
 def test_grep_and_glob_stay_within_the_output_limit(ctx: ToolContext) -> None:

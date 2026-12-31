@@ -3289,9 +3289,7 @@ def _walk_files(root: Path) -> Iterator[Path]:
         for filename in sorted(filenames):
             yield Path(dirpath) / filename
     for folder in hidden:
-        # Like os.walk, which follows no link. A home folder on Windows has hidden
-        # junctions, Application Data for one, that lead back into AppData.
-        if not folder.is_symlink() and not folder.is_junction():
+        if not folder.is_symlink():  # like os.walk, which does not follow links
             yield from _walk_files(folder)
 
 
@@ -3466,10 +3464,9 @@ class GlobTool(Tool):
             raise ctx.missing("folder", root)
         name_of = ctx.names_in(root)
         walk = _Walk(root)
-        # Each time is read as its file is found, so that this counts too. Files
-        # given after the walk are listed without theirs once time is up.
+        # Each time is read as its file is found, so that this counts too.
         dated = [
-            (0.0 if walk.is_over() else _mtime(file), file)
+            (_mtime(file), file)
             for file in _matching(walk, _patterns(str(args["pattern"])), ctx)
         ]
         if not dated:
