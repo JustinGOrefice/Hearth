@@ -52,7 +52,9 @@ server's README:
 - A server with `url` is reached over Streamable HTTP. `headers` go with
   every request. The old HTTP+SSE transport is not offered.
 - `${VAR}` is read from the environment, so a token need not be written in
-  the file. A variable that is not set is an error that names it.
+  the file. A variable that is not set is an error that names it, and `command`
+  and `cwd` cannot be left empty by one. `/mcp` shows a `url` or a command as
+  the file has it, with `${VAR}` in place of the token.
 
 Save the file as UTF-8. The UTF-16 that Windows PowerShell's `>` and `Out-File`
 write is read too, but no other encoding is, such as UTF-32 or what its plain

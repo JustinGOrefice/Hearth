@@ -27,8 +27,8 @@ _HEARTH_KEYS = {
 }  # fmt: skip
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
-# offered.
-_TYPES = {"stdio", "http", "streamable-http", "streamableHttp"}
+# offered. Not a set, which cannot look up a list or an object given as `type`.
+_TYPES = ("stdio", "http", "streamable-http", "streamableHttp")
 # A server's name starts every tool name it offers, which OpenAI-style
 # function names limit to these characters.
 _SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -80,16 +80,25 @@ class ServerConfig:
     scopes: list[str] = field(default_factory=list)
     timeout: float = CALL_TIMEOUT
     start_timeout: float = START_TIMEOUT
+    # The entry as the file has it, with each ${VAR} left in. What is shown
+    # comes from here: the values above can hold a token.
+    entry: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def transport(self) -> str:
         return "stdio" if self.command else "http"
 
+    def has_variable(self, key: str) -> bool:
+        """Whether its `command`, `cwd` or `url` has a ${VAR} in the file: what
+        was put in for it can be a token."""
+        return bool(_VARIABLE.search(self.entry.get(key, "")))
+
     def where(self) -> str:
-        """Where the server runs, for /mcp and --doctor. Never a header's value."""
-        if self.url:
-            return self.url
-        return " ".join([str(self.command), *self.args])
+        """Where the server runs, for /mcp: its url or command as the file has
+        it. Never a header's value, nor a variable's."""
+        if "url" in self.entry:
+            return str(self.entry["url"])
+        return " ".join([str(self.entry.get("command")), *self.entry.get("args", [])])
 
 
 @dataclass
@@ -136,6 +145,12 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> McpConfig:
             f"{path}: not valid JSON (line {exc.lineno}, column {exc.colno}): {exc.msg}"
         )
         return config
+    except ValueError:  # all else it refuses: Python limits a number's digits
+        config.errors.append(f"{path}: a number in it has too many digits")
+        return config
+    except RecursionError:
+        config.errors.append(f"{path}: the lists or objects in it are nested too deep")
+        return config
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     if not isinstance(servers, dict):
         config.errors.append(f'{path}: give the servers as {{"mcpServers": {{...}}}}')
@@ -159,7 +174,7 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
     unknown = set(entry) - _STDIO_KEYS - _HTTP_KEYS - _HEARTH_KEYS
     if unknown:
         raise ConfigError(f"unknown key {sorted(unknown)[0]!r}")
-    server = ServerConfig(name=name)
+    server = ServerConfig(name=name, entry=entry)
     server.enabled = _bool(entry, "enabled", True)
     kind = entry.get("type")
     if kind is not None and kind not in _TYPES:
@@ -173,13 +188,17 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
     if has_command:
         if extra := set(entry) & _HTTP_KEYS:
             raise ConfigError(f"{sorted(extra)[0]} is for a server with a url")
-        server.command = _expand(_str(entry, "command"), "command", env)
+        server.command = _not_empty(entry, "command", env)
         server.args = [_expand(a, "args", env) for a in _strings(entry, "args")]
         server.env = {
             k: _expand(v, f"env.{k}", env) for k, v in _string_map(entry, "env").items()
         }
         if "cwd" in entry:
-            server.cwd = str(Path(_expand(_str(entry, "cwd"), "cwd", env)).expanduser())
+            folder = Path(_not_empty(entry, "cwd", env))
+            try:
+                server.cwd = str(folder.expanduser())
+            except (RuntimeError, ValueError):  # such as ~name, with no such user
+                raise ConfigError("cwd: there is no home folder for its ~") from None
     else:
         if extra := set(entry) & (_STDIO_KEYS - {"command"}):
             raise ConfigError(f"{sorted(extra)[0]} is for a server with a command")
@@ -238,9 +257,12 @@ def _seconds(entry: dict[str, Any], key: str) -> float:
     value = entry[key]
     if not isinstance(value, int | float) or isinstance(value, bool):
         raise ConfigError(f"{key} is a number of seconds")
-    if value <= 0:
+    if not value > 0:  # NaN too, which JSON does not have and Python reads
         raise ConfigError(f"{key} must be above 0")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise ConfigError(f"{key} is too large a number") from None
 
 
 def _expand(value: str, key: str, env: Mapping[str, str]) -> str:
@@ -254,6 +276,15 @@ def _expand(value: str, key: str, env: Mapping[str, str]) -> str:
         return env[name]
 
     return _VARIABLE.sub(value_of, value)
+
+
+def _not_empty(entry: dict[str, Any], key: str, env: Mapping[str, str]) -> str:
+    """The value with each ${VAR} put in, if that leaves any: an empty `cwd`
+    would be the folder Hearth was started in, which can be a project's."""
+    value = _expand(_str(entry, key), key, env)
+    if not value:
+        raise ConfigError(f"{key}: the environment variable in it is empty")
+    return value
 
 
 def _header(value: str, name: str) -> str:

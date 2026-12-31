@@ -4,6 +4,7 @@ CI installs; without it they are skipped."""
 
 import _thread
 import contextlib
+import functools
 import io
 import json
 import os
@@ -2434,6 +2435,38 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         cli.close_mcp(bridge)
 
 
+def test_the_value_of_a_variable_is_not_shown_or_logged(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PROGRAM", sys.executable)
+    monkeypatch.setenv("SERVER", SERVER)
+    monkeypatch.setenv("API_KEY", "s3cret")
+    settings.debug_log = tmp_path / "debug.log"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    with http_server() as url:
+        monkeypatch.setenv("ADDRESS", url)
+        servers = {
+            "t": {"command": "${PROGRAM}", "args": ["${SERVER}", "${API_KEY}"]},
+            "web": {"url": "${ADDRESS}?key=${API_KEY}"},
+            "gone": {"command": "no-such-${API_KEY}"},
+        }
+        write_config(settings.home, servers)
+        bridge = cli.open_mcp(settings, ui)
+        try:
+            agent = Agent(None, settings, PermissionPolicy("ask"), tmp_path, ui=ui,  # type: ignore[arg-type]
+                          mcp=bridge)  # fmt: skip
+            cli.handle_command("/mcp", agent, None, ui)  # type: ignore[arg-type]
+        finally:
+            cli.close_mcp(bridge)
+        assert cli.doctor_mcp(settings, ui) == 1
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    # They run, so they were started with the values.
+    assert "t · running · ${PROGRAM} ${SERVER} ${API_KEY}\n" in text
+    assert "web · running · ${ADDRESS}?key=${API_KEY}\n" in text
+    assert "gone · failed: cannot run " in text and "· no-such-${API_KEY}\n" in text
+    assert "s3cret" not in text + settings.debug_log.read_text(encoding="utf-8")
+
+
 def test_from_others_marks_its_tools_and_a_name_that_is_no_tool_is_said(
     home: Path,
 ) -> None:
@@ -2467,6 +2500,82 @@ def test_no_error_quotes_a_password_in_a_url(home: Path, end: str) -> None:
     with bridge_for(server, home=home) as bridge:
         said = str(bridge.servers["mail"].error)
     assert "url in its entry is not valid" in said and "s3cret" not in said
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd", "number", "names", "said"),
+    [
+        ("./run-${API_KEY}", ".", 2, "command", "cannot run ./run-${API_KEY}: not"),
+        ("./run-${API_KEY}", ".", 13, "command", "no: './run-${API_KEY}'"),
+        ("run", "notes-${API_KEY}", 2, "cwd", "cannot run notes-${API_KEY}: not found"),
+        # The folder's variable is in the program's full path too.
+        ("./run", "notes-${API_KEY}", 2, "command", "cannot run ./run: not found"),
+        # With no variable to hide, they say where Hearth looked.
+        ("./run", "notes", 2, "command", f"cannot run {Path('notes/run').absolute()}:"),
+        ("run", "notes", 2, "cwd", f"cannot run {Path('notes').absolute()}: not found"),
+    ],
+)
+def test_an_error_names_a_file_without_what_a_variable_holds(
+    home: Path, monkeypatch: pytest.MonkeyPatch, command: str, cwd: str, number: int,
+    names: str, said: str,
+) -> None:  # fmt: skip
+    # Linux and macOS name the program that did not start, or its folder.
+    def does_not_start(params: Any, errlog: Any) -> Any:
+        raise OSError(number, "no", getattr(params, names))
+
+    monkeypatch.setattr("mcp.client.stdio.stdio_client", does_not_start)
+    entry = {"command": command, "cwd": cwd}
+    server = parse_server("t", entry, {"API_KEY": "s3cret"})
+    with bridge_for(server, home=home) as bridge:
+        error = bridge.servers["t"].error
+    assert said in error and "s3cret" not in error
+
+
+ANOTHER_ADDRESS = (
+    "it says that it is at another address than the url in its entry. That address "
+    "is not shown, as the url has a ${VAR} in it"
+)
+
+
+@pytest.mark.parametrize("path", ["/mcp?key=${API_KEY}", "/${API_KEY}"])
+def test_a_sign_in_error_does_not_quote_what_a_variable_holds(
+    home: Path, path: str
+) -> None:
+    # The server says that it is at 127.0.0.1, and the SDK that the two differ.
+    with http_server(OAuthServer()) as url:
+        for given, error in (
+            (path, ANOTHER_ADDRESS),
+            ("/mcp", f"OAuthFlowError: Protected resource {url} does not match "),
+        ):
+            entry = {
+                "url": url.replace("127.0.0.1", "localhost").replace("/mcp", given),
+                "auth": "oauth",
+            }
+            server = parse_server("mail", entry, {"API_KEY": "mcp"})
+            with bridge_for(server, home=home) as bridge:
+                assert bridge.servers["mail"].error.startswith(error)
+
+
+def test_a_redirect_error_does_not_quote_what_a_variable_holds(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    httpx2 = mcp_client.httpx2
+
+    def elsewhere(request: Any) -> Any:
+        return httpx2.Response(
+            307, headers={"location": f"http://other{request.url.path}"}
+        )
+
+    monkeypatch.setattr(httpx2, "AsyncClient", functools.partial(
+        httpx2.AsyncClient, transport=httpx2.MockTransport(elsewhere)))  # fmt: skip
+    for path, error in (
+        ("${API_KEY}", ANOTHER_ADDRESS),
+        ("s3cret", "MCPError: Redirect to http://other/s3cret not followed"),
+    ):
+        entry = {"url": f"http://h/{path}"}
+        server = parse_server("t", entry, {"API_KEY": "s3cret"})
+        with bridge_for(server, home=home) as bridge:
+            assert bridge.servers["t"].error.startswith(error)
 
 
 def test_drafts_marks_its_tools_and_a_name_that_is_no_tool_is_said(
