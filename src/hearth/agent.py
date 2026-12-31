@@ -2481,7 +2481,8 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
         shortened = {"removed": ARGUMENT_REMOVED}
     else:
         # A plan stays: its result goes first, and then this is the only copy.
-        plan = function.get("name") == "todo_write"
+        # Its name may have a namespace, which tool_for_verb leaves out too.
+        plan = str(function.get("name")).rpartition(".")[2] == "todo_write"
         shortened = {
             key: ARGUMENT_REMOVED
             if _is_long(value) and not (plan and isinstance(value, list))

@@ -3563,8 +3563,12 @@ def test_trimming_takes_tool_output_before_it_shortens_a_call(
     )
 
 
+# gpt-oss puts a namespace before a tool's name, and the history keeps it (#463).
+@pytest.mark.parametrize(
+    "plan_tool", ["todo_write", "container.todo_write", "functions.todo_write"]
+)
 def test_trimming_a_call_leaves_what_is_not_long_text(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, plan_tool: str
 ) -> None:
     settings.max_tokens = 100
     agent = make_agent(FakeModel(), settings, tmp_path)
@@ -3576,7 +3580,7 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     cut_off = '{"path": "big.py", "content": "' + long  # stopped by the token limit
     sent = [
         call("edit_file", "c0", path="a.py", old_text=long, new_text="b", replace_all=True),
-        call("todo_write", "c1", todos=todos),
+        call(plan_tool, "c1", todos=todos),
         ToolCall("c2", "write_file", {}, raw_arguments=cut_off, parse_error="cut"),
         call("read_file", "c3", path="a.py"),
         call("write_file", "c4", path="kept.py", content=long),
