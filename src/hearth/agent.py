@@ -299,6 +299,18 @@ REPEAT_NOTE = (
     "(Stopped: the model kept making the same call and getting the same result. "
     "Try asking again in other words.)"
 )
+# Sent instead when each of the three was a glob or grep that ran out of time. It can
+# get a little further each time, so its result can change (#465).
+REPEAT_NUDGE_CUT_SHORT = (
+    "You have made the same search three times in a row, and each time it was "
+    "stopped before every file was looked at. Do not make it again. Give a smaller "
+    "folder as path, the one most likely to have what you need. If you can already "
+    "answer, give the answer, and say that not every folder was searched."
+)
+REPEAT_NOTE_CUT_SHORT = (
+    "(Stopped: the model kept making the same search, and it ran out of time each "
+    "time. Try asking again, and say which folder to look in.)"
+)
 REPEATS_BEFORE_NUDGE = 2
 # Sent instead when the call failed each of those three times, which leaves no
 # result to use. Asked for a reminder every weekday, on a version that had none
@@ -556,7 +568,7 @@ _MENTIONS_JSON = re.compile(
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
     UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE, ABORTED_LOOP_NUDGE,
-    STOPPED_CALL_NUDGE,
+    STOPPED_CALL_NUDGE, REPEAT_NUDGE_CUT_SHORT,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -1048,6 +1060,8 @@ class Agent:
     # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
+    # Whether that call was a search that ran out of time, if it worked.
+    _last_cut_short: bool = field(default=False, init=False, repr=False)
     # That call's tool and error, if it failed.
     _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
@@ -1513,6 +1527,8 @@ class Agent:
                         note = (
                             failed_repeat_note(*self._last_error)
                             if stuck and self._last_error
+                            else REPEAT_NOTE_CUT_SHORT
+                            if stuck and self._last_cut_short
                             else REPEAT_NOTE
                             if stuck
                             else UNFOUND_NOTE
@@ -1531,7 +1547,9 @@ class Agent:
                         nudge = FAILED_REPEAT_NUDGE
                     else:
                         nudge = (
-                            REPEAT_NUDGE
+                            REPEAT_NUDGE_CUT_SHORT
+                            if stuck and self._last_cut_short
+                            else REPEAT_NUDGE
                             if stuck
                             else unfound_nudge(self._unfound, self._cut_short)
                             if lost
@@ -1865,8 +1883,7 @@ class Agent:
                 self._untested.clear()
                 if self._test_nudged and not self._tests_asked:
                     self._guard_failing(result)
-        if tool.name in ("glob", "grep"):
-            self._cut_short |= result.rpartition("\n")[2].startswith(CUT_SHORT)
+        self._cut_short |= was_cut_short(tool, result)
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -2098,16 +2115,29 @@ class Agent:
         when that result was replaced by a note, and not when it stayed. So
         a result that repeats straight away is given plainly, or as a pointer
         to the first when it is long. run() counts the repeats and steps in.
+
+        A search that runs out of time each time counts as one that repeats,
+        though it can get further and find more (#465). The model is given the
+        newer result all the same.
         """
         key = self._call_key(tool, args)
         earlier = self._latest.get(key)
         same = earlier is not None and earlier[1] == result
         # Absent: the call is new this turn.
         repeats = self._repeats.get(key, -1) + 1 if same else 0
-        in_a_row = self._in_a_row + 1 if same and key == self._last_call else 0
+        cut_short = was_cut_short(tool, result)
+        out_of_time_again = (
+            earlier is not None
+            and cut_short
+            and was_cut_short(tool, earlier[1])
+            # What was looked for may only now have been found.
+            and tool.found_nothing(args, earlier[1]) <= tool.found_nothing(args, result)
+        )
+        again = (same or out_of_time_again) and key == self._last_call
+        in_a_row = self._in_a_row + 1 if again else 0
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
-        self._last_error = None
-        if earlier is not None and in_a_row:
+        self._last_cut_short, self._last_error = cut_short, None
+        if earlier is not None and same and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
         if earlier and (same or tool.shows_state):
@@ -2519,6 +2549,12 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     if completion.tool_calls:
         message["tool_calls"] = [call.to_message() for call in completion.tool_calls]
     return message
+
+
+def was_cut_short(tool: Tool, result: str) -> bool:
+    """Whether a glob or grep ran out of time, as the last line of its result says."""
+    last_line = result.rpartition("\n")[2]
+    return tool.name in ("glob", "grep") and last_line.startswith(CUT_SHORT)
 
 
 def unfound_nudge(searches: list[str], cut_short: bool = False) -> str:

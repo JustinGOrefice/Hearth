@@ -1201,6 +1201,24 @@ def test_tool_end_shows_each_fact_taken_out_of_memory(ui: cli.TerminalUI) -> Non
     )
 
 
+@pytest.mark.parametrize("tool", ["glob", "grep"])
+def test_tool_end_shows_that_a_search_was_cut_short(
+    ui: cli.TerminalUI, tool: str
+) -> None:
+    # "No files matched. (+1 lines)" looked as if every folder had been searched
+    # (#466). A line about a call made again can follow the note.
+    note = "Not complete: stopped after 20 seconds, before every file was looked at."
+    for_the_model = "What is not shown here may still exist."
+    ui.tool_end(tool, f"No files matched.\n{note} {for_the_model}", ok=True)
+    ui.tool_end(tool, f"a.pdf\nb.pdf\n{note} {for_the_model}\n(The same.)", ok=True)
+    ui.tool_end("bash", f"a.pdf\n{note}", ok=True)
+    assert output(ui) == (
+        f"  ⎿ No files matched.\n    {note}\n"
+        f"  ⎿ a.pdf (+2 lines)\n    {note}\n"
+        "  ⎿ a.pdf (+1 lines)\n"
+    )
+
+
 def test_tool_start_shows_control_characters(ui: cli.TerminalUI) -> None:
     ui.tool_start("bash", "rm -rf ~/work #   \rls\x1b[1A")
     text = output(ui)

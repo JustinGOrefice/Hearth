@@ -67,7 +67,7 @@ from .images import (
 from .llm import REPETITION, ChatClient, Completion, ServerError, ToolCall
 from .mcp_tools import McpTool
 from .permissions import OUTSIDE_NO_WAY_TO_ASK, READ_ONLY_REFUSAL, PermissionPolicy
-from .tools import Tool, shown_lines
+from .tools import CUT_SHORT, FORGOT, Tool, shown_lines
 
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 13315
@@ -294,9 +294,10 @@ class ChunkStream:
 
 
 # The lines the agent's work leaves in a reply beside the model's own text,
-# which `agent_turns` takes out again.
+# which `agent_turns` takes out again. Below the line of a result come the others
+# that `shown_lines` gives, which only there are not the model's own words.
 _STEP_LINE = re.compile(
-    rf"^> ([●⎿✗] .*|{re.escape(READ_ONLY_NOTE)}|{re.escape(OUTSIDE_NOTE)})(\n|$)",
+    rf"^> ([●⎿✗] .*(\n> `({FORGOT}|{CUT_SHORT})[^`\n]*` *$)*|{re.escape(READ_ONLY_NOTE)}|{re.escape(OUTSIDE_NOTE)})(\n|$)",
     re.MULTILINE,
 )
 # The line a call starts with, which names its tool.

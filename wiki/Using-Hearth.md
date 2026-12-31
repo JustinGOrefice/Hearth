@@ -302,8 +302,10 @@ named pipe can wait forever (#461), and `grep` names them in its result.
 **Large folders.** `glob` and `grep` stop after 20 seconds, for example when they
 look in your whole home folder, and give what they found so far (#426). The result
 says that it is not complete, so that the model doesn't tell you that a file doesn't
-exist, and to name a smaller folder. Files in the folder itself come first and those in
-hidden folders last, `AppData` on Windows too.
+exist, and to name a smaller folder. You see that too, in a line below the first one of
+the result (#466). A model that makes the same search again and again while it runs out
+of time is stopped after four, also when each finds a little more (#465). Files in the
+folder itself come first and those in hidden folders last, `AppData` on Windows too.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps

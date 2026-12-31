@@ -43,7 +43,9 @@ from hearth.agent import (
     NUDGE,
     PROMPT_LIMIT_MARGIN,
     REPEAT_NOTE,
+    REPEAT_NOTE_CUT_SHORT,
     REPEAT_NUDGE,
+    REPEAT_NUDGE_CUT_SHORT,
     REPEATED_FAILURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
@@ -118,6 +120,7 @@ from hearth.prompt import (
 )
 from hearth.tokens import text_tokens
 from hearth.tools import (
+    CUT_SHORT,
     EditFileTool,
     ReadFileTool,
     Tool,
@@ -2075,6 +2078,96 @@ def test_searches_are_not_called_hopeless_when_one_was_cut_short(
     # Every search of the next turn came to its end.
     assert third.endswith(f"\n{UNFOUND_NUDGE_END}")
     assert not is_turn_start({"role": "user", "content": first})
+
+
+def slow_searches(
+    model: FakeModel, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each search gets three files further than the last before its time is up:
+    the third comes to sub/notes.pdf, and none to the last of the files."""
+    names = [f"{n}.txt" for n in range(10)]
+    names += ["sub/notes.pdf", *(f"sub/deep/{n}.txt" for n in range(10))]
+    for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("a line\n")
+    clock = itertools.count()
+    monkeypatch.setattr(
+        "hearth.tools.time.monotonic",
+        lambda: next(clock) * 20 / (4 + 3 * len(model.requests)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("glob", {"pattern": "*.txt"}),
+        ("glob", {"pattern": "*.docx"}),
+        ("grep", {"pattern": "line"}),
+        ("grep", {"pattern": "invoice"}),
+    ],
+)
+def test_a_search_that_runs_out_of_time_again_and_again_is_stopped(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    args: dict[str, str],
+) -> None:
+    # Each got a little further, so no two results were the same: 25 steps of 20
+    # seconds, and no answer (#465).
+    settings.max_steps = 25
+    model = FakeModel(*(one_call(tool, n, **args) for n in range(25)))
+    slow_searches(model, tmp_path, monkeypatch)
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where is it?") == REPEAT_NOTE_CUT_SHORT
+
+    assert agent.last_stats.steps == 4
+    assert user_messages(agent) == ["where is it?", REPEAT_NUDGE_CUT_SHORT]
+    assert not is_turn_start({"role": "user", "content": REPEAT_NUDGE_CUT_SHORT})
+    results = tool_results(agent)
+    assert all(CUT_SHORT in result for result in results)
+    if args["pattern"] != "*.docx":  # the model is given each newer result
+        assert len(set(results)) == 4
+
+
+def test_a_search_that_gets_far_enough_to_find_something_is_not_a_repeat(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searches = [one_call("glob", n, pattern="*.pdf") for n in range(4)]
+    model = FakeModel(*searches, Completion("In sub."))
+    slow_searches(model, tmp_path, monkeypatch)
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where are my notes?") == "In sub."
+
+    first, second, third, fourth = tool_results(agent)
+    assert first == second
+    assert first.startswith("No files matched.")
+    for result in (third, fourth):
+        assert result.splitlines()[0] == "sub/notes.pdf"
+        assert CUT_SHORT in result
+    assert user_messages(agent) == ["where are my notes?"]
+
+
+def test_a_search_that_came_to_its_end_once_is_not_called_cut_short(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first ran out of time, and the next three did not.
+    (tmp_path / "a.txt").write_text("a\n")
+    clock = itertools.count()
+    model = FakeModel(*(one_call("glob", n, pattern="*.txt") for n in range(5)))
+    monkeypatch.setattr(
+        "hearth.tools.time.monotonic",
+        lambda: next(clock) * (30 if len(model.requests) == 1 else 0),
+    )
+    settings.max_steps = 25
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("which files are there?") == REPEAT_NOTE
+
+    assert agent.last_stats.steps == 5
+    assert user_messages(agent)[1:] == [REPEAT_NUDGE]
 
 
 def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(
