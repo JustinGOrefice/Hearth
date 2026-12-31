@@ -295,6 +295,10 @@ each good accent in it then shows as two wrong characters.
 for searched (#436). A file given alone as `path` is searched up to 50 MB.
 `replace_in_files` leaves files over 2 MB alone and names them too.
 
+**Pipes, sockets and devices.** `grep` and `replace_in_files` don't open them, as a
+named pipe can wait forever (#461), and `grep` names them in its result.
+`write_file` refuses to write to one before you are asked.
+
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
 running, but what it prints after that is thrown away, and once Hearth has

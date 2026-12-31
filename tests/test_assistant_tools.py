@@ -8,8 +8,9 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -2732,6 +2733,70 @@ def test_grep(ctx: ToolContext) -> None:
         grep.run({"pattern": "("}, ctx)
     with pytest.raises(ToolError, match="no such"):
         grep.run({"pattern": "x", "path": "missing"}, ctx)
+
+
+def ended(call: Callable[[], str]) -> str:
+    """What a call gives, or its error. It fails here if it is still waiting."""
+    said: list[str] = []
+
+    def run() -> None:
+        try:
+            said.append(call())
+        except ToolError as error:
+            said.append(f"Error: {error}")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert said, "still waiting after 10 seconds"
+    return said[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a named pipe")
+def test_a_named_pipe_is_not_opened(ctx: ToolContext) -> None:
+    # Opening one waits for a program at its other end (#461).
+    (ctx.cwd / "a.txt").write_text("hello\n")
+    hidden = ctx.cwd / ".steam"
+    hidden.mkdir()
+    pipe = hidden / "steam.pipe"
+    os.mkfifo(pipe)
+    (ctx.cwd / "link").symlink_to(pipe)
+    left = "Not searched, not a regular file: link, .steam/steam.pipe."
+
+    grep = GrepTool()
+    assert ended(lambda: grep.run({"pattern": "hello"}, ctx)) == (
+        f"a.txt:1: hello\n{left}"
+    )
+    assert ended(lambda: grep.run({"pattern": "[0-9]"}, ctx)) == (
+        f"No matches in 1 file.\n{left}"
+    )
+    rename = {"old": "hello", "new": "bye"}
+    assert ended(lambda: ReplaceInFilesTool().run(rename, ctx)) == (
+        "Replaced hello with bye in 1 place in 1 file:\na.txt: 1"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a device in /dev")
+def test_grep_does_not_read_a_device(ctx: ToolContext) -> None:
+    (ctx.cwd / "none").symlink_to("/dev/null")
+    assert GrepTool().run({"pattern": "x", "ignore_case": True}, ctx) == (
+        "No matches in 0 files.\nNot searched, not a regular file: none."
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a named pipe")
+def test_what_is_not_a_regular_file_is_not_written(ctx: ToolContext) -> None:
+    os.mkfifo(ctx.cwd / "some.pipe")
+    (ctx.cwd / "link").symlink_to("some.pipe")
+    write, refused = WriteFileTool(), r"is not a regular file, .* nothing was written"
+    for name in ("some.pipe", "link", "/dev/null"):
+        args = {"path": name, "content": "x\n"}
+        # Before the user is asked to allow it.
+        with pytest.raises(ToolError, match=refused):
+            write.check_args(args, ctx)
+        assert re.search(refused, ended(lambda args=args: write.run(args, ctx)))  # type: ignore[misc]
+    for name in ("new.txt", "missing/new.txt", "."):  # a folder has its own error
+        write.check_args({"path": name, "content": "x\n"}, ctx)
 
 
 def test_grep_names_the_files_it_did_not_search(ctx: ToolContext) -> None:
