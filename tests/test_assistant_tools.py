@@ -2,6 +2,7 @@
 
 import ast
 import errno
+import itertools
 import locale
 import os
 import re
@@ -3191,6 +3192,37 @@ def test_glob_corrects_a_folder_that_a_path_given_allows(
     fixed, note = GlobTool().repair(args, ctx)
     assert fixed == {"pattern": "*.py", "path": used}
     assert f"used {used} instead" in note
+
+
+@pytest.mark.parametrize("tool", [GlobTool(), GrepTool()])
+def test_a_long_search_stops_and_says_that_it_is_not_complete(
+    tool: Tool, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_tree(ctx.cwd, *(f"{name}.txt" for name in "abcdef"), "sub/g.txt")
+    for file in ctx.cwd.rglob("*.txt"):
+        file.write_text(f"I am {file.stem}")
+
+    def search(letters: str, path: str = ".") -> str:
+        # Five seconds pass between two files, so four are looked at in 20.
+        clock = itertools.count(step=5)
+        monkeypatch.setattr("hearth.tools.time.monotonic", lambda: next(clock))
+        named = isinstance(tool, GlobTool)
+        pattern = f"[{letters}].txt" if named else f"am [{letters}]"
+        return tool.run({"pattern": pattern, "path": path}, ctx)
+
+    note = (
+        "Not complete: stopped after 20 seconds, before every file was looked at. "
+        "What is not shown here may still exist. "
+        "To search the rest, give a smaller folder as path."
+    )
+    found, nothing = search("abcdefg"), search("efg")
+    assert found.endswith(f"\n{note}")
+    assert [name for name in "abcdefg" if f"{name}.txt" in found] == [*"abcd"]
+    assert nothing.endswith(f"\n{note}")
+    assert tool.found_nothing({}, nothing) and not tool.found_nothing({}, found)
+    # A search that comes to its end in time says nothing of it.
+    for letters in ("g", "x"):
+        assert "Not complete" not in search(letters, "sub")
 
 
 def test_glob_leaves_a_pattern_from_the_names_it_gives(ctx: ToolContext) -> None:

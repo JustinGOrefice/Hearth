@@ -3290,6 +3290,34 @@ def _walk_files(root: Path) -> Iterator[Path]:
             yield from _walk_files(folder)
 
 
+# glob and grep stop after this many seconds and give what they have (#426). A
+# home folder can hold hundreds of thousands of files, which took minutes.
+_WALK_SECONDS = 20
+
+
+class _Walk:
+    """The files under root, or root itself if it is a file, until time is up."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.note = ""  # for the model, once files were left out
+
+    def __iter__(self) -> Iterator[Path]:
+        if self.root.is_file():
+            yield self.root
+            return
+        until = time.monotonic() + _WALK_SECONDS
+        for file in _walk_files(self.root):
+            if time.monotonic() > until:
+                self.note = (
+                    f"Not complete: stopped after {_WALK_SECONDS} seconds, before "
+                    "every file was looked at. What is not shown here may still "
+                    "exist. To search the rest, give a smaller folder as path."
+                )
+                return
+            yield file
+
+
 # File names that hold tests: test_x.py and x_test.py (pytest, unittest),
 # x.test.js and x.spec.ts (Jest, Vitest, Mocha), x_test.go.
 _TEST_FILE = re.compile(
@@ -3331,7 +3359,7 @@ class GlobTool(Tool):
         return f"{pattern} in {path}" if path else pattern
 
     def found_nothing(self, args: dict[str, Any], result: str) -> bool:
-        return result == NO_FILES
+        return result.startswith(NO_FILES)
 
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
@@ -3412,10 +3440,16 @@ class GlobTool(Tool):
         if not root.is_dir():
             raise ctx.missing("folder", root)
         name_of = ctx.names_in(root)
-        matches = list(_matching(root, _patterns(str(args["pattern"])), ctx))
-        if not matches:
-            return NO_FILES
-        matches.sort(key=_mtime, reverse=True)
+        walk = _Walk(root)
+        # Each time is read as its file is found, so that this counts too.
+        dated = [
+            (_mtime(file), file)
+            for file in _matching(walk, _patterns(str(args["pattern"])), ctx)
+        ]
+        if not dated:
+            return f"{NO_FILES}\n{walk.note}".rstrip()
+        dated.sort(key=lambda item: item[0], reverse=True)
+        matches = [file for _, file in dated]
         lines: list[str] = []
         size = 0
         for match in matches[: self.limit]:
@@ -3431,7 +3465,7 @@ class GlobTool(Tool):
             lines.append(f"... and {len(matches) - len(lines)} more ({total} in all)")
         else:
             lines.append(f"({total})")
-        return "\n".join(lines)
+        return "\n".join([*lines, walk.note]).rstrip()
 
 
 _BRACES = re.compile(r"\{([^{}]*,[^{}]*)\}")
@@ -3557,8 +3591,8 @@ def _folder_shown(folder: Path, ctx: ToolContext) -> str:
     return ctx.names_in(folder)(folder / "x")[:-1]
 
 
-def _matching(root: Path, patterns: list[str], ctx: ToolContext) -> Iterator[Path]:
-    """The files under root, or root itself if it is a file, that match a pattern.
+def _matching(walk: _Walk, patterns: list[str], ctx: ToolContext) -> Iterator[Path]:
+    """The files of a walk that match a pattern.
 
     A pattern is matched against the path inside the folder searched, or against
     the file's whole path if it is one itself. When no file matches so, one
@@ -3567,8 +3601,8 @@ def _matching(root: Path, patterns: list[str], ctx: ToolContext) -> Iterator[Pat
     src/top.py, which is in no folder of src (#355). For a file given alone any
     may, since there is no other file to find by mistake.
     """
-    alone = root.is_file()
-    folder = root.parent if alone else root
+    alone = walk.root.is_file()
+    folder = walk.root.parent if alone else walk.root
     name_of = ctx.names_in(folder)
     begins = _folder_shown(folder, ctx)
     named = [q for q in patterns if alone or (begins and q.startswith(begins))]
@@ -3576,7 +3610,7 @@ def _matching(root: Path, patterns: list[str], ctx: ToolContext) -> Iterator[Pat
     by_path = any("/" in q for q in patterns)  # else the name alone decides
     found = False
     by_name: list[Path] = []
-    for file in [root] if alone else _walk_files(root):
+    for file in walk:
         inside = file.relative_to(folder).as_posix() if by_path else file.name
         if any(_glob_match(inside, q) for q in patterns) or any(
             _glob_match(file.as_posix(), q) for q in whole
@@ -3648,11 +3682,10 @@ class GrepTool(Tool):
         # Read as glob reads its pattern: fnmatch alone has no braces, and
         # *.{py,md} matched no file at all (#82). Nor did src/*.py, compared with
         # the file's name (#388).
-        files: Iterable[Path]
+        walk = _Walk(root)
+        files: Iterable[Path] = walk
         if include := args.get("include"):
-            files = _matching(root, _patterns(str(include)), ctx)
-        else:
-            files = [root] if root.is_file() else _walk_files(root)
+            files = _matching(walk, _patterns(str(include)), ctx)
         searched = 0
         unsearched: dict[tuple[str, str], list[str]] = {}
         name_of = ctx.names_in(root.parent if root.is_file() else root)
@@ -3700,6 +3733,8 @@ class GrepTool(Tool):
             if why != _Unread.BINARY.value or not searched:
                 first = ", ".join(_first(names, self.unsearched_listed))
                 left.append(f"Not searched, {why}: {first}.{instead}")
+        if walk.note:
+            left.append(walk.note)
         if results:
             return "\n".join([*results, *left])
         # Say what was searched: after a bare "No matches." Qwen3.5 ran the
