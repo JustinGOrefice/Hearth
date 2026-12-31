@@ -4455,7 +4455,13 @@ class RemindTool(Tool):
         first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
         if repeat:
             first = f"{repeat}, first on {first}"
-        return f"Reminder {made.id} set for {first}: {text}"
+        why = ""
+        if repeat and repeat.day_after:
+            why = (
+                "\nThat is the day after the one named, because an evening or a "
+                "night goes on after midnight. Tell the user so."
+            )
+        return f"Reminder {made.id} set for {first}: {text}{why}"
 
 
 class RemindersTool(Tool):
