@@ -10,6 +10,7 @@ import bisect
 import codecs
 import contextlib
 import difflib
+import errno
 import fnmatch
 import functools
 import glob
@@ -84,6 +85,12 @@ BLOCKED_COMMANDS = [
     # dd onto a device, but not onto /dev/null, /dev/zero or /dev/stdout, which
     # only throw the data away or print it (#80).
     re.compile(r"\bdd\b.*\bof=/dev/(?!(null|zero|stdout)" + _NAME_ENDS + ")"),
+    # dd or other output onto a disk by Windows' name for it, \\.\PhysicalDrive0 or
+    # \\.\C:, which Git Bash gets whole since #409. In quotes, or each \ doubled.
+    re.compile(
+        r"""(\bdd\b.*\bof=|>[|&]?\s*)["']?(//|\\{2,4})[.?][/\\]{1,2}"""
+        r"(?i:PhysicalDrive\d+|Harddisk\w+|[a-z]:)" + _NAME_ENDS
+    ),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     # Output sent to a device (`>`, `>>`, `&>`, `>|`, `>&`), except to one that
     # cannot hold a disk's data: it throws the text away, prints it, or sends
@@ -140,6 +147,12 @@ _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
 _RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
 _ALL_OF_IT = re.compile(_EVERYTHING)
+# More names of a whole drive in Git Bash, whose programs read a backslash as a slash:
+# one alone, which `rm -rf build \\` with more names on the next line gives rm, and
+# Windows' long form of C:\, which is \\?\C:\ (#409).
+_DRIVE_IN_GIT_BASH = re.compile(
+    r"([/\\]+|[/\\]{2}[?.][/\\]+[a-zA-Z]:[/\\]*)\**",
+)
 # Commands that only keep or print a text they are given. In no other text may an
 # rm be what it is about: a shell, `python -c` and `ssh` run theirs.
 _KEEPS_TEXT = {
@@ -202,8 +215,11 @@ def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
                 if (next_one := bisect.bisect_left(starts, at)) == len(starts):
                     break  # never closed, so what follows may be commands
                 text = command[at : starts[next_one]]
-                literal = closes != _unquoted(closes)
-                texts.append((text, not literal and bool(_RUNS_INSIDE.search(text))))
+                runs = None
+                if closes == _unquoted(closes):  # not quoted: bash reads the text
+                    runs = _RUNS_INSIDE.search(text)
+                    text = re.sub(r"\\([\\$`])", r"\1", text)
+                texts.append((text, runs is not None))
                 at = command.find("\n", starts[next_one])
                 at = len(command) if at < 0 else at
             heredocs, sum_open = [], False
@@ -234,6 +250,13 @@ def _removes_everything(
             names = words[at + 1 :]
             if any(map(_RECURSIVE.match, names)):
                 if any(map(_ALL_OF_IT.match, names)):
+                    return True
+                # In a text that is only kept, one may just join two lines.
+                if (
+                    not about
+                    and any(map(_DRIVE_IN_GIT_BASH.fullmatch, names))
+                    and bash_launcher().git_bash
+                ):
                     return True
             break
     # Nobody writes a command in quotes inside quotes more than a few times.
@@ -1106,18 +1129,46 @@ def truncate(text: str, limit: int) -> str:
 # `wsl.exe --exec` starts bash without that shell, so the script arrives as
 # written. Git Bash, and bash on Linux or in WSL itself, need none of this.
 _WSL_LAUNCHER_FOLDERS = {"windowsapps", "system32"}
+# Git Bash changes a script that Windows hands it as an argument: two backslashes
+# in a row arrive as one, and what comes after about 8,190 characters is dropped,
+# with exit code 0 (#409). A variable arrives as it is. The programs that the
+# script starts do not get it, and without it bash fails instead of doing nothing.
+_SCRIPT = "HEARTH_BASH_SCRIPT"
+_RUN_SCRIPT = f'export -n {_SCRIPT}; eval "${{{_SCRIPT}?}}"'
 
 
 @dataclass(frozen=True)
 class BashLauncher:
-    argv: tuple[str, ...]  # run as [*argv, "-c", script]
+    argv: tuple[str, ...]  # start() adds the script
     wsl: bool = False
+    git_bash: bool = False
     # Shell code that prints the folder as a path Hearth can start in next.
     # On Windows, $PWD is /mnt/c/... in WSL and /c/... in Git Bash.
     pwd: str = '"$PWD"'
     # Shell code that prints, on Windows, where the folder is that only this
     # bash knows by its name: /tmp in Git Bash, and all of / in WSL.
     own_folder: tuple[str, str] | None = None
+
+    def start(self, script: str) -> tuple[list[str], dict[str, str]]:
+        """The arguments that run a script in bash, and the variables they need."""
+        if self.git_bash:
+            return [*self.argv, "-c", _RUN_SCRIPT], {_SCRIPT: script, **_in_utf8()}
+        return [*self.argv, "-c", script], {}
+
+
+def _in_utf8() -> dict[str, str]:
+    """The variable that sets the charset for Git Bash, changed to UTF-8.
+
+    The script arrives in UTF-8. With LANG=en_US, Git Bash took it for ISO-8859-1
+    and found no file Café.txt.
+    """
+    for name in ("LC_ALL", "LC_CTYPE", "LANG"):  # the first that is set counts
+        value = os.environ.get(name)
+        if value in ("C", "POSIX"):  # Git Bash's file names are in UTF-8 with these
+            return {}
+        if value:
+            return {name: re.sub(r"(\.[^@]*)?(?=@|$)", ".UTF-8", value, count=1)}
+    return {}
 
 
 def find_bash(
@@ -1137,8 +1188,11 @@ def find_bash(
             pwd='"$(wslpath -w "$PWD")"',
             own_folder=("/", "wslpath -w /"),
         )
-    return BashLauncher(  # Git Bash
-        (found,), pwd='"$(cygpath -w "$PWD")"', own_folder=("/tmp/", "cygpath -w /tmp")
+    return BashLauncher(
+        (found,),
+        git_bash=True,
+        pwd='"$(cygpath -w "$PWD")"',
+        own_folder=("/tmp/", "cygpath -w /tmp"),
     )
 
 
@@ -1524,7 +1578,7 @@ class BashTool(Tool):
             p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
         ) or (
             (
-                _removes_everything(command)
+                _removes_everything(command + "\n")  # as run() gives it to bash
                 or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
@@ -1545,9 +1599,17 @@ class BashTool(Tool):
             f"{command}\n__gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
-        returncode, out, stderr = run_shell(
-            [*launcher.argv, "-c", script], ctx.cwd, timeout
-        )
+        argv, env = launcher.start(script)
+        try:
+            returncode, out, stderr = run_shell(argv, ctx.cwd, timeout, env)
+        except OSError as exc:
+            if not _too_long(exc):
+                raise
+            raise ToolError(
+                "the command did not run: it is too long to start bash with here "
+                f"({len(command):,} characters). Write long text to a file with "
+                "write_file, or run several shorter commands"
+            ) from None
         # A background job can still write after bash has exited, so the
         # folder is found by its markers, not as whatever comes last.
         stdout, new_cwd = out, ""
@@ -1574,6 +1636,12 @@ class BashTool(Tool):
         parts.append(cd_hint(stderr, ctx.cwd))
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit)
+
+
+def _too_long(exc: OSError) -> bool:
+    """Whether a program did not start because its arguments are too long."""
+    # Windows' error for that is 206, which Python takes for a missing file.
+    return exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
 
 
 # With this set, whatever its value, Windows looks for a program on the PATH only.
@@ -1934,8 +2002,8 @@ def bash_reads_otherwise(command: str) -> bool:
     is not in the words that `is_read_only_command` looks at. Wildcards are not
     looked for: `mark_wildcards` is for them. Nor is `~`, which gives a path.
     """
-    # Git Bash gets the command as a Windows argument, in which it reads `\\`
-    # as `\`. So what it runs is not quoted the way the command shows.
+    # Two backslashes in a row are still refused, as they were when Git Bash got
+    # one of them. It gets both now (#409), so bash makes nothing else of them.
     if "\\\\" in command or not _PLAIN_DOLLARS.fullmatch(command):
         return True
     unquoted = _QUOTED.sub("_", command)

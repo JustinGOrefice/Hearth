@@ -1,6 +1,7 @@
 """Tests for the assistant's tools and permission policy."""
 
 import ast
+import errno
 import locale
 import os
 import re
@@ -222,6 +223,7 @@ def test_find_bash(
     found = {"bash": bash, "wsl": r"C:\Windows\system32\wsl.EXE"}
     launcher = find_bash(which=found.get, windows=windows)
     assert (launcher.argv, launcher.wsl) == (argv, wsl)
+    assert launcher.git_bash == bool(windows and bash and not wsl)
     converter = {"wslpath": wsl, "cygpath": windows and bash and not wsl}
     for program, used in converter.items():
         assert (program in launcher.pwd) == bool(used)
@@ -233,7 +235,10 @@ def test_bash_asks_wsl_for_a_windows_path(
 ) -> None:
     seen: list[list[str]] = []
 
-    def run(argv: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+    def run(
+        argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        assert not env  # none would reach WSL
         seen.append(argv)
         return 0, "hi\n", ""
 
@@ -265,6 +270,141 @@ def test_bash_through_wsl_keeps_variables_exit_codes_and_cd(ctx: ToolContext) ->
     assert ctx.cwd == start / "sub dir"
     bash.run({"command": "cd ~"}, ctx)
     assert str(ctx.cwd).startswith("\\\\wsl")  # \\wsl.localhost\<distro>\home\...
+
+
+def test_only_git_bash_gets_its_script_in_a_variable() -> None:
+    script = "echo 'a\\\\b'\n" * 10_000
+    argv, env = BashLauncher(("bash.exe",), git_bash=True).start(script)
+    assert env["HEARTH_BASH_SCRIPT"] == script
+    assert argv[:2] == ["bash.exe", "-c"] and len(argv[2]) < 100
+    for bash in (("bash",), ("wsl.exe", "--exec", "bash")):
+        assert BashLauncher(bash).start(script) == ([*bash, "-c", script], {})
+
+
+@pytest.mark.parametrize(
+    ("variables", "changed"),
+    [
+        ({"LANG": "en_US"}, {"LANG": "en_US.UTF-8"}),
+        ({"LC_ALL": "ja_JP.SJIS", "LANG": "en_US"}, {"LC_ALL": "ja_JP.UTF-8"}),
+        ({"LC_ALL": "", "LC_CTYPE": "de_DE@euro"}, {"LC_CTYPE": "de_DE.UTF-8@euro"}),
+        ({"LC_ALL": "C", "LANG": "en_US"}, {}),
+        ({}, {}),
+    ],
+)
+def test_git_bash_is_started_in_utf8(
+    monkeypatch: pytest.MonkeyPatch, variables: dict[str, str], changed: dict[str, str]
+) -> None:
+    for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    _, env = BashLauncher(("bash.exe",), git_bash=True).start("ls")
+    assert env == {"HEARTH_BASH_SCRIPT": "ls", **changed}
+
+
+@pytest.mark.skipif(not bash_launcher().git_bash, reason="only where bash is Git Bash")
+@pytest.mark.parametrize("variable", ["LC_ALL", "LC_CTYPE", "LANG"])
+def test_git_bash_finds_accented_names_with_any_charset(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    # It read the script as ISO-8859-1, and the names in it as others (#409).
+    for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, "en_US")
+    (ctx.cwd / "sub é").mkdir()
+    (ctx.cwd / "sub é" / "Café.txt").write_text("coffee")
+    command = "cd 'sub é' && cat 'Café.txt' && cp 'Café.txt' 'neu é.txt'"
+    assert BashTool().run({"command": command}, ctx) == "coffee"
+    assert ctx.cwd.name == "sub é" and (ctx.cwd / "neu é.txt").exists()
+
+
+def test_bash_gets_a_command_as_it_is_written(ctx: ToolContext) -> None:
+    # Git Bash read two backslashes in a row as one (#409).
+    bash = BashTool()
+    command = r"""printf '%s\n' 'a\\b' "c\\\\d" e\\\\f"""
+    assert bash.run({"command": command}, ctx) == "a\\\\b\nc\\\\d\ne\\\\f"
+    (ctx.cwd / "paths.txt").write_text("C:\\Users\n")
+    command = r"grep -c 'C:\\Users' paths.txt && sed 's/\\/\//' paths.txt"
+    assert bash.run({"command": command}, ctx) == "1\nC:/Users"
+    text = "\\\\ \\\\\\ \\\" \\' $x $(id) `id` !! \t| %PATH% /c/x:/d é 漢 😀 \\\\\n" * 3
+    command = f"cat > made.txt <<'EOF'\n{text}EOF"
+    assert bash.run({"command": command}, ctx) == "(no output)"
+    assert (ctx.cwd / "made.txt").read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("length", [9_000, 40_000, 100_000])
+def test_bash_runs_all_of_a_long_command(ctx: ToolContext, length: int) -> None:
+    # Git Bash dropped what came after about 8,190 characters, with exit code 0, and
+    # Windows did not start it with more than 32,767 (#409).
+    if length > 32_000 and bash_launcher().wsl:
+        pytest.skip("Windows does not start WSL's bash with that much")
+    text = ("0123456789 \\\\ é\n" * length)[:length]
+    command = f"cat > made.txt <<'EOF'\n{text}\nEOF\necho after; exit 3"
+    assert BashTool().run({"command": command}, ctx) == "after\n[exit code 3]"
+    assert (ctx.cwd / "made.txt").read_bytes() == f"{text}\n".encode()
+
+
+def test_bash_says_when_a_command_is_too_long_to_start(ctx: ToolContext) -> None:
+    args = {"command": "wc -l <<'EOF'\n" + "a line\n" * 300_000 + "EOF"}
+    if bash_launcher().git_bash:
+        assert BashTool().run(args, ctx) == "300000"
+        return
+    with pytest.raises(ToolError, match=r"too long .*\(2,100,017 .* write_file"):
+        BashTool().run(args, ctx)
+
+
+@pytest.mark.parametrize(
+    ("number", "winerror", "too_long"),
+    [
+        (errno.E2BIG, None, True),  # Linux and macOS
+        (errno.ENOENT, 206, True),  # Windows
+        (errno.ENOENT, 2, False),  # no bash there
+        (errno.EACCES, None, False),
+    ],
+)
+def test_no_other_error_is_said_to_be_a_command_too_long(
+    ctx: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+    number: int,
+    winerror: int | None,
+    too_long: bool,
+) -> None:
+    error = OSError(number, "bash did not start")
+    error.winerror = winerror
+    monkeypatch.setattr(tools, "run_shell", Mock(side_effect=error))
+    with pytest.raises(ToolError if too_long else type(error)):
+        BashTool().run({"command": "x"}, ctx)
+
+
+@pytest.mark.skipif(not bash_launcher().git_bash, reason="only where bash is Git Bash")
+@pytest.mark.parametrize(
+    "script",
+    [
+        "nosuch\ncd /nowhere\necho $LINENO",  # the lines are counted the same
+        "echo a\necho b )\necho c",
+        "echo a )",
+        "echo a\necho 'b\necho c",
+        "cat <<EOF\na",
+        "echo a; exit 7; echo b",
+        "set -e\nfalse\necho a",
+        "trap 'echo bye' EXIT\nset -u\necho $nope",
+        "read x; echo $?; cat",
+        "f() { echo $1 $#; return 4; }; f 'a b' c",
+        'echo "!!" !$ $# $(echo `echo é`) \t{a,b}\r\necho \\$HOME',
+        "echo $'\\u6f22' 😀 | od -c",
+        "env | grep HEARTH_BASH_SCRIPT",  # no program gets the variable
+        "exec env | grep HEARTH_BASH_SCRIPT",
+    ],
+)
+def test_git_bash_runs_a_script_in_a_variable_like_one_after_c(
+    tmp_path: Path, script: str
+) -> None:
+    launcher = bash_launcher()
+    code, out, err = tools.run_shell([*launcher.argv, "-c", script], tmp_path, 30)
+    argv, env = launcher.start(script)
+    # A mistake in the script is one of eval's now, on the same line.
+    err = err.replace(": -c: line", ": eval: line")
+    assert tools.run_shell(argv, tmp_path, 30, env) == (code, out, err)
 
 
 def test_bash_pythons_reads_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,8 +501,11 @@ def test_bash_finds_the_folder_when_a_job_writes_after_it(
     # A background job can print between the folder line and bash's exit.
     (ctx.cwd / "sub").mkdir()
 
-    def run_shell(argv: list[str], *args: object) -> tuple[int, str, str]:
-        line = re.search(r"printf '\\n(\w+)%s(\w+)'", argv[-1])
+    def run_shell(
+        argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        script = env.get("HEARTH_BASH_SCRIPT", argv[-1])
+        line = re.search(r"printf '\\n(\w+)%s(\w+)'", script)
         assert line
         return 0, f"hi\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}late\n", ""
 
@@ -697,6 +840,62 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
     assert BashTool().blocked_reason({"command": command}) is None
 
 
+@pytest.mark.parametrize("git_bash", [True, False])
+@pytest.mark.parametrize(
+    ("command", "blocked"),
+    [("rm -rf \\\\", True), ("rm -rf '\\'", True), ('rm -rf "\\\\" build', True),
+     ("cd x && rm -r build \\\\/", True), ('bash -c "rm -rf \\\\"', True),
+     # Meant to go on in the next line, with one backslash too many.
+     ("rm -rf build \\\\\n  dist", True), ("bash -c 'rm -rf build \\\\\n  dist'", True),
+     ("cat > a.sh <<'EOF'\nrm -rf build \\\\\n  dist\nEOF\nbash a.sh", True),
+     # Windows' long form of C:\\.
+     ("rm -rf '\\\\?\\C:\\'", True), ("rm -rf build \\\\\\\\?\\\\C:\\\\", True),
+     ('rm -rf "\\\\\\\\?\\\\C:\\\\"', True), ("rm -rf '\\\\?\\C:\\'*", True),
+     ("rm -rf //?/C:", True), ("rm -rf '\\\\?\\C:\\Users\\me\\build'", False),
+     ("rm -rf *", False), ("rm -rf build/*", False), ("rm -rf '\\build'", False),
+     # No backslash alone gets to rm, or no rm runs.
+     ("rm -rf build \\\n  dist", False), ("rm -rf build \\", False),
+     ("rm -rf build\\\\ 'a\\b'", False), ("find . -name x -exec rm -rf {} \\;", False),
+     ('echo "rm -rf build \\\\" >> a.sh', False),
+     ("cat > a.sh <<EOF\nrm -rf build \\\\\n  dist\nEOF\nbash a.sh", False)],
+)  # fmt: skip
+def test_git_bash_has_more_names_for_a_whole_drive(
+    monkeypatch: pytest.MonkeyPatch, command: str, blocked: bool, git_bash: bool
+) -> None:
+    # Git Bash got one of two backslashes, which only joined the lines (#409). To
+    # other bashes one is a file's name.
+    launcher = BashLauncher(("bash",), git_bash=git_bash)
+    monkeypatch.setattr(tools, "bash_launcher", lambda: launcher)
+    decision = PermissionPolicy("auto").check(BashTool(), {"command": command})
+    assert decision.allowed is not (blocked and git_bash)
+
+
+@pytest.mark.parametrize(
+    ("command", "blocked"),
+    [
+        (r"dd if=x.img of='\\.\PhysicalDrive0'", True),
+        (r'dd if=x.img of="\\\\.\\PhysicalDrive0" bs=4M', True),
+        (r"dd if=x.img of=\\\\.\\physicaldrive1", True),
+        (r"dd if=x.img 'of=\\.\C:'", True),
+        ("dd if=x.img of=//./PhysicalDrive0", True),
+        (r"dd if=x.img of='\\?\Harddisk0Partition1'", True),
+        (r"cat x.img > '\\.\PhysicalDrive0'", True),
+        ("cat x.img >//./D:", True),
+        # Reading a disk, a file by Windows' long name, and what throws it away.
+        (r"dd if='\\.\PhysicalDrive0' of=disk.img", False),
+        (r"dd if=x.img of='\\?\C:\images\y.img'", False),
+        (r"echo hi > '\\?\C:\images\notes.txt'", False),
+        (r"dd if=x.img of='\\.\nul'", False),
+        ("dd if=x.img of=./PhysicalDrive0", False),
+    ],
+)
+def test_output_onto_a_disk_by_windows_name_is_blocked(
+    command: str, blocked: bool
+) -> None:
+    # Git Bash got one of the first two backslashes, which named a file (#409).
+    assert (BashTool().blocked_reason({"command": command}) is not None) is blocked
+
+
 @pytest.mark.parametrize("words", ["rm -r ", "x rm ", "-r "])
 def test_a_long_command_is_looked_at_once(words: str) -> None:
     # Reading to its end from each rm took minutes for a text this long.
@@ -898,7 +1097,7 @@ def test_a_long_command_is_looked_at_once(words: str) -> None:
         ("wc -l\t<a.txt", True),
         ("grep x <<< 'x y'", True),
         ("grep 'a<b' x", True),
-        # Git Bash is given one backslash for these two.
+        # These two are refused, though Git Bash gets both backslashes now (#409).
         ("find . \\\\-delete", False),
         ("grep 'a\\\\b' x", False),
         ('grep "\\bfoo\\b" x', True),
@@ -1002,12 +1201,10 @@ def test_readonly_mode_refuses_two_backslashes_in_a_row(ctx: ToolContext) -> Non
     kept.write_text("x")
     args = {"command": "find . -name '*.tmp' \\\\-delete"}
     assert not PermissionPolicy("readonly").check(BashTool(), args).allowed
-    # Let through, it deletes in Git Bash, which gets one of the backslashes.
-    # Should this fail there, bash gets the command as written, and
-    # `bash_reads_otherwise` need not refuse it any more.
+    # It deleted in Git Bash when that got one of the backslashes (#409). Now
+    # find looks for a file of that name, as it does everywhere else.
     BashTool().run(args, ctx)
-    git_bash = os.name == "nt" and not bash_launcher().wsl
-    assert kept.exists() is not git_bash
+    assert kept.exists()
 
 
 # -- files ---------------------------------------------------------------------
