@@ -255,7 +255,9 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
     if "start_timeout" in entry:
         server.start_timeout = _seconds(entry, "start_timeout")
     expanded = str([entry[key] for key in _EXPANDED if key in entry])
-    server.variables = {name: env[name] for name in _VARIABLE.findall(expanded)}
+    # Not every name is set: nothing is put in for one in a header's own name.
+    names = _VARIABLE.findall(expanded)
+    server.variables = {name: env[name] for name in names if name in env}
     return server
 
 

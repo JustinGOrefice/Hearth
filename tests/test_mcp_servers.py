@@ -10,9 +10,11 @@ import itertools
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from keyring.backend import KeyringBackend  # noqa: E402
 from mcp.client.auth import OAuthClientProvider, OAuthFlowError  # noqa: E402
 from mcp.client.auth.utils import validate_metadata_issuer  # noqa: E402
 from mcp.shared.auth import OAuthMetadata  # noqa: E402
+from mcp.shared.exceptions import MCPDeprecationWarning  # noqa: E402
 
 from hearth import cli, mcp_auth, mcp_client  # noqa: E402
 from hearth.agent import (  # noqa: E402
@@ -1312,7 +1315,7 @@ def test_nothing_secret_is_shown_or_logged_when_a_renewal_fails(
             shown += " ".join(bridge.not_renewed())
     shown += settings.debug_log.read_text(encoding="utf-8")
     assert "Token refresh failed: 401" in shown  # the SDK's own line
-    assert "Invalid refresh response (ValidationError)\n" in shown
+    assert "mail: Invalid refresh response (ValidationError: missing" in shown
     assert [s for s in secret if s[:9] in shown or s[-9:] in shown] == []
     assert [s for s in secret if s in shown] == []
 
@@ -2560,6 +2563,12 @@ def test_a_sign_in_error_does_not_quote_what_a_variable_holds(
                 assert bridge.servers["mail"].error.startswith(error)
 
 
+def described(exc: Exception, entry: dict[str, Any], **env: str) -> str:
+    return mcp_client.describe(
+        exc, mcp_client.ServerState(parse_server("t", entry, env))
+    )
+
+
 def test_an_issuer_error_does_not_quote_what_a_variable_holds() -> None:
     about = OAuthMetadata(
         issuer="http://h/other",  # type: ignore[arg-type]
@@ -2568,13 +2577,34 @@ def test_an_issuer_error_does_not_quote_what_a_variable_holds() -> None:
     )
     with pytest.raises(OAuthFlowError) as failed:
         validate_metadata_issuer(about, "http://h/s3cret")
-    for path, error in (
-        ("${API_KEY}", ANOTHER_ADDRESS),
-        ("s3cret", f"OAuthFlowError: {failed.value}"),
-    ):
-        entry = {"url": f"http://h/{path}", "auth": "oauth"}
-        state = mcp_client.ServerState(parse_server("t", entry, {"API_KEY": "s3cret"}))
-        assert mcp_client.describe(failed.value, state) == error
+    entry = {"url": "http://h/${API_KEY}", "auth": "oauth"}
+    said = described(failed.value, entry, API_KEY="s3cret")
+    assert said.startswith("its sign-in service gives another address for itself")
+    assert "http" not in said
+    entry["url"] = "http://h/s3cret"
+    assert described(failed.value, entry) == f"OAuthFlowError: {failed.value}"
+
+
+def test_only_a_servers_own_error_keeps_its_address_at_the_start() -> None:
+    entry = {"url": "http://h/${API_KEY}", "headers": {"X-Mode": "${MODE}"}}
+    env = {"API_KEY": "s3cret", "MODE": "error"}
+    own = "An error: get a key at http://h/keys"
+    exc = mcp_client.MCPError(code=-32000, message=own)
+    assert described(exc, entry, **env).endswith(f": {own}")
+    assert described(ValueError("no http://h/keys for s3cret"), entry, **env) == (
+        "ValueError: no (address not shown) for ${API_KEY}"
+    )
+    for text in ("illegal header line: b'/s3cret'", "Server disconnected"):
+        exc = mcp_client.httpx2.RemoteProtocolError(text)
+        assert described(exc, entry, **env).startswith("it closed the connection too")
+
+
+def test_a_word_of_a_variables_value_is_not_quoted_either() -> None:
+    entry = {"url": "http://h/mcp", "headers": {"Authorization": "${AUTH}"}}
+    text = "Redirect to http://other/0123456789/in not followed; use that URL"
+    exc = mcp_client.MCPError(code=-32600, message=text)
+    said = described(exc, entry, AUTH="Bearer 0123456789")
+    assert said.endswith(": " + text.replace("0123456789", "${AUTH}"))
 
 
 def test_a_redirect_error_does_not_quote_what_a_variable_holds(
@@ -2606,7 +2636,7 @@ class Moved:
     def __init__(self, url: str) -> None:
         self.httpx2 = mcp_client.httpx2
         self.url = url
-        self.answers: Callable[[], Any] | None = None
+        self.answers: Callable[[Any], Any] | None = None
 
     def client(self, **kwargs: Any) -> Any:
         self.inner = self.httpx2.AsyncHTTPTransport()
@@ -2615,7 +2645,7 @@ class Moved:
 
     async def answer(self, request: Any) -> Any:
         if self.answers:
-            return self.answers()
+            return self.answers(request)
         request.url = self.httpx2.URL(self.url)
         request.headers["host"] = request.url.netloc.decode()
         return await self.inner.handle_async_request(request)
@@ -2638,7 +2668,9 @@ def test_what_a_variable_holds_is_not_in_the_error_of_a_call_or_the_log(
         moved.patch(monkeypatch)
         with bridge_for(server, home=home, debug_log=log) as bridge:
             assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
-            moved.answers = lambda: moved.httpx2.Response(307, headers={"location": to})
+            moved.answers = lambda _: moved.httpx2.Response(
+                307, headers={"location": to}
+            )
             with pytest.raises(ToolError) as failed:
                 bridge.call_tool("t", "echo", {"text": "hi"})
     said, text = str(failed.value), log.read_text(encoding="utf-8")
@@ -2660,14 +2692,19 @@ JSON = "application/json"
         (
             JSON,
             '{"error": "no", "path": "/KEY"}',
-            "t gave no result: its answer is not",
+            "t gave no result: the answer was ",
         ),
         (
             "text/event-stream",
             'data: {"path": "/KEY"}\n\n',
-            "t gave no result: its answ",
+            "t gave no result: the answer was ",
         ),
         ("text/html; path=/KEY", "", "Unexpected content type: text/html"),
+        (
+            JSON,
+            '{"jsonrpc": "2.0", "id": ID, "result": {"no": "/KEY"}}',
+            "t gave no result: the answer was ",
+        ),
     ],
 )
 def test_an_answer_that_is_not_mcp_is_not_quoted(
@@ -2690,18 +2727,24 @@ def test_an_answer_that_is_not_mcp_is_not_quoted(
             moved.answers = None
             server = parse_server("t", entry, {"API_KEY": key})
             with bridge_for(server, home=home, debug_log=log) as bridge:
-                moved.answers = lambda: moved.httpx2.Response(
+                moved.answers = lambda request: moved.httpx2.Response(
                     200,
                     headers={"content-type": kind.replace("KEY", key)},
-                    text=answer.replace("KEY", key),
+                    text=answer.replace("KEY", key).replace(
+                        "ID", str(json.loads(request.content)["id"])
+                    ),
                 )
                 with pytest.raises(ToolError) as failed:
                     bridge.call_tool("t", "echo", {"text": "hi"})
             said, text = str(failed.value), log.read_text(encoding="utf-8")
             assert said.startswith(error)
             assert "abcdefgh" not in said + text and "stuvwxyz" not in said + text
-    assert ("Error parsing" in text and "(ValidationError)\n  File " in text) or (
-        "Unexpected content type: text/html\n" in text
+    assert (
+        "jsonrpc" in answer
+        or re.search(
+            r"^t: Error parsing \w+ \w+ \(ValidationError: .+\)\n  File ", text, re.M
+        )
+        or ("t: Unexpected content type: text/html\n" in text)
     )
 
 
@@ -2775,6 +2818,29 @@ def test_the_log_keeps_addresses_and_short_values_where_they_are_no_secret(
     hidden = logged(home, servers, env, said)
     assert "It said: Redirect to (address not shown) not followed\n" in hidden
     assert "127.0.0.1" not in hidden
+
+
+def test_the_log_cuts_a_servers_words_and_the_terminal_gets_no_warning(
+    home: Path,
+) -> None:
+    home.mkdir()
+    server = parse_server("a", {"url": "http://h/${KEY}"}, {"KEY": "s3cret"})
+    log = home / "debug.log"
+    with (
+        warnings.catch_warnings(record=True) as seen,
+        McpBridge(McpConfig([server]), home, debug_log=log),
+    ):
+        logger = logging.getLogger("mcp.client.streamable_http")
+        logger.warning("Unknown SSE event: /parts/of/it")
+        logger.warning("Session termination failed: /parts/of/it")
+        logger.warning("Session termination failed: 500")
+        warnings.warn("The MCP server at h ...", MCPDeprecationWarning, stacklevel=1)
+    assert seen == []
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "Unknown SSE event",
+        "Session termination failed",
+        "Session termination failed: 500",
+    ]
 
 
 def test_the_log_puts_each_name_in_once_and_the_longest_value_first(home: Path) -> None:
