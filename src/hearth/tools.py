@@ -3698,6 +3698,15 @@ def html_to_text(html: str) -> str:
     return parser.text()
 
 
+def _shows(text: str) -> bool:
+    """Whether any of a text can be seen.
+
+    White space can't, nor can control characters and invisible ones, such as
+    a zero-width space or the mark that some files begin with (a BOM).
+    """
+    return any(c.isprintable() and not c.isspace() for c in text)
+
+
 # web_fetch stops reading a response after this many bytes, or once the
 # download has taken this many seconds, and returns what it has (#81). Only
 # about 6,000 characters reach the model, so a multi-gigabyte download used
@@ -3741,18 +3750,33 @@ class WebFetchTool(Tool):
                     body += chunk
                     if len(body) >= _FETCH_MAX_BYTES:
                         del body[_FETCH_MAX_BYTES:]
-                        stopped = f"[stopped reading after {_FETCH_MAX_BYTES:,} bytes]"
+                        stopped = f"stopped reading after {_FETCH_MAX_BYTES:,} bytes"
                         break
                     if time.monotonic() > deadline:
-                        stopped = f"[stopped reading after {_FETCH_SECONDS} seconds]"
+                        stopped = f"stopped reading after {_FETCH_SECONDS} seconds"
                         break
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
         raw = bytes(body).decode(response.encoding or "utf-8", errors="replace")
         content_type = response.headers.get("content-type", "")
         text = html_to_text(raw) if "html" in content_type else raw
+        if not _shows(text):
+            # Given the address alone, the model made up what the page said
+            # (#452). This is an error, not a result: a result is marked as
+            # text someone else wrote, which the model is told not to act on.
+            # So nothing the site chose is in it, such as where it redirects.
+            if stopped:
+                why = stopped
+            elif not _shows(raw):
+                why = "the response was blank"
+            else:
+                why = "some pages only show their text in a browser"
+            raise ToolError(
+                f"found no text at {url} ({why}). Tell the user so, and do not "
+                "guess what the page says."
+            )
         if stopped:
-            text = f"{text}\n{stopped}"
+            text = f"{text}\n[{stopped}]"
         return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
 
 

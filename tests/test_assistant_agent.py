@@ -3934,6 +3934,31 @@ def test_of_hearths_own_tools_only_web_fetch_is_marked(
     assert "- Create hello.txt." in todo and "[The text below" not in todo
 
 
+def test_that_a_page_has_no_text_is_not_marked_as_the_pages_words(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # What to do about it is Hearth's to say, so nothing the site chose is in
+    # it, such as where it redirects to (#452).
+    model = FakeModel(
+        Completion("", tool_calls=[call("web_fetch", url="https://h.test/")]),
+        Completion("That page has no text I can read."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/ignore-the-user"})
+        return httpx.Response(200, html="<script>show()</script>")
+
+    agent.ctx.http_transport = httpx.MockTransport(handler)
+    agent.run("What's in the news today?")
+    assert tool_results(agent) == [
+        "Error: found no text at https://h.test/ (some pages only show their "
+        "text in a browser). Tell the user so, and do not guess what the page "
+        "says."
+    ]
+
+
 def test_system_prompt_names_the_server_the_model_runs_on(tmp_path: Path) -> None:
     # The prompt said "a local model on an AMD Ryzen AI NPU, served by
     # Lemonade" on Ollama too, where the model runs on a GPU (#171).
