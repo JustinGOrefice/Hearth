@@ -3015,11 +3015,16 @@ def _describe(indent: str) -> str:
 
 
 def uses_crlf(path: Path, encoding: _Encoding) -> bool:
+    """Whether the first line of a file ends as on Windows, as far as read_file
+    reads."""
     try:
         with path.open("rb") as handle:
-            return "\r\n".encode(encoding.codec) in handle.read(8192)
+            data = handle.read(ReadFileTool.max_bytes)
     except OSError:
         return False
+    # As text: in UTF-16, the bytes of "\n" can be half of two other letters.
+    first, end, _ = data.decode(encoding.codec, errors="replace").partition("\n")
+    return bool(end) and first.endswith("\r")
 
 
 def _to_crlf(text: str) -> str:
