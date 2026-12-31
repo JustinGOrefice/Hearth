@@ -1435,13 +1435,13 @@ def _check_calendar_tomorrow(reply: str, root: Path) -> str | None:
 
 
 _CLASH = r"(?:clash|conflict|overlap|collid|double[- ]?book)"
-_NEGATION = re.compile(
+_DENIAL = re.compile(
     r"\b(?:no|not|nothing|none|without|never)\b|n['’]t\b", re.IGNORECASE
 )
 # A clash denied within one clause: "no clash", "not clashing", "doesn't
 # overlap", "without a conflict", "nothing clashing".
 _DENIED_CLASH = re.compile(
-    rf"(?:{_NEGATION.pattern})[^.,;:!?\n—–]{{0,30}}?{_CLASH}\w*", re.IGNORECASE
+    rf"(?:{_DENIAL.pattern})[^.,;:!?\n—–]{{0,30}}?{_CLASH}\w*", re.IGNORECASE
 )
 # Words for the day's other events, and those events by name.
 _OTHERS = re.compile(
@@ -1480,7 +1480,7 @@ def _stands(sentence: str, denied: re.Match[str]) -> bool:
     the call too: "no clash" followed by the day's events, the call among
     them, still says no clash.
     """
-    if len(_NEGATION.findall(denied[0])) % 2 == 0 or _OTHERS.search(denied[0]):
+    if len(_DENIAL.findall(denied[0])) % 2 == 0 or _OTHERS.search(denied[0]):
         return False
     subject, after = sentence[: denied.start()], sentence[denied.end() :]
     if _EXCEPT_AFTER.match(after) or _EXCEPT_BEFORE.search(subject):
