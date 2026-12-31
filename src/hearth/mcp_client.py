@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
@@ -108,6 +109,9 @@ class ServerState:
     stop: asyncio.Event | None = None
     task: asyncio.Task[None] | None = None
     tokens: TokenStore | None = None
+    # The program and the folder it was started with, if a ${VAR} was put in:
+    # each as its entry has it, for an error that names it.
+    written: dict[str, str] = field(default_factory=dict)
     calls: list[_Call] = field(default_factory=list)
     # Whether a notice already said it stopped, so it is said once.
     told: bool = False
@@ -394,7 +398,7 @@ class McpBridge:
         except BaseException as exc:  # noqa: BLE001 - said in a notice instead
             if state.status != "stopped":
                 state.status = "failed"
-                state.error = describe(exc)
+                state.error = describe(exc, state)
         finally:
             state.client = None
             if state.status == "running":
@@ -422,6 +426,10 @@ class McpBridge:
             command = config.command
             if os.path.dirname(command):  # else a name, for the PATH
                 command = str(folder / command)
+            if in_folder := config.has_variable("cwd"):
+                state.written[str(folder)] = config.entry["cwd"]
+            if in_folder or config.has_variable("command"):
+                state.written[command] = config.entry["command"]
             params = StdioServerParameters(
                 command=command,
                 args=config.args,
@@ -789,13 +797,20 @@ def _closest(name: str, offered: list[str]) -> str | None:
 # The SDK's errors that go on to give what the browser came back with, which
 # anything that can reach the listener may have written.
 _REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+# The SDK's errors that quote the address a server gave. That can hold the value
+# of a ${VAR} in the url: a server often repeats the path it was asked for.
+_ADDRESS_ERRORS = re.compile(
+    r"Protected resource .+ does not match expected |Redirect to .+ not followed"
+)
 
 
-def describe(exc: BaseException) -> str:
+def describe(exc: BaseException, state: ServerState | None = None) -> str:
     """One line for why a server failed, from inside the task groups that
     anyio wraps errors in. Never a header's or a token's value."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
+    if isinstance(exc, OSError) and state and exc.filename in state.written:
+        exc.filename = state.written[exc.filename]
     if isinstance(exc, LoginNeeded | LoginRefused):
         return str(exc)
     if isinstance(exc, FileNotFoundError):
@@ -823,4 +838,9 @@ def describe(exc: BaseException) -> str:
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
     if isinstance(exc, OAuthFlowError) and text.startswith(_REDIRECT_ERRORS):
         text = text.partition(":")[0]
+    if state and state.config.has_variable("url") and _ADDRESS_ERRORS.match(text):
+        return (
+            "it says that it is at another address than the url in its entry. That "
+            "address is not shown, as the url has a ${VAR} in it"
+        )
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
