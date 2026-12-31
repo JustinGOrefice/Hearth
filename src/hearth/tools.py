@@ -2780,7 +2780,10 @@ def _indent_pattern(old: str) -> re.Pattern[str] | None:
         return None
     common = _shared_indent(lines)
     start, end = _pattern_ends(old)
-    body = (_LINE_BREAK + r"\1").join(re.escape(line[len(common) :]) for line in lines)
+    # In a group of its own: a line can begin with a digit (#435).
+    body = (_LINE_BREAK + r"(?:\1)").join(
+        re.escape(line[len(common) :]) for line in lines
+    )
     return re.compile(start + r"^([ \t]*)" + body + end, re.MULTILINE)
 
 
@@ -3012,11 +3015,16 @@ def _describe(indent: str) -> str:
 
 
 def uses_crlf(path: Path, encoding: _Encoding) -> bool:
+    """Whether the first line of a file ends as on Windows, as far as read_file
+    reads."""
     try:
         with path.open("rb") as handle:
-            return "\r\n".encode(encoding.codec) in handle.read(8192)
+            data = handle.read(ReadFileTool.max_bytes)
     except OSError:
         return False
+    # As text: in UTF-16, the bytes of "\n" can be half of two other letters.
+    first, end, _ = data.decode(encoding.codec, errors="replace").partition("\n")
+    return bool(end) and first.endswith("\r")
 
 
 def _to_crlf(text: str) -> str:

@@ -1118,6 +1118,36 @@ def test_edit_and_write_keep_windows_line_endings(ctx: ToolContext) -> None:
     assert (ctx.cwd / "unix.txt").read_bytes() == b"a\nb\n"
 
 
+@pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize("length", [1, 8191, 8192, 9000, 100_000])
+def test_write_keeps_the_line_endings_after_a_long_first_line(
+    ctx: ToolContext, length: int, line_end: str, codec: str
+) -> None:
+    # Only the first 8,192 bytes were looked at (#437).
+    path = ctx.cwd / "wide.csv"
+    path.write_bytes(f"{'x' * length}{line_end}1,2{line_end}".encode(codec))
+    WriteFileTool().run({"path": "wide.csv", "content": "a\nb\n"}, ctx)
+    assert path.read_bytes().decode(codec) == f"a{line_end}b{line_end}"
+
+
+def test_write_takes_the_first_line_ending_of_a_file(ctx: ToolContext) -> None:
+    path = ctx.cwd / "mixed.txt"
+    # In UTF-16 the bytes of a line ending also stand inside two other letters.
+    for before, after in [
+        (b"one\ntwo\r\n", b"a\nb\n"),
+        (b"one\r\ntwo\n", b"a\r\nb\r\n"),
+        (b"no end", b"a\nb\n"),
+        (
+            "\ufeff\u0a00\u0d00\r\n".encode("utf-16-le"),
+            "\ufeffa\r\nb\r\n".encode("utf-16-le"),
+        ),
+    ]:
+        path.write_bytes(before)
+        WriteFileTool().run({"path": "mixed.txt", "content": "a\nb\n"}, ctx)
+        assert path.read_bytes() == after
+
+
 @pytest.mark.parametrize(
     ("given", "plain"),
     [
@@ -1611,6 +1641,27 @@ def test_edit_with_extra_indentation_does_what_an_exact_edit_does(
     )
     assert "matched ignoring indentation" in out
     assert path.read_bytes().decode() == exact
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize("start", ["19 b", "1. b", "0", "777", "\\1 b", "g<1> b"])
+def test_edit_with_extra_indentation_takes_lines_that_begin_with_a_digit(
+    ctx: ToolContext, start: str, line_end: str
+) -> None:
+    # The digits were read as part of the pattern's group number (#435).
+    text = f"list:\n  a\n  {start}\n  c\n".replace("\n", line_end)
+    path = ctx.cwd / "notes.md"
+    path.write_bytes(text.encode())
+    out = EditFileTool().run(
+        {
+            "path": "notes.md",
+            "old_text": f"    a\n    {start}\n",
+            "new_text": f"    a\n    2 more\n    {start}\n",
+        },
+        ctx,
+    )
+    assert "matched ignoring indentation" in out
+    assert path.read_bytes().decode() == text.replace("  a", f"  a{line_end}  2 more")
 
 
 DOC = '    """Read sales rows as dicts: region (str) and amount (float)."""\n'
