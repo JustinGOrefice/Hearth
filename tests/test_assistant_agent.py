@@ -3570,7 +3570,7 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
         "new_text": "b",
         "replace_all": True,
     }
-    # Long only as a whole: there is no one text to take out of it.
+    # The result of a todo_write may be gone: the plan stays in the call.
     assert todo == sent[1].to_message() and odd == {"id": "odd"}
     # What does not parse cannot be shortened, so the note stands for all of it.
     assert sent_arguments(trimmed[6]) == {"removed": ARGUMENT_REMOVED}
@@ -3579,6 +3579,39 @@ def test_trimming_a_call_leaves_what_is_not_long_text(
     assert messages[2]["tool_calls"][0] == sent[0].to_message()
     # Trimmed again on the next step, it comes out the same.
     assert agent._fit_context(trimmed) == trimmed
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {f"key{n}": "some value" for n in range(300)},
+        [{"name": f"row {n}", "size": n} for n in range(300)],
+    ],
+)
+def test_trimming_shortens_content_sent_as_an_object(
+    settings: Settings, tmp_path: Path, content: Any
+) -> None:
+    # A .json file's content sent as an object went again with every later
+    # request, where the same content sent as text did not (#423).
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    agent.context_tokens = 2048 + settings.max_tokens + 5000
+    small = {"indent": 2, "sort": True}
+    messages = writes(4, "")
+    for n in range(4):
+        written = call(
+            "write_file", f"c{n}", path=f"m{n}.json", content=content, options=small
+        )
+        messages[2 + 2 * n]["tool_calls"] = [written.to_message()]
+
+    trimmed = agent._fit_context(messages)
+
+    first = {"path": "m0.json", "content": ARGUMENT_REMOVED, "options": small}
+    assert sent_arguments(trimmed[2]) == first
+    # The newest calls keep theirs, and so does the stored history.
+    assert sent_arguments(trimmed[8])["content"] == content
+    assert sent_arguments(messages[2])["content"] == content
+    # Sent back by the model, the note is refused as it is for text.
+    assert agent._copies_note(first)
 
 
 def trimmed_once(agent: Agent) -> Agent:

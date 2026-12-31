@@ -2434,6 +2434,12 @@ class Agent:
         return estimate_tokens(messages) <= budget
 
 
+def _is_long(value: Any) -> bool:
+    """Whether an argument, as text or as JSON, is worth a note in its place."""
+    text = value if isinstance(value, str) else json.dumps(value)
+    return len(text) > COMPACT_OVER
+
+
 def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
     """An assistant message's tool call, with a note for each long argument.
 
@@ -2456,14 +2462,16 @@ def _without_long_text(call: dict[str, Any]) -> dict[str, Any]:
         # like something the model could send.
         shortened = {"removed": ARGUMENT_REMOVED}
     else:
+        # A plan stays: its result goes first, and then this is the only copy.
+        plan = function.get("name") == "todo_write"
         shortened = {
             key: ARGUMENT_REMOVED
-            if isinstance(value, str) and len(value) > COMPACT_OVER
+            if _is_long(value) and not (plan and isinstance(value, list))
             else value
             for key, value in arguments.items()
         }
         if shortened == arguments:
-            return call  # long only in total, or in a list: nothing to take out
+            return call  # long only in total: nothing to take out
     return {**call, "function": {**function, "arguments": json.dumps(shortened)}}
 
 
