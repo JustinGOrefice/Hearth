@@ -25,6 +25,8 @@ _HEARTH_KEYS = {
     "instructions", "enabled", "auth", "client_id", "client_secret", "scopes",
     "timeout", "start_timeout",
 }  # fmt: skip
+# Those a ${VAR} is put in for.
+_EXPANDED = (*_STDIO_KEYS, *_HTTP_KEYS, "client_id", "client_secret")
 # `type` is written by some clients ("stdio", "http", "streamable-http"). The
 # old HTTP+SSE transport, deprecated since protocol version 2025-03-26, is not
 # offered. Not a set, which cannot look up a list or an object given as `type`.
@@ -83,6 +85,8 @@ class ServerConfig:
     # The entry as the file has it, with each ${VAR} left in. What is shown
     # comes from here: the values above can hold a token.
     entry: dict[str, Any] = field(default_factory=dict, repr=False)
+    # What was put in for each ${VAR}, by name: to keep out of errors and the log.
+    variables: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def transport(self) -> str:
@@ -250,6 +254,10 @@ def parse_server(name: str, entry: Any, env: Mapping[str, str]) -> ServerConfig:
         server.timeout = _seconds(entry, "timeout")
     if "start_timeout" in entry:
         server.start_timeout = _seconds(entry, "start_timeout")
+    expanded = str([entry[key] for key in _EXPANDED if key in entry])
+    # Not every name is set: nothing is put in for one in a header's own name.
+    names = _VARIABLE.findall(expanded)
+    server.variables = {name: env[name] for name in names if name in env}
     return server
 
 
