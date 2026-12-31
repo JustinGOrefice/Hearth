@@ -144,6 +144,13 @@ def test_a_headers_value_is_one_a_header_can_hold(tmp_path: Path) -> None:
     assert "s3cret" not in config.errors[0]
 
 
+def test_a_variable_in_the_name_of_a_header_is_left_as_it_is() -> None:
+    entry = {"url": "http://h/mcp", "headers": {"X-${UNSET}": "${TOKEN}"}}
+    server = parse_server("home", entry, {"TOKEN": "s3cret"})
+    assert server.headers == {"X-${UNSET}": "s3cret"}
+    assert server.variables == {"TOKEN": "s3cret"}
+
+
 def test_an_unset_variable_names_the_server_key_and_variable(tmp_path: Path) -> None:
     path = write_config(
         tmp_path,
