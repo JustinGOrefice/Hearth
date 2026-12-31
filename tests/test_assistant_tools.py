@@ -3351,6 +3351,80 @@ def test_web_fetch_stops_reading_after_the_deadline(
     assert out.endswith("[stopped reading after -1 seconds]")
 
 
+BLANK = "the response was blank"
+BROWSER = "some pages only show their text in a browser"
+BUILT = "<html><head><title>T</title></head><body><script>show()</script></body></html>"
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "why"),
+    [
+        ("text/html", "", BLANK),
+        ("application/json", "", BLANK),
+        ("application/json", " \r\n\t ", BLANK),
+        ("application/json", "\ufeff", BLANK),
+        ("text/plain", "\0\0", BLANK),
+        ("text/html", BUILT, BROWSER),
+        ("text/html", f"\ufeff{BUILT}", BROWSER),
+        ("text/html", "<p>&nbsp;</p>", BROWSER),
+        ("text/html", "<div id='app'>&#8203;</div>", BROWSER),
+    ],
+)
+def test_web_fetch_says_when_there_is_no_text(
+    ctx: ToolContext, content_type: str, body: str, why: str
+) -> None:
+    # The address alone came back, and Qwen3.5-4B-NPU made up twelve headlines
+    # for a news site (#452).
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body.encode(), headers={"content-type": content_type}
+        )
+    )
+    with pytest.raises(ToolError) as failed:
+        WebFetchTool().run({"url": "https://example.test/"}, ctx)
+    assert str(failed.value) == (
+        f"found no text at https://example.test/ ({why}). Tell the user so, and "
+        "do not guess what the page says."
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit", "value", "why"),
+    [
+        ("_FETCH_MAX_BYTES", 10_000, "stopped reading after 10,000 bytes"),
+        ("_FETCH_SECONDS", -1, "stopped reading after -1 seconds"),
+    ],
+)
+def test_web_fetch_says_when_it_stopped_before_any_text(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, limit: str, value: int, why: str
+) -> None:
+    # What #452 fetched: more script than is read, and the text after it.
+    monkeypatch.setattr(f"hearth.tools.{limit}", value)
+
+    def body() -> Iterator[bytes]:
+        yield b"<body><script>" + b"x" * 5_000
+        yield b"x" * 5_000 + b"</script><p>News</p>"
+
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body(), headers={"content-type": "text/html"}
+        )
+    )
+    with pytest.raises(ToolError, match=re.escape(f"({why}). Tell the user so")):
+        WebFetchTool().run({"url": "https://example.test/"}, ctx)
+
+
+@pytest.mark.parametrize("text", ["Loading...", ".", "\ufeffa\u200bb"])
+def test_web_fetch_returns_a_page_with_little_text(ctx: ToolContext, text: str) -> None:
+    # How much text is too little is not known, so none of it is judged. The
+    # invisible characters in it stay too.
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, html=f"<p>{text}</p><script>1</script>")
+    )
+    out = WebFetchTool().run({"url": "https://example.test/"}, ctx)
+    assert out == f"[https://example.test/]\n{text}"
+
+
 def test_web_fetch_decodes_the_declared_charset(ctx: ToolContext) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

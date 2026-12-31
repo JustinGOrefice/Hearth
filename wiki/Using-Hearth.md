@@ -294,10 +294,16 @@ model sets one) is stopped along with everything it started. Password prompts
 from `sudo`, `ssh` or `git` work as in a terminal.
 
 **Web pages.** `web_fetch` reads at most the first 2 MB of a response and
-stops after 60 seconds, then returns what it has with a line saying where it
-stopped. Only about 6,000 characters reach the model anyway, so a large
+stops after 60 seconds, then returns the text it has with a line saying where
+it stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
 no longer hold the step up for ever.
+
+When it finds no text at all, the step fails with "found no text", and with
+the reason where that is known: the response was blank, or reading stopped at
+one of those two limits. The model is told to say so to you, and not to guess
+what the page says. Some pages only show their text in a browser, because
+scripts put it there, and `web_fetch` does not run scripts.
 
 **PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
 PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text
