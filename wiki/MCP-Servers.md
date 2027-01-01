@@ -133,8 +133,9 @@ on the other server instead.
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
 - A call whose result does not fit the `outputSchema` the server gives for the
-  tool ends as an error too. It says that the call did run, and holds the part
-  that does not fit, cut to length as any result is.
+  tool ends as an error too. It says that the call did run and why the result
+  does not fit, and holds the part that does not, cut to length as any result
+  is.
 - Text in a result is passed on, with a short name in place of each very long
   id (see [Long ids](#long-ids)); an image or audio is a short
   `[image omitted]` note.

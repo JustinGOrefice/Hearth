@@ -903,11 +903,11 @@ class McpBridge:
         except RuntimeError as exc:
             if (unfit := _unfit(exc, tool)) is None:
                 raise
-            what, part = unfit
+            why, part = unfit
             raise CallError(
-                f"the MCP server {state.config.name} did run {tool}, but the result "
-                "does not fit what the server says this tool returns: check before "
-                f"calling it again. {what}",
+                f"{state.config.name} did run {tool}, but the result does not fit its "
+                f"outputSchema ({why}): check before calling it again"
+                + (". What does not fit: " if part else ""),
                 part,
                 ran=True,
             ) from None
@@ -1065,22 +1065,27 @@ def _wants_an_answer(exc: MCPError) -> bool:
 
 
 def _unfit(exc: RuntimeError, tool: str) -> tuple[str, str] | None:
-    """What is wrong with a result that the SDK refused as it does not fit the
-    tool's outputSchema, and the part that does not fit (#494). None for any other
+    """Why the SDK refused a result that does not fit the tool's outputSchema, in
+    the schema's words, and the part that does not fit (#494). None for any other
     error: only the words tell them apart."""
-    said, wrong = str(exc), exc.__cause__
+    said = str(exc)
+    wrong: Any = exc.__cause__  # jsonschema's error
     missing = "has an output schema but did not return structured content"
     if said == f"Tool {tool} {missing}":
-        return "It has no structured content.", ""
+        return "no structured content", ""
     if not said.startswith(f"Invalid structured content returned by tool {tool}: "):
         return None
-    if wrong is None or not hasattr(wrong, "instance"):  # the part, in jsonschema's
+    if not hasattr(wrong, "instance"):
         return None
-    part = wrong.instance
-    if not isinstance(part, str):
-        # The words quote it as Python writes it. In JSON a long id is shortened.
-        part = json.dumps(part, ensure_ascii=False, indent=1)
-    return "What does not fit: ", part
+    why, part = wrong.validator or "not allowed", wrong.instance
+    if why == "type":
+        why += f": {wrong.validator_value}"
+    elif why == "required":  # this message does not quote the result
+        why = wrong.message
+    # In the field it stands in: in JSON, a long id there gets its short name.
+    if fields := [step for step in wrong.absolute_path if isinstance(step, str)]:
+        part = {fields[-1]: part}
+    return why, json.dumps(part, ensure_ascii=False, indent=1)
 
 
 def _open_log(path: Path | None) -> TextIO:

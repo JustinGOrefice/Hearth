@@ -639,7 +639,7 @@ def test_results_are_joined_text() -> None:
 def test_an_error_result_raises_tool_error() -> None:
     with pytest.raises(ToolError, match="no such light"):
         result_text([{"type": "text", "text": "no such light"}], None, True)
-    with pytest.raises(ToolError, match="reported an error"):
+    with pytest.raises(CallError, match="reported an error"):  # Hearth's words
         result_text([], None, True)
 
 

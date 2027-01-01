@@ -273,7 +273,7 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
 ) -> None:
     with bridge_for(stdio(), home=home) as bridge:
         version = bridge.version
-        with pytest.raises(ToolError, match="stopped during the call"):
+        with pytest.raises(CallError, match="stopped during the call"):
             bridge.list_tools()["t_die"].run({}, ctx)
         assert bridge.version > version
         assert bridge.list_tools() == {}
@@ -433,7 +433,7 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
 def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) -> None:
     with bridge_for(stdio(timeout=1), home=home) as bridge:
         slow = bridge.list_tools()["t_slow"]
-        with pytest.raises(ToolError, match="did not answer within 1 seconds"):
+        with pytest.raises(CallError, match="did not answer within 1 seconds"):
             slow.run({"seconds": 30}, ctx)
         # The server goes on answering, within the usual limit: on a busy
         # laptop one answer can take more than the 1 s the slow call had.
@@ -598,7 +598,7 @@ def test_with_nobody_to_ask_the_server_is_not_told_hearth_can_and_the_model_hear
     tool = "send" if mode == "auto" else "colour"
     with bridge_for(stdio(), home=home) as bridge:
         assert bridge.call_tool("t", "can_ask", {}) == "false"
-        with pytest.raises(ToolError, match="nobody can answer it here") as error:
+        with pytest.raises(CallError, match="nobody can answer it here") as error:
             bridge.call_tool("t", tool, {"to": "ana@example.com"})
         assert f"t asks the user a question before it runs {tool}" in str(error.value)
         assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
@@ -750,7 +750,7 @@ def test_a_login_signs_in_where_the_server_lists_its_tools_to_anyone(
         server = oauth_entry(url)
         with bridge_for(server, home=home) as bridge:
             assert "mail_echo" in bridge.list_tools()
-            with pytest.raises(ToolError, match="run `hearth mcp login mail`"):
+            with pytest.raises(CallError, match="run `hearth mcp login mail`"):
                 bridge.call_tool("mail", "echo", {"text": "hi"})
         login(server, home)
         assert len(opened) == 1 and "/authorize?" in opened[0]
@@ -2720,7 +2720,7 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
         moved.patch(monkeypatch)
         with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
             moved.answers = answers
-            with pytest.raises(ToolError) as failed:
+            with pytest.raises(CallError) as failed:
                 bridge.call_tool("t", "echo", {"text": "hi"})
     said = str(failed.value)
     assert said.startswith("t gave no result: the answer was not a tool's result (")
@@ -2731,51 +2731,77 @@ def test_a_result_that_does_not_fit_the_tools_own_schema_is_cut(
     home: Path, monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
 ) -> None:
     # The SDK checks it against the outputSchema, and its RuntimeError quotes
-    # all of it (#494), as Python writes it: a long id has a short name in JSON.
-    whole = made_up_id(1)
-    unfit: list[Any] = [["x" * 9000 + "END"], [{"id": whole}], "From: Dana\nHi"]
-    results: list[dict[str, Any]] = [
-        *({"content": [], "structuredContent": {"result": part}} for part in unfit),
-        {"content": [{"type": "text", "text": "hi"}]},
-    ]
+    # all of it (#494).
+    whole, number = made_up_id(1), {"type": "integer"}
+    fields = {
+        "mail": {"type": "array"},
+        "id": number,
+        "ids": {"type": "array", "items": number},
+        "note": {"minLength": 1},
+        "box": {"required": ["total"], "properties": {"id": number}},
+        "gone": False,
+    }
+    results: list[dict[str, Any]] = []
 
     def answers(request: Any) -> Any:
-        ident = json.loads(request.content)["id"]
-        result = {"resultType": "complete", **results.pop(0)}
-        body = {"jsonrpc": "2.0", "id": ident, "result": result}
+        asked = json.loads(request.content or "{}")
+        if asked.get("method") == "tools/list":
+            schema = {"type": "object", "properties": fields}
+            tool = {"name": "read", "inputSchema": {"type": "object"}}
+            result = {"tools": [tool | {"outputSchema": schema}]}
+            result |= {"ttlMs": 0, "cacheScope": "private"}
+        elif asked.get("method") == "tools/call":
+            result = {"content": [], **results.pop(0)}
+        else:
+            return None
+        result["resultType"] = "complete"
+        body = {"jsonrpc": "2.0", "id": asked["id"], "result": result}
         return moved.httpx2.Response(200, json=body)
 
-    ran = (
-        "the MCP server t did run echo, but the result does not fit what the "
-        "server says this tool returns: check before calling it again. "
-    )
+    def refused(**result: Any) -> tuple[str, str]:
+        results.append(result)
+        with pytest.raises(CallError) as failed:
+            read.run({}, ctx)
+        start = "t did run read, but the result does not fit its outputSchema ("
+        end = "): check before calling it again"
+        assert failed.value.ran and failed.value.own.startswith(start)
+        why, _, rest = failed.value.own.removeprefix(start).partition(end)
+        assert rest == (". What does not fit: " if failed.value.quoted else "")
+        return why, failed.value.quoted
+
     with http_server() as url:
         moved = Moved(url)
         moved.patch(monkeypatch)
+        moved.answers = answers
         with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
-            echo = bridge.list_tools()["t_echo"]
-            moved.answers = answers
-            with pytest.raises(CallError) as failed:
-                echo.run({"text": "hi"}, ctx)
-            assert failed.value.ran and failed.value.own == f"{ran}What does not fit: "
-            assert failed.value.quoted.startswith('[\n "xxx')
-            assert failed.value.quoted.endswith('END"\n]')
-            assert "characters omitted" in failed.value.quoted
-            assert len(str(failed.value)) < ctx.output_limit + 400
-            with pytest.raises(CallError) as failed:
-                echo.run({"text": "hi"}, ctx)
-            [shown] = json.loads(failed.value.quoted)
-            assert shown["id"].startswith(PREFIX) and whole not in str(failed.value)
-            assert ctx.short_ids.restore("t", shown) == {"id": whole}
-            with pytest.raises(CallError) as failed:
-                bridge.list_tools()["t_add"].run({"a": 1, "b": 2}, ctx)
-            assert failed.value.quoted == "From: Dana\nHi"
-            with pytest.raises(CallError) as failed:
-                echo.run({"text": "hi"}, ctx)
-            assert str(failed.value) == f"{ran}It has no structured content."
-            assert failed.value.ran and not failed.value.quoted
-            moved.answers = None
-            assert echo.run({"text": "hi"}, ctx) == "echo: hi"
+            read = bridge.list_tools()["t_read"]
+            why, part = refused(structuredContent={"mail": "x" * 9000 + "END"})
+            assert why == "type: array" and len(part) < ctx.output_limit + 100
+            assert part.startswith('{\n "mail": "xxx') and part.endswith('END"\n}')
+            assert "characters omitted" in part
+            # Why, and the field: the value alone would be "null", or nothing.
+            for field, value, rule in (
+                ("mail", None, "type: array"),
+                ("note", "", "minLength"),
+                ("box", {"id": 1}, "'total' is a required property"),
+            ):
+                why, part = refused(structuredContent={"id": 1, field: value})
+                assert (why, json.loads(part)) == (rule, {field: value})
+            # A long id has a short name there, as in a result.
+            for result in (
+                {"id": whole},
+                {"ids": [whole]},
+                {"box": {"id": whole, "total": 1}},
+            ):
+                ctx.short_ids.clear()  # one that has a name gets it anywhere
+                _, part = refused(structuredContent=result)
+                [shown] = json.loads(part).values()
+                assert shown.startswith(PREFIX) and whole not in part
+                assert ctx.short_ids.restore("t", {"id": shown}) == {"id": whole}
+            assert refused(structuredContent={"gone": 1}) == ("not allowed", "1")
+            assert refused() == ("no structured content", "")
+            results.append({"structuredContent": {"id": 1}})
+            assert json.loads(read.run({}, ctx)) == {"id": 1}
 
 
 def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
@@ -2796,8 +2822,14 @@ def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
         bridge.servers["t"] = state
         assert isinstance(fails(), CallError)  # not running
         state.client, state.status = Fails(), "running"  # type: ignore[assignment]
-        error: Exception = mcp_client.MCPError(code=-32603, message="robots.txt")
-        assert type(fails()) is ToolError
+        error: Exception
+        for code in (-32603, -32600):  # the SDK has errors of its own with the last
+            error = mcp_client.MCPError(code=code, message="robots.txt")
+            assert type(fails()) is ToolError
+        # Hearth says this one in words of its own.
+        text = "Failed to parse JSON response: 1 validation error for robots.txt"
+        error = mcp_client.MCPError(code=-32700, message=text)
+        assert isinstance(fails(), CallError)
         # Any other error the SDK raises stays as it is.
         error = RuntimeError("Invalid schema for tool echo: 5")
         assert fails() is error
@@ -2863,7 +2895,7 @@ def test_a_redirect_error_does_not_quote_what_a_variable_holds(
 
 class Moved:
     """Hands requests on to a real server, until it is told to answer them
-    itself, as from a server that has moved."""
+    itself, as from a server that has moved. One with no answer goes on."""
 
     def __init__(self, url: str) -> None:
         self.httpx2 = mcp_client.httpx2
@@ -2876,8 +2908,8 @@ class Moved:
         return self.real(**{**kwargs, "transport": transport})
 
     async def answer(self, request: Any) -> Any:
-        if self.answers:
-            return self.answers(request)
+        if self.answers and (answer := self.answers(request)):
+            return answer
         request.url = self.httpx2.URL(self.url)
         request.headers["host"] = request.url.netloc.decode()
         return await self.inner.handle_async_request(request)
