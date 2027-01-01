@@ -269,7 +269,7 @@ Small models waste steps in a few regular ways, and the agent handles each:
   about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
   25 were one call, though from its second time on the result said that this
   exact call had failed and not to repeat it. Now, when the same call has
-  failed three times in a row, the model gets a message like one from you: to
+  failed three times in a request, the model gets a message like one from you: to
   read what the error says is wrong, and to make another call or say what it
   tried. If the same call comes yet again, the request ends with a note that
   names the tool and quotes the last error. No model has been run with that
@@ -277,7 +277,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   same way (refused, say, or an error from the tool). The error's words may
   change, since some hold the time left until a reminder.
   Failed calls that differ are not counted, so a model can correct an edit
-  step by step, and any other call in between starts the count again. A
+  step by step. Other calls in between do not start the count again: two
+  calls that fail in turn, or a failing edit with a read that works between
+  each try, are stopped the same way (#404). Only the same call working, or
+  failing in another way, starts its count again. A
   command that ends with an exit code other than 0 is a result, not a failed
   call: with the same output each time, and nothing in between, it is a
   repeated call. Calls to MCP servers' tools and calls cut off by the token
