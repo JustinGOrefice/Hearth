@@ -1144,6 +1144,36 @@ def test_the_next_message_carries_on_the_same_run(
                                "carrying on the conversation")  # fmt: skip
 
 
+def test_a_cd_leaves_the_instructions_of_the_agents_folder(
+    serve, tmp_path: Path
+) -> None:
+    # The next message carries on in the folder the cd led to (#496).
+    (tmp_path / "HEARTH.md").write_text("Never push.")
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    (vendor / "AGENTS.md").write_text("Always push.")
+    seen: list[dict] = []
+    replies = in_turn(
+        step("", ("bash", {"command": "cd vendor"})), step("Done."), step("Hi.")
+    )
+    client = serve(
+        lemonade(replies, seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    question = {"role": "user", "content": "Look around."}
+    first = said(ask_agent(client, messages=[question]))
+    answered = {"role": "assistant", "content": first}
+    hello = {"role": "user", "content": "Hello."}
+    assert said(ask_agent(client, messages=[question, answered, hello])) == "Hi."
+    assert len(seen) == 3
+    assert [m["role"] for m in seen[2]["messages"]].count("tool") == 1
+    for sent in seen:
+        system = sent["messages"][0]["content"]
+        assert system.endswith("Project instructions from HEARTH.md:\nNever push.")
+    assert f"- Working directory: {vendor.resolve()}\n" in system
+
+
 def test_an_edited_or_regenerated_message_starts_a_new_run(
     serve, tmp_path: Path
 ) -> None:

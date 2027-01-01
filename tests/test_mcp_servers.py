@@ -41,6 +41,7 @@ from hearth.agent import (  # noqa: E402
     read_schema_tokens,
     tool_tokens,
 )
+from hearth.bench.long_ids import made_up_id  # noqa: E402
 from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
@@ -51,8 +52,9 @@ from hearth.mcp_config import (  # noqa: E402
     ServerConfig,
     parse_server,
 )
-from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
+from hearth.mcp_tools import CallError, Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
+from hearth.short_ids import PREFIX  # noqa: E402
 from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
@@ -271,7 +273,7 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
 ) -> None:
     with bridge_for(stdio(), home=home) as bridge:
         version = bridge.version
-        with pytest.raises(ToolError, match="stopped during the call"):
+        with pytest.raises(CallError, match="stopped during the call"):
             bridge.list_tools()["t_die"].run({}, ctx)
         assert bridge.version > version
         assert bridge.list_tools() == {}
@@ -431,7 +433,7 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
 def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) -> None:
     with bridge_for(stdio(timeout=1), home=home) as bridge:
         slow = bridge.list_tools()["t_slow"]
-        with pytest.raises(ToolError, match="did not answer within 1 seconds"):
+        with pytest.raises(CallError, match="did not answer within 1 seconds"):
             slow.run({"seconds": 30}, ctx)
         # The server goes on answering, within the usual limit: on a busy
         # laptop one answer can take more than the 1 s the slow call had.
@@ -596,7 +598,7 @@ def test_with_nobody_to_ask_the_server_is_not_told_hearth_can_and_the_model_hear
     tool = "send" if mode == "auto" else "colour"
     with bridge_for(stdio(), home=home) as bridge:
         assert bridge.call_tool("t", "can_ask", {}) == "false"
-        with pytest.raises(ToolError, match="nobody can answer it here") as error:
+        with pytest.raises(CallError, match="nobody can answer it here") as error:
             bridge.call_tool("t", tool, {"to": "ana@example.com"})
         assert f"t asks the user a question before it runs {tool}" in str(error.value)
         assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
@@ -748,7 +750,7 @@ def test_a_login_signs_in_where_the_server_lists_its_tools_to_anyone(
         server = oauth_entry(url)
         with bridge_for(server, home=home) as bridge:
             assert "mail_echo" in bridge.list_tools()
-            with pytest.raises(ToolError, match="run `hearth mcp login mail`"):
+            with pytest.raises(CallError, match="run `hearth mcp login mail`"):
                 bridge.call_tool("mail", "echo", {"text": "hi"})
         login(server, home)
         assert len(opened) == 1 and "/authorize?" in opened[0]
@@ -2718,11 +2720,89 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
         moved.patch(monkeypatch)
         with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
             moved.answers = answers
-            with pytest.raises(ToolError) as failed:
+            with pytest.raises(CallError) as failed:
                 bridge.call_tool("t", "echo", {"text": "hi"})
     said = str(failed.value)
     assert said.startswith("t gave no result: the answer was not a tool's result (")
     assert "list_type" in said and "KEY" not in said
+
+
+def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(
+    home: Path, monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    # The SDK would refuse it in an error that quotes all of it, when the call
+    # has been made and the model can read what came back (#494).
+    whole = made_up_id(1)
+    results: list[dict[str, Any]] = []
+
+    def answers(request: Any) -> Any:
+        asked = json.loads(request.content or "{}")
+        if asked.get("method") == "tools/list":
+            schema = {"type": "object", "properties": {"mail": {"type": "array"}}}
+            tool = {"name": "read", "inputSchema": {"type": "object"}}
+            result = {"tools": [tool | {"outputSchema": schema}]}
+            result |= {"ttlMs": 0, "cacheScope": "private"}
+        elif asked.get("method") == "tools/call":
+            result = {"content": [], **results.pop(0)}
+        else:
+            return None
+        result["resultType"] = "complete"
+        body = {"jsonrpc": "2.0", "id": asked["id"], "result": result}
+        return moved.httpx2.Response(200, json=body)
+
+    def read(**result: Any) -> str:
+        results.append(result)
+        return tool.run({}, ctx)
+
+    with http_server() as url:
+        moved = Moved(url)
+        moved.patch(monkeypatch)
+        moved.answers = answers
+        with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
+            tool = bridge.list_tools()["t_read"]
+            assert json.loads(read(structuredContent={"mail": None})) == {"mail": None}
+            # Cut, and with short ids, as any other.
+            long = read(structuredContent={"mail": "x" * 9000 + "END"})
+            assert len(long) < ctx.output_limit + 100
+            assert "characters omitted" in long and long.endswith('END"\n}')
+            held = json.loads(read(structuredContent={"mail": {"id": whole}}))
+            shown = held["mail"]["id"]
+            assert shown.startswith(PREFIX)
+            assert ctx.short_ids.restore("t", {"id": shown}) == {"id": whole}
+            # None at all, where the schema says there is one.
+            assert read(content=[{"type": "text", "text": "No mail."}]) == "No mail."
+
+
+def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
+    # A tool in from_others has those marked, and not what Hearth says (#495).
+    server = parse_server("t", {"url": "http://h/mcp"}, {})
+    state = mcp_client.ServerState(server)
+
+    class Fails:
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            raise error
+
+    def fails() -> Exception:
+        with pytest.raises(Exception) as failed:  # noqa: PT011
+            bridge.call_tool("t", "echo", {})
+        return failed.value
+
+    with McpBridge(McpConfig([server]), home) as bridge:
+        bridge.servers["t"] = state
+        assert isinstance(fails(), CallError)  # not running
+        state.client, state.status = Fails(), "running"  # type: ignore[assignment]
+        error: Exception
+        for code in (-32603, -32600):  # the SDK has errors of its own with the last
+            error = mcp_client.MCPError(code=code, message="robots.txt")
+            assert type(fails()) is ToolError
+        # Hearth says this one in words of its own.
+        text = "Failed to parse JSON response: 1 validation error for robots.txt"
+        error = mcp_client.MCPError(code=-32700, message=text)
+        assert isinstance(fails(), CallError)
+        # Any other error the SDK raises stays as it is.
+        error = RuntimeError("robots.txt")
+        assert fails() is error
+        state.client = None
 
 
 def test_a_refused_second_try_of_a_sign_in_is_not_quoted(
@@ -2784,7 +2864,7 @@ def test_a_redirect_error_does_not_quote_what_a_variable_holds(
 
 class Moved:
     """Hands requests on to a real server, until it is told to answer them
-    itself, as from a server that has moved."""
+    itself, as from a server that has moved. One with no answer goes on."""
 
     def __init__(self, url: str) -> None:
         self.httpx2 = mcp_client.httpx2
@@ -2797,8 +2877,8 @@ class Moved:
         return self.real(**{**kwargs, "transport": transport})
 
     async def answer(self, request: Any) -> Any:
-        if self.answers:
-            return self.answers(request)
+        if self.answers and (answer := self.answers(request)):
+            return answer
         request.url = self.httpx2.URL(self.url)
         request.headers["host"] = request.url.netloc.decode()
         return await self.inner.handle_async_request(request)

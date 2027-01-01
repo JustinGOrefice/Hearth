@@ -62,6 +62,7 @@ from .mcp_auth import (
 )
 from .mcp_config import McpConfig, ServerConfig
 from .mcp_tools import (
+    CallError,
     Form,
     FormAnswer,
     FormError,
@@ -98,7 +99,7 @@ class _Deadline(Exception):
     """A call ran out of its time limit (not a TimeoutError from inside it)."""
 
 
-class _SessionLost(ToolError):
+class _SessionLost(CallError):
     """A call was not run, as the server no longer has Hearth's session."""
 
 
@@ -110,8 +111,8 @@ class _Call:
     questions: queue.SimpleQueue[tuple[Form, asyncio.Future[FormAnswer]]] = field(
         default_factory=queue.SimpleQueue
     )
-    # The HTTP status of each answer to the call itself. What the SDK asks after
-    # it, such as for the tool's output schema, is not among them.
+    # The HTTP status of each answer to the call itself. What else is asked in the
+    # meantime is not among them.
     answers: list[int] = field(default_factory=list)
     # And of the last answer to anything that was asked for it.
     last: int = 0
@@ -230,7 +231,7 @@ class _Listed:
         """Refuse a call to a tool that changed: what was approved, and what the
         model knows, is the tool as it was."""
         if now is not self.state and _schema_of(tool, now) != self.schema:
-            raise ToolError(
+            raise CallError(
                 f"Hearth has connected to the MCP server {now.config.name} again, and "
                 f"its tool {tool} is gone or takes other arguments now. It was not run"
             )
@@ -360,7 +361,7 @@ class McpBridge:
         state = self.servers.get(server)
         if state is None or state.status != "running":
             why = f": {state.error_for_model}" if state and state.error else ""
-            raise ToolError(f"the MCP server {server} is not running{why}")
+            raise CallError(f"the MCP server {server} is not running{why}")
         # A character that UTF-8 has no bytes for, as one in a file's name, would
         # end the connection to the server (#395).
         args = json.loads(encode_text(json.dumps(args, ensure_ascii=False)))
@@ -369,7 +370,7 @@ class McpBridge:
         try:
             return self._run(self._call(state, call, args, listed), timeout, call)
         except _Deadline:
-            raise ToolError(
+            raise CallError(
                 f"{server} did not answer within {timeout:g} seconds"
             ) from None
 
@@ -638,6 +639,9 @@ class McpBridge:
             "message_handler": self._handler(state),
             "client_info": mcp_types.Implementation(name="hearth", version=__version__),
             "mode": _CONNECT_MODE,
+            # A result that does not fit the tool's outputSchema is still one the
+            # model can read. The SDK would raise an error that quotes it (#494).
+            "validate_tool_results": False,
         }
         if self.ask is not None:
             common["elicitation_callback"] = self._questions(state)
@@ -818,7 +822,7 @@ class McpBridge:
                 self._take(state)
         now = self.servers[name]
         if now is state or now.status != "running":
-            raise ToolError(
+            raise CallError(
                 f"the MCP server {name} lost its session, and Hearth could not "
                 f"connect to it again: {now.error_for_model}. {tool} was not run"
             )
@@ -842,7 +846,7 @@ class McpBridge:
         client = state.client
         tool = call.tool
         if client is None:
-            raise ToolError(f"the MCP server {state.config.name} is not running")
+            raise CallError(f"the MCP server {state.config.name} is not running")
         _SERVER.set(state.config.name)
         token = _CALL.set(call)
         state.calls.append(call)
@@ -859,12 +863,12 @@ class McpBridge:
                     raise _SessionLost(
                         f"the MCP server {name} lost its session, so {tool} was not run"
                     ) from None
-                raise ToolError(
+                raise CallError(
                     f"the MCP server {name} lost its session after it was asked to "
                     f"run {tool}, which may have run: check before calling it again"
                 ) from None
             if self.ask is None and _wants_an_answer(exc):
-                raise ToolError(
+                raise CallError(
                     f"{state.config.name} asks the user a question before it "
                     f"runs {tool}, and nobody can answer it here. It can be "
                     "answered in Hearth's own chat in the terminal."
@@ -884,18 +888,18 @@ class McpBridge:
                     with self._lock:
                         self.version += 1
                 if state.error == str(LoginNeeded(name)):
-                    raise ToolError(f"the MCP server {name} {state.error}") from None
+                    raise CallError(f"the MCP server {name} {state.error}") from None
                 said = f"the MCP server {name} stopped during the call"
                 if state.error != "it stopped":
                     said += f": {state.error_for_model}"
-                raise ToolError(said) from None
+                raise CallError(said) from None
             if exc.code not in _SDK_CODES:
                 raise ToolError(str(exc)) from None
             if said := _in_own_words(str(exc), state.config):
-                raise ToolError(f"{state.config.name} gave no result: {said}") from None
+                raise CallError(f"{state.config.name} gave no result: {said}") from None
             raise ToolError(_without_values(str(exc), state.config)) from None
         except ValidationError as exc:  # its text quotes the answer
-            raise ToolError(
+            raise CallError(
                 f"{state.config.name} gave no result: the answer was not a tool's "
                 f"result ({_kinds(exc)})"
             ) from None

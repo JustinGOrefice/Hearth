@@ -36,6 +36,7 @@ from hearth.mcp_client import (  # noqa: E402
     _note_answer,
 )
 from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
+from hearth.mcp_tools import CallError  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
 from hearth.serve import Transcript  # noqa: E402
 from hearth.tools import Tool, ToolContext, ToolError  # noqa: E402
@@ -511,25 +512,38 @@ def test_a_404_from_a_server_that_has_the_session_is_not_a_lost_one(
         assert said == "noted b"
 
 
-def test_a_call_whose_session_was_lost_after_it_ran_is_not_made_again(
+def test_a_call_that_may_have_run_is_not_made_again_when_the_session_is_lost(
     tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The SDK asks for the description of a tool it has not seen once the tool
-    has run. A 404 to that comes out of the call as one to the call does."""
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
+    with running(tmp_path, web(server)) as bridge:
+        server.forget()
+        opened = server.opened
+        with monkeypatch.context() as unsure:
+            # As when a 404 is not all that the call was answered with.
+            unsure.setattr(_Call, "not_run", False)
+            with pytest.raises(CallError) as error:
+                note(bridge, "a")
+        assert str(error.value) == (
+            "the MCP server home lost its session after it was asked to run note, "
+            "which may have run: check before calling it again"
+        )
+        assert server.ran == [] and server.opened == opened
+        assert note(bridge, "b") == "noted b"
+
+
+def test_a_session_lost_once_a_call_was_answered_does_not_spoil_the_answer(
+    tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK asked for the description of a tool it had not seen once the tool
+    had run, and a 404 to that came out of the call as one to the call does."""
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
     with running(tmp_path, web(server)) as bridge:
         server.mcp.add_tool(server.tools["note"], name="late")
         server.lose = "session"
-        with pytest.raises(ToolError) as error:
-            bridge.call_tool("home", "late", {"text": "a"})
-        assert str(error.value) == (
-            "the MCP server home lost its session after it was asked to run late, "
-            "which may have run: check before calling it again"
-        )
-        assert server.ran == ["a"]
+        assert bridge.call_tool("home", "late", {"text": "a"}) == "noted a"
         # The next call finds the session gone before it runs.
-        said = note(bridge, "b")
-        assert said == "noted b"
+        assert note(bridge, "b") == "noted b"
         assert server.ran == ["a", "b"]
 
 
@@ -644,7 +658,7 @@ def test_a_tool_that_changed_before_another_chat_brought_it_back_is_not_run(
         bridge.bring_back()
         ctx = ToolContext(tmp_path, tmp_path)
         for _ in range(2):
-            with pytest.raises(ToolError) as error:
+            with pytest.raises(CallError) as error:
                 mine.run({"text": "b"}, ctx)
             assert str(error.value) == CHANGED
         assert server.ran == ["a"]
@@ -685,8 +699,9 @@ def test_a_server_that_is_gone_once_its_session_was_lost_says_so(
             return await real(state, tool)
 
         monkeypatch.setattr(bridge, "_new_session", after_it_stopped)
-        why = refused_note(bridge, "a")
-        assert why == (
+        with pytest.raises(CallError) as error:
+            note(bridge, "a")
+        assert str(error.value) == (
             "the MCP server home lost its session, and Hearth could not connect to it "
             f"again: {REFUSED}. note was not run"
         )

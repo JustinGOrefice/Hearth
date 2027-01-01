@@ -55,6 +55,7 @@ from .llm import (
     unparsed_call,
 )
 from .mcp_tools import (
+    CallError,
     McpTool,
     bare_match,
     readers_for,
@@ -1036,6 +1037,8 @@ class Agent:
     client: ChatModel
     settings: Settings
     policy: PermissionPolicy
+    # The folder Hearth works in for the user, whose project instructions the
+    # model gets. A `cd` of the model's moves only ctx.cwd.
     cwd: Path
     ui: AgentUI = field(default_factory=AgentUI)
     # Left empty, the default tools for the settings (web_search with a
@@ -1162,8 +1165,9 @@ class Agent:
     def __post_init__(self) -> None:
         if not self.tools:
             self.tools = default_tools(self.settings.search_url)
+        self.cwd = self.cwd.resolve()
         self.ctx = ToolContext(
-            cwd=self.cwd.resolve(),
+            cwd=self.cwd,
             memory_path=self.settings.memory_path,
             reminders_path=self.settings.reminders_path,
             output_limit=self.settings.tool_output_chars,
@@ -1790,8 +1794,8 @@ class Agent:
     def project_cut(self) -> tuple[str, int] | None:
         """The name of the project's instructions and how many characters of
         them the model gets, where a prompt limit cuts them (system_prompt)."""
-        sent = read_project_instructions(self.ctx.cwd, self._project_room())
-        if sent is None or sent == read_project_instructions(self.ctx.cwd):
+        sent = read_project_instructions(self.cwd, self._project_room())
+        if sent is None or sent == read_project_instructions(self.cwd):
             return None
         name, text = sent
         return name, len(text.removesuffix(TRUNCATED))
@@ -1813,6 +1817,7 @@ class Agent:
             voice=self.settings.voice,
             combat=self.settings.combat,
             project_tokens=project_tokens,
+            project_folder=self.cwd,
         )
 
     def _complete(
@@ -1996,19 +2001,22 @@ class Agent:
                 and not _MISBUILT.search(str(exc))
             ):
                 self._hold_acts(tool)
-            failed = self._fail(call, "tool-error", f"Error: {exc}", tool)
+            text = str(exc)
+            own, quoted = (text, "") if isinstance(exc, CallError) else ("", text)
+            failed = self._fail_run(call, "tool-error", tool, own, quoted)
             if isinstance(tool, McpTool):
                 # If its server stopped, why, in full: only the start of the
                 # error is shown, and `-p` has no next message to say it at.
                 self._pass_on_notices()
             return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
-            # Such an error quotes the result too: the SDK gives the email that
-            # did not fit the tool's own description of its results.
+            # Such an error can quote the result too, whole.
             self._took_in(tool)
-            return self._fail(
-                call, "crash", f"Error: {type(exc).__name__}: {exc}", tool
-            )
+            text = str(exc)
+            if isinstance(tool, McpTool):
+                text = tool.shown(text, self.ctx)
+            own = f"{type(exc).__name__}: "
+            return self._fail_run(call, "crash", tool, own, text)
         self._took_in(tool)
         self._failing.clear()
         if isinstance(tool, McpTool) and tool.read_only:
@@ -2487,6 +2495,22 @@ class Agent:
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
+
+    def _fail_run(
+        self, call: ToolCall, kind: str, tool: Tool, own: str, quoted: str
+    ) -> str:
+        """_fail for a call that was run, whose error is `own`, in Hearth's words,
+        and then `quoted`. For an MCP tool that brings text someone else wrote,
+        the model gets `quoted` between the notes of mark_outside, as it does a
+        result (#495). web_fetch's errors quote nothing. The user sees the error
+        as it came."""
+        error = f"Error: {own}{quoted}"
+        failed = self._fail(call, kind, error, tool)
+        if not (quoted and isinstance(tool, McpTool) and tool.outside_text):
+            return failed
+        marked = mark_outside(tool.name, quoted, note_tag())
+        # The head of the notes on a line of its own, for outside_source.
+        return f"Error: {own}".rstrip() + f"\n{marked}{failed[len(error) :]}"
 
     def _repair_history(self) -> None:
         """After an interruption, give every unanswered tool call a result.
