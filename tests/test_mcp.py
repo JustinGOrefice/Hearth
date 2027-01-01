@@ -29,6 +29,7 @@ from hearth.agent import (
     LOOKED_INSTEAD,
     NOTE_COPIED,
     OUTSIDE_TAIL,
+    REPEATED_FAILURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
     WRITTEN_CALL_NOTE,
@@ -39,6 +40,7 @@ from hearth.agent import (
     is_turn_start,
     mark_outside,
     note_tag,
+    outside_source,
     prompt_limit_budget,
     schema_tokens,
     tool_tokens,
@@ -55,6 +57,7 @@ from hearth.mcp_config import (
     parse_server,
 )
 from hearth.mcp_tools import (
+    CallError,
     Form,
     FormError,
     McpTool,
@@ -636,7 +639,7 @@ def test_results_are_joined_text() -> None:
 def test_an_error_result_raises_tool_error() -> None:
     with pytest.raises(ToolError, match="no such light"):
         result_text([{"type": "text", "text": "no such light"}], None, True)
-    with pytest.raises(ToolError, match="reported an error"):
+    with pytest.raises(CallError, match="reported an error"):  # Hearth's words
         result_text([], None, True)
 
 
@@ -3788,6 +3791,131 @@ def test_an_error_from_a_tool_in_from_others_holds_calls_back_too(
     assert agent.outside_from == OUTSIDE
     assert asked == [("mail_forward_email", OUTSIDE)]
     assert [tool for _, tool, _ in host.calls] == ["read_email"]
+
+
+class Breaking(Host):
+    """A server each of whose calls ends in `error`."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        super().call_tool(server, tool, args)
+        raise self.error
+
+
+def broken(
+    settings: Settings,
+    tmp_path: Path,
+    error: Exception,
+    *calls: tuple[str, dict[str, Any]],
+    ui: AgentUI | None = None,
+) -> Agent:
+    """An agent that made `calls` to a mailbox whose calls end in `error`."""
+    agent = Agent(
+        Model(*map(making, calls), Completion("It did not work.")),
+        settings,
+        PermissionPolicy("auto", confirm=asking("y", [])),
+        tmp_path,
+        ui=ui or AgentUI(),
+        mcp=FakeBridge(mailbox(Breaking(error))),
+    )
+    agent.run("What does Dana's email say?")
+    return agent
+
+
+def test_an_error_of_a_tool_in_from_others_reaches_the_model_marked(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # As its results do: mcp-server-fetch quotes a site's robots.txt (#495).
+    ui = Shown()
+    agent = broken(settings, tmp_path, ToolError(EMAIL), READ, LIST, READ, ui=ui)
+    marked = f"Error:\n{mark_outside(OUTSIDE, EMAIL, TAG)}"
+    assert results(agent) == [
+        marked,
+        f"Error: {EMAIL}",  # its entry does not list it
+        # Hearth's own words come after the notes.
+        f"{marked}\n{REPEATED_FAILURE}",
+    ]
+    # The user sees the error as it came.
+    error = f"Error: {EMAIL}"
+    assert ui.results == [error, error, f"{error}\n{REPEATED_FAILURE}"]
+    # They are failed calls as before, and a conversation saved without the
+    # record of it is known by the notes.
+    assert said(agent)[1].startswith("Your last 3 calls to mail tools failed:\n")
+    assert outside_source(agent.messages) == OUTSIDE
+
+
+def test_hearth_serve_shows_a_marked_error_as_it_came(
+    settings: Settings, tmp_path: Path
+) -> None:
+    lines: list[str] = []
+    ui = Transcript(lines.append, lambda _: None)
+    broken(settings, tmp_path, ToolError("robots.txt says no"), READ, ui=ui)
+    reply = "".join(lines)
+    assert "`Error: robots.txt says no`" in reply and "text below" not in reply
+
+
+def test_an_unexpected_error_of_a_servers_tool_is_cut_and_marked(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Its text can hold the server's words as well (#494).
+    settings.tool_output_chars = 300
+    error = RuntimeError(EMAIL + "x" * 5000)
+    agent = broken(settings, tmp_path, error, READ, LIST)
+    read, listed = results(agent)
+    cut = listed.removeprefix("Error: RuntimeError: ")
+    assert cut.startswith("From: Dana") and "characters omitted" in cut
+    assert len(cut) < 400
+    assert read == f"Error: RuntimeError:\n{mark_outside(OUTSIDE, cut, TAG)}"
+    # One with no text holds none of the server's.
+    agent = broken(settings, tmp_path, TimeoutError(), READ)
+    assert results(agent) == ["Error: TimeoutError: "]
+
+
+def test_what_hearth_says_of_a_failed_call_is_not_marked(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Nobody else wrote it, and it can say what to do.
+    down = "the MCP server mail is not running"
+    agent = broken(settings, tmp_path, CallError(down), READ)
+    assert results(agent) == [f"Error: {down}"]
+    # A call refused before it ran.
+    needs = {"type": "object", "properties": {"id": {}}, "required": ["id"]}
+    reads = McpTool(Host(), "mail", "read_email", "", needs, from_others=True)
+    agent = Agent(
+        Model(making((OUTSIDE, {})), Completion("Which one?")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([reads]),
+    )
+    agent.run("What does Dana's email say?")
+    assert results(agent)[0].startswith("Error: ")
+    assert "text below" not in results(agent)[0]
+
+
+def test_what_a_look_that_fails_brings_back_does_not_reach_the_model(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = FailingHost()
+    host.results = {}
+    acts = McpTool(Breaking(ToolError("no such id")), "mail", "delete_email", "", {})
+    reads = McpTool(host, "mail", "read_email", "", {}, read_only=True,
+                    from_others=True)  # fmt: skip
+    agent = Agent(
+        Model(making(DELETE), making(DELETE), Completion("I can't.")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([acts, reads]),
+    )
+    agent.run("Delete the newest email.")
+    assert [tool for _, tool, _ in host.calls] == ["read_email"]
+    held = LOOK_FIRST.format(server="mail", readers=OUTSIDE)
+    assert results(agent)[1] == f"{held}\n{REPEATED_FAILURE}"
+    assert agent.outside_from is None
 
 
 def test_the_email_holds_calls_back_until_the_conversation_is_reset(

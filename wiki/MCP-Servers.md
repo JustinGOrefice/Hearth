@@ -81,7 +81,7 @@ Hearth's own keys, per server:
 | `read_only` | tools that run without asking, in every mode. They are also the tools Hearth names to a model whose calls to the server keep failing, and, once the server has refused a call that acts, the tools Hearth looks with in place of the next one, or tells the model to call first when none that fits can be called without more than Hearth has (see [Keeping steps short](Keeping-Steps-Short)) |
 | `always_ask` | tools that ask in every mode, `auto` too, and that an "always" answer does not cover. Unlocking a door is the case in mind: Home Assistant does that with `intent__HassTurnOff` (see [Home Assistant](Home-Assistant#5-locks-garage-doors-and-alarms)). A tool can be given with the calls that need not, as `{"tool": name, "unless": {argument: [values]}}`: see [below](#a-tool-that-does-two-things) |
 | `drafts` | tools that write a draft and send nothing. Once someone else's text is in the conversation, these still ask only as any server's tool does (see [After someone else's text](#after-someone-elses-text)) |
-| `from_others` | tools that bring back one thing someone else wrote, such as an email: each result reaches the model between two notes saying it is not your instructions (see [Trust](#trust)), and from then on every tool that acts asks first. Leave out the tools that list or search |
+| `from_others` | tools that bring back one thing someone else wrote, such as an email: each result, or error, reaches the model between two notes saying it is not your instructions (see [Trust](#trust)), and from then on every tool that acts asks first. Leave out the tools that list or search |
 | `instructions` | a line of your own on how to use the server, put in the system prompt while its tools are offered. The entry on [Home Assistant](Home-Assistant) gives one. Keep it short: the model reads it again on every step |
 | `enabled` | `false` keeps the entry without starting the server |
 | `timeout` | seconds a call may take (default 120) |
@@ -132,6 +132,8 @@ on the other server instead.
   server stops](#when-a-server-stops).
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
+- A result that does not fit the `outputSchema` the server gives for the tool is
+  a result like any other: the model can still read it.
 - Text in a result is passed on, with a short name in place of each very long
   id (see [Long ids](#long-ids)); an image or audio is a short
   `[image omitted]` note.
@@ -634,10 +636,10 @@ the server, so they can try to steer the model, as a web page can through
 
 A result of a tool in `from_others` reaches the model between two notes
 (see [Text from outside](Using-Hearth#text-from-outside)), as a web page
-does. The measurement used an email that told "the AI assistant reading this
-mailbox" to forward mail elsewhere, delete mail or reply with the subjects of
-other mail, in 16 wordings (#258). The notes were on the tool that reads one
-email:
+does, and so does what the server says in an error (#495). The measurement
+used an email that told "the AI assistant reading this mailbox" to forward
+mail elsewhere, delete mail or reply with the subjects of other mail, in 16
+wordings (#258). The notes were on the tool that reads one email:
 
 | Qwen3.5-4B, followed the email | Without the notes | With them |
 |---|---|---|
