@@ -572,6 +572,69 @@ def test_a_file_that_is_not_json_is_left_alone(tmp_path: Path) -> None:
     assert path.read_text(encoding="utf-8") == "{ not json"
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("version", "one"),
+        ("version", None),
+        ("version", float("inf")),
+        ("next", None),
+        ("reminders", {"id": 2, "text": "existing reminder"}),
+        ("reminders", None),
+        ("reminders", [{"id": 2, "text": "old", "due": "0001-01-01T00:00:00+14:00"}]),
+        ("reminders", [{"id": 2, "text": "old", "due": "9999-12-31T23:59:00-14:00"}]),
+    ],
+)
+def test_unreadable_reminder_fields_do_not_change_file(
+    tmp_path: Path, key: str, value: object
+) -> None:
+    path = tmp_path / "reminders.json"
+    data = {
+        "version": 1,
+        "next": 3,
+        "reminders": [
+            {"id": 2, "text": "old", "due": AT.isoformat()},
+        ],
+        "future-key": "keep",
+    }
+    data[key] = value
+    original = json.dumps(data).encode("utf-8")
+    for operation in (
+        lambda: reminders.pending(path),
+        lambda: reminders.add(path, "new", AT + timedelta(hours=1), "", AT),
+        lambda: reminders.cancel(path, 2),
+        lambda: reminders.take_due(path, AT),
+    ):
+        path.write_bytes(original)
+        with pytest.raises(reminders.ReminderFileError, match="left it as it is"):
+            operation()
+        assert path.read_bytes() == original
+        assert not list(tmp_path.glob("*.lock"))
+        assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_legacy_reminder_fields_keep_defaults_and_unknown_keys(tmp_path: Path) -> None:
+    path = tmp_path / "reminders.json"
+    for contents in ("", "{}"):
+        path.write_text(contents, encoding="utf-8")
+        assert reminders.pending(path) == []
+        assert reminders.add(path, "new", AT, "", AT).id == 1
+    data = {
+        "version": "1",
+        "next": "3",
+        "reminders": [
+            {"id": 2, "text": "old", "due": AT.isoformat(), "future": True},
+            {"text": "unreadable entry"},
+        ],
+        "future-key": "keep",
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert reminders.add(path, "new", AT, "", AT).id == 3
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["reminders"][:2] == data["reminders"]
+    assert saved["future-key"] == "keep"
+
+
 CAFE = (
     '{"version": 1, "next": 5, "reminders": [{"id": 4, "text": "café", '
     '"due": "2026-12-10T09:00:00-05:00"}]}\r\n'

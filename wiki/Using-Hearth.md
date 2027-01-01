@@ -661,7 +661,9 @@ mode; listing them does not.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
-  the shell.
+  the shell. If the file has an unreadable version or next number, a
+  non-list reminders value, or an out-of-range reminder value, Hearth reports
+  the problem and leaves the file unchanged instead of discarding reminders.
 - **In a session.** Reminders that came due while Hearth was closed show when
   it starts. One that comes due during a session shows once the current
   reply has finished, before the next prompt.
