@@ -49,9 +49,10 @@ smooths over:
 * gpt-oss writes OpenAI's Harmony format as plain text: ``<|channel|>analysis``
   for thinking, ``<|channel|>commentary to=functions.NAME ... <|message|>{json}``
   for a tool call and ``<|channel|>final`` for the answer. A reply of a model
-  with another name is read so only when it begins with such a header: further
-  on, as in an answer about the format, the markers are text (#492). The NPU
-  server also drops ``tool_calls`` from earlier assistant messages, which
+  with another name, or of any model on Ollama, which takes the markers out
+  itself, is read so only when it begins with such a header: further on, as in
+  an answer about the format, the markers are text (#492). The NPU server also
+  drops ``tool_calls`` from earlier assistant messages, which
   gpt-oss's chat template then rejects, so its history is sent flattened (see
   ``flatten_tool_history``).
 * The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
@@ -133,14 +134,22 @@ PYTHON = "python"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 HARMONY_MESSAGE = "<|message|>"
-# What a reply in Harmony begins with. A marker alone can begin an answer about
-# the format.
-HARMONY_STARTS = (
-    "<|channel|>analysis",
-    "<|channel|>commentary",
-    "<|channel|>final",
-    "<|start|>assistant",
+# What a reply in Harmony begins with: a channel, or the tool it calls. The role
+# before it is often left out, as gpt-oss's chat template has written it. A
+# marker alone can begin an answer about the format.
+HARMONY_STARTS = tuple(
+    (role + start).lstrip()
+    for role in ("", "assistant", "<|start|>assistant")
+    for start in (
+        "<|channel|>analysis",
+        "<|channel|>commentary",
+        "<|channel|>final",
+        " to=",
+    )
 )
+# The most characters its first header takes. A call of a tool with a name of 64
+# characters, the longest allowed, takes about 150.
+HARMONY_HEADER = 200
 # One Harmony message: a header (channel, recipient), then its body, which ends
 # at <|end|>, <|call|>, <|return|>, the next message or the end of the text.
 _HARMONY = re.compile(
@@ -1219,9 +1228,12 @@ def begins_as_harmony(text: str) -> bool | None:
     """Whether a reply is in the Harmony format: it begins with a header, which
     ends at ``<|message|>``. None while too little of it has come to tell, as
     when the stream has cut a marker in two."""
-    start = text.lstrip()
+    # A space may follow a marker: "<|channel|> final".
+    start = re.sub(r"(?<=\|>)\s+", "", text.lstrip())
     if start.startswith(HARMONY_STARTS):
-        return True if HARMONY_MESSAGE in start else None
+        if HARMONY_MESSAGE in start[:HARMONY_HEADER]:
+            return True
+        return None if len(start) < HARMONY_HEADER else False
     return None if any(s.startswith(start) for s in HARMONY_STARTS) else False
 
 
@@ -2783,11 +2795,11 @@ def _collect_stream(
         if finish_reason == REPETITION:
             break  # closing the stream stops the server generating
 
-    if text_filter:
-        feed(text_filter.flush())
-    else:  # it ended before its format could be told, so it is text
+    if text_filter is None:  # it ended before its format could be told: not Harmony
+        text_filter = ToolCallTextFilter()
         thinking_filter = ThinkingFilter(opened=thinks_first and not reasoning)
-        feed("".join(content))
+        feed(text_filter.feed("".join(content)))
+    feed(text_filter.flush())
     if thinking_filter:
         show(*thinking_filter.flush())
 
