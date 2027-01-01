@@ -276,7 +276,8 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
         assert bridge.version > version
         assert bridge.list_tools() == {}
         assert bridge.take_notices() == [
-            "MCP server t is not running: it stopped. Its tools are left out."
+            "MCP server t is not running: it stopped. Its tools are left out until "
+            "it is back."
         ]
         assert bridge.take_notices() == []
         with pytest.raises(ToolError, match="not running"):
@@ -304,6 +305,7 @@ def test_a_wrong_name_of_a_stopped_servers_tool_runs_nothing(
     with bridge_for(stdio("google"), home=home) as bridge:
         agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
         agent.run("find the mail from my boss")
+        bridge.servers["google"].next_try = float("inf")  # not back yet (#391)
         agent.run("try again")
         assert agent.mcp_servers == []
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
@@ -421,7 +423,7 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
         for server in silent:
             assert (
                 f"MCP server {server.name} is not running: it did not start within "
-                f"{limit} seconds. Its tools are left out."
+                f"{limit} seconds. Its tools are left out until it is back."
             ) in notices
         assert set(t.split("_")[0] for t in bridge.list_tools()) == {"t"}
 
@@ -820,7 +822,7 @@ ENDED = (
 )
 DOWN = (
     "its sign-in could not be renewed for now: the sign-in service answered HTTP "
-    "503. Start Hearth again later"
+    "503. Try again later"
 )
 
 
@@ -970,13 +972,17 @@ def test_a_call_without_a_renewed_sign_in_says_why(
         cli.close_mcp(bridge)
     # Each result the model reads says whose it is to act on, or a model with a
     # shell might look at the secret itself.
+    act = "Only the user can act on this: tell them"
+    if why == DOWN:
+        act = "Hearth tries it again at the user's next message"
     assert [m["content"] for m in agent.messages if m["role"] == "tool"] == [
-        f"Error: the MCP server mail {what}: {why}. Only the user can act on this: "
-        "tell them"
+        f"Error: the MCP server mail {what}: {why}. {act}"
         for what in ("stopped during the call", "is not running")
     ]
     text = ui.out.getvalue()  # type: ignore[attr-defined]
-    notice = f"MCP server mail is not running: {why}. Its tools are left out.\n"
+    # Of the three, only a service that is down may mend by itself (#391).
+    back = " until it is back" if why == DOWN else ""
+    notice = f"MCP server mail is not running: {why}. Its tools are left out{back}.\n"
     assert text.count(notice) == 1
     assert text.index(notice) < text.index('mail_echo {"text": "b"}')
 
@@ -1143,6 +1149,41 @@ def test_a_call_after_its_tools_are_gone_is_the_users_to_act_on_too(
     assert f"{WRONG_SECRET}. Only the user can act on this: tell them. " in last
 
 
+@pytest.mark.parametrize("why", [DOWN, ENDED, WRONG_SECRET])
+def test_a_server_is_tried_again_for_a_sign_in_service_that_was_down(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    why: str,
+) -> None:
+    """Not for a sign-in that only the user can mend (#391): each try would be
+    refused, and the sign-in service asked once more with the same."""
+    auth, server, opened = signed_in
+    monkeypatch.setattr(mcp_client, "_PAUSES", (0.0,))
+    monkeypatch.setattr(mcp_client, "_WAITS", (30.0,))
+    auth.renewal_answer = {
+        DOWN: (503, b""),
+        ENDED: (400, b'{"error": "invalid_grant"}'),
+        WRONG_SECRET: (401, b'{"error": "invalid_client"}'),
+    }[why]
+    with bridge_for(server, home=settings.home) as bridge:
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert why in str(failed.value)
+        bridge.take_notices()
+        auth.renewal_answer = None
+        bridge.bring_back()
+        notices = bridge.take_notices()
+        if why == DOWN:
+            assert notices == ["MCP server mail is running now, with its tools."]
+            said = bridge.call_tool("mail", "echo", {"text": "hi"})
+            assert said == "echo: hi"
+        else:
+            assert notices == []
+            assert bridge.servers["mail"].status == "failed"
+    assert len(opened) == 1  # no browser but for the login
+
+
 def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
@@ -1174,7 +1215,7 @@ def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
         )
         assert bridge.take_notices() == [
             "MCP server mail is not running: cannot connect to it. Its tools are "
-            "left out."
+            "left out until it is back."
         ]
 
 
@@ -1249,6 +1290,33 @@ def test_a_call_works_once_a_renewal_does(
         assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
         assert bridge.not_renewed() == []
     assert auth.refreshed == 1 and len(opened) == 1
+
+
+def test_what_a_later_try_says_of_the_sign_in_counts(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The service was down as Hearth started, and then refused the renewal (#391).
+    browser(monkeypatch)
+    monkeypatch.setenv("MAIL_SECRET", RIGHT)
+    monkeypatch.setattr(mcp_client, "_PAUSES", (0.0,))
+    monkeypatch.setattr(mcp_client, "_WAITS", (30.0,))
+    auth = OAuthServer()
+    auth.desktop_client("hearth-desktop", RIGHT)
+    with http_server(auth) as url:
+        server = parse_server("mail", desktop_entry(url), {"MAIL_SECRET": RIGHT})
+        login(server, settings.home)
+        run_out(auth, settings.home)
+        auth.renewal_answer = (503, b"")
+        with bridge_for(server, home=settings.home) as bridge:
+            said = bridge.not_running("mail")
+            again = "Hearth tries it again at the user's next message"
+            assert said == f"{DOWN}. {again}"
+            auth.renewal_answer = (401, b'{"error": "invalid_client"}')
+            bridge.bring_back()
+            said = bridge.not_running("mail")
+            user = "Only the user can act on this: tell them"
+            assert said == f"{WRONG_SECRET}. {user}"
+            assert not bridge.servers["mail"].lost
 
 
 def test_a_login_in_another_terminal_clears_the_reason(
