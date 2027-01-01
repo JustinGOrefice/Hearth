@@ -315,6 +315,18 @@ def test_calls_on_separate_lines_stay_separate() -> None:
     assert len({c.id for c in completion.tool_calls}) == 2
 
 
+def test_an_example_of_a_harmony_call_from_gpt_oss_is_text() -> None:
+    # Ollama takes gpt-oss's own markers out, so one in the answer is text (#492).
+    text = (
+        "It runs a command so: <|channel|>commentary to=functions.bash "
+        '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>'
+    )
+    completion = client_for(fake_ollama(lines(message(content=text), end()))).chat(
+        [{"role": "user", "content": "hi"}], model="gpt-oss:20b"
+    )
+    assert completion.content == text and completion.tool_calls == []
+
+
 def test_length_limit_is_reported() -> None:
     stream = lines(message(content="It is a long"), end("length"))
     completion = client_for(fake_ollama(stream)).chat(

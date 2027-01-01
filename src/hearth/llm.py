@@ -48,9 +48,12 @@ smooths over:
   ``content`` of the result.
 * gpt-oss writes OpenAI's Harmony format as plain text: ``<|channel|>analysis``
   for thinking, ``<|channel|>commentary to=functions.NAME ... <|message|>{json}``
-  for a tool call and ``<|channel|>final`` for the answer. The NPU server also
-  drops ``tool_calls`` from earlier assistant messages, which gpt-oss's chat
-  template then rejects, so its history is sent flattened (see
+  for a tool call and ``<|channel|>final`` for the answer. A reply of a model
+  with another name, or of any model on Ollama, which takes the markers out
+  itself, is read so only when it begins with such a header: further on, as in
+  an answer about the format, the markers are text (#492). The NPU server also
+  drops ``tool_calls`` from earlier assistant messages, which
+  gpt-oss's chat template then rejects, so its history is sent flattened (see
   ``flatten_tool_history``).
 * The chunk carrying ``finish_reason`` repeats the last token (``5..`` for
   ``5.``), which streaming-off output does not. ``repair_final_chunk`` drops
@@ -131,6 +134,22 @@ PYTHON = "python"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 HARMONY_MESSAGE = "<|message|>"
+# What a reply in Harmony begins with: a channel, or the tool it calls. The role
+# before it is often left out, as gpt-oss's chat template has written it. A
+# marker alone can begin an answer about the format.
+HARMONY_STARTS = tuple(
+    (role + start).lstrip()
+    for role in ("", "assistant", "<|start|>assistant")
+    for start in (
+        "<|channel|>analysis",
+        "<|channel|>commentary",
+        "<|channel|>final",
+        " to=",
+    )
+)
+# The most characters its first header takes. A call of a tool with a name of 64
+# characters, the longest allowed, takes about 150.
+HARMONY_HEADER = 200
 # One Harmony message: a header (channel, recipient), then its body, which ends
 # at <|end|>, <|call|>, <|return|>, the next message or the end of the text.
 _HARMONY = re.compile(
@@ -1203,6 +1222,19 @@ def parse_harmony(text: str) -> tuple[str, str, list[ToolCall]]:
 
 def is_harmony_model(model: str) -> bool:
     return model.lower().startswith("gpt-oss")
+
+
+def begins_as_harmony(text: str) -> bool | None:
+    """Whether a reply is in the Harmony format: it begins with a header, which
+    ends at ``<|message|>``. None while too little of it has come to tell, as
+    when the stream has cut a marker in two."""
+    # A space may follow a marker: "<|channel|> final".
+    start = re.sub(r"(?<=\|>)\s+", "", text.lstrip())
+    if start.startswith(HARMONY_STARTS):
+        if HARMONY_MESSAGE in start[:HARMONY_HEADER]:
+            return True
+        return None if len(start) < HARMONY_HEADER else False
+    return None if any(s.startswith(start) for s in HARMONY_STARTS) else False
 
 
 def thinks_first(model: str) -> bool:
@@ -2698,7 +2730,7 @@ def _collect_stream(
             return False
         checked[name] = total
         text = "".join(parts)
-        in_call = name == "content" and _in_tool_call(text)
+        in_call = name == "content" and _in_tool_call(text, harmony)
         min_chars = LOOP_IN_CALL_CHARS if in_call else LOOP_CHARS
         if (start := loop_start(text, min_chars=min_chars)) is None:
             return False
@@ -2727,19 +2759,21 @@ def _collect_stream(
                     text = drop_repeated_token("".join(content), text)
                 content.append(text)
                 if text_filter is None:
-                    harmony = harmony or text.lstrip().startswith(
-                        ("<|channel|>", "<|start|>")
-                    )
-                    text_filter = (
-                        HarmonyTextFilter() if harmony else ToolCallTextFilter()
-                    )
-                    if not harmony:
+                    text = "".join(content)  # with what was held back
+                    begins = harmony or begins_as_harmony(text)
+                    if begins is not None:
+                        harmony = begins
+                        text_filter = (
+                            HarmonyTextFilter() if harmony else ToolCallTextFilter()
+                        )
+                    if begins is False:
                         # A server that sent reasoning_content has already
                         # taken the thinking out of the content.
                         thinking_filter = ThinkingFilter(
                             opened=thinks_first and not reasoning
                         )
-                feed(text_filter.feed(text))
+                if text_filter:
+                    feed(text_filter.feed(text))
             if cut_loop(content, "content") or cut_loop(reasoning, "reasoning"):
                 finish_reason = REPETITION
                 break
@@ -2761,15 +2795,18 @@ def _collect_stream(
         if finish_reason == REPETITION:
             break  # closing the stream stops the server generating
 
-    if text_filter:
-        feed(text_filter.flush())
+    if text_filter is None:  # it ended before its format could be told: not Harmony
+        text_filter = ToolCallTextFilter()
+        thinking_filter = ThinkingFilter(opened=thinks_first and not reasoning)
+        feed(text_filter.feed("".join(content)))
+    feed(text_filter.flush())
     if thinking_filter:
         show(*thinking_filter.flush())
 
     opened = thinking_filter is not None and thinking_filter.opened
     thinking, text = split_thinking("".join(content), opened)
     harmony_calls: list[ToolCall] = []
-    if HARMONY_MESSAGE in text:
+    if harmony and HARMONY_MESSAGE in text:
         harmony_thinking, text, harmony_calls = parse_harmony(text)
         thinking = "\n".join(t for t in (thinking, harmony_thinking) if t)
     if thinking:
@@ -2861,14 +2898,16 @@ LOOP_IN_CALL_CHARS = 8000
 _HARMONY_ENDS = ("<|end|>", "<|call|>", "<|return|>")
 
 
-def _in_tool_call(text: str) -> bool:
+def _in_tool_call(text: str, harmony: bool) -> bool:
     """Whether streamed text ends inside a tool call written as text.
 
-    A ``<tool_call>`` not yet closed, or a Harmony message to a tool
-    (``to=functions.write_file``) not yet ended.
+    A ``<tool_call>`` not yet closed, or in a Harmony reply, a message to a
+    tool (``to=functions.write_file``) not yet ended.
     """
     if text.rfind(TOOL_CALL_OPEN) > text.rfind(TOOL_CALL_CLOSE):
         return True
+    if not harmony:
+        return False
     message = text.rfind(HARMONY_MESSAGE)
     if message == -1 or any(end in text[message:] for end in _HARMONY_ENDS):
         return False

@@ -1904,7 +1904,11 @@ class Recorder:
 
     def start(self) -> None:
         """Save to a new file from now on, as for a new conversation."""
-        self.session = sessions.Session(cwd=self.agent.ctx.cwd)
+        cwd = self.agent.cwd
+        # hearth -c cannot be run in a folder that is gone by now.
+        if not os.path.isdir(cwd):
+            cwd = self.agent.ctx.cwd
+        self.session = sessions.Session(cwd=cwd)
 
     def save(self) -> None:
         agent, session = self.agent, self.session
@@ -2056,7 +2060,9 @@ def resume(
     )
     agent.ctx.todos = list(session.todos)
     agent.ctx.short_ids.load(session.short_ids)
-    agent.ctx.cwd = agent.cwd = folder
+    # The project's instructions are read from agent.cwd: not from the folder
+    # a cd had led to (#496), also when the one it started in is gone.
+    agent.cwd, agent.ctx.cwd = session.cwd, folder
     recorder.session = session
     title = _visible(session.title) or "(no title)"
     ui.info(f"Resumed “{title}”: {_turns(session)}, saved {_when(session)}.")
@@ -2194,10 +2200,10 @@ def handle_command(
         if recorder is None:
             ui.error("Saved conversations cannot be resumed here.")
         elif chosen := choose_session(agent.settings, ui, arg):
-            before = agent.ctx.cwd
+            before = agent.cwd
             resumed = resume(agent, chosen, recorder, ui)
             # Another folder may have another HEARTH.md.
-            if resumed and agent.ctx.cwd != before:
+            if resumed and agent.cwd != before:
                 if note := prompt_limit_note(agent):
                     ui.info(note)
     elif command == "models":

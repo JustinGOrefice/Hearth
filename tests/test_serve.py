@@ -341,6 +341,28 @@ def test_a_call_cut_off_by_the_token_limit_is_not_passed_on(serve, stream) -> No
         assert choice["finish_reason"] == "length"
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_example_of_a_harmony_call_is_not_passed_on_as_one(serve, stream) -> None:
+    # The editor got a call of bash, and a reply without the text (#492).
+    text = (
+        "gpt-oss runs a command so:\n\n<|channel|>commentary to=functions.bash "
+        '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>'
+    )
+    explained = sse(
+        delta(content=text[:40]), delta(content=text[40:], finish_reason="stop")
+    )
+    response = ask(serve(lemonade(explained)), stream=stream)
+    if stream:
+        chunks = events(response)
+        assert deltas(chunks, "tool_calls") == []
+        assert "".join(deltas(chunks, "content")) == text
+        assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    else:
+        (choice,) = response.json()["choices"]
+        assert choice["message"] == {"role": "assistant", "content": text}
+        assert choice["finish_reason"] == "stop"
+
+
 # -- whole replies ------------------------------------------------------------------
 
 
@@ -1120,6 +1142,36 @@ def test_the_next_message_carries_on_the_same_run(
     assert "carrying on" not in started
     assert carried_on.endswith("1 step, 0 tool calls, 100 in / 10 out tokens, "
                                "carrying on the conversation")  # fmt: skip
+
+
+def test_a_cd_leaves_the_instructions_of_the_agents_folder(
+    serve, tmp_path: Path
+) -> None:
+    # The next message carries on in the folder the cd led to (#496).
+    (tmp_path / "HEARTH.md").write_text("Never push.")
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    (vendor / "AGENTS.md").write_text("Always push.")
+    seen: list[dict] = []
+    replies = in_turn(
+        step("", ("bash", {"command": "cd vendor"})), step("Done."), step("Hi.")
+    )
+    client = serve(
+        lemonade(replies, seen),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    question = {"role": "user", "content": "Look around."}
+    first = said(ask_agent(client, messages=[question]))
+    answered = {"role": "assistant", "content": first}
+    hello = {"role": "user", "content": "Hello."}
+    assert said(ask_agent(client, messages=[question, answered, hello])) == "Hi."
+    assert len(seen) == 3
+    assert [m["role"] for m in seen[2]["messages"]].count("tool") == 1
+    for sent in seen:
+        system = sent["messages"][0]["content"]
+        assert system.endswith("Project instructions from HEARTH.md:\nNever push.")
+    assert f"- Working directory: {vendor.resolve()}\n" in system
 
 
 def test_an_edited_or_regenerated_message_starts_a_new_run(
