@@ -350,8 +350,10 @@ quit, its next line of output fails, which stops most programs. The tool's
 description asks the model to send such a job's output to a file of its own
 (`npm run dev > dev.log 2>&1 &`), where it can be read later and the job
 outlives Hearth. A command that reaches its timeout (120 seconds unless the
-model sets one) is stopped along with everything it started. Password prompts
-from `sudo`, `ssh` or `git` work as in a terminal.
+model sets one) is stopped along with everything it started, and so is one that
+prints more than 1 GB, such as `cat /dev/zero`. Of long output, Hearth keeps only
+the beginning and the end in memory (#499). Password prompts from `sudo`, `ssh`
+or `git` work as in a terminal.
 
 **Web pages.** `web_fetch` reads at most the first 2 MB of a page and
 stops after 60 seconds, then returns the text it has with a line saying where

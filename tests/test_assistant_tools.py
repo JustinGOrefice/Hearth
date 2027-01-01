@@ -4,6 +4,7 @@ import ast
 import contextlib
 import errno
 import gzip
+import io
 import locale
 import os
 import re
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -244,11 +246,11 @@ def test_bash_asks_wsl_for_a_windows_path(
     seen: list[list[str]] = []
 
     def run(
-        argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
-    ) -> tuple[int, str, str]:
+        argv: list[str], cwd: Path, timeout: int, env: dict[str, str], **_: Any
+    ) -> tuple[int, str, str, int]:
         assert not env  # none would reach WSL
         seen.append(argv)
-        return 0, "hi\n", ""
+        return 0, "hi\n", "", 0
 
     monkeypatch.setattr(
         "hearth.tools.bash_launcher",
@@ -449,11 +451,11 @@ def test_git_bash_runs_a_script_in_a_variable_like_one_after_c(
     tmp_path: Path, script: str
 ) -> None:
     launcher = bash_launcher()
-    code, out, err = tools.run_shell([*launcher.argv, "-c", script], tmp_path, 30)
+    code, out, err, _ = tools.run_shell([*launcher.argv, "-c", script], tmp_path, 30)
     argv, env = launcher.start(script)
     # A mistake in the script is one of eval's now, on the same line.
     err = err.replace(": -c: line", ": eval: line")
-    assert tools.run_shell(argv, tmp_path, 30, env) == (code, out, err)
+    assert tools.run_shell(argv, tmp_path, 30, env) == (code, out, err, 0)
 
 
 def test_bash_pythons_reads_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,12 +553,12 @@ def test_bash_finds_the_folder_when_a_job_writes_after_it(
     (ctx.cwd / "sub").mkdir()
 
     def run_shell(
-        argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
-    ) -> tuple[int, str, str]:
+        argv: list[str], cwd: Path, timeout: int, env: dict[str, str], **_: Any
+    ) -> tuple[int, str, str, int]:
         script = env.get("HEARTH_BASH_SCRIPT", argv[-1])
         line = re.search(r"printf '\\n(\w+)%s(\w+)'", script)
         assert line
-        return 0, f"hi\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}late\n", ""
+        return 0, f"hi\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}late\n", "", 0
 
     monkeypatch.setattr("hearth.tools.run_shell", run_shell)
     assert BashTool().run({"command": "x"}, ctx) == "hi\nlate"
@@ -581,6 +583,127 @@ def test_bash_keeps_output_written_just_before_it_exits(ctx: ToolContext) -> Non
     for _ in range(20):
         output = BashTool().run({"command": "printf 'a%.0s' $(seq 5000)"}, ctx)
         assert output == "a" * 5000
+
+
+def _as_read(data: bytes) -> str:
+    """The text that Hearth makes of all of a command's output."""
+    charset = locale.getpreferredencoding(False)
+    if os.name == "nt":
+        try:
+            data.decode(charset := "utf-8")
+        except UnicodeDecodeError:
+            charset = locale.getencoding()
+    return io.TextIOWrapper(io.BytesIO(data), charset, errors="replace").read()
+
+
+@pytest.mark.parametrize("limit", [100, 20_000])
+@pytest.mark.parametrize(
+    ("line", "end"),
+    [
+        ("é漢😀 x\n".encode(), b""),  # a cut comes in the middle of a letter
+        ("é漢😀 x\n".encode(), b"caf\xe9\n"),  # no UTF-8, which shows only then
+        (b"some words\r\n", b""),
+        (b"\0\xff\r\xe9 \xe2\x82", b""),  # no text
+    ],
+)
+def test_long_output_is_cut_as_if_it_was_all_kept(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
+    line: bytes, end: bytes, limit: int,
+) -> None:  # fmt: skip
+    monkeypatch.setattr(tools, "_SPARE", 1000)
+    ctx.output_limit = limit
+    data = line * 20_000 + end
+    (ctx.cwd / "sub").mkdir()
+    (ctx.cwd / "sub" / "out").write_bytes(data)
+    out = BashTool().run({"command": "cd sub; cat out; cat out >&2; (exit 3)"}, ctx)
+    text = _as_read(data)
+    whole = f"{text.rstrip(chr(10))}\n[stderr]\n{text.rstrip()}\n[exit code 3]"
+    assert out == truncate(whole, limit)
+    assert ctx.cwd.name == "sub"
+
+
+def test_long_output_is_not_kept_whole_in_memory(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 200 MB of output took over 600 MB (#499).
+    monkeypatch.setattr(tools, "_SPARE", 1000)
+    tracemalloc.start()
+    try:
+        out = BashTool().run({"command": "head -c 10000000 /dev/zero"}, ctx)
+        _, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert "[9994000 characters omitted]" in out
+    assert most < 2_000_000
+
+
+def test_a_cut_keeps_both_ends_and_the_line_with_the_folder() -> None:
+    line = f"MARK/sub{tools._CWD_END}"
+    for before in range(0, 6000, 5):  # so the line is also where a cut is made
+        printed = "a" * before + line + "b" * (6000 - before)
+        text = tools._Text("utf-8", "strict", True, 1000, "MARK")
+        for part in (printed[:3500], printed[3500:]):
+            text.add(part.encode())
+        kept = "".join(text.parts)
+        assert kept.startswith(printed[:1000])
+        assert kept.endswith(printed[-1000:])
+        assert line in kept
+        assert set(kept.replace(line, "", 1)) <= {"a", "b"}  # nothing of it twice
+        assert text.left_out == len(printed) - len(kept)
+
+
+def test_bash_finds_the_folder_in_front_of_a_lot_from_a_job(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_SPARE", 1000)
+    # It can print more than that before bash has exited.
+    monkeypatch.setattr(tools, "_MOST_PRINTED", sys.maxsize)
+    (ctx.cwd / "sub").mkdir()
+    BashTool().run({"command": "seq 20000; yes & echo $! > pid; cd sub"}, ctx)
+    assert ctx.cwd.name == "sub"
+    BashTool().run({"command": "kill $(cat ../pid)"}, ctx)
+
+
+def test_output_with_names_of_files_is_kept_whole(tmp_path: Path) -> None:
+    data = "é漢😀\r\n".encode() * 20_000 + b"caf\xe9"
+    (tmp_path / "out").write_bytes(data)
+    argv = [*bash_launcher().argv, "-c", "cat out"]
+    _, out, _, left_out = tools.run_shell(argv, tmp_path, 30, exact=True)
+    assert out.encode(sys.getfilesystemencoding(), "surrogateescape") == data
+    assert left_out == 0
+
+
+@pytest.mark.parametrize("command", ["cat /dev/zero", "yes >&2"])
+def test_bash_stops_a_command_that_prints_too_much(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(tools, "_MOST_PRINTED", 1_000_000)
+    command = f"sleep 20 & echo $! > job; bash -c 'echo $$ > pid; exec {command}'"
+    stopped = "printed more than 0.001 GB, and was stopped along with everything it"
+    with pytest.raises(ToolError, match=stopped):
+        BashTool().run({"command": command, "timeout": 20}, ctx)
+    # On Windows, a job of Git Bash's that prints nothing runs on.
+    if sys.platform != "win32":
+        assert _gone(int((ctx.cwd / "job").read_text()))
+        assert _gone(int((ctx.cwd / "pid").read_text()))
+        return
+    deadline = time.monotonic() + 5
+    while "exit code" not in BashTool().run({"command": "kill -0 $(cat pid)"}, ctx):
+        assert time.monotonic() < deadline  # it prints on
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+def test_bash_does_not_stop_a_job_that_prints_a_lot_later(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_MOST_PRINTED", 100_000)
+    job = "(until [ -e go ]; do sleep 0.05; done; seq 100000 && touch ended) &"
+    assert BashTool().run({"command": f"echo first; {job}"}, ctx) == "first"
+    (ctx.cwd / "go").touch()
+    deadline = time.monotonic() + 10
+    while not (ctx.cwd / "ended").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
 
 
 def _gone(pid: int) -> bool:
@@ -5397,6 +5520,7 @@ def test_memory_tools_write_and_read_utf8(ctx: ToolContext) -> None:
 
 def test_truncate_keeps_head_and_tail() -> None:
     assert truncate("short", 10) == "short"
+    assert truncate("short", 10, 5) == "short\n... [5 characters omitted] ..."
     out = truncate("a" * 50 + "b" * 50, 30)
     assert out.startswith("a" * 20) and out.endswith("b" * 10)
     assert "70 characters omitted" in out
