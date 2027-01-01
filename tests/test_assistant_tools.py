@@ -3827,6 +3827,230 @@ def test_html_to_text_collapses_whitespace() -> None:
     assert html_to_text("<div>a   b</div>\n\n\n<div>c</div>") == "a b\n\nc"
 
 
+def test_html_to_text_leaves_out_only_what_a_browser_does_not_show() -> None:
+    icon = "<svg><title>Icon</title><p>1</p><svg></svg>2</svg>"
+    assert html_to_text(f"a{icon}<noscript></svg>3</noscript>b") == "ab"
+
+
+PRICES = "Item\tPrice\tQty\nRent\t900\t45\nHeat\t\t7"
+
+
+@pytest.mark.parametrize("space", ["", "\n", "\r\n    "])
+@pytest.mark.parametrize("ends", [True, False])
+@pytest.mark.parametrize("cell", ["{}", "<p>{}</p>", "<b>{}</b>", " {} "])
+def test_html_to_text_keeps_the_cells_of_a_table_apart(
+    space: str, ends: bool, cell: str
+) -> None:
+    # "Rent90045" is what a page without white space between its cells gave
+    # (#390). HTML lets a page leave out the end tags of cells and rows.
+    html = f"<p>Prices</p><table>{space}"
+    for row in PRICES.split("\n"):
+        html += f"<tr>{space}"
+        for text in row.split("\t"):
+            html += f"<td>{space}{cell.format(text) if text else ''}{space}"
+            html += f"</td>{space}" if ends else ""
+        html += f"</tr>{space}" if ends else ""
+    html += "</table>Total: 952"
+    lines = html_to_text(html).splitlines()
+    assert [line for line in lines if line] == [
+        "Prices",
+        *PRICES.split("\n"),
+        "Total: 952",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("html", "text"),
+    [
+        ("<table><tr><td></td><th>Jan<th>Feb</table>", "\tJan\tFeb"),
+        ("<table><tr><td>the\n  flat<td>900</table>", "the flat\t900"),
+        ("<table><tr><td>a<br>b<td>c</table>", "a\nb\tc"),
+        # A table that only lays out the page: each cell's lines stay lines.
+        (
+            "<table><tr><td><div>Home</div><div>News</div></td>"
+            "<td><h1>Hi</h1><p>One</p><p>Two</p></td></tr></table>",
+            "Home\nNews\tHi\nOne\nTwo",
+        ),
+        (
+            "<table><tr><td>a<table><tr><td>b<td>c</table><td>d<tr><td>e</table>",
+            "a\nb\tc\td\ne",
+        ),
+        # Text in a table, but in none of its cells.
+        (
+            "<table><tr><td>Rent</td><td>900</td></tr>45 people like this</table>",
+            "Rent\t900\n45 people like this",
+        ),
+        ("<table><tr><td>a</td>b<td>c</table>", "a\nb\tc"),
+        ("<table><tr><p>a</p><td>b<td>c</table>", "a\tb\tc"),
+        # Rows without their <tr>.
+        ("<p>Prices</p><table><td>Rent<td>900</table>", "Prices\nRent\t900"),
+        (
+            "<table><tr><td>a</td><td>1</td></tr><td>b</td><td>2</td></table>",
+            "a\t1\nb\t2",
+        ),
+        ("<table><tr><th>a<tbody><td>b<td>2</table>", "a\nb\t2"),
+        # An empty row at the end of a table in a cell.
+        (
+            "<table><tr><td><table><tr><td>x</td></tr><tr></tr></table>Price</td>\n"
+            "<td>900</td></tr></table>",
+            "x\nPrice\t900",
+        ),
+        (
+            "<table><tr><td><table><tr><td>x</td></tr><tr></tr></table></td>\n"
+            "<td>900</td></tr></table>",
+            "x\t900",
+        ),
+    ],
+)
+def test_html_to_text_reads_uneven_tables(html: str, text: str) -> None:
+    assert html_to_text(html) == text
+
+
+@pytest.mark.parametrize(
+    ("html", "text"),
+    [
+        ("<dl><dt>Monday<dd>9 to 5<dt>Sunday<dd>shut</dl>", None),
+        ("<h5>Monday</h5><h6>9 to 5</h6><h5>Sunday</h5>shut", None),
+        ("<p>Monday</p>9 to 5<ul><li>Sunday</ul>shut", None),
+        ("<p>Mon<b>day</b> <i>9</i>\xa0to <i>5</i></p>", "Monday 9\xa0to 5"),
+    ],
+)
+def test_html_to_text_keeps_blocks_apart(html: str, text: str | None) -> None:
+    assert html_to_text(html) == (text or "Monday\n9 to 5\nSunday\nshut")
+
+
+CODE = "    if x:\n\treturn  1\n\n\n    # done"
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        f"<pre>{CODE}</pre>",
+        f"<pre>\n{CODE}\n</pre>",
+        f"<pre><code>{CODE}\n</code></pre>".replace("\n", "\r\n"),
+        "<pre>" + CODE.replace("if", "<b>if</b>").replace("  1", "<i>  </i>1"),
+        "<pre>" + CODE.replace("\n", "<br>") + "</pre>",
+    ],
+)
+def test_html_to_text_keeps_the_white_space_of_code(html: str) -> None:
+    # Copied Python was broken without its indentation (#390).
+    assert html_to_text(html) == CODE
+    assert html_to_text(f"<p>Run  this:</p>{html}</pre><p>a  b</p>") == (
+        f"Run this:\n{CODE}\na b"
+    )
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "<head><title>T</title>",
+        "<head><title>T</title><meta name=a><script>1</script><body>",
+        "<html><head><title>T</title></head><body>",
+        "<head><noscript><p>N</p></noscript><title>T</title><link rel=x>\n",
+    ],
+)
+@pytest.mark.parametrize("page", ["<p>Hello</p>", "Hello", "<div><h1>Hello"])
+def test_html_to_text_reads_on_after_an_unclosed_head(start: str, page: str) -> None:
+    # HTML lets a page leave out </head>, and it came back empty (#390).
+    assert html_to_text(start + page) == "Hello"
+
+
+def served(ctx: ToolContext, body: bytes, content_type: str) -> str:
+    """What web_fetch gives for a response, after the line with its address."""
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body, headers={"content-type": content_type}
+        )
+    )
+    out = WebFetchTool().run({"url": "https://example.test/"}, ctx)
+    first, _, text = out.partition("\n")
+    assert first == "[https://example.test/]"
+    return text
+
+
+@pytest.mark.parametrize(
+    ("meta", "encoding", "text"),
+    [
+        ('<meta charset="windows-1252">', "cp1252", "café – 5 €"),
+        ("<META CHARSET = windows-1252 />", "cp1252", "café – 5 €"),
+        (
+            '<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-2">',
+            "iso-8859-2",
+            "Łódź",
+        ),
+        # Browsers read these three as the larger encoding, so pages use it.
+        ("<meta charset=iso-8859-1>", "cp1252", "café – 5 €"),
+        ("<meta charset=gb2312>", "gbk", "朱镕基"),
+        ("<meta charset=shift_jis>", "cp932", "①髙"),
+        # A page whose <meta> can be read as ASCII isn't UTF-16.
+        ("<meta charset=utf-16>", "utf-8", "café"),
+        # Names that no text can be read with.
+        ("<meta charset=nonsense>", "utf-8", "café"),
+        ("<meta charset=hex>", "utf-8", "café"),
+        ("<meta charset=undefined>", "utf-8", "café"),
+        ("<!-- <meta charset=cp1252> -->", "utf-8", "café"),
+        ("", "utf-8", "café"),
+    ],
+)
+def test_web_fetch_reads_the_encoding_a_page_names(
+    ctx: ToolContext, meta: str, encoding: str, text: str
+) -> None:
+    body = f"<html><head>{meta}<title>T</title></head><p>{text}</p>".encode(encoding)
+    assert served(ctx, body, "text/html") == text
+    # What the response's header says comes first.
+    header = f"text/html; charset={encoding}"
+    assert served(ctx, body, header) == text
+    # The tag is only looked for in HTML.
+    if encoding != "utf-8":
+        assert "\ufffd" in served(ctx, body, "text/plain")
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        '<meta name=description content="charset=latin1"><meta charset=utf-8>',
+        "<script>'<meta charset=latin1>'</script><meta charset=utf-8>",
+        '<meta charset="windows-1252">',
+        '\ufeff<meta charset="windows-1252">',
+    ],
+)
+def test_web_fetch_reads_a_utf8_page_whatever_it_mentions(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    body = f"{start}<p>café – 5 €".encode()
+    assert served(ctx, body, "text/html") == "café – 5 €"
+    # The limit can end it inside a character.
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body) - 1)
+    text, _, note = served(ctx, body, "text/html").partition("\n")
+    assert text.rstrip("\ufffd ") == "café – 5"
+    assert note.startswith("[stopped reading after")
+
+
+def test_web_fetch_reads_a_page_that_only_ends_like_utf8(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = '<meta charset="windows-1252"><p>café'.encode("cp1252")
+    assert served(ctx, body, "text/html") == "café"
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body))
+    assert served(ctx, body + b"!", "text/html").startswith("café\n[stopped")
+
+
+def test_web_fetch_leaves_out_a_byte_order_mark(ctx: ToolContext) -> None:
+    body = b"\xef\xbb\xbf" + "café".encode()
+    for kind in ("text/plain", "text/plain; charset=utf-8", "text/html"):
+        assert served(ctx, body, kind) == "café"
+    # It decides, also where one byte of the page is broken.
+    page = b"<meta charset=windows-1252><p>" + "café".encode() + b"\xff"
+    assert served(ctx, b"\xef\xbb\xbf" + page, "text/html") == "café\ufffd"
+
+
+def test_web_fetch_reads_a_header_with_an_encoding_for_no_text(
+    ctx: ToolContext,
+) -> None:
+    for name in ("hex", "undefined", "nonsense"):
+        assert served(ctx, "café".encode(), f"text/plain; charset={name}") == "café"
+
+
 def test_todos(ctx: ToolContext) -> None:
     tool = TodoTool()
     out = tool.run(

@@ -329,6 +329,12 @@ one of those two limits. The model is told to say so to you, and not to guess
 what the page says. Some pages only show their text in a browser, because
 scripts put it there, and `web_fetch` does not run scripts.
 
+A table's rows come one to a line, their cells separated by tabs, and code
+keeps its indentation. A page is read in the encoding that the server names.
+If it names none, a page that is valid UTF-8 is read as that, and another one in
+the encoding its `<meta>` tag names. PDF, Word and Excel files, pictures and
+other files that are not text are not recognised yet.
+
 **PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
 PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text
 files. The text is numbered and cut like any other file's, so `offset` and `limit` read a range of it, and
