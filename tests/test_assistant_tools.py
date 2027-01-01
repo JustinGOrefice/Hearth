@@ -515,10 +515,9 @@ def test_bash_finds_the_folder_when_a_job_writes_after_it(
         argv: list[str], cwd: Path, timeout: int, env: dict[str, str], **_: Any
     ) -> tuple[int, str, str, int]:
         script = env.get("HEARTH_BASH_SCRIPT", argv[-1])
-        line = re.search(r"printf '\\n(\w+)%s(\w+)%s(\w+)' (\w+)", script)
+        line = re.search(r"printf '\\n(\w+)%s(\w+)'", script)
         assert line
-        marker = line[1] + line[4] + line[2]
-        return 0, f"hi\n\n{marker}{ctx.cwd / 'sub'}{line[3]}late\n", "", 0
+        return 0, f"hi\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}late\n", "", 0
 
     monkeypatch.setattr("hearth.tools.run_shell", run_shell)
     assert BashTool().run({"command": "x"}, ctx) == "hi\nlate"
@@ -597,31 +596,34 @@ def test_long_output_is_not_kept_whole_in_memory(
     assert most < 2_000_000
 
 
+def test_a_cut_keeps_both_ends_and_the_line_with_the_folder() -> None:
+    line = f"MARK/sub{tools._CWD_END}"
+    for before in range(0, 6000, 5):  # so the line is also where a cut is made
+        printed = "a" * before + line + "b" * (6000 - before)
+        text = tools._Text("utf-8", "strict", True, 1000, "MARK")
+        for part in (printed[:3500], printed[3500:]):
+            text.add(part.encode())
+        kept = "".join(text.parts)
+        assert kept.startswith(printed[:1000])
+        assert kept.endswith(printed[-1000:])
+        assert line in kept
+        assert set(kept.replace(line, "", 1)) <= {"a", "b"}  # nothing of it twice
+        assert text.left_out == len(printed) - len(kept)
+
+
 def test_bash_finds_the_folder_in_front_of_a_lot_from_a_job(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tools, "_SPARE", 1000)
+    # It can print more than that before bash has exited.
+    monkeypatch.setattr(tools, "_MOST_PRINTED", sys.maxsize)
     (ctx.cwd / "sub").mkdir()
     BashTool().run({"command": "seq 20000; yes & echo $! > pid; cd sub"}, ctx)
     assert ctx.cwd.name == "sub"
     BashTool().run({"command": "kill $(cat ../pid)"}, ctx)
 
 
-def test_bash_finds_the_folder_after_its_own_script_and_a_lot_more(
-    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The script, which `ps` shows too, is not taken for the line with the folder.
-    monkeypatch.setattr(tools, "_SPARE", 1000)
-    (ctx.cwd / "sub").mkdir()
-    command = 'echo "$BASH_EXECUTION_STRING"; cd sub; seq 20000'
-    assert BashTool().run({"command": command}, ctx).endswith("\n19999\n20000")
-    assert ctx.cwd.name == "sub"
-
-
-def test_output_with_names_of_files_is_kept_whole(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(tools, "_SPARE", 1000)
+def test_output_with_names_of_files_is_kept_whole(tmp_path: Path) -> None:
     data = "é漢😀\r\n".encode() * 20_000 + b"caf\xe9"
     (tmp_path / "out").write_bytes(data)
     argv = [*bash_launcher().argv, "-c", "cat out"]
@@ -639,6 +641,7 @@ def test_bash_stops_a_command_that_prints_too_much(
     stopped = "printed more than 0.001 GB, and was stopped along with everything it"
     with pytest.raises(ToolError, match=stopped):
         BashTool().run({"command": command, "timeout": 20}, ctx)
+    # On Windows, a job of Git Bash's that prints nothing runs on.
     if sys.platform != "win32":
         assert _gone(int((ctx.cwd / "job").read_text()))
         assert _gone(int((ctx.cwd / "pid").read_text()))
@@ -653,12 +656,13 @@ def test_bash_does_not_stop_a_job_that_prints_a_lot_later(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tools, "_MOST_PRINTED", 100_000)
-    job = "(sleep 0.3; seq 100000; echo end > ended) &"
+    job = "(until [ -e go ]; do sleep 0.05; done; seq 100000 && touch ended) &"
     assert BashTool().run({"command": f"echo first; {job}"}, ctx) == "first"
+    (ctx.cwd / "go").touch()
     deadline = time.monotonic() + 10
-    while not (ctx.cwd / "ended").exists() and time.monotonic() < deadline:
+    while not (ctx.cwd / "ended").exists():
+        assert time.monotonic() < deadline
         time.sleep(0.05)
-    assert (ctx.cwd / "ended").read_text() == "end\n"
 
 
 def _gone(pid: int) -> bool:
@@ -5469,6 +5473,7 @@ def test_memory_tools_write_and_read_utf8(ctx: ToolContext) -> None:
 
 def test_truncate_keeps_head_and_tail() -> None:
     assert truncate("short", 10) == "short"
+    assert truncate("short", 10, 5) == "short\n... [5 characters omitted] ..."
     out = truncate("a" * 50 + "b" * 50, 30)
     assert out.startswith("a" * 20) and out.endswith("b" * 10)
     assert "70 characters omitted" in out

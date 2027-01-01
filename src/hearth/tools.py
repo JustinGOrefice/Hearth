@@ -1235,7 +1235,9 @@ def truncate(text: str, limit: int, left_out: int = 0) -> str:
     """Keep the head and tail of long output, where the useful parts usually are.
     left_out: how many characters its middle has lost already."""
     if len(text) <= limit:
-        return text
+        # Only blank lines came after what was left out.
+        note = f"\n... [{left_out} characters omitted] ..." if left_out else ""
+        return text + note
     head = limit * 2 // 3
     tail = limit - head
     omitted = left_out + len(text) - head - tail
@@ -1745,18 +1747,14 @@ class BashTool(Tool):
         launcher = bash_launcher()
         # Made up for each run: a file that a command prints could hold a fixed
         # one, with a folder on another computer after it for Hearth to look at.
-        # The script has it in two parts, so that `ps`, which shows the script,
-        # does not print it.
-        unique = uuid.uuid4().hex
-        marker = f"__HEARTH_CWD_{unique}__"
+        marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
         # With Python's own charset another one, bash gets the command in that.
         sent_as_utf8 = sys.getfilesystemencoding() == "utf-8"
         script = (
             f"{_READ_AS_UTF8 if sent_as_utf8 and not command.isascii() else ''}"
             f"{_GIT_QUIET if self._reads_git(args) else ''}"
             f"{command}\n__gf_status=$?\n"
-            f"printf '\\n__HEARTH_CWD_%s__%s{_CWD_END}' {unique} {launcher.pwd}\n"
-            "exit $__gf_status"
+            f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
         argv, env = launcher.start(script)
         try:
@@ -1866,8 +1864,8 @@ def run_shell(
     """Run a shell; returns (exit code, stdout, stderr, left_out) as soon as it
     exits. env: more variables for it. exact: the output holds names of files, so
     none of it may change. room: of long output, only so many characters are kept
-    at each end, and left_out is how many there were between them. marker: what
-    the shell prints last, which is kept too.
+    at each end, and left_out is how many there were between them. marker: how
+    the line with the folder begins, which is kept too.
 
     A background job it starts, such as `python -m http.server &`, keeps the
     output pipes open. Waiting for them to close would wait for the job
@@ -1958,14 +1956,15 @@ class _Text:
 
     def _cut(self) -> None:
         text = "".join(self.parts)
-        end = len(text)
-        # Only background jobs print after the marker. So that they do not push
-        # it out, it is their output that is cut then.
-        if self.marker and (at := text.rfind(self.marker)) >= 0:
-            end = min(end, at + self.room)
-        first, last = text[: self.room], text[max(self.room, end - self.room) : end]
-        self.parts = [first, last]
-        self.size = len(first) + len(last)
+        end = len(text) - self.room
+        line = ""
+        # The line with the folder is kept too: a background job can print a lot
+        # after it. max and min leave out what the two ends already have of it.
+        if (at := text.rfind(self.marker)) >= 0:
+            ended = text.find(_CWD_END, at) + len(_CWD_END)
+            line = text[max(self.room, at) : min(ended, end)]
+        self.parts = [text[: self.room], line, text[end:]]
+        self.size = sum(map(len, self.parts))
         self.left_out += len(text) - self.size
 
 

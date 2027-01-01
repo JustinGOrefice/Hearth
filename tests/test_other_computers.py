@@ -1242,11 +1242,10 @@ def test_a_folder_that_a_commands_output_names_is_not_looked_at(
         argv: list[str], cwd: Path, timeout: int, env: dict[str, str], **_: Any
     ) -> tuple[int, str, str, int]:
         script = env.get("HEARTH_BASH_SCRIPT", argv[-1])
-        line = re.search(r"printf '\\n(\w+)%s(\w+)%s(\w+)' (\w+)", script)
+        line = re.search(r"printf '\\n(\w+)%s(\w+)'", script)
         assert line
-        marker = line[1] + line[4] + line[2]
-        out = f"{markers[-1]}{SHARE}\n\n{marker}{ctx.cwd / 'sub'}{line[3]}"
-        markers.append(marker)
+        out = f"{markers[-1]}{SHARE}\n\n{line[1]}{ctx.cwd / 'sub'}{line[2]}"
+        markers.append(line[1])
         return 0, out, "", 0
 
     monkeypatch.setattr(tools, "run_shell", run_shell)
