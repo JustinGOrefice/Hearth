@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import _thread
 import ast
 import contextlib
 import errno
@@ -565,18 +566,20 @@ def test_bash_finds_the_folder_when_a_job_writes_after_it(
     assert ctx.cwd.name == "sub"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+jobs_run_on = pytest.mark.skipif(
+    bash_launcher().wsl, reason="WSL ends a command's background jobs with it"
+)
+
+
+@jobs_run_on
 def test_bash_throws_away_what_a_background_job_prints_later(ctx: ToolContext) -> None:
     # Later output went to a deleted temporary file that grew for as long as
     # the job ran. Now it is read and dropped; the job runs on.
-    job = "(for i in $(seq 40); do echo line $i; sleep 0.05; done; echo end > ended) &"
-    output = BashTool().run({"command": f"echo first; {job}", "timeout": 10}, ctx)
+    job = "(for i in $(seq 10); do echo line $i; sleep 0.2; done; echo end > ended) &"
+    output = BashTool().run({"command": f"echo first; {job}", "timeout": 30}, ctx)
     assert output.startswith("first")
-    assert "line 40" not in output
-    deadline = time.monotonic() + 10
-    while not (ctx.cwd / "ended").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert (ctx.cwd / "ended").read_text() == "end\n"  # it wrote on to the end
+    assert "line 10" not in output
+    _wait_for(ctx.cwd / "ended")  # it wrote on to the end
 
 
 def test_bash_keeps_output_written_just_before_it_exits(ctx: ToolContext) -> None:
@@ -681,51 +684,115 @@ def test_bash_stops_a_command_that_prints_too_much(
     command = f"sleep 20 & echo $! > job; bash -c 'echo $$ > pid; exec {command}'"
     stopped = "printed more than 0.001 GB, and was stopped along with everything it"
     with pytest.raises(ToolError, match=stopped):
-        BashTool().run({"command": command, "timeout": 20}, ctx)
-    # On Windows, a job of Git Bash's that prints nothing runs on.
-    if sys.platform != "win32":
-        assert _gone(int((ctx.cwd / "job").read_text()))
-        assert _gone(int((ctx.cwd / "pid").read_text()))
-        return
-    deadline = time.monotonic() + 5
-    while "exit code" not in BashTool().run({"command": "kill -0 $(cat pid)"}, ctx):
-        assert time.monotonic() < deadline  # it prints on
+        BashTool().run({"command": command, "timeout": 60}, ctx)
+    assert _gone(int((ctx.cwd / "job").read_text()))
+    assert _gone(int((ctx.cwd / "pid").read_text()))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+@jobs_run_on
 def test_bash_does_not_stop_a_job_that_prints_a_lot_later(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tools, "_MOST_PRINTED", 100_000)
-    job = "(until [ -e go ]; do sleep 0.05; done; seq 100000 && touch ended) &"
+    job = "(until [ -e go ]; do sleep 0.05; done; seq 100000 && echo > ended) &"
     assert BashTool().run({"command": f"echo first; {job}"}, ctx) == "first"
     (ctx.cwd / "go").touch()
-    deadline = time.monotonic() + 10
-    while not (ctx.cwd / "ended").exists():
+    _wait_for(ctx.cwd / "ended")
+
+
+def _wait_for(path: Path) -> None:
+    """Wait until a command has written a line to the file. Git Bash can be slow."""
+    deadline = time.monotonic() + 60
+    while not path.exists() or not path.read_bytes().endswith(b"\n"):
         assert time.monotonic() < deadline
         time.sleep(0.05)
 
 
 def _gone(pid: int) -> bool:
     """Whether the process has ended (a zombie waiting to be reaped counts)."""
+    # ps, not /proc: the same on Linux and macOS. No line: it has ended.
+    argv = ["ps", "-o", "stat=", "-p", str(pid)]
+    if sys.platform == "win32":  # the number is bash's own, and its ps is another
+        script = f"if kill -0 {pid}; then echo runs; fi"
+        argv = [*bash_launcher().argv, "-c", script]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        # ps, not /proc: the same on Linux and macOS. No line: it has ended.
-        state = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
-        ).stdout.strip()
+        state = subprocess.run(argv, capture_output=True, text=True).stdout.strip()
         if not state or state.startswith("Z"):
             return True
         time.sleep(0.05)
     return False
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
-def test_bash_timeout_stops_what_the_command_started(ctx: ToolContext) -> None:
-    # Before #78 only bash was killed, and the sleep ran on.
-    with pytest.raises(ToolError, match="stopped along with everything it started"):
-        BashTool().run({"command": "sleep 30 & echo $! > pid; wait", "timeout": 1}, ctx)
+def _time_out_once_written(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Have the command reach its timeout once the file is there, however long bash
+    takes to start."""
+
+    def wait(proc: subprocess.Popen[bytes], timeout: float) -> int:
+        _wait_for(path)
+        raise subprocess.TimeoutExpired("bash", timeout)
+
+    monkeypatch.setattr(tools, "_wait", wait)
+
+
+@pytest.mark.parametrize("ctrl_c", [False, True])
+def test_bash_timeout_or_ctrl_c_stops_what_the_command_started(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, ctrl_c: bool
+) -> None:
+    # Before #78 only bash was killed, and the sleep ran on. On Windows programs
+    # of Git Bash did until #553, the one that bash waits for among them, and
+    # Ctrl+C was not noticed before the command had ended.
+    def press() -> None:
+        _wait_for(ctx.cwd / "pid")
+        _thread.interrupt_main()
+
+    if ctrl_c:
+        threading.Thread(target=press, daemon=True).start()
+    else:
+        _time_out_once_written(monkeypatch, ctx.cwd / "pid")
+    command = (
+        "sleep 30 & echo $! > job; bash -c 'echo $$ > pid; sleep 30; :'; echo > ended"
+    )
+    with pytest.raises(KeyboardInterrupt if ctrl_c else ToolError) as caught:
+        BashTool().run({"command": command, "timeout": 90}, ctx)
+    if not ctrl_c:
+        assert "stopped along with everything it started" in str(caught.value)
+    assert _gone(int((ctx.cwd / "job").read_text()))
     assert _gone(int((ctx.cwd / "pid").read_text()))
+    assert not (ctx.cwd / "ended").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")
+@pytest.mark.parametrize(
+    "fails", ["CreateJobObjectW", "AssignProcessToJobObject", "TerminateJobObject"]
+)
+def test_bash_is_stopped_without_a_job_object(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    kernel32 = Mock(wraps=tools._kernel32())
+    setattr(kernel32, fails, Mock(return_value=None))
+    monkeypatch.setattr(tools, "_kernel32", lambda: kernel32)
+    assert BashTool().run({"command": "echo hi"}, ctx) == "hi"
+    _time_out_once_written(monkeypatch, ctx.cwd / "pid")
+    # A loop in bash itself: a program in it would run on.
+    command = "echo $$ > pid; while [ $SECONDS -lt 30 ]; do :; done; echo > ended"
+    with pytest.raises(ToolError, match="timed out"):
+        BashTool().run({"command": command}, ctx)
+    assert _gone(int((ctx.cwd / "pid").read_text()))
+    assert not (ctx.cwd / "ended").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")
+def test_bash_closes_every_job_object(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel32 = Mock(wraps=tools._kernel32())
+    monkeypatch.setattr(tools, "_kernel32", lambda: kernel32)
+    BashTool().run({"command": "true"}, ctx)
+    with pytest.raises(ToolError, match="timed out"):
+        BashTool().run({"command": "sleep 5", "timeout": 1}, ctx)
+    assert kernel32.CreateJobObjectW.call_count == 2
+    assert kernel32.CloseHandle.call_count == 2
 
 
 _ASKS_ON_THE_TERMINAL = """
@@ -772,17 +839,16 @@ def test_bash_can_still_ask_for_a_password_on_the_terminal(tmp_path: Path) -> No
     assert int(text.split()[-1]) < 10, text
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+@jobs_run_on
 def test_bash_returns_when_a_background_job_starts(ctx: ToolContext) -> None:
     # Before #78 this waited out the timeout and was reported as timed out.
-    start = time.monotonic()
     output = BashTool().run(
-        {"command": "sleep 20 & echo started $!", "timeout": 10}, ctx
+        {"command": "sleep 30 & echo started $!", "timeout": 20}, ctx
     )
-    assert time.monotonic() - start < 5
     word, pid = output.split()
     assert word == "started"
-    os.kill(int(pid), 9)  # the job runs on, as `server &` should
+    # The job runs on, as `server &` should: otherwise kill would fail.
+    assert BashTool().run({"command": f"kill {pid}"}, ctx) == "(no output)"
 
 
 def _parent(pid: int) -> int:
