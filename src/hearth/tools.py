@@ -75,11 +75,13 @@ SKIP_DIRS = {
 # Anything else carries the name on, and /dev/null2 is another device.
 _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 
-# The whole disk or home folder, as rm is given it: /, ~, $HOME, or a drive of
-# Windows, which is /c in Git Bash and /mnt/c in WSL. The shell ends the word
-# after it, or a wildcard takes all that is in it.
+# The whole disk or home folder, as rm is given it: /, ~, $HOME, Windows'
+# $USERPROFILE, or a drive of Windows, which is /c in Git Bash and /mnt/c in WSL.
+# The shell ends the word after it, or a wildcard takes all that is in it.
+# _home_as_tilde finds the home folder written out.
 _EVERYTHING = (
-    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*|\$HOME/*|\$\{HOME(:\?[^}]*)?\}/*)"""
+    r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*"""
+    r"""|\$(HOME|USERPROFILE)/*|\$\{(HOME|USERPROFILE)(:\?[^}]*)?\}/*)"""
     r"""["']?(?=$|[\s;|&()<>*`}\],]|\.\*(?:$|[\s;|&()<>`}\],"'/])|\{(?:[^{}\s]*,)?\.?\*[,}])"""
 )
 # The program rm, also as /bin/rm, but not the option in `docker run --rm`.
@@ -155,12 +157,8 @@ _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
 _RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
 _ALL_OF_IT = re.compile(_EVERYTHING)
-# More names of a whole drive in Git Bash, whose programs read a backslash as a slash:
-# one alone, which `rm -rf build \\` with more names on the next line gives rm, and
-# Windows' long form of C:\, which is \\?\C:\ (#409).
-_DRIVE_IN_GIT_BASH = re.compile(
-    r"([/\\]+|[/\\]{2}[?.][/\\]+[a-zA-Z]:[/\\]*)\**",
-)
+# What Windows' long form of C:\ has before it: \\?\C:\ (#409).
+_LONG_FORM = re.compile(r"//[?.]/+(?=[a-zA-Z]:)")
 # Commands that only keep or print a text they are given. In no other text may an
 # rm be what it is about: a shell, `python -c` and `ssh` run theirs.
 _KEEPS_TEXT = {
@@ -234,6 +232,28 @@ def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
     return "".join(plain) + command[at:], texts
 
 
+def _home_as_tilde(command: str) -> str:
+    """A command with `~` for the home folder, or a folder that holds it, where its
+    path is written out, in the way of any bash or of Windows."""
+    try:
+        home = re.fullmatch(r"([a-zA-Z]:)?/+(.*[^/])", Path.home().as_posix())
+    except RuntimeError:  # nobody can tell where it is
+        return command
+    if not home:  # a whole drive, which has names enough
+        return command
+    path = name = ""
+    for folder in reversed(home[2].split("/")):
+        # A space and the like may have a backslash before it.
+        folder = re.sub(r"(\\\W)", r"\\\\*\1", re.escape(folder))
+        name = name or folder
+        path = rf"[/\\]+{folder}(?:{path})?"
+    start = r"(?<![/\\])"
+    if home[1]:  # C:, /c or /mnt/c
+        start = rf"(?:{home[1]}|{start}[/\\]+(?:mnt[/\\]+)?{home[1][0]})"
+    # With the next letters left as they are, /home/me2 is ~2, which is no such name.
+    return re.sub(rf"{start}{path}|~{name}", "~", command, flags=re.IGNORECASE)
+
+
 def _removes_everything(
     command: str, about: bool = False, kept: bool = True, inside: int = 0
 ) -> bool:
@@ -259,10 +279,12 @@ def _removes_everything(
             if any(map(_RECURSIVE.match, names)):
                 if any(map(_ALL_OF_IT.match, names)):
                     return True
-                # In a text that is only kept, one may just join two lines.
+                # Git Bash's programs read a backslash as a slash, also one alone
+                # (#409). In a text that is only kept, it may just join two lines.
+                slashed = [_LONG_FORM.sub("", n.replace("\\", "/")) for n in names]
                 if (
                     not about
-                    and any(map(_DRIVE_IN_GIT_BASH.fullmatch, names))
+                    and any(map(_ALL_OF_IT.match, slashed))
                     and bash_launcher().git_bash
                 ):
                     return True
@@ -1732,9 +1754,12 @@ class BashTool(Tool):
         # cannot fail.
         bare = _QUOTING.sub("", command)
         texts = (command, bare, unix.replace("\\\n", ""))
+        # An rm is looked for once more with the home folder's path as ~.
+        scripts = {script, unix}
+        scripts |= set(map(_home_as_tilde, scripts))
         if any(p.search(text) for p in BLOCKED_COMMANDS for text in texts) or (
             (
-                any(map(_removes_everything, {script, unix}))
+                any(map(_removes_everything, scripts))
                 or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
