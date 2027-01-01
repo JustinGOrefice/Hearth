@@ -946,6 +946,90 @@ def test_what_utf8_has_no_bytes_for_is_saved_as_a_stand_in(tmp_path: Path) -> No
     assert session.messages[0]["content"] == text
 
 
+@pytest.fixture
+def odd(tmp_path: Path) -> Path:
+    """A folder whose name is not UTF-8: b"old/d\\xe9" on Linux."""
+    folder = tmp_path / "old" / "d\udce9"
+    try:
+        folder.mkdir(parents=True)
+    except OSError:
+        pytest.skip("this file system takes only names that are UTF-8")
+    return folder
+
+
+def test_a_folder_whose_name_is_not_utf8_is_saved_so_that_it_is_found(
+    settings: Settings, odd: Path
+) -> None:
+    messages = [{"role": "user", "content": "in d\udce9, caf\u00e9"}]
+    session = sessions.Session(cwd=odd, working=odd / "a", messages=messages)
+    path = sessions.save(session, settings.sessions_path)
+    # Valid UTF-8, with the folder as JSON writes such a character, which an
+    # older Hearth reads too.
+    text = path.read_bytes().decode("utf-8")
+    assert text.count("d\\udce9") == 2 and "in d\ufffd, caf\u00e9" in text
+    data = json.loads(text)
+    assert (data["cwd"], data["working"]) == (str(odd), str(odd / "a"))
+    assert list(data) == list(session.to_json())
+    loaded = sessions.load(path)
+    assert (loaded.cwd, loaded.working) == (odd, odd / "a")
+
+
+def saved_before_422(settings: Settings, cwd: Path, text: str) -> Path:
+    """A conversation as Hearth saved it then, with \ufffd in the folder's name. It
+    had gone on to work in a folder in that one."""
+    messages = [{"role": "user", "content": text}]
+    session = sessions.Session(cwd=cwd, working=cwd / "sub", messages=messages)
+    path = sessions.save(session, settings.sessions_path)
+    old = path.read_text(encoding="utf-8").replace("\\udce9", "\ufffd")
+    path.write_text(old, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_continue_finds_a_folder_whose_name_is_not_utf8(
+    settings: Settings,
+    odd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before: bool,
+) -> None:
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    if before:
+        path = saved_before_422(settings, odd, "first")
+    else:
+        lines = iter(["first", "/exit"])
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+        cli.main(["--cwd", str(odd)])
+        [path] = saved(settings)
+    code = cli.main(["-c", "-p", "go on", "--cwd", str(odd)])
+    assert code == 0
+    assert user_texts(sent[-1][1:]) == ["first", "go on"]
+    # --resume, from another folder, shows its name escaped and works there.
+    answers = iter(["1", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    capsys.readouterr()
+    code = cli.main(["--resume", "--cwd", str(odd.parent)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert out.count("d\\udce9") == 2 and "so Hearth works there now" in out
+    assert saved(settings) == [path]
+    # Saved again, it has the whole name.
+    assert json.loads(path.read_bytes())["cwd"] == str(odd)
+
+
+def test_a_folder_saved_before_is_only_found_when_it_is_clear_which(
+    settings: Settings, odd: Path
+) -> None:
+    path = saved_before_422(settings, odd / "project", "first")
+    found = sessions.load(path)
+    assert (found.cwd, found.working) == (odd / "project", odd / "project" / "sub")
+    (odd.parent / "d\udce8").mkdir()
+    unclear = sessions.load(path)
+    assert unclear.cwd == odd.parent / "d\ufffd" / "project"
+    assert unclear.working == unclear.cwd / "sub"
+
+
 def test_a_file_name_that_is_not_utf8_does_not_end_the_session(
     settings: Settings, project: Path, ui: cli.TerminalUI
 ) -> None:

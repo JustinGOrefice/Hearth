@@ -12,7 +12,8 @@ user listed as always_ask asks in every mode but readonly, and "always" does
 not cover it: unlocking a door is the case in mind (#159, #160). Where the
 user also said which calls of such a tool need not ask every time (`unless`),
 those are treated as any other external tool's, and "always" covers that
-much only: the tool with those values.
+much only: the tool with those values. write_file asks so too before it
+replaces a file whose path the model can't write (#422).
 
 Once text someone else wrote is in the conversation, such as an email a tool
 in its entry's from_others read, every MCP call that acts is held as one in
@@ -284,7 +285,7 @@ class PermissionPolicy:
             refusal += STARTS_A_PROGRAM.format(settings=truncate(settings, 300))
         if outside is not None and not tool.asks_after_outside_text(args):
             outside = None  # not held for it
-        always = tool.asks_always(args) or outside is not None
+        always = tool.asks_always(args, cwd) or outside is not None
         if kind == "read" and not always:
             return Decision(True)
         if self.mode == "readonly":
