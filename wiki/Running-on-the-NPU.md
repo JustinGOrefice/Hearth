@@ -29,7 +29,9 @@ handles:
   a file holding either was written cut short while the tool reported
   success. A `</parameter>` now closes a value only before the next
   parameter or the end of the call, and a `</function>` closes a call only
-  before the next call or the end of the block. A call whose text still
+  before the next call or the end of the block. A `</tool_call>` ends the
+  block only after one of those two, so a file or a `grep` that holds it is
+  read whole (#490). A call whose text still
   cannot be split into parameters, or that gives a parameter twice or one its
   tool does not have, is sent back as unreadable, with every other call in its block, instead of being
   run with part of a value (#103). The error names the parameter the tool
@@ -45,11 +47,19 @@ handles:
   lines is not unknown to `read_file` either: Qwen3.5's `offset_start` and
   `offset_end` are read as `offset` and `limit`, as gpt-oss's `line_start`
   and `line_end` are.
+- A value can also hold a whole example call, as a file about tool calls
+  does. Where the real call ends then can't be told, so it is sent back, and
+  no example in it is run. It used to be run with the value up to the
+  example's end, and the next example in the file ran as a call of its own.
+  The same goes for a call that lacks a closing tag when more follows it in
+  the reply, since its `</tool_call>` may be text in the value (#490). In a
+  call written as JSON, a string that holds such tags is read whole.
 - Qwen3.5 sometimes opens a parameter with its bare name (`<path>` for
   `<parameter=path>`), which Lemonade drops, so `read_file` arrived with no
   path. A call with no `<parameter=` is read by the names the tool declares
-  instead, and each value ends only at its closing tag, so tags in a file's
-  content stay text.
+  instead, and each value ends only at its closing tag, before another tag
+  opens or the call ends, so tags in a file's content stay text. A call with
+  text left over, or a name given twice, is sent back (#490).
 - Qwen3.5 has also written each parameter as an attribute with no closing
   tag (`<parameter=file_path="inventory.py"`), and a whole call as Python in
   a `<tool_call>` it never closed (`edit_file(file_path="inventory.py",

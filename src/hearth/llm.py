@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import ast
 import io
+import itertools
 import json
 import math
 import re
@@ -85,7 +86,12 @@ EventCallback = Callable[[], None]
 
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
-_TOOL_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
+# What opens a call, and not only names the tag, as prose about it does. Inside
+# a value, it is an example of one.
+_CALL_START = re.compile(r"<tool_call>\s*(?:<function=|\{|[A-Za-z_]\w*\s*\()")
+# The end of an XML-style call. Outside every block, it is what is left of a
+# call whose block was read as ending too soon (#490).
+_CALL_TAIL = re.compile(r"</parameter>\s*</function>|</function>\s*</tool_call>")
 # Qwen3.5 does not escape </function> or </parameter> inside a value, so each
 # closes only where the format lets it: </function> before the next call (in
 # this block, or in a new one when </tool_call> was left out) or the end of
@@ -336,16 +342,36 @@ def parse_text_tool_calls(
     tags reads as a whole call (a stream may simply end before them): a
     write_file cut off at the limit wrote the first part of the file over
     all of it and reported success (#84).
+
+    A value can hold ``</tool_call>`` too, or a whole call, as a file about
+    tool calls does. Where that leaves open what the call is, none of the
+    reply's calls that it puts in doubt is run: cut at the first
+    ``</tool_call>``, a write_file wrote part of its file, and the next
+    example in that file ran as a call of its own (#490).
     """
     calls: list[ToolCall] = []
-    for match in _TOOL_CALL_BLOCK.finditer(content):
-        body = match.group(1).strip()
+    in_doubt = left_over = after_xml = False
+    blocks = _blocks(content)
+    for block, following in itertools.zip_longest(blocks, blocks[1:]):
+        body = block.body.strip()
         if not body:
             continue
+        after = content[block.end : following.start if following else None]
+        # The NPU backend sometimes repeats the closing tag.
+        after = after.strip().removeprefix(TOOL_CALL_CLOSE).strip()
         # Only a block without its closing tag can be where the reply stopped.
-        open_ended = cut_short and not match.group(0).endswith(TOOL_CALL_CLOSE)
+        open_ended = cut_short and not block.closed
+        before = len(calls)
         if body.startswith("<function="):
-            calls.extend(_parse_xml_calls(body, tools, open_ended))
+            after_xml = True
+            # Or one whose </tool_call> may be text in the value it is in:
+            # then the call is not whole, and more of it follows.
+            unsure = bool(after) or following is not None
+            unsure = unsure or (cut_short and not _ends_block(block.body))
+            found = _parse_xml_calls(body, tools, open_ended or unsure)
+            # Of a call that holds another, the rest is text in its value.
+            calls.extend(found[:1] if block.holds_a_call else found)
+            in_doubt = in_doubt or (unsure and any(c.cut_off for c in found))
         # Before broken JSON, whose name is looked for anywhere in the text:
         # in a Python call, that is in a value, such as a JSON file's content.
         elif python := _parse_python_call(body, tools):
@@ -354,7 +380,85 @@ def parse_text_tool_calls(
             if open_ended and call.parse_error:
                 _mark_cut_off(call)
             calls.append(call)
+        in_doubt = in_doubt or block.holds_a_call
+        # From the first call in doubt on, what looks like a call may be text.
+        if in_doubt:
+            for call in calls[before:]:
+                if cut_short:
+                    _mark_cut_off(call)
+                elif call.parse_error is None or call.cut_off:
+                    _mark_unclear(call, UNCLEAR_END)
+        left_over = left_over or (after_xml and bool(_CALL_TAIL.search(after)))
+    if left_over:
+        # Which of them it is the end of is not known.
+        for call in calls:
+            if not call.cut_off:
+                _mark_unclear(call, UNCLEAR_END)
     return calls
+
+
+@dataclass(frozen=True)
+class _Block:
+    """A ``<tool_call>`` block in a reply's text, from start to end."""
+
+    start: int
+    end: int
+    body: str
+    closed: bool  # it has its </tool_call>
+    # A call opens inside this one, in what can only be a value of it. body
+    # then stops at the first </tool_call>, and end is after the last.
+    holds_a_call: bool = False
+
+
+def _blocks(content: str) -> list[_Block]:
+    """The ``<tool_call>`` blocks in a reply. Each ends at the first
+    ``</tool_call>`` that can end it (_ends_block), or else at the first."""
+    blocks: list[_Block] = []
+    position = 0
+    while (start := content.find(TOOL_CALL_OPEN, position)) != -1:
+        begin = start + len(TOOL_CALL_OPEN)
+        closes = [m.start() for m in re.finditer(TOOL_CALL_CLOSE, content[begin:])]
+        rest = content[begin:]
+        if not closes:
+            blocks.append(_Block(start, len(content), rest, closed=False))
+            break
+        ends = next((at for at in closes if _ends_block(rest[:at])), None)
+        first = closes[0]
+        nested = ends is None and _holds_a_call(rest[:first])
+        stop = ends if ends is not None else closes[-1] if nested else first
+        position = begin + stop + len(TOOL_CALL_CLOSE)
+        body = rest[: first if nested else stop]
+        blocks.append(_Block(start, position, body, True, nested))
+    return blocks
+
+
+def _holds_a_call(body: str) -> bool:
+    """Whether a call opens inside a block's call: not after its
+    ``</function>``, where it is the next one, of a block that was left open."""
+    return any(
+        not body[: match.start()].rstrip().endswith("</function>")
+        for match in _CALL_START.finditer(body)
+    )
+
+
+def _ends_block(body: str) -> bool:
+    """Whether a ``</tool_call>`` after body, a block's text so far, ends the
+    block, and is not text in one of its values (#490)."""
+    body = body.strip()
+    if body.startswith("{"):
+        in_string = re.sub(r"\\.", "", body, flags=re.DOTALL).count('"') % 2
+        if not (in_string or TOOL_CALL_CLOSE in body or _holds_a_call(body)):
+            return True
+        try:
+            json.loads(body)
+        except (ValueError, RecursionError):
+            return False
+        return True
+    if _holds_a_call(body):
+        return False
+    if body.startswith("<function="):
+        return body.endswith(("</function>", "</parameter>"))
+    return TOOL_CALL_CLOSE not in body
 
 
 def _mark_cut_off(call: ToolCall) -> None:
@@ -602,12 +706,8 @@ def _parse_xml_calls(
         # Not in attribute text that could not be read: a value of it may
         # hold <path>x</path>, and the call would be read from that.
         if not pairs and not unread and (bare := _bare_parameter(tools, name)):
-            # The first of each name: a later one may be a tag in a value.
-            first: dict[str, str] = {}
-            for key, value in bare.findall(function.group(2)):
-                first.setdefault(key, value)
-            pairs = list(first.items())
-            stray = stray and not pairs
+            pairs, left = _bare_parameters(function.group(2), bare)
+            stray = left if pairs else stray
         arguments = {
             key: _xml_value(
                 value,
@@ -666,15 +766,21 @@ def _declared_parameters(
     return set().union(*found) if found else None
 
 
-def _mark_unclear(call: ToolCall) -> None:
-    call.arguments, call.raw_arguments, call.parse_error = {}, "{}", UNCLEAR_XML
-    call.note = ""
+def _mark_unclear(call: ToolCall, error: str | None = None) -> None:
+    call.arguments, call.raw_arguments = {}, "{}"
+    call.parse_error, call.cut_off, call.note = error or UNCLEAR_XML, False, ""
 
 
 # The parse_error of an XML-style call whose values cannot be told apart.
 UNCLEAR_XML = (
     "its text could not be read as <parameter=name>value</parameter> pairs; a "
     "value may hold </parameter> or </function>"
+)
+# The parse_error of a call that may end later than where it was read to, or
+# that may be text in the value of another (#490).
+UNCLEAR_END = (
+    "where it ends could not be told; a value may hold </tool_call> or a whole "
+    "tool call, or a closing tag may be missing"
 )
 
 
@@ -865,7 +971,9 @@ def _bare_parameter(
     no ``<parameter=`` in it, so that text such as ``<content>`` inside a
     well-formed call's value stays text. In a bare call, a value ends only
     at a closing tag, not where another name opens: a file's content can
-    hold ``<path>x</path>``, and ended there, it wrote ``<root>`` to x. For a
+    hold ``<path>x</path>``, and ended there, it wrote ``<root>`` to x. It
+    can hold ``<content>x</content>`` too, so, as in a well-formed call, the
+    closing tag is one that a tag or the end of the call follows (#490). For a
     tool that is not among the schemas, any tool's parameter names count,
     as in _is_text_parameter.
     """
@@ -878,7 +986,21 @@ def _bare_parameter(
     if not keys:
         return None
     names = "|".join(map(re.escape, sorted(set(keys), key=len, reverse=True)))
-    return re.compile(rf"<({names})>(.*?)(?:</parameter>|</\1>|$)", re.DOTALL)
+    return re.compile(
+        rf"<({names})>(.*?)(?:(?:</parameter>|</\1>)(?=\s*(?:<[A-Za-z_]\w*>|\Z))|\Z)",
+        re.DOTALL,
+    )
+
+
+def _bare_parameters(
+    text: str, bare: re.Pattern[str]
+) -> tuple[list[tuple[str, str]], bool]:
+    """A call's parameters opened with their bare names, and whether the call
+    is unclear: text left outside them, or a name given twice. Each shows
+    that a value ended too soon, at a tag in it (#490)."""
+    pairs: list[tuple[str, str]] = bare.findall(text)
+    twice = len({key for key, _ in pairs}) < len(pairs)
+    return pairs, twice or bool(bare.sub("", text).strip())
 
 
 def _stops_short(
@@ -1171,7 +1293,8 @@ def strip_leaked_turns(text: str) -> str:
 
 
 def strip_tool_call_text(content: str) -> str:
-    content = _TOOL_CALL_BLOCK.sub("", content)
+    for block in reversed(_blocks(content)):
+        content = content[: block.start] + content[block.end :]
     return content.replace(TOOL_CALL_CLOSE, "").strip()
 
 
@@ -1179,11 +1302,13 @@ class ToolCallTextFilter:
     """Hides ``<tool_call>...</tool_call>`` spans from streamed text.
 
     Text that might be the start of a tag is held back until it can be decided.
+    So is what follows a ``</tool_call>`` that may be text in a call's value.
     """
 
     def __init__(self) -> None:
         self._buffer = ""
         self._inside = False
+        self._hidden = ""  # the text of the block it is inside
 
     def feed(self, text: str) -> str:
         self._buffer += text
@@ -1193,10 +1318,15 @@ class ToolCallTextFilter:
                 end = self._buffer.find(TOOL_CALL_CLOSE)
                 if end == -1:
                     keep = _partial_suffix(self._buffer, TOOL_CALL_CLOSE)
+                    self._hidden += self._buffer[: len(self._buffer) - keep]
                     self._buffer = self._buffer[len(self._buffer) - keep :]
                     break
+                self._hidden += self._buffer[:end]
                 self._buffer = self._buffer[end + len(TOOL_CALL_CLOSE) :]
-                self._inside = False
+                if _ends_block(self._hidden):
+                    self._inside, self._hidden = False, ""
+                else:
+                    self._hidden += TOOL_CALL_CLOSE
                 continue
             # A stray closing tag (the NPU backend sometimes repeats it).
             if self._buffer.startswith(TOOL_CALL_CLOSE):
@@ -1220,8 +1350,10 @@ class ToolCallTextFilter:
         return "".join(out)
 
     def flush(self) -> str:
-        text = "" if self._inside else self._buffer
-        self._buffer = ""
+        text = self._buffer
+        if self._inside:
+            text = strip_tool_call_text(TOOL_CALL_OPEN + self._hidden + text)
+        self._buffer = self._hidden = ""
         self._inside = False
         return text
 
@@ -2682,7 +2814,7 @@ def _collect_stream(
 
 def _unread_call(text: str) -> str:
     """The text of the first ``<tool_call>`` block in text that is not empty."""
-    blocks = (block.strip() for block in _TOOL_CALL_BLOCK.findall(text))
+    blocks = (block.body.strip() for block in _blocks(text))
     return next((block for block in blocks if block), "")
 
 
