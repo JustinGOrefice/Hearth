@@ -63,7 +63,7 @@ from .mcp_tools import (
     tools_meant,
 )
 from .permissions import PermissionPolicy
-from .prompt import build_system_prompt
+from .prompt import TRUNCATED, build_system_prompt, read_project_instructions
 from .tokens import last_tokens, text_tokens
 from .tools import (
     CUT_SHORT,
@@ -1200,12 +1200,20 @@ class Agent:
         Before the first request, the system prompt that has to fit under the
         limit is measured too (limit_budget); each request measures its own.
         """
+        before = self.prompt_limit
         if (read := getattr(self.client, "prompt_limit", None)) is not None:
             self.prompt_limit = read(self.settings.model)
-        if self.prompt_limit and not self._system_tokens:
-            system = {"role": "system", "content": self.system_prompt()}
-            self._system_tokens = read_tokens([system])
+        # Another limit leaves the project's instructions another room.
+        if self.prompt_limit and (
+            not self._system_tokens or self.prompt_limit != before
+        ):
+            self.measure_system()
         return self.prompt_limit
+
+    def measure_system(self) -> None:
+        """Measure the system prompt as it is now, for system_tokens."""
+        system = {"role": "system", "content": self.system_prompt()}
+        self._system_tokens = read_tokens([system])
 
     @property
     def reads_apart(self) -> bool:
@@ -1694,7 +1702,45 @@ class Agent:
         return arrived < written * DROPPED_CALL_BYTES
 
     def system_prompt(self) -> str:
-        """The system prompt of the next request."""
+        """The system prompt of the next request.
+
+        Under a server's prompt limit, the project's instructions get at most
+        half of what the tools and the rest of the prompt leave (#448). The
+        other half is the conversation's: a request over the limit loses the
+        tools first. A full HEARTH.md beside two MCP servers took five of
+        Hearth's own, and Qwen3.5-4B-NPU then failed to write a .gitignore.
+        """
+        return self._build_prompt(project_tokens=self._project_room())
+
+    def _project_room(self) -> int | None:
+        """The most tokens for the project's instructions (system_prompt), or
+        None for no such limit.
+
+        None too where Hearth's own tools leave less than LEAST_ROOM of the
+        limit, as of the 2,048 tokens of gpt-oss-20b-NPU: that model takes
+        fewer for them than Hearth counts, so what fits is not known, and a
+        short HEARTH.md may.
+        """
+        own = [t for t in self.tools.values() if not isinstance(t, McpTool)]
+        if (
+            not self.prompt_limit
+            or self.prompt_limit - read_schema_tokens(own) < LEAST_ROOM
+        ):
+            return None
+        rest = {"role": "system", "content": self._build_prompt(project_tokens=0)}
+        taken = read_schema_tokens(self.tools.values()) + read_tokens([rest])
+        return max(int(self.prompt_limit / PROMPT_LIMIT_MARGIN) - taken, 0) // 2
+
+    def project_cut(self) -> tuple[str, int] | None:
+        """The name of the project's instructions and how many characters of
+        them the model gets, where a prompt limit cuts them (system_prompt)."""
+        sent = read_project_instructions(self.ctx.cwd, self._project_room())
+        if sent is None or sent == read_project_instructions(self.ctx.cwd):
+            return None
+        name, text = sent
+        return name, len(text.removesuffix(TRUNCATED))
+
+    def _build_prompt(self, project_tokens: int | None = None) -> str:
         return build_system_prompt(
             self.ctx.cwd,
             self.settings.memory_path,
@@ -1710,14 +1756,15 @@ class Agent:
             mcp_instructions=self.mcp_instructions,
             voice=self.settings.voice,
             combat=self.settings.combat,
+            project_tokens=project_tokens,
         )
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None
     ) -> Completion:
+        self.read_prompt_limit()  # the system prompt is made to fit it
         whole = [{"role": "system", "content": self.system_prompt()}, *self.messages]
         self._system_tokens = read_tokens(whole[:1])
-        self.read_prompt_limit()
         messages = self._fit_context(whole)
         if messages is not whole:
             self.last_stats.trimmed += 1

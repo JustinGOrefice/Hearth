@@ -574,6 +574,12 @@ When the servers' schemas pass about 2,000 tokens, Hearth says so at startup:
 a server's `tools` key offers only the tools you name. Many tools also make a
 small model choose worse.
 
+On the NPU the tools also have to fit in the 4,096 tokens that
+`Qwen3.5-4B-NPU`'s server reads of a request. Hearth's own tools and
+instructions take about 2,400. Three small servers were enough to fill the
+rest. The model then loses Hearth's own tools first, and often fails to read or
+write files (see [Running on the NPU](Running-on-the-NPU)).
+
 ## Trust
 
 A server is a program you chose to run, with your permissions. Its tool

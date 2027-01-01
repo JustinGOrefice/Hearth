@@ -90,6 +90,21 @@ handles:
   keeps its end too, marked with "…", so "continue" works after a long answer,
   but the model no longer knows how that answer began. Hearth tells you the
   first time it leaves out a message or a step.
+  A long `HEARTH.md` is cut too (#448). It gets at most half of what the tools
+  and the rest of the instructions leave, so that the conversation has the other
+  half. Hearth keeps the start of the file, where it can up to the end of a
+  sentence or a list item, so put what matters most first. Of a file of 4,000
+  characters, about 3,200 went in with no MCP servers, about 1,000 with the
+  benchmark's home server, about 500 with home and calendar, and none with home,
+  calendar and mail. With any of these servers a longer conversation still goes
+  over the limit, as it gets 1,000 tokens at least, and the start of the tool
+  list is then lost.
+  When the terminal starts, after `/model` and in `hearth --doctor`, Hearth says
+  how much of the file the model gets, and how much each server's tools take.
+  `hearth -p` says it too when it cuts the file. VS Code's chat doesn't. To make
+  room, name only the tools you need under
+  [`tools`](MCP-Servers#what-each-step-costs) in `mcp.json`. For `Phi-4-NPU` and
+  `gpt-oss-20b-NPU` the file is not cut: see below.
   Your latest message and the work since then are not cut for this, and about
   300 tokens of what came before them stay. So a task that reads a few files
   still goes over the limit. Then the start of the request is lost: the tool
@@ -107,9 +122,9 @@ handles:
   NPU model. The 2,048 of `Phi-4-NPU` and `gpt-oss-20b-NPU` is about what
   Hearth's tools and instructions take by its count. (`gpt-oss-20b-NPU` writes
   tools more briefly: a first request came to about 1,400 with its tokenizer.)
-  Hearth trims only for the window there, so longer requests lose their start,
-  and it says so when the terminal starts, after `/model` and in `hearth
-  --doctor`. It says the same when the tools of MCP servers leave a conversation
+  Hearth trims only for the window there, and leaves `HEARTH.md` whole, so longer
+  requests lose their start. It says so when the terminal starts, after `/model`
+  and in `hearth --doctor`. It says the same when the tools of MCP servers leave a conversation
   less than 1,000 tokens: it gets 1,000 all the same.
 - Large models need the current NPU driver. With a May 2025 driver, Phi-4 and
   gpt-oss-20b failed to load with "Not enough video memory".

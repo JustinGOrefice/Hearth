@@ -53,7 +53,7 @@ from hearth.mcp_config import (  # noqa: E402
 )
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
-from hearth.tools import ToolContext, ToolError, default_tools  # noqa: E402
+from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
 
@@ -2411,8 +2411,11 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
     # And counted for a prompt limit (#380), more than Hearth's own alone.
-    own = read_schema_tokens(default_tools(settings.search_url).values())
-    assert (settings.read_schema_tokens or 0) > own
+    found = settings.mcp_found
+    assert found is not None and list(found.servers) == ["t"]
+    tools = found.list_tools()
+    assert len(tools) == 15 and "t_echo" in tools
+    assert read_schema_tokens(tools.values()) > 300
 
 
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(

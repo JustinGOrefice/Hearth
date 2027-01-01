@@ -30,6 +30,13 @@ _TOKEN = re.compile(
 )
 _SPACE = re.compile(r"\s+")
 _CJK_LETTER = re.compile(f"[{_CJK}]")
+# Where a text can stop without changing what it says: after a sentence ("e.g."
+# and "Dec. 2025" end none), and before an empty line, a heading or the next
+# item of a list. "**only** when I say so" on a line of its own is no item.
+_STOP = re.compile(
+    r"(?<!\d)[.!?][\"')\]*_`]*(?=\s+[^\sa-z\d])|[\u3002\uff01\uff1f]"
+    r"|(?=\n\s*?(?:\n|[-*+\u2022]\s|#{1,6}\s|\d+[.)]\s))"
+)
 
 
 @lru_cache(maxsize=1024)
@@ -40,6 +47,28 @@ def text_tokens(text: str) -> int:
     fewer: four of their letters make three tokens here, and often two there."""
     letters = len(_CJK_LETTER.findall(text))
     return len(_TOKEN.findall(text)) - letters // 4
+
+
+def first_tokens(text: str, count: int) -> str:
+    """The start of the text, count tokens of it at most, up to the end of a
+    sentence or a list's item: "Delete old logs only when I say so" cut in the
+    middle asks for something else. Where that would leave less than half, as
+    with a table or code, up to the end of a line, and else of a word."""
+    ends = [match.end() for match in _TOKEN.finditer(text)]
+    if count >= len(ends):
+        return text
+    if count <= 0:
+        return ""
+    end = ends[count - 1]
+    stops = [match.end() for match in _STOP.finditer(text) if match.end() <= end]
+    for stop in (*stops[-1:], text.rfind("\n", 0, end + 1)):
+        if stop > end // 2:
+            return text[:stop].rstrip()
+    if text[end - 1].isalnum() and text[end].isalnum():
+        # Inside a word: back to the one before, unless it is far, as in Chinese.
+        space = max(text.rfind(" ", end - 30, end), text.rfind("\n", end - 30, end))
+        end = space if space > 0 else end
+    return text[:end].rstrip()
 
 
 def last_tokens(text: str, count: int) -> str:

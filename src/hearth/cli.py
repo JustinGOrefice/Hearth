@@ -22,7 +22,7 @@ import sys
 import time
 import traceback
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple, TextIO
@@ -32,6 +32,7 @@ import httpx
 from . import __version__, memory, notify, reminders, sessions, times, voice
 from .agent import (
     LEAST_ROOM,
+    TOOL_LIST_TOKENS,
     Agent,
     AgentUI,
     McpSource,
@@ -39,9 +40,7 @@ from .agent import (
     context_window,
     is_turn_start,
     outside_source,
-    prompt_limit_budget,
     read_schema_tokens,
-    read_tokens,
     schema_tokens,
     tool_tokens,
 )
@@ -78,6 +77,7 @@ from .mcp_config import INSTALL_HINT, McpConfig, extra_installed, load_config
 from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
+from .tokens import text_tokens
 from .tools import (
     Tool,
     default_tools,
@@ -1291,6 +1291,37 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     return 1
 
 
+class FoundServers:
+    """The MCP servers as doctor_mcp found them (agent.McpSource), for an agent
+    that only counts what they take of a prompt: they are stopped by then."""
+
+    version = 1
+
+    def __init__(self, tools: dict[str, Tool], instructions: dict[str, str]) -> None:
+        self._tools, self._instructions = tools, instructions
+
+    @property
+    def servers(self) -> list[str]:
+        return list(
+            {t.server: 0 for t in self._tools.values() if isinstance(t, McpTool)}
+        )
+
+    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
+        return self._tools
+
+    def take_notices(self) -> list[str]:
+        return []
+
+    def not_running(self, server: str) -> str | None:
+        return None
+
+    def instructions(self) -> dict[str, str]:
+        return self._instructions
+
+    def from_others(self) -> set[str]:
+        return set()
+
+
 def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
     """Say how much of a request the loaded model's server reads, where it
     reads only the end of a long one (#380). A warning, not a failure, when
@@ -1302,19 +1333,18 @@ def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -
         settings=settings,
         policy=PermissionPolicy(mode=settings.permission_mode),
         cwd=Path.cwd(),
+        mcp=settings.mcp_found,
     )
-    if not (limit := agent.read_prompt_limit()):
-        return
-    system = read_tokens([{"role": "system", "content": agent.system_prompt()}])
-    tools = settings.read_schema_tokens or read_schema_tokens(agent.tools.values())
-    budget = prompt_limit_budget(limit, tools, system)
-    if note := little_room_note(settings.model, limit, budget, system):
+    agent.sync_mcp_tools()
+    if note := prompt_limit_note(agent):
         ui.warn(note)
+        return
+    if not (limit := agent.prompt_limit):
         return
     ui.info(
         f"Prompt limit: {settings.model}'s server reads only the last {limit:,} "
-        f"tokens of a request, so Hearth keeps about {budget:,} of them for its "
-        "instructions and the conversation (#380)"
+        f"tokens of a request, so Hearth keeps about {agent.limit_budget or 0:,} "
+        "of them for its instructions and the conversation (#380)"
     )
 
 
@@ -1716,9 +1746,7 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
         added = schema_tokens(tools.values()) if tools else 0
     # The window checked next is the one a real run asks for, with these.
     settings.schema_tokens = own + added
-    settings.read_schema_tokens = read_schema_tokens(
-        [*default_tools(settings.search_url).values(), *tools.values()]
-    )
+    settings.mcp_found = FoundServers(tools, bridge.instructions())
     ui.info(
         f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
         f"{added:,} from MCP servers)"
@@ -2073,7 +2101,12 @@ def handle_command(
         if recorder is None:
             ui.error("Saved conversations cannot be resumed here.")
         elif chosen := choose_session(agent.settings, ui, arg):
-            resume(agent, chosen, recorder, ui)
+            before = agent.ctx.cwd
+            resumed = resume(agent, chosen, recorder, ui)
+            # Another folder may have another HEARTH.md.
+            if resumed and agent.ctx.cwd != before:
+                if note := prompt_limit_note(agent):
+                    ui.info(note)
     elif command == "models":
         try:
             models = client.list_models()
@@ -2807,27 +2840,84 @@ def small_window_note(agent: Agent) -> str | None:
 
 def prompt_limit_note(agent: Agent) -> str | None:
     """A warning when the model's server reads little more of a request than
-    Hearth's tools and instructions take (#380). A limit with room for a
-    conversation is kept to without a word."""
+    Hearth's tools and instructions take (#380), or the project's instructions
+    are cut for that (#448), with what else takes the room. A limit that leaves
+    enough for both is kept to without a word."""
     if not (limit := agent.read_prompt_limit()):
         return None
-    system = agent.system_tokens
-    return little_room_note(agent.settings.model, limit, agent.limit_budget, system)
+    agent.measure_system()  # /resume may have gone to another folder
+    offered = [t for t in agent.tools.values() if isinstance(t, McpTool)]
+    servers = {
+        name: read_schema_tokens([t for t in offered if t.server == name])
+        - TOOL_LIST_TOKENS
+        for name in agent.mcp_servers
+    }
+    remembered, _ = memory.for_prompt(agent.settings.memory_path)
+    return little_room_note(
+        agent.settings.model,
+        limit,
+        agent.limit_budget,
+        agent.system_tokens,
+        agent.project_cut(),
+        servers,
+        text_tokens(remembered),
+    )
+
+
+def cut_note(name: str, kept: int) -> str:
+    """What the model gets of the project's instructions: Agent.project_cut."""
+    if not kept:
+        return f"Of {name}, the model gets nothing, as there is no room for it."
+    return (
+        f"Of {name}, the model gets only the first {kept:,} characters, to leave "
+        "room for the conversation. Put what matters most first."
+    )
+
+
+# Fewer tokens than this are not worth telling the user to take out.
+WORTH_NAMING = 150
 
 
 def little_room_note(
-    model: str, limit: int, budget: int | None, system: int
+    model: str,
+    limit: int,
+    budget: int | None,
+    system: int,
+    cut: tuple[str, int] | None = None,
+    servers: Mapping[str, int] | None = None,
+    remembered: int = 0,
 ) -> str | None:
     """What a prompt limit costs where Hearth's tools and instructions leave a
-    conversation less than LEAST_ROOM of it: budget is prompt_limit_budget's,
-    and system the system prompt's tokens."""
-    if budget is not None and budget - system > LEAST_ROOM:
+    conversation less than LEAST_ROOM of it, or where the project's
+    instructions are cut for it, and what would make room (#448). budget is
+    prompt_limit_budget's, system the system prompt's tokens, cut
+    Agent.project_cut's, servers the tokens of each MCP server's tools, and
+    remembered those of memory.md."""
+    little = budget is None or budget - system <= LEAST_ROOM
+    if not little and not cut:
         return None
-    return (
-        f"Note: {model}'s server reads only the last {limit:,} tokens of each "
+    note = f"Note: {model}'s server reads only the last {limit:,} tokens of each "
+    note += (
         "request, and Hearth's tools and instructions take most or all of them, "
         "so requests can lose their start, where those are (#380)."
+        if little
+        else "request."
     )
+    if cut:
+        note += " " + cut_note(*cut)
+    takes = sorted((servers or {}).items(), key=lambda item: -item[1])
+    sizes = [f"{name} {size:,}" for name, size in takes if size >= WORTH_NAMING]
+    if sizes:
+        note += (
+            f" The MCP servers' tools take, in tokens: {', '.join(sizes)}. To make "
+            "room, name only the tools you need under `tools` in mcp.json."
+        )
+    if remembered >= WORTH_NAMING:
+        note += (
+            f" What Hearth remembers about you takes {remembered:,} tokens: "
+            "/memory lists it."
+        )
+    return note
 
 
 def repl_prompts(style: Style, marks: bool) -> tuple[str, str]:
@@ -3073,6 +3163,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if chosen and recorder and not resume(agent, chosen, recorder, ui):
             return 1
         if args.prompt:
+            agent.sync_mcp_tools()
+            agent.read_prompt_limit()
+            if cut := agent.project_cut():
+                ui.info(f"({cut_note(*cut)})")
             piped = piped_input(sys.stdin)
             # As much as a tool's output. At twice that, Qwen3.5-4B-NPU
             # answered wrongly in 3 of the 9 logs whose error was in the text it

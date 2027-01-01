@@ -799,6 +799,31 @@ def test_repl_says_when_the_prompt_limit_leaves_no_room_for_hearth(
     assert "reads only the last 2,048 tokens" in " ".join(output(ui)[shown:].split())
 
 
+def test_one_prompt_says_when_the_projects_instructions_are_cut(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    # A script's run has no chat that shows the note at its start (#448).
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient(
+            "http://lemonade.test/v1", transport=fake_lemonade(npu=True)
+        ),
+    )
+
+    def said() -> str:
+        assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
+        return " ".join(capsys.readouterr().out.split())
+
+    rules = tmp_path / "HEARTH.md"
+    rules.write_text("- Ask before you change it.\n" * 20, encoding="utf-8")
+    assert "HEARTH.md" not in said()
+    rules.write_text("- Ask before you change it.\n" * 300, encoding="utf-8")
+    text = said()
+    assert "(Of HEARTH.md, the model gets only the first " in text
+    assert "Hello from the NPU" in text
+
+
 def ctrl_c_as_it_loads() -> LemonadeClient:
     lemonade = fake_lemonade()
 

@@ -11,6 +11,7 @@ import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -96,8 +97,9 @@ class Settings:
     # Hearth's own tools only. Set when MCP servers add theirs. See
     # agent.tool_tokens and agent.context_window.
     schema_tokens: int | None = None
-    # The same for a prompt limit: agent.read_schema_tokens, for the doctor.
-    read_schema_tokens: int | None = None
+    # The MCP servers as the doctor found them (a cli.FoundServers, or None),
+    # for what a prompt limit leaves beside them.
+    mcp_found: Any = None
 
     @property
     def mcp_config_path(self) -> Path:
