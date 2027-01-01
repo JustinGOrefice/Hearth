@@ -196,14 +196,18 @@ Small models waste steps in a few regular ways, and the agent handles each:
   or with only the few words the model said before the call, or the request
   ends with an error. Hearth answers all three as a cut-off call, and first
   asks for the reply once more in the same way: the bigger limit needs only
-  the request, not the call. An empty reply that has thinking is not asked
-  for again. On Ollama the room is at most 16,384 tokens: Ollama sends
-  nothing of a call until it is whole, so a longer reply that ran on sent
-  nothing until Hearth's 600-second request timeout lost the request. Its
+  the request, not the call. An empty reply whose thinking used up the limit
+  is not asked for again. On Ollama the room is at most 16,384 tokens: Ollama
+  sends nothing of a call until it is whole, so a longer reply that ran on sent
+  nothing until Hearth's 600-second request timeout lost the request. Where
+  the model is too slow to write that many in time, by the speed of its last
+  reply, the room is what it can write, or the model is told at once to send
+  less (#402, see [Running on a GPU](Running-on-a-GPU#on-a-slow-card)). Its
   prompt's size is the larger of Ollama's count and Hearth's own estimate,
   since Ollama may leave out of its count the start of the prompt it kept
   from the request before. The error has no token count, so there the prompt
-  is taken to be one and a half times Hearth's estimate. A few words count
+  is taken to be one and a half times Hearth's estimate, or a closer count of
+  the text where that is more (#402). A few words, or a little thinking, count
   as a dropped call, and not as an answer, when the reply's text and thinking
   have fewer than 0.8 bytes for each token Ollama counted for it: a token of
   text is at least one byte, so some of the reply is missing. The words have
