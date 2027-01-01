@@ -701,7 +701,11 @@ def test_a_folder_that_refuses_the_lock_is_reported(
     assert not path.exists()
 
 
-def test_announcement_says_when_a_missed_reminder_was_due() -> None:
+def test_announcement_says_when_a_missed_reminder_was_due(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A time in another year than now is shown with its year.
+    monkeypatch.setattr(reminders, "now", lambda: AT)
     reminder = reminders.Reminder(1, "call the dentist", AT, "at 10")
     assert reminders.announcement(reminder, AT + timedelta(seconds=30)) == (
         "call the dentist"
