@@ -2081,7 +2081,10 @@ def test_searches_are_not_called_hopeless_when_one_was_cut_short(
 
 
 def slow_searches(
-    model: FakeModel, folder: Path, monkeypatch: pytest.MonkeyPatch
+    model: FakeModel,
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    line: str = "a line",
 ) -> None:
     """Each search gets three files further than the last before its time is up:
     the third comes to sub/notes.pdf, and none to the last of the files."""
@@ -2089,7 +2092,7 @@ def slow_searches(
     names += ["sub/notes.pdf", *(f"sub/deep/{n}.txt" for n in range(10))]
     for name in names:
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
-        (folder / name).write_text("a line\n")
+        (folder / name).write_text(f"{line}\n")
     clock = itertools.count()
     monkeypatch.setattr(
         "hearth.tools.time.monotonic",
@@ -2129,6 +2132,24 @@ def test_a_search_that_runs_out_of_time_again_and_again_is_stopped(
     assert all(CUT_SHORT in result for result in results)
     if args["pattern"] != "*.docx":  # the model is given each newer result
         assert len(set(results)) == 4
+
+
+def test_the_model_is_given_the_newer_list_when_it_is_long(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A long result that stays the same is given as a pointer to the first.
+    model = FakeModel(
+        *(one_call("grep", n, pattern="line") for n in range(3)), Completion("Found.")
+    )
+    slow_searches(model, tmp_path, monkeypatch, line="a line" + " of text" * 60)
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where is it?") == "Found."
+
+    *older, newest = tool_results(agent)
+    assert older == [SUPERSEDED, SUPERSEDED]
+    assert len(newest) > COMPACT_OVER
+    assert CUT_SHORT in newest
 
 
 def test_a_search_that_gets_far_enough_to_find_something_is_not_a_repeat(

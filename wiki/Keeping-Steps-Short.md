@@ -257,7 +257,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   call comes yet again, the request ends with a note instead of using up its
   steps. A path spelled another way (`api.py`, `./api.py`, the full path),
   or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
-  it gets no remark.
+  it gets no remark. A `glob` or `grep` that runs out of time each time counts
+  too, even when it finds a little more, and the model is told to give a
+  smaller folder (#465).
 - **A call that keeps failing.** Asked for a reminder every weekday, on a
   version that had none that repeat, `bonsai-2:27b` used all 25 steps and
   about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
