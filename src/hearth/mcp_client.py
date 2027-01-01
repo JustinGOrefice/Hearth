@@ -7,8 +7,8 @@ closed by the task that opened it. Hearth's side calls through
 `run_coroutine_threadsafe` with a time limit, and Ctrl-C cancels the waiting
 call. `hearth serve`'s request threads share the one bridge.
 
-Only `list_tools`, `call_tool`, `close` and the status for /mcp and --doctor
-are public, so the rest of Hearth never sees async code.
+Only `list_tools`, `call_tool`, `bring_back`, `close` and the status for /mcp
+and --doctor are public, so the rest of Hearth never sees async code.
 
 A server may ask the user something in the middle of a call (form
 elicitation: Google's mail server asks before it sends). The question comes
@@ -44,7 +44,11 @@ import mcp_types
 from mcp import Client, StdioServerParameters
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from mcp.shared.exceptions import (
+    MCPDeprecationWarning,
+    MCPError,
+    SessionNotFoundError,
+)
 from pydantic import ValidationError
 
 from . import __version__
@@ -75,6 +79,14 @@ T = TypeVar("T")
 _WAIT_SLICE = 0.1
 # Tools a server may list, in pages, before the rest are left out.
 _MAX_PAGES = 20
+# Seconds a message waits for each try to bring a server back (#391). The last is
+# for every one after it too. One that is back mostly answers well within half a
+# second, and one on a computer that is off can take its whole `start_timeout`.
+_WAITS = (2.0, 2.0, 0.5)
+# Seconds from each try to the next. The last is for every one after it too.
+_PAUSES = (5.0, 10.0, 20.0, 40.0, 60.0)
+# Times a program on this computer is started again without answering a call.
+_PROGRAM_TRIES = 3
 
 
 # How the SDK settles on a protocol version: "auto", but for the tests of
@@ -86,6 +98,10 @@ class _Deadline(Exception):
     """A call ran out of its time limit (not a TimeoutError from inside it)."""
 
 
+class _SessionLost(ToolError):
+    """A call was not run, as the server no longer has Hearth's session."""
+
+
 @dataclass
 class _Call:
     """One call in flight, and the questions its server has for the user."""
@@ -94,6 +110,17 @@ class _Call:
     questions: queue.SimpleQueue[tuple[Form, asyncio.Future[FormAnswer]]] = field(
         default_factory=queue.SimpleQueue
     )
+    # The HTTP status of each answer to the call itself. What the SDK asks after
+    # it, such as for the tool's output schema, is not among them.
+    answers: list[int] = field(default_factory=list)
+    # And of the last answer to anything that was asked for it.
+    last: int = 0
+
+    @property
+    def not_run(self) -> bool:
+        """Whether the server cannot have run it: all it got is a 404, after at
+        most a redirect or a 401, which the SDK itself sends it again for."""
+        return self.answers[-1:] == [404] and set(self.answers) <= {307, 308, 401, 404}
 
 
 # The call a task on the loop belongs to. The SDK answers a question from
@@ -107,7 +134,7 @@ _SERVER: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
-@dataclass
+@dataclass(eq=False)  # each is a connection of its own
 class ServerState:
     config: ServerConfig
     status: str = "starting"  # running, failed, stopped
@@ -123,6 +150,51 @@ class ServerState:
     calls: list[_Call] = field(default_factory=list)
     # Whether a notice already said it stopped, so it is said once.
     told: bool = False
+    # The HTTP status of its last answer: the SDK's error for a 503 is the same
+    # as for a 401.
+    http_status: int = 0
+    # Whether the server has run since Hearth started, on this connection or one
+    # before it.
+    ran: bool = False
+    # Whether another try may help once it has failed (#391), how many there
+    # have been since it last answered a call, and when the next may begin.
+    again: bool = True
+    tries: int = 0
+    next_try: float = 0.0
+    # The try under way, or ended and not looked at yet: the new connection,
+    # the task that opens it, when it began, and how many calls wait for it.
+    fresh: ServerState | None = None
+    trial: asyncio.Task[None] | None = None
+    tried_at: float = 0.0
+    waiting: int = 0
+
+    @property
+    def lost(self) -> bool:
+        """Whether it failed, and Hearth tries it again by itself."""
+        given_up = self.config.command and self.tries >= _PROGRAM_TRIES
+        return self.status == "failed" and self.again and not given_up
+
+    @property
+    def what_next(self) -> str:
+        """For /mcp: what happens now to a server that failed, or ""."""
+        if self.status != "failed":
+            return ""
+        if not self.again:
+            return "restart Hearth once that is corrected"
+        if not self.lost:
+            return "restart Hearth to start it"
+        if self.trial is not None:
+            return "Hearth is trying it again"
+        return "Hearth tries it again as you send messages"
+
+    @property
+    def needs_login(self) -> bool:
+        """Whether only a new sign-in, or the right secret, can help."""
+        if self.tokens is None:
+            return False
+        if failed := self.tokens.failed_renewal:
+            return failed.refused
+        return self.tokens.read_tokens() is None
 
     @property
     def not_renewed(self) -> str:
@@ -135,9 +207,33 @@ class ServerState:
         """`error`, as a result the model reads gives it. What to check for a
         sign-in that was not renewed is the user's: a model with a shell might
         look at the secret itself."""
-        if self.error and self.error == self.not_renewed:
+        if not self.error or self.error != self.not_renewed:
+            return self.error
+        if self.needs_login:
             return f"{self.error}. Only the user can act on this: tell them"
-        return self.error
+        return f"{self.error}. Hearth tries it again at the user's next message"
+
+
+@dataclass(frozen=True)
+class _Listed:
+    """The bridge, as a tool has it that was listed from one connection. Once
+    another has taken its place, a tool of that name can be another one (#391)."""
+
+    bridge: McpBridge
+    state: ServerState
+    schema: dict[str, Any] | None
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        return self.bridge.call_tool(server, tool, args, self)
+
+    def check(self, tool: str, now: ServerState) -> None:
+        """Refuse a call to a tool that changed: what was approved, and what the
+        model knows, is the tool as it was."""
+        if now is not self.state and _schema_of(tool, now) != self.schema:
+            raise ToolError(
+                f"Hearth has connected to the MCP server {now.config.name} again, and "
+                f"its tool {tool} is gone or takes other arguments now. It was not run"
+            )
 
 
 class McpBridge:
@@ -166,6 +262,11 @@ class McpBridge:
         # Notices about an entry's own names, said once however often the
         # tools are listed.
         self._said: set[str] = set()
+        # The same about names that two servers' tools have, when they were last
+        # listed.
+        self._clashes: set[str] = set()
+        # Connections that are of no more use, until they have closed.
+        self._old: set[ServerState] = set()
         self._lock = threading.Lock()
         # A stdio server's stderr: the debug log, never the terminal.
         self._errlog: TextIO = _open_log(debug_log)
@@ -183,6 +284,19 @@ class McpBridge:
         """Start every server, in parallel, each within its `start_timeout`."""
         if self.servers:
             self._run(self._start_all(), None)
+
+    def bring_back(self) -> None:
+        """Try the servers that failed once more, and take back those that
+        answer (#391).
+
+        Called as a message is sent, before its first request: with no timer, an
+        idle Hearth does nothing, and the tools do not change within a turn. The
+        message waits as long as `_WAITS` says, and only for a try that has just
+        begun. One that takes longer goes on, for a later message to find.
+        """
+        if any(state.lost for state in self.servers.values()) and not self._closed:
+            with contextlib.suppress(_Deadline):
+                self._run(self._bring_back(), max(_WAITS) + 1)
 
     def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
         """Every running server's tools, by the name the model calls them."""
@@ -206,7 +320,9 @@ class McpBridge:
             [(s.config.name, t.name) for s, t in offered], taken
         )
         for notice in notices:
-            self._warn(notice)
+            if notice not in self._clashes:
+                self._warn(notice)
+        self._clashes = set(notices)
         tools: dict[str, Tool] = {}
         for state, tool in offered:
             name = names.get((state.config.name, tool.name))
@@ -218,7 +334,7 @@ class McpBridge:
                 else {}
             )
             tools[name] = McpTool(
-                self,
+                _Listed(self, state, tool.input_schema),
                 state.config.name,
                 tool.name,
                 tool.description or tool.title or tool.name,
@@ -233,9 +349,16 @@ class McpBridge:
             )
         return tools
 
-    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+    def call_tool(
+        self,
+        server: str,
+        tool: str,
+        args: dict[str, Any],
+        listed: _Listed | None = None,
+    ) -> str:
+        """listed: where the tool is from, or None for the connection there is."""
         state = self.servers.get(server)
-        if state is None or state.status != "running" or state.client is None:
+        if state is None or state.status != "running":
             why = f": {state.error_for_model}" if state and state.error else ""
             raise ToolError(f"the MCP server {server} is not running{why}")
         # A character that UTF-8 has no bytes for, as one in a file's name, would
@@ -244,7 +367,7 @@ class McpBridge:
         timeout = state.config.timeout
         call = _Call(tool)
         try:
-            return self._run(self._call(state, call, args), timeout, call)
+            return self._run(self._call(state, call, args, listed), timeout, call)
         except _Deadline:
             raise ToolError(
                 f"{server} did not answer within {timeout:g} seconds"
@@ -283,14 +406,25 @@ class McpBridge:
         """What happened to servers since the last call: one line each."""
         with self._lock:
             for state in self.servers.values():
-                if state.status == "failed" and not state.told:
-                    state.told = True
-                    self._notices.append(
-                        f"MCP server {state.config.name} is not running: "
-                        f"{state.error}. Its tools are left out."
-                    )
+                self._tell(state)
             notices, self._notices = self._notices, []
         return notices
+
+    def _tell(self, state: ServerState) -> None:
+        """Add the notice that a server failed, once. The caller has the lock."""
+        if state.status != "failed" or state.told:
+            return
+        state.told = True
+        notice = (
+            f"MCP server {state.config.name} is not running: {state.error}. "
+            f"Its tools are left out{' until it is back' if state.lost else ''}."
+        )
+        if state.again and not state.lost:
+            notice += (
+                f" Hearth started it again {state.tries} times, and stops there. "
+                "Restart Hearth to start it."
+            )
+        self._notices.append(notice)
 
     def close(self) -> None:
         """Stop every server, with its process tree, and the loop."""
@@ -360,6 +494,80 @@ class McpBridge:
 
     async def _start_all(self) -> None:
         await asyncio.gather(*(self._start(s) for s in self.servers.values()))
+        for state in self.servers.values():
+            if state.status == "failed":  # just now, so the chat opens without it
+                state.next_try = time.monotonic() + _PAUSES[0]
+
+    async def _bring_back(self) -> None:
+        self._take_ended()
+        for state in self.servers.values():
+            due = state.trial is None and time.monotonic() >= state.next_try
+            if state.lost and due and not self._closed:
+                self._try_again(state)
+        for state in list(self.servers.values()):
+            wait = _WAITS[min(state.tries, len(_WAITS) - 1)]
+            left = state.tried_at + wait - time.monotonic()
+            if state.status == "failed" and state.trial is not None and left > 0:
+                await asyncio.wait([state.trial], timeout=left)
+        self._take_ended()
+
+    def _take_ended(self) -> None:
+        for state in list(self.servers.values()):
+            # The try of a running server is for the call that lost its session.
+            if state.status == "failed" and state.trial and state.trial.done():
+                self._take(state)
+
+    def _try_again(self, state: ServerState) -> asyncio.Task[None]:
+        """Open a new connection to a server, beside what is left of the old."""
+        if state.trial is None:
+            state.fresh = ServerState(
+                state.config, tries=state.tries + 1, ran=state.ran
+            )
+            state.trial = asyncio.create_task(self._start(state.fresh))
+            state.tried_at = time.monotonic()
+        return state.trial
+
+    def _take(self, state: ServerState) -> None:
+        """Put the connection of a try that has ended in the place of the old
+        one, or keep why there is none."""
+        fresh, state.fresh, state.trial = state.fresh, None, None
+        assert fresh is not None
+        name = state.config.name
+        pause = _PAUSES[min(fresh.tries, len(_PAUSES)) - 1]
+        fresh.next_try = state.tried_at + pause
+        with self._lock:
+            if fresh.status == "running":
+                if state.status == "failed":
+                    self._tell(state)  # nobody may have read that it had failed
+                    self._notices.append(
+                        f"MCP server {name} is running now, with its tools."
+                    )
+                self.servers[name] = fresh
+                self.version += 1
+            else:
+                if state.status != "failed":
+                    state.status = "failed"
+                    self.version += 1
+                state.error = fresh.error or "it stopped"
+                state.tokens = fresh.tokens  # with why a sign-in was not renewed
+                state.again, state.tries = fresh.again, fresh.tries
+                state.next_try = fresh.next_try
+                if not state.lost:
+                    state.told = False  # from here on it is for the user to mend
+        self._old.add(state)
+        self._close_old(state)
+
+    def _close_old(self, state: ServerState) -> None:
+        """Close a connection that is of no more use, but not while the call of
+        another chat still waits on it for an answer."""
+        if state not in self._old or state.calls:
+            return
+        if state.stop is not None:
+            state.stop.set()
+        if state.task is None or state.task.done():
+            self._old.discard(state)
+        else:
+            state.task.add_done_callback(lambda _: self._old.discard(state))
 
     async def _start(self, state: ServerState) -> None:
         ready = asyncio.Event()
@@ -369,7 +577,8 @@ class McpBridge:
         try:
             await asyncio.wait_for(ready.wait(), limit)
         except TimeoutError:
-            state.task.cancel()
+            if not state.task.cancelling():  # `_stop_all` may have
+                state.task.cancel()
             with contextlib.suppress(BaseException):
                 await state.task
             state.status = "failed"
@@ -390,6 +599,7 @@ class McpBridge:
                     state.tokens.replace_saved()
                 state.client = client
                 state.status = "running"
+                state.ran = True
                 ready.set()
                 assert state.stop is not None
                 async with contextlib.AsyncExitStack() as stack:
@@ -405,16 +615,21 @@ class McpBridge:
             if state.status == "starting":
                 raise
         except BaseException as exc:  # noqa: BLE001 - said in a notice instead
-            if state.status != "stopped":
+            if state.status != "stopped" and state not in self._old:
+                state.again = _may_come_back(exc, state)
                 state.status = "failed"
                 state.error = describe(exc, state)
         finally:
             state.client = None
-            if state.status == "running":
+            # Not one that was replaced: a thread that has just looked it up would
+            # take the server to have stopped.
+            if state.status == "running" and state not in self._old:
                 state.status = "stopped"
             ready.set()
-            with self._lock:
-                self.version += 1
+            # A try that failed changes no tools: nobody has been given any.
+            if self.servers.get(state.config.name) is state:
+                with self._lock:
+                    self.version += 1
 
     @contextlib.asynccontextmanager
     async def _open(self, state: ServerState) -> AsyncIterator[Client]:
@@ -461,6 +676,7 @@ class McpBridge:
             auth=auth,
             timeout=httpx2.Timeout(config.timeout, connect=10.0),
             follow_redirects=True,
+            event_hooks={"response": [functools.partial(_note_answer, state)]},
         ) as http:
             transport = streamable_http_client(config.url, http_client=http)
             async with Client(transport, **common) as client:
@@ -560,7 +776,69 @@ class McpBridge:
                 break
         return tools
 
-    async def _call(self, state: ServerState, call: _Call, args: dict[str, Any]) -> str:
+    async def _call(
+        self,
+        state: ServerState,
+        call: _Call,
+        args: dict[str, Any],
+        listed: _Listed | None = None,
+    ) -> str:
+        """Make the call, and once more on a new session if the server had lost
+        the one it was made on, as it has after a restart (#391)."""
+        # As another call may have since this one looked the server up.
+        state = self.servers[state.config.name]
+        listed = listed or _Listed(self, state, _schema_of(call.tool, state))
+        listed.check(call.tool, state)
+        try:
+            return await self._call_once(state, call, args)
+        except _SessionLost:
+            state = await self._new_session(state, call.tool)
+            listed.check(call.tool, state)
+            return await self._call_once(state, call, args)
+
+    async def _new_session(self, state: ServerState, tool: str) -> ServerState:
+        """Connect again to a server that lost its session, to call the tool.
+        Calls that find it lost at the same time share the new one."""
+        name = state.config.name
+        if self.servers[name] is state and not self._closed:
+            if state.trial and state.trial.done() and not state.waiting:
+                # Ctrl-C ended the call it was for, and the server may have come
+                # back or stopped since.
+                assert state.fresh is not None
+                self._old.add(state.fresh)
+                self._close_old(state.fresh)
+                state.fresh = state.trial = None
+            trial = self._try_again(state)
+            state.waiting += 1
+            try:
+                await asyncio.wait([trial])  # Ctrl-C ends the wait, and not the try
+            finally:
+                state.waiting -= 1
+            if state.trial is trial:
+                self._take(state)
+        now = self.servers[name]
+        if now is state or now.status != "running":
+            raise ToolError(
+                f"the MCP server {name} lost its session, and Hearth could not "
+                f"connect to it again: {now.error_for_model}. {tool} was not run"
+            )
+        return now
+
+    @staticmethod
+    async def _session_gone(client: Client) -> bool:
+        """Whether a 404 to a call means that the server lost the session. One
+        that is the tool's own does not: the server answers another request."""
+        try:
+            await asyncio.wait_for(client.list_tools(cache_mode="refresh"), 5.0)
+        except SessionNotFoundError:
+            return True
+        except Exception:  # noqa: BLE001 - not certain, so no second call
+            return False
+        return False
+
+    async def _call_once(
+        self, state: ServerState, call: _Call, args: dict[str, Any]
+    ) -> str:
         client = state.client
         tool = call.tool
         if client is None:
@@ -570,14 +848,28 @@ class McpBridge:
         state.calls.append(call)
         try:
             result = await client.call_tool(tool, args)
+            state.tries, state.next_try = 0, 0.0  # it works
         except MCPError as exc:
+            # By its type, which the SDK gives only to an HTTP 404: a tool's own
+            # error can have the same words.
+            lost = isinstance(exc, SessionNotFoundError)
+            if lost and await self._session_gone(client):
+                name = state.config.name
+                if call.not_run:
+                    raise _SessionLost(
+                        f"the MCP server {name} lost its session, so {tool} was not run"
+                    ) from None
+                raise ToolError(
+                    f"the MCP server {name} lost its session after it was asked to "
+                    f"run {tool}, which may have run: check before calling it again"
+                ) from None
             if self.ask is None and _wants_an_answer(exc):
                 raise ToolError(
                     f"{state.config.name} asks the user a question before it "
                     f"runs {tool}, and nobody can answer it here. It can be "
                     "answered in Hearth's own chat in the terminal."
                 ) from None
-            if await self._died(client, exc):
+            if await self._died(client, call, exc):
                 # The server died: say so once, and drop its tools. Not before
                 # why is known: the agent of another request to `hearth serve`
                 # may take the notice first.
@@ -588,6 +880,7 @@ class McpBridge:
                 finally:  # also when Ctrl-C ends the wait
                     state.status = "failed"
                     state.error = why or "it stopped"
+                    state.again = state.again and not state.needs_login
                     with self._lock:
                         self.version += 1
                 if state.error == str(LoginNeeded(name)):
@@ -609,6 +902,7 @@ class McpBridge:
         finally:
             state.calls.remove(call)
             _CALL.reset(token)
+            self._close_old(state)
         return result_text(
             result.content, result.structured_content, bool(result.is_error)
         )
@@ -633,29 +927,47 @@ class McpBridge:
         return state.error
 
     @staticmethod
-    async def _died(client: Client, exc: MCPError) -> bool:
+    async def _died(client: Client, call: _Call, exc: MCPError) -> bool:
         """Whether an error means the connection is gone, not that a tool failed.
 
         The SDK reports a dropped connection as CONNECTION_CLOSED (-32000), but
         a running server may answer with that code and any message too ("the
         issue is closed"). So a second request decides: a server that answers
         it in any way is alive.
+
+        But not one that answers both with HTTP 400. That is how many servers
+        refuse a session they no longer have, where the specification wants a
+        404. It can mean other things, so the call is not made again (#391).
         """
-        if exc.code != mcp_types.CONNECTION_CLOSED:
+        refused = call.answers[-1:] == [400]
+        if exc.code != mcp_types.CONNECTION_CLOSED and not refused:
             return False
         try:
             # Not ping, which 2026-07-28 removed: a request every server has.
             await asyncio.wait_for(client.list_tools(cache_mode="refresh"), 5.0)
         except MCPError as again:
             # An answer of any kind, an error too, is a live server.
+            if refused and call.last == 400:
+                return True
             return again.code == mcp_types.CONNECTION_CLOSED
         except Exception:  # noqa: BLE001 - no answer: the connection is gone
             return True
         return False
 
     async def _stop_all(self) -> None:
-        tasks = []
+        tasks, tries, trials = [], [], []
         for state in self.servers.values():
+            if (fresh := state.fresh) is None or state.trial is None:
+                continue
+            tries.append(fresh)
+            trials.append(state.trial)
+            # A try that has not connected yet does not wait for `stop`. Cancelled
+            # once: a second time would end the clean-up that stops a program.
+            if fresh.task is None:
+                state.trial.cancel()
+            elif fresh.status == "starting" and not fresh.task.cancelling():
+                fresh.task.cancel()
+        for state in [*self.servers.values(), *tries, *self._old]:
             if state.status == "running":
                 state.status = "stopped"
             if state.stop is not None:
@@ -664,6 +976,10 @@ class McpBridge:
                 tasks.append(state.task)
         if tasks:
             await asyncio.wait(tasks, timeout=10.0)
+        for trial in trials:
+            trial.cancel()
+        if trials:
+            await asyncio.wait(trials, timeout=1.0)
 
     def _warn(self, text: str) -> None:
         with self._lock:
@@ -674,6 +990,57 @@ class McpBridge:
 def _settle(reply: asyncio.Future[FormAnswer], answer: FormAnswer) -> None:
     if not reply.done():
         reply.set_result(answer)
+
+
+async def _note_answer(state: ServerState, response: httpx2.Response) -> None:
+    """Keep the HTTP status of a server's answer, for a tool's call with it."""
+    request = response.request
+    if request.method != "POST":
+        return
+    state.http_status = response.status_code
+    if (call := _CALL.get()) is not None:
+        call.last = response.status_code
+        try:
+            # Read, as the request that follows a redirect is made from a stream.
+            message = json.loads(await request.aread())
+        except ValueError:  # a renewal of the sign-in, which is a form
+            return
+        except Exception:  # noqa: BLE001 - an error here would end the connection
+            call.answers.append(0)  # so it is not certain that it was not run
+            return
+        if isinstance(message, dict) and message.get("method") == "tools/call":
+            call.answers.append(response.status_code)
+
+
+def _schema_of(tool: str, state: ServerState) -> dict[str, Any] | None:
+    return next((t.input_schema for t in state.tools if t.name == tool), None)
+
+
+def _may_come_back(exc: BaseException, state: ServerState) -> bool:
+    """Whether a server that failed may run on another try (#391) with nothing
+    changed by the user: it has run, or the error says that it is down or busy.
+    Not with a mistake in its entry, a program that is not there or a sign-in
+    to make."""
+    exc = _first(exc) or exc
+    if isinstance(exc, LoginNeeded | LoginRefused):
+        failed = state.tokens.failed_renewal if state.tokens else None
+        return failed is not None and not failed.refused  # that service is down
+    if state.status != "starting":
+        return True
+    if isinstance(exc, MCPError) and exc.code == mcp_types.CONNECTION_CLOSED:
+        return True  # it was started, or had begun to answer, and ended
+    if state.config.command:
+        return False
+    if isinstance(exc, MCPError):
+        # A 404 is a wrong url, or a server that has not loaded all of itself. Not
+        # a 401 or a 403: repeating a refused token can get this computer banned.
+        # One that has run can have a page of a proxy in its place for a while.
+        status = state.http_status
+        return status in (404, 408, 429) or status >= 500 or state.ran and status < 400
+    return isinstance(
+        exc,
+        httpx2.NetworkError | httpx2.TimeoutException | httpx2.RemoteProtocolError,
+    )
 
 
 def _wants_an_answer(exc: MCPError) -> bool:

@@ -1699,6 +1699,9 @@ class FakeBridge:
         self.notices += notices
         return {t.name: t for t in self.tools if (t.server, t.bare_name) in names}
 
+    def bring_back(self) -> None:
+        pass
+
     def take_notices(self) -> list[str]:
         notices, self.notices = self.notices, []
         return notices
