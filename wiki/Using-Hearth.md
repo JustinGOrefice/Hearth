@@ -144,7 +144,8 @@ nothing to go on with. With `hearth -c -p "request"` it is saved, and
 something else than what the command shows. The same goes, outside quotes, for a
 parenthesis or a `<` with no space before it. A command with two backslashes in a
 row is asked about too, though bash gets both of them.
-`ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine.
+`ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine. So is a `|`, a `;`
+or a `&&` in quotes, as in `grep -E "(a|b)" x`. A `>` or a single `&` asks even there.
 Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to another
 computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
@@ -208,8 +209,9 @@ in Git Bash a backslash alone or `\\?\C:\`), also with other names beside it,
 `\\.\PhysicalDrive0` on Windows), with the device quoted or not
 (a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
-terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
-last-resort safety net, not a sandbox:
+terminal or Git Bash's `/dev/clipboard`, is not; `grep -E "mkfs|dd" notes.txt`,
+with a `|` in its quotes, still is), but that list is a last-resort safety net, not
+a sandbox:
 use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
@@ -227,7 +229,9 @@ WSL, started from Windows, a command can have about 32,000 characters, and on
 Linux itself about 131,000. The model is told when a longer one did not run, and to
 use `write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
 another charset, such as `en_US`, Git Bash is started with `en_US.UTF-8`, so that it
-finds a file such as `Café.txt`.
+finds a file such as `Café.txt`. In WSL and on Linux, a command with a letter outside
+ASCII runs in `C.UTF-8` if the locale's charset is one such as GBK or Shift JIS: bash
+would take some of its letters and the characters after them for others.
 
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
