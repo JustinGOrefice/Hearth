@@ -3924,7 +3924,7 @@ def test_web_fetch_says_when_there_is_no_text(
 @pytest.mark.parametrize(
     ("limit", "value", "why"),
     [
-        ("_FETCH_MAX_BYTES", 10_000, "stopped reading after 10,000 bytes"),
+        ("_FETCH_MAX_DOWNLOAD", 10_000, "stopped reading after 10,000 bytes"),
         ("_FETCH_SECONDS", -1, "stopped reading after -1 seconds"),
     ],
 )
@@ -3932,6 +3932,8 @@ def test_web_fetch_says_when_it_stopped_before_any_text(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, limit: str, value: int, why: str
 ) -> None:
     # What #452 fetched: more script than is read, and the text after it.
+    # The script does not count towards _FETCH_MAX_BYTES, but the download
+    # has a limit of its own.
     monkeypatch.setattr(f"hearth.tools.{limit}", value)
 
     def body() -> Iterator[bytes]:
@@ -3945,6 +3947,80 @@ def test_web_fetch_says_when_it_stopped_before_any_text(
     )
     with pytest.raises(ToolError, match=re.escape(f"({why}). Tell the user so")):
         WebFetchTool().run({"url": "https://example.test/"}, ctx)
+
+
+def fetched(ctx: ToolContext, *pieces: bytes) -> str:
+    """What web_fetch gives for an HTML page sent in *pieces*."""
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=iter(pieces), headers={"content-type": "text/html"}
+        )
+    )
+    return WebFetchTool().run({"url": "https://example.test/"}, ctx)
+
+
+def test_web_fetch_reads_past_a_long_script_to_the_text(ctx: ToolContext) -> None:
+    # A news page with 3 MB of script before its text came back empty (#452).
+    script = b"var a = '<p>not text</p>';\n" * 120_000
+    assert len(script) > 3_000_000
+    out = fetched(
+        ctx,
+        b"<html><head><script>",
+        script,
+        b"</script><style>",
+        b"p { color: red }\n" * 10_000,
+        b"</style></head><body><p>News of the day</p></body></html>",
+    )
+    assert out == "[https://example.test/]\nNews of the day"
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        # An end tag, or a tag that opens a script, split between two pieces.
+        [b"<script>" + b"x" * 100, b"</scr", b"ipt><p>News</p>"],
+        [b"<p>a</p><scr", b'ipt type="module">' + b"x" * 100, b"</script><p>News</p>"],
+        [b'<p>a</p><script src="', b"x" * 20 + b'">' + b"x" * 100, b"</script>News"],
+        # Any case, and a space before the end tag's ">".
+        [b"<SCRIPT>" + b"x" * 100 + b"</Script ><p>News</p>"],
+    ],
+)
+def test_web_fetch_knows_a_script_however_it_comes(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, pieces: list[bytes]
+) -> None:
+    # Counted with the script's 100 bytes, each page is over the limit.
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", 70)
+    assert fetched(ctx, *pieces).endswith("News")
+
+
+def test_web_fetch_counts_the_text_after_a_script(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", 1_000)
+    script = b"<script>" + b"x" * 5_000 + b"</script>"
+    out = fetched(ctx, script, b"<p>" + b"a" * 2_000 + b"</p>")
+    # 1,000 bytes that count: the three tags, and 980 of the text.
+    assert out == (
+        f"[https://example.test/]\n{'a' * 980}\n[stopped reading after 6,000 bytes]"
+    )
+    # A script that never ends is read up to the download's limit.
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_DOWNLOAD", 20_000)
+    out = fetched(ctx, b"<p>a", b"<script>", *[b"x" * 1_000] * 30)
+    assert out == "[https://example.test/]\na\n[stopped reading after 20,000 bytes]"
+
+
+def test_web_fetch_counts_all_of_a_response_that_is_not_html(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", 100)
+    body = b"<script>" + b"x" * 200 + b"</script>text"
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body, headers={"content-type": "text/plain"}
+        )
+    )
+    out = WebFetchTool().run({"url": "https://example.test/"}, ctx)
+    assert out.endswith("xx\n[stopped reading after 100 bytes]")
 
 
 @pytest.mark.parametrize("text", ["Loading...", ".", "\ufeffa\u200bb"])
@@ -4218,8 +4294,11 @@ def test_web_fetch_reads_a_utf8_page_whatever_it_mentions(
 ) -> None:
     body = f"{start}<p>café – 5 €".encode()
     assert served(ctx, body, "text/html") == "café – 5 €"
-    # The limit can end it inside a character.
-    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body) - 1)
+    # The limit can end it inside a character. A script does not count (#452).
+    # The one start with a script has it first, and nothing inside it counts.
+    end = body.find(b"</script>")
+    skipped = end - len(b"<script>") if end != -1 else 0
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body) - 1 - skipped)
     text, _, note = served(ctx, body, "text/html").partition("\n")
     assert text.rstrip("\ufffd ") == "café – 5"
     assert note.startswith("[stopped reading after")

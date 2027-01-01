@@ -341,11 +341,14 @@ from `sudo`, `ssh` or `git` work as in a terminal.
 stops after 60 seconds, then returns the text it has with a line saying where
 it stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
-no longer hold the step up for ever.
+no longer hold the step up for ever. On a web page, what is inside its
+`<script>` and `<style>` tags does not count towards the 2 MB, so the text
+after a long script is still reached, but no more than 10 MB is downloaded
+(#452).
 
 When it finds no text at all, the step fails with "found no text", and with
 the reason where that is known: the response was blank, or reading stopped at
-one of those two limits. The model is told to say so to you, and not to guess
+one of those limits. The model is told to say so to you, and not to guess
 what the page says. Some pages only show their text in a browser, because
 scripts put it there, and `web_fetch` does not run scripts.
 
