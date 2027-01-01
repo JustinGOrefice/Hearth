@@ -1932,43 +1932,45 @@ def run_shell(
     be no terminal to ask on. So what it started is found by parent process,
     and on Linux also by a tag in its environment, which every process it
     starts inherits: on Ctrl+C bash exits at once, and its jobs pass to init
-    before they can be found by parent.
+    before they can be found by parent. On Windows they are in a job object.
     """
     tag = uuid.uuid4().hex
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env={**users_environment(), **(env or {}), _RUN_TAG: tag},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
     too_much = threading.Event()
+    with _Job() as job:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env={**users_environment(), **(env or {}), _RUN_TAG: tag},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        job.add(proc)
+        assert proc.stdout is not None and proc.stderr is not None
 
-    def stop() -> bool:  # called by the thread that reads too much
-        if proc.poll() is not None:  # bash has exited: its jobs may print on
-            return False
-        too_much.set()
-        _stop_tree(proc, tag)
-        return True
+        def stop() -> bool:  # called by the thread that reads too much
+            if proc.poll() is not None:  # bash has exited: its jobs may print on
+                return False
+            too_much.set()
+            _stop_tree(proc, tag, job)
+            return True
 
-    out = _Drain(proc.stdout, stop, room, marker, exact)
-    err = _Drain(proc.stderr, stop, room)
-    try:
-        returncode = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _stop_tree(proc, tag)
-        raise ToolError(
-            f"command timed out after {timeout:g}s, and was stopped along "
-            "with everything it started"
-        ) from None
-    except BaseException:  # Ctrl+C
-        _stop_tree(proc, tag)
-        raise
-    finally:
-        # Whatever happened, keep what has come; nothing after it is kept.
-        (stdout, out_lost), (stderr, err_lost) = out.take(), err.take()
+        out = _Drain(proc.stdout, stop, room, marker, exact)
+        err = _Drain(proc.stderr, stop, room)
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_tree(proc, tag, job)
+            raise ToolError(
+                f"command timed out after {timeout:g}s, and was stopped along "
+                "with everything it started"
+            ) from None
+        except BaseException:  # Ctrl+C
+            _stop_tree(proc, tag, job)
+            raise
+        finally:
+            # Whatever happened, keep what has come; nothing after it is kept.
+            (stdout, out_lost), (stderr, err_lost) = out.take(), err.take()
     if too_much.is_set():
         raise ToolError(
             f"command printed more than {_MOST_PRINTED / 1e9:g} GB, and was "
@@ -2064,8 +2066,8 @@ class _Drain:
                     self._add(chunk)
                 size += len(chunk)
                 if size > _MOST_PRINTED and self.stop():
-                    # With the pipe closed, what still prints ends too: on Windows
-                    # _stop_tree does not find all that Git Bash started.
+                    # With the pipe closed, what still prints ends too: without a
+                    # tag or a job object, _stop_tree does not find everything.
                     break
         except (OSError, ValueError):
             pass  # the pipe broke or was closed: what was read is kept
@@ -2103,8 +2105,69 @@ class _Drain:
 _RUN_TAG = "HEARTH_RUN"
 
 
-def _stop_tree(proc: subprocess.Popen[bytes], tag: str) -> None:
+class _Job:
+    """On Windows, a job object: it holds the shell and everything that starts.
+
+    The parent of a program in Git Bash has often gone, so taskkill does not
+    find it (#553). Closing the job stops nothing: background jobs run on. It
+    allows no program to leave it, as Git Bash's would.
+    """
+
+    def __init__(self) -> None:
+        # One thread can stop the command as another closes the job.
+        self.lock = threading.Lock()
+        self.handle: int | None = None
+        if sys.platform == "win32":
+            self.handle = _kernel32().CreateJobObjectW(None, None)
+
+    def add(self, proc: subprocess.Popen[bytes]) -> None:
+        """Called as soon as the shell starts, long before it can start a program."""
+        if sys.platform == "win32" and self.handle:
+            shell = int(proc._handle)  # type: ignore[attr-defined]
+            if not _kernel32().AssignProcessToJobObject(self.handle, shell):
+                self.close()
+
+    def stop(self) -> bool:
+        """Stop all that is in it. False if there is no job, or Windows refuses."""
+        with self.lock:
+            if sys.platform == "win32" and self.handle:
+                return bool(_kernel32().TerminateJobObject(self.handle, 1))
+            return False
+
+    def close(self) -> None:
+        with self.lock:
+            if sys.platform == "win32" and self.handle:
+                _kernel32().CloseHandle(self.handle)
+            self.handle = None
+
+    def __enter__(self) -> _Job:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+@functools.cache
+def _kernel32() -> Any:
+    """Windows' functions for job objects."""
+    if sys.platform == "win32":
+        import ctypes.wintypes
+
+        handle = ctypes.wintypes.HANDLE
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+        kernel32.CreateJobObjectW.restype = handle
+        kernel32.AssignProcessToJobObject.argtypes = (handle, handle)
+        kernel32.TerminateJobObject.argtypes = (handle, ctypes.wintypes.UINT)
+        kernel32.CloseHandle.argtypes = (handle,)
+        return kernel32
+
+
+def _stop_tree(proc: subprocess.Popen[bytes], tag: str, job: _Job) -> None:
     """Stop the shell and every process it started."""
+    if job.stop():
+        proc.wait()
+        return
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
