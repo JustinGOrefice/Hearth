@@ -1230,6 +1230,40 @@ def test_tools_that_come_later_take_room_and_that_is_said(
         assert notice.endswith("Restart Hearth to make room for them.")
 
 
+def test_the_room_is_told_of_once_and_again_when_it_shrinks_further(
+    tmp_path: Path, server: RestartingServer
+) -> None:
+    def big(text: str) -> str:
+        return text
+
+    big.__doc__ = "word " * 3000
+    server.tools["big"] = big
+    server.restart()
+    server.refuse = 503
+    ui = Notes()
+    with RestartingServer() as second:
+        other = parse_server("other", {"url": second.url}, {})
+        with running(tmp_path, web(server), other) as bridge:
+            agent, _ = agent_for(bridge, tmp_path, *["Hi."] * 4, ui=ui)
+            agent.settings.schema_tokens = schema_tokens(agent.tools.values())
+            agent.run("hi")
+            server.refuse = 0
+            agent.run("hi")
+            # The big server stays, and the other one stops and comes back.
+            for more in (False, True):
+                if more:
+                    second.tools["big"] = big
+                second.lose = "server"
+                with pytest.raises(ToolError, match="stopped during the call"):
+                    bridge.call_tool("other", "note", {"text": "a"})
+                second.restart()
+                ui.notices.clear()
+                agent.run("hi")
+                room = [n for n in ui.notices if "tokens more of every request" in n]
+                assert "MCP server other is running now, with its tools." in ui.notices
+                assert len(room) == more
+
+
 def test_a_failed_try_does_not_list_the_tools_again(
     tmp_path: Path, server: RestartingServer
 ) -> None:

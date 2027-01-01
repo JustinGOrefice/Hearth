@@ -1061,6 +1061,9 @@ class Agent:
     # and a change of model. A saved conversation keeps it.
     outside_from: str | None = None
     _mcp_version: int | None = field(default=None, init=False, repr=False)
+    # Tokens that the tools' schemas took when the user was last told that the
+    # window has no room for them.
+    _room_told: int = field(default=0, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
     # Per call (tool and arguments): the tool messages holding its newest
@@ -1302,8 +1305,9 @@ class Agent:
         # The window was fitted to the tools there were as Hearth started.
         fitted = self.settings.schema_tokens
         now = schema_tokens(self.tools.values())
-        if first or fitted is None or now - fitted <= MORE_TOOLS:
+        if first or fitted is None or now <= max(fitted, self._room_told) + MORE_TOOLS:
             return
+        self._room_told = now
         self.ui.notice(
             f"The MCP servers' tools take about {now - fitted:,} tokens more of every "
             "request than as Hearth started, and the conversation has that much less "
