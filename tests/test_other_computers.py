@@ -26,6 +26,7 @@ from hearth.tools import (
     BashLauncher,
     OtherComputerError,
     ToolContext,
+    as_named,
     computer_named,
     default_tools,
     other_computer,
@@ -295,6 +296,26 @@ def test_a_name_the_project_has_does_not_stand_in_for_it(tmp_path: Path) -> None
     (told,) = run_calls(tmp_path, policy, ("read_file", CALLS["read_file"]))
     assert asked == ["read_file"]
     assert "mine" not in told
+
+
+@pytest.mark.parametrize("name", CALLS)
+def test_a_name_that_is_not_utf8_is_not_looked_for_there(
+    ctx: ToolContext, name: str
+) -> None:
+    tool = default_tools()[name]
+    for path in (
+        f"{SHARE}/caf\ufffd.txt",
+        f"{SHARE}/d\ufffd/a.txt",
+        "//nas/sh\ufffd/a",
+    ):
+        assert as_named(path, ctx.cwd) == as_named(path) == path
+        policy, asked = asking("n")
+        decision = policy.check(tool, {**CALLS[name], "path": path}, cwd=ctx.cwd)
+        assert decision.declined and asked == [name]
+    # Nor is one that a model names as Python does, for whether it is there.
+    args = {**CALLS[name], "path": f"{SHARE}/caf\udce9.txt"}
+    assert not tool.asks_always(args, ctx.cwd)
+    assert "another computer, nas" in tool.confirm_note(args, ctx.cwd)
 
 
 def test_a_document_there_is_not_written_over(tmp_path: Path) -> None:

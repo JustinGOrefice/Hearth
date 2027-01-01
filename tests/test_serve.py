@@ -848,6 +848,29 @@ def test_the_agent_only_reads_unless_the_mode_is_auto(serve, tmp_path: Path) -> 
     assert (tmp_path / "new.txt").read_text() == "made by the agent"
 
 
+def test_the_agent_opens_a_file_whose_name_is_not_utf8(serve, tmp_path: Path) -> None:
+    # The model is shown \ufffd for the byte, and the steps have the real name.
+    file = tmp_path / "caf\udce9.txt"
+    try:
+        file.write_text("x = 1\n", encoding="utf-8")
+    except OSError:
+        pytest.skip("this file system takes only names that are UTF-8")
+    read = ("read_file", {"path": "caf\ufffd.txt"})
+    write = ("write_file", {"path": "caf\ufffd.txt", "content": "new"})
+    client = serve(
+        lemonade(in_turn(step("", read), step("", write), step("Not done."))),
+        settings=agent_settings(tmp_path, permission_mode="auto"),
+        cwd=tmp_path,
+    )
+    steps = said(ask_agent(client))
+    assert steps == (
+        "> ● **read_file** `caf\udce9.txt`  \n> ⎿ `1 x = 1`  \n"
+        "> ● **write_file** `caf\udce9.txt`  \n"
+        "> ✗ `Refused: no way to ask the user for permission.`  \n\nNot done."
+    )
+    assert file.read_text(encoding="utf-8") == "x = 1\n"
+
+
 def test_after_an_email_the_agent_refuses_a_call_that_acts_and_says_why(
     serve, tmp_path: Path
 ) -> None:
