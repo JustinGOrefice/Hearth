@@ -250,7 +250,7 @@ class TerminalUI(AgentUI):
                 "  Text someone else wrote is in the conversation, from "
                 f"{_visible(outside)}.\n"
             )
-        if outside is not None or tool.asks_always(args):
+        if outside is not None or tool.asks_always(args, cwd):
             choices = "  [y]es / [n]o: "
         elif covers := tool.always_covers(args, cwd):
             # Less than the whole tool: say how much, in the entry's words.

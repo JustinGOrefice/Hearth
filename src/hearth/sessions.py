@@ -28,6 +28,7 @@ from typing import Any
 from . import reminders
 from .config import encode_text
 from .images import as_saved
+from .tools import as_named
 
 # Saved conversations kept; older ones are deleted when a newer one is saved.
 KEEP = 100
@@ -151,8 +152,7 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
         if session.path and _changed(session.path, session.digest):
             session.id = secrets.token_hex(3)
             path = folder / session.file_name
-        text = json.dumps(session.to_json(), ensure_ascii=False, indent=1)
-        data = encode_text(text)  # a file's name can hold what UTF-8 can't (#395)
+        data = _as_bytes(session.to_json())
         handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
         try:
             # mkstemp makes the file 0600 already.
@@ -167,6 +167,22 @@ def save(session: Session, folder: Path, keep: int = KEEP) -> Path:
         # be deleted as an old one.
         prune(folder, keep, spare=path)
     return path
+
+
+def _as_bytes(saved: dict[str, Any]) -> bytes:
+    """The text of a session file. A file's name can hold what UTF-8 has no
+    bytes for, which is saved as \ufffd (#395). In the two folders it is
+    written as a JSON escape, such as \\udce9, so that loading the file gives
+    the same folder (#422)."""
+    text = json.dumps(saved, ensure_ascii=False, indent=1)
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        folders = {key: saved[key] for key in ("cwd", "working")}
+        text = json.dumps(
+            json.loads(encode_text(text)) | folders, ensure_ascii=False, indent=1
+        )
+        return text.encode("utf-8", errors="backslashreplace")
 
 
 def _digest(data: bytes) -> str:
@@ -257,8 +273,10 @@ def load(path: Path, wait: bool = True) -> Session:
         started = datetime.fromisoformat(data["started"])
         updated = datetime.fromisoformat(data.get("updated") or data["started"])
         return Session(
-            cwd=Path(data["cwd"]),
-            working=Path(data.get("working") or data["cwd"]),
+            # Before #422 a folder's name was saved with a \ufffd for what UTF-8
+            # has no bytes for.
+            cwd=Path(as_named(data["cwd"])),
+            working=Path(as_named(data.get("working") or data["cwd"])),
             model=str(data.get("model", "")),
             backend=str(data.get("backend", "")),
             messages=messages,
