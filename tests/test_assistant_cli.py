@@ -799,6 +799,31 @@ def test_repl_says_when_the_prompt_limit_leaves_no_room_for_hearth(
     assert "reads only the last 2,048 tokens" in " ".join(output(ui)[shown:].split())
 
 
+def test_one_prompt_says_when_the_projects_instructions_are_cut(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    # A script's run has no chat that shows the note at its start (#448).
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient(
+            "http://lemonade.test/v1", transport=fake_lemonade(npu=True)
+        ),
+    )
+
+    def said() -> str:
+        assert cli.main(["-p", "hi", "--cwd", str(tmp_path)]) == 0
+        return " ".join(capsys.readouterr().out.split())
+
+    rules = tmp_path / "HEARTH.md"
+    rules.write_text("- Ask before you change it.\n" * 20, encoding="utf-8")
+    assert "HEARTH.md" not in said()
+    rules.write_text("- Ask before you change it.\n" * 300, encoding="utf-8")
+    text = said()
+    assert "(Of HEARTH.md, the model gets only the first " in text
+    assert "Hello from the NPU" in text
+
+
 def ctrl_c_as_it_loads() -> LemonadeClient:
     lemonade = fake_lemonade()
 
@@ -2309,6 +2334,56 @@ def test_reminders_that_come_due_during_a_turn_show_after_it(
     assert text.index("Hello from the NPU") < text.index("Reminder: tea is ready")
 
 
+def test_the_terminal_shows_where_a_reminder_will_show(ui: cli.TerminalUI) -> None:
+    # Folded into "(+1 lines)", only the model's reply could tell it (#397).
+    from hearth.tools import WHERE_IT_SHOWS
+
+    ui.tool_end("remind", f"Reminder 1 set for noon: tea\n{WHERE_IT_SHOWS}", True)
+    assert output(ui) == f"  ⎿ Reminder 1 set for noon: tea\n    {WHERE_IT_SHOWS}\n"
+
+
+def test_one_prompt_says_where_a_reminder_shows_and_takes_none(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A script that runs hearth -p would use up the user's reminders (#397).
+    from hearth import reminders
+    from hearth.tools import WHERE_IT_SHOWS
+
+    _set(settings, "call the dentist", -5)
+    agents: list[Agent] = []
+
+    def run(agent: Agent, text: str, images: Any = None) -> str:
+        agents.append(agent)
+        tool = agent.tools["remind"]
+        return tool.run({"when": "in 20 minutes", "text": "tea"}, agent.ctx)
+
+    replies: list[str | None] = []
+    run_turn = cli.run_turn
+
+    def keep(*args: Any, **fields: Any) -> str | None:
+        replies.append(run_turn(*args, **fields))
+        return replies[-1]
+
+    monkeypatch.setattr(Agent, "run", run)
+    monkeypatch.setattr(cli, "run_turn", keep)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda s: LemonadeClient("http://lemonade.test/v1", transport=fake_lemonade()),
+    )
+    lines = iter(["remind me", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    left = reminders.pending(settings.reminders_path)
+    assert cli.main(["-p", "remind me", "--cwd", str(tmp_path)]) == 0
+    assert replies[0] is not None and replies[0].endswith(f": tea\n{WHERE_IT_SHOWS}")
+    assert reminders.pending(settings.reminders_path)[0] == left[0]
+    # A chat in the terminal shows them itself, so it takes that one.
+    assert cli.main(["--cwd", str(tmp_path)]) == 0
+    assert replies[1] is not None and replies[1].endswith(": tea")
+    texts = [r.text for r in reminders.pending(settings.reminders_path)]
+    assert texts == ["tea", "tea"] and len(agents) == 2
+
+
 def test_reminders_command(
     settings: Settings, tmp_path: Path, ui: cli.TerminalUI
 ) -> None:
@@ -2439,7 +2514,8 @@ def test_doctor_says_whether_the_watcher_runs(
     _set(settings, "x", 30)
     assert cli.doctor(settings, ui, down()) == 1
     assert (
-        "Reminder watcher: not running, so reminders show only in a session (1 set)"
+        "Reminder watcher: not running, so reminders show only in a chat (1 set): in "
+        "the terminal, or with hearth-agent in VS Code."
         in (" ".join(output(ui).split()))
     )
 

@@ -873,9 +873,36 @@ def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
     return result
 
 
-def give_back(path: Path, reminder: Reminder) -> None:
+def show_due(path: Path, show: Callable[[str], None]) -> None:
+    """Show the reminders that have come due, as a session does, and take them
+    out of the file. One that show fails for goes back, with those after it:
+    shown twice is better than lost."""
+    at = now()
+    due = take_due(path, at)
+    try:
+        while due:
+            show(announcement(due[0], at))
+            del due[0]
+    except BaseException as stopped:
+        kept_out: list[str] = []
+        for reminder in due:
+            try:
+                give_back(path, reminder, unshown=False)
+            except ReminderFileError as exc:
+                # A repeat's next time is in the file already.
+                lost = "was not shown this time" if reminder.repeat else "is lost"
+                kept_out.append(
+                    f"reminder {reminder.id} ({reminder.text}) {lost}: {exc}"
+                )
+        if kept_out:
+            raise ReminderFileError("; ".join(kept_out)) from stopped
+        raise
+
+
+def give_back(path: Path, reminder: Reminder, unshown: bool = True) -> None:
     """Put back a reminder the watcher took but could not show, so that the
-    next session shows it. The watcher does not take it again.
+    next session shows it. The watcher does not take it again, unless unshown
+    is False: then a session took it, and the watcher may be able to show it.
 
     A repeat is still in the file, at its next time: that entry goes back to
     the time not shown, so there is never a second one. When it is no longer
@@ -887,7 +914,8 @@ def give_back(path: Path, reminder: Reminder) -> None:
         "id": reminder.id, "text": reminder.text,
         "due": _stamp(reminder.due), "asked": reminder.asked,
     }  # fmt: skip
-    entry = {**entry, "unshown": True}
+    if unshown:
+        entry = {**entry, "unshown": True}
 
     def change(data: dict[str, Any]) -> None:
         if not (reminder.repeat or reminder.unread_repeat):

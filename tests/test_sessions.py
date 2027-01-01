@@ -314,6 +314,34 @@ def test_a_session_from_another_folder_moves_hearth_there(
     assert recorder.session.path == session.path
 
 
+def test_resuming_in_another_folder_says_when_its_instructions_are_cut(
+    settings: Settings, tmp_path: Path, project: Path, ui: cli.TerminalUI
+) -> None:
+    # The note at the start was about the other folder's HEARTH.md (#448).
+    client = LemonadeClient(settings.base_url or "", transport=fake_lemonade(npu=True))
+    agent = Agent(client, settings, PermissionPolicy("ask"), tmp_path, ui=ui)
+    agent.read_prompt_limit()
+    recorder = cli.Recorder(agent, ui)
+    (project / "HEARTH.md").write_text("- Ask me first.\n" * 400, encoding="utf-8")
+
+    def resume(folder: Path, saved: int) -> str:
+        session = sessions.Session(
+            cwd=folder, messages=[{"role": "user", "content": "there"}]
+        )
+        os.utime(sessions.save(session, settings.sessions_path), (saved, saved))
+        shown = len(output(ui))
+        assert cli.handle_command("/resume 1", agent, client, ui, recorder)
+        assert agent.ctx.cwd == folder.resolve()
+        return " ".join(output(ui)[shown:].split())
+
+    note = "Of HEARTH.md, the model gets only the first "
+    later = int(time.time()) + 100
+    assert note not in resume(tmp_path, later)
+    before = agent.system_tokens
+    assert note in resume(project, later + 100)
+    assert agent.system_tokens > before + 300
+
+
 def test_a_session_whose_folder_is_gone_is_not_resumed(
     settings: Settings, tmp_path: Path, ui: cli.TerminalUI
 ) -> None:

@@ -108,10 +108,12 @@ from hearth.llm import (
     _collect_stream,
     parse_text_tool_calls,
 )
+from hearth.mcp_tools import McpTool
 from hearth.memory import NotUtf8
 from hearth.permissions import NO_WAY_TO_ASK, PermissionPolicy
 from hearth.prompt import (
     COMBAT_SECTION,
+    LEAST_PROJECT,
     VOICE_SECTION,
     build_system_prompt,
     next_days,
@@ -3460,6 +3462,106 @@ def test_a_limit_the_instructions_fill_trims_nothing(
     assert agent.limit_budget == system + LEAST_ROOM + 200
 
 
+def fill_project(tmp_path: Path, rules: int) -> str:
+    """A HEARTH.md of so many rules, each about 11 tokens."""
+    text = "\n".join(f"- Rule {n}: ask before you change it." for n in range(rules))
+    (tmp_path / "HEARTH.md").write_text(text, encoding="utf-8")
+    return text
+
+
+def leave_room(agent: Agent, left: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have an MCP server's tools leave so many tokens beside the instructions,
+    whose size depends on the folder's path and the date."""
+    bare = {"role": "system", "content": agent._build_prompt(project_tokens=0)}
+    tools = int(4096 / PROMPT_LIMIT_MARGIN) - read_tokens([bare]) - left
+    home = McpTool(None, "home", "turn_on", "Turn on.", {})  # type: ignore[arg-type]
+    agent.tools[home.name] = home
+
+    def counted(given: Any) -> int:
+        return tools if any(isinstance(t, McpTool) for t in given) else 1650
+
+    monkeypatch.setattr(agent_module, "read_schema_tokens", counted)
+
+
+def test_project_instructions_get_half_of_what_a_prompt_limit_leaves(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A full HEARTH.md beside two MCP servers filled the 4,096 tokens that
+    # Qwen3.5-4B-NPU's server reads, and it lost Hearth's own tools (#448).
+    text = fill_project(tmp_path, 90)
+    model = LimitedModel(4096, Completion("Hi."))
+    agent = make_agent(model, settings, tmp_path)
+    agent.now = datetime(2026, 12, 31, 20, 0)
+    leave_room(agent, 400, monkeypatch)
+    bare = agent._build_prompt(project_tokens=0)
+    agent.run("hello")  # the limit is known from the first request on
+    sent = model.requests[0][0]["content"]
+    assert sent == agent.system_prompt()
+    heading = "Project instructions from HEARTH.md:\n"
+    _, section = sent.split(heading)
+    kept = section.removesuffix("\n[... truncated]")
+    assert len(kept) < len(section)
+    assert text.startswith(kept + "\n"), "a whole rule is the last"
+    assert 200 - 20 < text_tokens(heading + section) <= 200, "a rule takes 13"
+    assert agent.project_cut() == ("HEARTH.md", len(kept))
+    # A short one goes in whole, and so does any with no limit.
+    short = fill_project(tmp_path, 3)
+    assert agent.system_prompt().endswith(short)
+    assert agent.project_cut() is None
+    (tmp_path / "HEARTH.md").unlink()
+    assert agent.system_prompt() == bare
+    fill_project(tmp_path, 90)
+    agent.prompt_limit = None
+    assert agent.system_prompt().endswith(text)
+    assert agent.project_cut() is None
+
+
+def test_project_instructions_are_left_out_with_no_room_for_them(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill_project(tmp_path, 90)
+    # What the user had Hearth remember takes its room too, however much.
+    settings.memory_path.parent.mkdir(parents=True, exist_ok=True)
+    agent = make_agent(LimitedModel(4096), settings, tmp_path)
+    agent.now = datetime(2026, 12, 31, 20, 0)
+    agent.read_prompt_limit()
+    for left in (-900, 0, 2 * LEAST_PROJECT):
+        leave_room(agent, left, monkeypatch)
+        assert "Project instructions" not in agent.system_prompt()
+        assert agent.project_cut() == ("HEARTH.md", 0)
+    leave_room(agent, 2 * LEAST_PROJECT + 60, monkeypatch)
+    assert "- Rule 0: ask" in agent.system_prompt()
+    settings.memory_path.write_text("- 1234567890\n" * 230, encoding="utf-8")
+    assert read_tokens([{"role": "system", "content": agent.system_prompt()}]) > 2500
+    assert agent.project_cut() == ("HEARTH.md", 0)
+
+
+def test_project_instructions_stay_where_hearths_own_tools_fill_the_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # gpt-oss-20b-NPU's server reads 2,048 tokens. Hearth's tools and
+    # instructions come to more by its count, and to about 1,400 by the model's.
+    text = fill_project(tmp_path, 9)
+    agent = make_agent(LimitedModel(2048), settings, tmp_path)
+    agent.read_prompt_limit()
+    assert agent.system_prompt().endswith(text)
+    assert agent.project_cut() is None
+
+
+def test_another_prompt_limit_measures_the_instructions_again(
+    settings: Settings, tmp_path: Path
+) -> None:
+    fill_project(tmp_path, 90)
+    model = LimitedModel(8192)
+    agent = make_agent(model, settings, tmp_path)
+    agent.read_prompt_limit()
+    roomy = agent.system_tokens
+    model.limit = 4096
+    agent.read_prompt_limit()
+    system = {"role": "system", "content": agent.system_prompt()}
+    assert agent.system_tokens == read_tokens([system]) < roomy
+
+
 def test_long_call_arguments_stay_when_only_the_prompt_limit_is_short(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -4557,7 +4659,10 @@ def test_thinking_is_off_unless_turned_on(settings: Settings, tmp_path: Path) ->
      ("HEARTH_CONTEXT_BUDGET", "16,000"), ("HEARTH_CONTEXT_BUDGET", "-1"),
      ("HEARTH_TEMPERATURE", "warm"), ("HEARTH_TEMPERATURE", "-0.5"),
      ("HEARTH_TEMPERATURE", "nan"), ("HEARTH_TOOL_OUTPUT_CHARS", "6k"),
-     ("HEARTH_TOOL_OUTPUT_CHARS", "0")],
+     ("HEARTH_TOOL_OUTPUT_CHARS", "0"), ("HEARTH_REQUEST_TIMEOUT", "30m"),
+     ("HEARTH_REQUEST_TIMEOUT", "0"), ("HEARTH_REQUEST_TIMEOUT", "-600"),
+     ("HEARTH_REQUEST_TIMEOUT", "nan"), ("HEARTH_REQUEST_TIMEOUT", "inf"),
+     ("HEARTH_REQUEST_TIMEOUT", "86401")],
 )  # fmt: skip
 def test_a_bad_number_names_the_setting(name: str, value: str) -> None:
     # Before #93 the error was only "invalid literal for int()...".
@@ -4579,6 +4684,7 @@ def test_settings_from_env(tmp_path: Path) -> None:
             "HEARTH_TEMPERATURE": "0.2",
             "HEARTH_DEBUG_LOG": str(tmp_path / "debug.log"),
             "HEARTH_SEARCH_URL": " localhost:8888 ",
+            "HEARTH_REQUEST_TIMEOUT": "86400",
         }
     )
     assert settings.search_url == "localhost:8888"
@@ -4594,6 +4700,8 @@ def test_settings_from_env(tmp_path: Path) -> None:
     assert settings.max_tokens == 512
     assert settings.context_budget == 8000
     assert settings.tool_output_chars == 3000
+    assert settings.request_timeout == 86_400  # the most it may be
+    assert Settings.from_env({}).request_timeout == 600
     assert settings.thinking is True
     assert Settings.from_env({}).thinking is False
     assert Settings.from_env({"HEARTH_THINKING": "off"}).thinking is False

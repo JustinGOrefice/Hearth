@@ -53,9 +53,10 @@ from hearth.mcp_config import (  # noqa: E402
 )
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
-from hearth.tools import ToolContext, ToolError, default_tools  # noqa: E402
+from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
+from .test_assistant_cli import fake_lemonade  # noqa: E402
 
 SERVER = str(Path(__file__).with_name("mcp_servers.py"))
 
@@ -2411,8 +2412,11 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
     # And counted for a prompt limit (#380), more than Hearth's own alone.
-    own = read_schema_tokens(default_tools(settings.search_url).values())
-    assert (settings.read_schema_tokens or 0) > own
+    found = settings.mcp_found
+    assert found is not None and list(found.servers) == ["t"]
+    tools = found.list_tools()
+    assert len(tools) == 15 and "t_echo" in tools
+    assert read_schema_tokens(tools.values()) > 300
 
 
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
@@ -2442,6 +2446,37 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         assert "  t_comment  [drafts]\n" in ui.out.getvalue()  # type: ignore[attr-defined]
     finally:
         cli.close_mcp(bridge)
+
+
+def test_hearth_serve_starts_without_a_server_that_does_not_start(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    servers = {
+        "t": {"command": sys.executable, "args": [SERVER]},
+        "gone": {"command": "no-such-program-hearth"},
+        "hush": {"command": sys.executable, "start_timeout": 1,
+                 "args": ["-c", "import time; time.sleep(60)"]},
+    }  # fmt: skip
+    write_config(settings.home, servers)
+    settings.base_url, settings.backend = "http://lemonade.test/v1", "lemonade"
+    windows: list[int] = []
+    monkeypatch.setattr(
+        cli.ProxyServer,
+        "serve_forever",
+        lambda self: windows.append(self.context_tokens),
+    )
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    loads: list[dict[str, Any]] = []
+    transport = fake_lemonade(loads=loads)
+    without = context_window(settings)
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "MCP server gone is not running: cannot run" in text
+    assert "MCP server hush is not running: it did not start within 1 seconds" in text
+    # The window has room for the tools of the one that runs (#396).
+    window = context_window(settings)
+    assert [load["ctx_size"] for load in loads] == windows == [window]
+    assert window > without
 
 
 def test_the_value_of_a_variable_is_not_shown_or_logged(

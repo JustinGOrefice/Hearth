@@ -547,6 +547,9 @@ class ToolContext:
     http_transport: httpx.BaseTransport | None = None
     # Where reminders are kept; beside memory.md when not given.
     reminders_path: Path | None = None
+    # The user is not in a chat in the terminal, which shows reminders itself:
+    # they use VS Code, or hearth -p, which ends with its answer.
+    no_terminal_chat: bool = False
     # The calls in the model's reply being run, by name and arguments, so that
     # remember does not point at a fact a forget beside it takes out (#219).
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -4572,7 +4575,8 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
     The first line, and for remember and forget each fact taken out. A fact
     taken out can't be got back, and the model may take out one that is
     still true: "I also have a cat named Milo" took out Luna. Folded into
-    "(+1 lines)", only the model's reply could tell the user (#229).
+    "(+1 lines)", only the model's reply could tell the user (#229). For
+    remind, where it will show, for the same reason (#397).
 
     And for glob and grep, that the search was cut short: "No files matched."
     alone looks as if every folder had been searched (#466).
@@ -4582,6 +4586,8 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
         shown += [line for line in lines[1:] if line.startswith(FORGOT)]
     elif tool in (GlobTool.name, GrepTool.name):
         shown += [_CUT_SHORT_SHOWN for line in lines[1:] if line.startswith(CUT_SHORT)]
+    elif tool == RemindTool.name:
+        shown += [line for line in lines[1:] if line == WHERE_IT_SHOWS]
     return shown
 
 
@@ -4635,6 +4641,13 @@ def _which_fact(
 # Reminders
 # ---------------------------------------------------------------------------
 
+# Without the watcher, a reminder set in VS Code or with hearth -p came due and
+# nothing said so (#397). In VS Code a line of a result is cut at 110 characters.
+WHERE_IT_SHOWS = (
+    "Once due, it shows in the next hearth chat in a terminal, or below "
+    "hearth-agent's next reply in VS Code."
+)
+
 
 class RemindTool(Tool):
     name = "remind"
@@ -4675,7 +4688,11 @@ class RemindTool(Tool):
         first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
         if repeat:
             first = f"{repeat}, first on {first}"
-        return f"Reminder {made.id} set for {first}: {text}"
+        answer = f"Reminder {made.id} set for {first}: {text}"
+        home = ctx.reminders_file.parent
+        if ctx.no_terminal_chat and not reminders.watcher_running(home, at):
+            answer += f"\n{WHERE_IT_SHOWS}"
+        return answer
 
 
 class RemindersTool(Tool):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from hearth.agent import CHARS_PER_TOKEN
-from hearth.tokens import last_tokens, text_tokens
+from hearth.tokens import first_tokens, last_tokens, text_tokens
 
 # With the counts of Qwen3.5-4B-NPU's own tokenizer.
 COUNTED = {
@@ -77,6 +77,77 @@ def test_text_tokens_of_other_scripts_is_not_far_too_high() -> None:
         ("Hãy dời cuộc họp sang mười giờ sáng thứ tư.", 11),
     ):
         assert count * 0.9 <= text_tokens(text) <= count * 1.45
+
+
+def test_first_tokens_stops_where_the_text_still_says_the_same() -> None:
+    rule = "Use metric units. Delete old logs only when I say so. Then tell me."
+    size = text_tokens(rule)
+    assert first_tokens(rule, size) == first_tokens(rule, 99) == rule
+    # Not "Delete old logs", which asks for something else.
+    for count in range(4, 8):
+        assert first_tokens(rule, count) == "Use metric units."
+    assert first_tokens(rule, size - 1).endswith("when I say so.")
+    assert first_tokens(rule, 0) == ""
+    # An item of a list, a paragraph and a heading end without a full stop.
+    for rest in ("- keep logs\n- ask first", "\nAsk before you", "## Ask before you"):
+        assert first_tokens(f"- metric units\n{rest}", 6) == "- metric units"
+    assert first_tokens("1. metric units\n2. ask before you", 9) == "1. metric units"
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        'Say "yes." Ask',
+        "(Keep the logs.) Ask",
+        "**Keep the logs.** Ask",
+        "\u4fdd\u7559\u65e5\u5fd7\u3002\u5148\u95ee",
+        "- keep the logs\n  - ask",
+        "1) keep the logs\n2) ask",
+        "\u2022 keep the logs\n\u2022 ask",
+        "keep the logs  \n\nask",
+    ],
+)
+def test_first_tokens_knows_where_a_sentence_or_an_item_ends(start: str) -> None:
+    kept = first_tokens(start + " me first", text_tokens(start))
+    assert kept and start.startswith(kept)
+    assert not start.removeprefix(kept).lstrip()[:1].isspace()
+    rest = start.removeprefix(kept).strip(" \n-)12\u2022")
+    assert rest.lower() in ("ask", "\u5148\u95ee")
+
+
+def test_first_tokens_does_not_take_a_rule_for_its_opposite() -> None:
+    # A wrapped line may begin like an item, and "e.g." ends no sentence.
+    for rule in (
+        "Delete logs\n**only** when I say so",
+        "Push\n*never* without asking",
+        "Delete logs, e.g. those in tmp, only when I say so",
+        "Delete logs older than Dec. 2025 only when I say so",
+        "Delete logs\n--dry-run until I say so",
+        "Close issue\n#12 only when I say so",
+    ):
+        before = "Keep answers short, and use metric units in all of them."
+        text = f"{before} {rule}. Then tell me."
+        for count in range(text_tokens(before), text_tokens(f"{before} {rule}")):
+            assert first_tokens(text, count) == before
+
+
+def test_first_tokens_keeps_half_at_least() -> None:
+    # A table, code or plain lines have no sentence's end: a file with one
+    # after its heading was cut down to the heading.
+    for line in ("| a | b |", "make build", "indent: four spaces"):
+        text = "# Rules\n\nRead this.\n" + "\n".join([line] * 50)
+        kept = first_tokens(text, 100)
+        assert text_tokens(kept) > 50 and kept.endswith(f"\n{line}")
+    words = "# Rules\n" + "word " * 200
+    assert first_tokens(words, 100).endswith("word word")
+    assert text_tokens(first_tokens(words, 100)) == 100
+
+
+def test_first_tokens_stops_at_a_word_where_nothing_ends() -> None:
+    assert first_tokens("one two three four", 2) == "one two"
+    assert first_tokens("one word12 word34", 3) == "one"
+    assert first_tokens("123456789", 4) == "1234"
+    assert first_tokens("\u4e00" * 9, 4) == "\u4e00" * 4
 
 
 def test_last_tokens_is_the_end_of_the_text() -> None:
