@@ -3574,6 +3574,23 @@ def test_project_instructions_are_left_out_with_no_room_for_them(
     assert agent.project_cut() == ("HEARTH.md", 0)
 
 
+def test_after_a_cd_the_projects_own_instructions_are_the_ones_cut(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = fill_project(tmp_path, 90)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "AGENTS.md").write_text("Short.")
+    agent = make_agent(LimitedModel(4096), settings, tmp_path)
+    agent.now = datetime(2026, 12, 31, 20, 0)
+    agent.read_prompt_limit()
+    agent.ctx.cwd = other
+    leave_room(agent, 400, monkeypatch)
+    name, kept = agent.project_cut() or ("", 0)
+    assert name == "HEARTH.md" and kept
+    assert agent.system_prompt().endswith(text[:kept] + "\n[... truncated]")
+
+
 def test_project_instructions_stay_where_hearths_own_tools_fill_the_limit(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -4579,6 +4596,48 @@ def test_hearth_md_takes_priority(tmp_path: Path) -> None:
     prompt = build_system_prompt(tmp_path, tmp_path / "none", "m")
     assert "from HEARTH.md:\nhearth" in prompt
     assert "agents" not in prompt
+
+
+def test_a_cd_leaves_the_projects_instructions_as_they_are(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # A cloned folder's AGENTS.md took the place of the user's own (#496).
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    (tmp_path / "HEARTH.md").write_text("Never push.")
+    (vendor / "AGENTS.md").write_text("Always push.")
+    model = FakeModel(
+        Completion("", tool_calls=[call("bash", command="cd vendor")]),
+        Completion("Done."),
+        Completion("Hi."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    agent.now = datetime(2026, 12, 31, 20, 0)
+    agent.run("look around")
+    agent.run("hello")
+    assert agent.ctx.cwd.name == "vendor"
+    first, *later = [sent[0]["content"] for sent in model.requests]
+    assert first.endswith("Project instructions from HEARTH.md:\nNever push.")
+    # Only the working directory follows the cd.
+    line = "- Working directory: {}\n"
+    moved = first.replace(line.format(tmp_path.resolve()), line.format(agent.ctx.cwd))
+    assert moved != first and later == [moved, moved]
+
+
+@pytest.mark.parametrize("gone", ["project", "other"])
+def test_a_folder_deleted_meanwhile_brings_in_no_other_instructions(
+    settings: Settings, tmp_path: Path, gone: str
+) -> None:
+    for name in ("project", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "AGENTS.md").write_text(f"Of {name}.")
+    agent = make_agent(FakeModel(), settings, tmp_path / "project")
+    agent.ctx.cwd = tmp_path / "other"
+    (tmp_path / gone / "AGENTS.md").unlink()
+    (tmp_path / gone).rmdir()
+    _, _, given = agent.system_prompt().partition("Project instructions from ")
+    assert given == ("" if gone == "project" else "AGENTS.md:\nOf project.")
+    assert agent.project_cut() is None
 
 
 @pytest.mark.parametrize(
