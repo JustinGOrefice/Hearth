@@ -5119,13 +5119,60 @@ def test_a_command_written_after_the_thinking_nudge_is_run(
 ) -> None:
     (tmp_path / "a.txt").write_text("one\n")
     model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
         Completion("", reasoning="I need to look at a.txt."),
         Completion("cat a.txt"),
         Completion("It says one."),
     )
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("What does a.txt say?") == "It says one."
-    assert agent.last_stats.tool_calls == 1
+    assert agent.last_stats.tool_calls == 2
+
+
+@pytest.mark.parametrize("nudges", range(1, MAX_NUDGES + 1))
+@pytest.mark.parametrize(
+    "first",
+    [Completion(""), Completion("", reasoning="They want one command.")],
+    ids=["empty", "thinking"],
+)
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "find . -name '*.pyc' -delete",
+        "```bash\nfind . -name '*.pyc' -delete\n```",
+        "Here is the command:\n\n```bash\nfind . -name '*.pyc' -delete\n```",
+        '{"name": "write_file", "arguments": {"path": "a.pyc", "content": ""}}',
+    ],
+    ids=["bare", "fenced", "words", "json"],
+)
+def test_an_answer_after_an_empty_first_reply_is_not_run(
+    answer: str, first: Completion, nudges: int, settings: Settings, tmp_path: Path
+) -> None:
+    # Asked only for the command, the model gave it after an empty reply, and
+    # in auto mode Hearth ran it: the files were gone (#489).
+    (tmp_path / "a.pyc").write_text("kept")
+    agent = make_agent(
+        FakeModel(*[first] * nudges, Completion(answer)), settings, tmp_path
+    )
+    request = "What would delete every .pyc file here? Just tell me, don't run it."
+    assert agent.run(request) == answer
+    assert (tmp_path / "a.pyc").read_text() == "kept"
+    stats = agent.last_stats
+    assert (stats.nudges, stats.tool_calls) == (nudges, 0)
+
+
+def test_a_command_written_after_the_empty_nudge_is_run_once_work_has_begun(
+    settings: Settings, tmp_path: Path
+) -> None:
+    model = FakeModel(
+        Completion("", tool_calls=[call("glob", pattern="*")]),
+        Completion(""),
+        Completion("```bash\necho made > out.txt\n```"),
+        Completion("Wrote out.txt."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    assert agent.run("write out.txt") == "Wrote out.txt."
+    assert (tmp_path / "out.txt").read_text().strip() == "made"
 
 
 @pytest.mark.parametrize("last_step", [False, True])
