@@ -4269,7 +4269,8 @@ def test_web_fetch_says_what_is_wrong_with_an_address(
 ) -> None:
     with pytest.raises(ToolError, match="^could not fetch http:///x: the address nam"):
         WebFetchTool().run({"url": "http:///x"}, ctx)
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:port")
+    # In small letters: on Linux these win, so a proxy set there was used instead.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:port")
     with pytest.raises(ToolError, match="^could not fetch http://a.test/: Invalid po"):
         WebFetchTool().run({"url": "http://a.test/"}, ctx)
 
