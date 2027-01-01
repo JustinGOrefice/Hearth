@@ -2765,7 +2765,8 @@ def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(
             long = read(structuredContent={"mail": "x" * 9000 + "END"})
             assert len(long) < ctx.output_limit + 100
             assert "characters omitted" in long and long.endswith('END"\n}')
-            shown = json.loads(read(structuredContent={"mail": whole}))["mail"]
+            held = json.loads(read(structuredContent={"mail": {"id": whole}}))
+            shown = held["mail"]["id"]
             assert shown.startswith(PREFIX)
             assert ctx.short_ids.restore("t", {"id": shown}) == {"id": whole}
             # None at all, where the schema says there is one.

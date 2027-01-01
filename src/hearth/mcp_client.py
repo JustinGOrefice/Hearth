@@ -111,8 +111,8 @@ class _Call:
     questions: queue.SimpleQueue[tuple[Form, asyncio.Future[FormAnswer]]] = field(
         default_factory=queue.SimpleQueue
     )
-    # The HTTP status of each answer to the call itself. What the SDK asks after
-    # it, such as for the tool's output schema, is not among them.
+    # The HTTP status of each answer to the call itself. What else is asked in the
+    # meantime is not among them.
     answers: list[int] = field(default_factory=list)
     # And of the last answer to anything that was asked for it.
     last: int = 0
