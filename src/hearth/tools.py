@@ -554,6 +554,8 @@ _SED_REPLACES = re.compile(
     re.DOTALL,
 )
 _CWD_END = "__HEARTH_CWD_END__"
+# Between the error for a command that was stopped and what it had printed.
+PRINTED_UNTIL_THEN = "[printed until then]"
 # A word of a command that ends in a dot, such as `inventory.` or "inventory.".
 # It may still be inside a quoted message (`-m "Update the README. Fix typos"`):
 # `_starts_an_argument` tells (#79).
@@ -575,6 +577,17 @@ _SEARCH_LIMIT = 20000
 
 class ToolError(Exception):
     """A tool failed in a way the model should hear about and can recover from."""
+
+
+class StoppedError(ToolError):
+    """A command was stopped. What it printed until then is not in the message,
+    which most callers of run_shell drop or show as it is."""
+
+    def __init__(self, why: str, stdout: str, stderr: str, left_out: int) -> None:
+        super().__init__(
+            f"command {why}, and was stopped along with everything it started"
+        )
+        self.stdout, self.stderr, self.left_out = stdout, stderr, left_out
 
 
 class OtherComputerError(ToolError, OSError):
@@ -1813,6 +1826,17 @@ class BashTool(Tool):
                 argv, ctx.cwd, timeout, env,
                 room=ctx.output_limit + _SPARE, marker=marker,
             )  # fmt: skip
+        except StoppedError as exc:
+            stdout, _ = _without_folder(exc.stdout, marker)
+            # Stopped as the line with the folder came, it may have only its start.
+            last = stdout.rpartition("\n")[2]
+            if marker.startswith(last) or last.startswith(marker):
+                stdout = stdout.removesuffix(last)
+            printed = _printed(stdout, exc.stderr)
+            if not printed:
+                raise
+            text = truncate(printed, ctx.output_limit, exc.left_out)
+            raise ToolError(f"{exc}\n{PRINTED_UNTIL_THEN}\n{text}") from None
         except OSError as exc:
             if not _too_long(exc):
                 raise
@@ -1821,19 +1845,11 @@ class BashTool(Tool):
                 f"({len(command):,} characters). Write long text to a file with "
                 "write_file, or run several shorter commands"
             ) from None
-        # A background job can still write after bash has exited, so the
-        # folder is found by its markers, not as whatever comes last.
-        stdout, new_cwd = out, ""
-        before, marked, rest = out.rpartition(marker)
-        folder, ended, after = rest.partition(_CWD_END)
-        if marked and ended:
-            stdout, new_cwd = before.removesuffix("\n") + after, folder
+        stdout, new_cwd = _without_folder(out, marker)
         if new_cwd and Path(new_cwd).is_dir():
             ctx.cwd = Path(new_cwd)
 
-        parts = [stdout.rstrip("\n")]
-        if stderr.strip():
-            parts.append(f"[stderr]\n{stderr.rstrip()}")
+        parts = [_printed(stdout, stderr)]
         if returncode != 0:
             parts.append(f"[exit code {returncode}]")
         # Also without a failing exit code: some shells, such as an old
@@ -1847,6 +1863,26 @@ class BashTool(Tool):
         parts.append(cd_hint(stderr, ctx.cwd))
         output = "\n".join(p for p in parts if p) or "(no output)"
         return truncate(output, ctx.output_limit, left_out)
+
+
+def _without_folder(out: str, marker: str) -> tuple[str, str]:
+    """What the command printed, without Hearth's line with the folder, and the
+    folder, if the line is there."""
+    # A background job can still write after bash has exited, so the
+    # folder is found by its markers, not as whatever comes last.
+    before, marked, rest = out.rpartition(marker)
+    folder, ended, after = rest.partition(_CWD_END)
+    if marked and ended:
+        return before.removesuffix("\n") + after, folder
+    return out, ""
+
+
+def _printed(stdout: str, stderr: str) -> str:
+    """What a command printed, as the model is given it."""
+    parts = [stdout.rstrip("\n")]
+    if stderr.strip():
+        parts.append(f"[stderr]\n{stderr.rstrip()}")
+    return "\n".join(p for p in parts if p)
 
 
 def _too_long(exc: OSError) -> bool:
@@ -1924,7 +1960,8 @@ def run_shell(
     has exited is returned, and what the job prints after that is read and
     thrown away while Hearth runs, so it piles up nowhere. On a timeout, on
     Ctrl+C, or when it has printed too much, the shell is stopped with every
-    process it started.
+    process it started. After a timeout or too much output, a StoppedError has
+    what was printed until then.
 
     The shell stays in Hearth's process group, the terminal's foreground one:
     in a group of its own, a password prompt from sudo, ssh or git would stop
@@ -1956,25 +1993,23 @@ def run_shell(
 
         out = _Drain(proc.stdout, stop, room, marker, exact)
         err = _Drain(proc.stderr, stop, room)
+        stopped = ""  # why, if it was
         try:
             returncode = _wait(proc, timeout)
         except subprocess.TimeoutExpired:
             _stop_tree(proc, tag, job)
-            raise ToolError(
-                f"command timed out after {timeout:g}s, and was stopped along "
-                "with everything it started"
-            ) from None
+            returncode, stopped = -1, f"timed out after {timeout:g}s"
         except BaseException:  # Ctrl+C
             _stop_tree(proc, tag, job)
             raise
         finally:
+            if too_much.is_set():
+                stopped = f"printed more than {_MOST_PRINTED / 1e9:g} GB"
             # Whatever happened, keep what has come; nothing after it is kept.
-            (stdout, out_lost), (stderr, err_lost) = out.take(), err.take()
-    if too_much.is_set():
-        raise ToolError(
-            f"command printed more than {_MOST_PRINTED / 1e9:g} GB, and was "
-            "stopped along with everything it started"
-        )
+            stdout, out_lost = out.take(ended=not stopped)
+            stderr, err_lost = err.take(ended=not stopped)
+    if stopped:
+        raise StoppedError(stopped, stdout, stderr, out_lost + err_lost)
     return returncode, stdout, stderr, out_lost + err_lost
 
 
@@ -2078,9 +2113,10 @@ class _Drain:
         """Add it in each charset, without those that it is not in."""
         self.texts = [text for text in self.texts if text.add(data, final)]
 
-    def take(self) -> tuple[str, int]:
+    def take(self, ended: bool) -> tuple[str, int]:
         """What has come so far, once the pipe has ended or gone quiet, and how
-        many characters were left out of it.
+        many characters were left out of it. ended: the command did by itself.
+        One that was stopped can have printed half a letter, which is dropped.
 
         Without a background job the pipe ends with bash. With one, what bash
         wrote before it exited is read within SETTLE.
@@ -2095,7 +2131,7 @@ class _Drain:
                 break
             self.done.wait(0.01)
         with self.lock:
-            self._add(b"", final=True)
+            self._add(b"", final=ended)
             text, self.texts = self.texts[0], []  # so nothing more is kept
         return "".join(text.parts), text.left_out
 

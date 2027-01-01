@@ -8,12 +8,13 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from hearth import agent as agent_module
-from hearth import reminders
+from hearth import reminders, tools
 from hearth.agent import (
     ARGUMENT_REMOVED,
     CHARS_PER_TOKEN,
@@ -1850,6 +1851,26 @@ def test_a_tool_that_crashes_on_the_same_call_is_stopped_too(
     # A long error is cut.
     assert "The last error: RuntimeError: word word" in note
     assert note.endswith("word…)") and len(note) < 550
+
+
+def test_what_a_stopped_command_printed_is_for_the_model_alone(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    error = tools.StoppedError("timed out after 2s", "test_a PASSED\n", "", 0)
+    monkeypatch.setattr(tools, "run_shell", Mock(side_effect=error))
+    settings.max_steps = 25
+    model = FakeModel(*(one_call("bash", n, command="pytest") for n in range(25)))
+    agent = make_agent(model, settings, tmp_path)
+
+    note = agent.run("run the tests")
+
+    stopped = (
+        "command timed out after 2s, and was stopped along with everything it started"
+    )
+    results = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    told = f"Error: {stopped}\n[printed until then]\ntest_a PASSED"
+    assert results == [told, *[f"{told}\n{REPEATED_FAILURE}"] * 3]
+    assert note.endswith(f"The last error: {stopped})")
 
 
 def test_failed_calls_that_differ_are_not_stopped(

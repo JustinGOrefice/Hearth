@@ -352,8 +352,12 @@ description asks the model to send such a job's output to a file of its own
 (`npm run dev > dev.log 2>&1 &`), where it can be read later and the job
 outlives Hearth. A command that reaches its timeout (120 seconds unless the
 model sets one) is stopped along with everything it started, and so is one that
-you stop with Ctrl+C or that prints more than 1 GB, such as `cat /dev/zero`. On
-Windows, programs of Git Bash, such as `sleep`, used to run on after that, and
+you stop with Ctrl+C or that prints more than 1 GB, such as `cat /dev/zero`.
+After a timeout, or more than 1 GB, the model also gets what the command had
+printed until then, cut like any long output (#525). A Python program holds back
+what it prints, so one that hangs often leaves nothing, unless it is run with
+`python -u`. On
+Windows, programs of Git Bash, such as `sleep`, used to run on after a stop, and
 Ctrl+C took effect only when the command had ended (#553). With WSL's bash on
 Windows, a background job ends with its command, unless it is started with `nohup`
 or `setsid`: then it runs on, also after a timeout. Of long output, Hearth keeps only
