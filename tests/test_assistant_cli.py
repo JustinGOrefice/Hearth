@@ -2304,8 +2304,10 @@ def test_reminders_command(
     assert run("/reminders") == "No reminders are set.\n"
     _set(settings, "stretch", 30)
     listed = run("/reminders")
+    # With the year when half an hour from now is in the next one.
     assert re.search(
-        r"1\. \w{3} \d+ \w{3}, \d\d:\d\d \(in 30 minutes\): stretch", listed
+        r"1\. \w{3} \d+ \w{3}(?: \d{4})?, \d\d:\d\d \(in 30 minutes\): stretch",
+        listed,
     )
     assert "/reminders cancel N" in listed
     assert "There is no reminder 7" in run("/reminders cancel 7")
