@@ -554,6 +554,45 @@ class Loaded:
         pass
 
 
+def test_serve_loads_a_gguf_model_with_the_copy(
+    hub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hearth import cli
+    from hearth.agent import context_window
+    from hearth.config import Settings
+    from hearth.serve import ProxyServer
+
+    monkeypatch.setattr(ProxyServer, "serve_forever", lambda self: None)
+    server = lemonade()
+
+    def serve() -> None:
+        settings = Settings(
+            model=GGUF, base_url=LOCAL, backend="lemonade", home=tmp_path / "home"
+        )
+        ui = cli.TerminalUI(out=io.StringIO(), color=False)
+        transport = httpx.MockTransport(server.handler)
+        code = cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+        assert code == 0
+
+    serve()
+    [copy] = (tmp_path / "home" / "chat-templates").iterdir()
+    args = server.loads[0]["llamacpp_args"]  # quoted, if the path has a space
+    assert args.startswith(f"{ARGS} --chat-template-file ")
+    assert copy.as_posix() in args
+    first = {
+        "model_name": GGUF,
+        "ctx_size": context_window(Settings()),
+        "llamacpp_args": args,
+    }
+    assert server.loads == [first]
+    serve()  # loaded as it should be, it is left alone
+    assert server.loads == [first]
+    # Loaded by another program, without the copy and with a bigger window.
+    server.loaded = {GGUF: {"ctx_size": 40000, "llamacpp_args": ARGS}}
+    serve()
+    assert server.loads == [first, {**first, "ctx_size": 40000}]
+
+
 @pytest.mark.parametrize("load", ["hearth", "bench"])
 def test_a_model_without_hearths_template_is_loaded_again_with_its_window(
     load: str, tmp_path: Path

@@ -1398,6 +1398,10 @@ class ChatClient:
         """The context window model is loaded with, or 0 when it is not loaded."""
         raise NotImplementedError
 
+    def set_window(self, model: str) -> int:
+        """The context window the user set in the server for model, or 0."""
+        return 0
+
     def memory_split(self, model: str) -> tuple[int, int] | None:
         """Bytes the loaded model takes in all and in video memory, or None
         when it is not loaded or the server does not say."""
@@ -1649,6 +1653,12 @@ class LemonadeClient(ChatClient):
             return 0
         # An automatic window shows here as the number Lemonade chose.
         size = (loaded.get("recipe_options") or {}).get("ctx_size")
+        return size if isinstance(size, int) and size > 0 else 0
+
+    def set_window(self, model: str) -> int:
+        """``ctx_size`` as `lemonade config set` keeps it; -1 is Lemonade's own
+        choice."""
+        size = (self._model_options(model).get("effective") or {}).get("ctx_size")
         return size if isinstance(size, int) and size > 0 else 0
 
     def _loaded(self, model: str) -> dict[str, Any] | None:

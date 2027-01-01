@@ -9,6 +9,25 @@ It also offers Hearth's own agent as a second model,
 uv run hearth serve      # prints the URL to give the editor
 ```
 
+It starts by loading the model, as the terminal does (#396): the one in
+`HEARTH_MODEL` or `--model`, with Hearth's [context
+window](Keeping-Steps-Short) and room in it for the tools of your [MCP
+servers](MCP-Servers). If you set a larger one in Lemonade (`lemonade config set
+ctx_size=65536`), it asks for that, as an editor's requests are not cut to
+Hearth's budget. On Lemonade, a model already loaded with enough room is left as
+it is. Hearth says what it loads, and shows the URL once that is done. A request
+sent during the load waits, and is answered after it. If the load fails, Hearth
+says why and goes on without it. Ctrl-C ends it at once, also during the load.
+
+If your editor asks for another model than the default, start `hearth serve`
+with that one (`--model NAME`). Otherwise the default is loaded for nothing,
+and Lemonade downloads it first if it isn't there. Lemonade loads any other
+model when a request asks for it, with a window of its own choice, and may
+unload the first one for it. It also does that when it has dropped the model
+since, or another program has loaded another one: start `hearth serve` again to
+have Hearth's window back. On Ollama each request asks for Hearth's window, and a
+model that is loaded with another one is loaded again for the first request.
+
 To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
 
 1. Run **Chat: Manage Language Models** from the Command Palette.
@@ -44,10 +63,10 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
   needed about 42000, and the other five 30720 or less.
 - **Whether a long chat still fits the model.** For that, the two token limits
   must add up to no more than the model's context window, which
-  `hearth --doctor` reports. At the defaults it is 20,416 for a model that
-  Hearth loaded on Lemonade (see
+  `hearth --doctor` reports. At the defaults it is about 20,400 for the model that
+  `hearth serve` loads on Lemonade (see
   [Keeping steps few and short](Keeping-Steps-Short)), which makes
-  `maxInputTokens` 18368, and 36,416 on Ollama, which makes it 34368. If
+  `maxInputTokens` 18368, and about 36,400 on Ollama, which makes it 34368. If
   Lemonade reports none, Hearth assumes 32,768.
 
 The 42000 above is for images. With it VS Code lets a chat grow past the
