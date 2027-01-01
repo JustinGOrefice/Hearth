@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -570,6 +570,135 @@ def test_a_file_that_is_not_json_is_left_alone(tmp_path: Path) -> None:
     with pytest.raises(reminders.ReminderFileError, match="left it as it is"):
         reminders.add(path, "x", AT + timedelta(hours=1), "", AT)
     assert path.read_text(encoding="utf-8") == "{ not json"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("version", "one"),
+        ("version", None),
+        ("version", float("inf")),
+        ("next", None),
+        ("reminders", {"id": 2, "text": "existing reminder"}),
+        ("reminders", None),
+        ("reminders", [{"id": 2, "text": "old", "due": "0001-01-01T00:00:00+14:00"}]),
+        ("reminders", [{"id": 2, "text": "old", "due": "9999-12-31T23:59:00-14:00"}]),
+    ],
+)
+def test_unreadable_reminder_fields_do_not_change_file(
+    tmp_path: Path, key: str, value: object
+) -> None:
+    path = tmp_path / "reminders.json"
+    data = {
+        "version": 1,
+        "next": 3,
+        "reminders": [
+            {"id": 2, "text": "old", "due": AT.isoformat()},
+        ],
+        "future-key": "keep",
+    }
+    data[key] = value
+    original = json.dumps(data).encode("utf-8")
+    for operation in (
+        lambda: reminders.pending(path),
+        lambda: reminders.add(path, "new", AT + timedelta(hours=1), "", AT),
+        lambda: reminders.cancel(path, 2),
+        lambda: reminders.take_due(path, AT),
+    ):
+        path.write_bytes(original)
+        with pytest.raises(
+            reminders.ReminderFileError, match="left it as it is"
+        ) as error:
+            operation()
+        message = str(error.value)
+        assert "Fix it in an editor." in message
+        if isinstance(value, list):
+            assert repr(value[0]["text"]) in message
+            assert repr(value[0]["due"]) in message
+        else:
+            assert f'"{key}"' in message
+        assert path.read_bytes() == original
+        assert not list(tmp_path.glob("*.lock"))
+        assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("case", ["local-underflow", "oserror", "infinite-id"])
+def test_bad_reminder_between_good_entries_names_value_and_preserves_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    path = tmp_path / "reminders.json"
+    monkeypatch.setattr(reminders, "zone", lambda: timezone(timedelta(hours=-5)))
+    bad: dict[str, object] = {
+        "id": 2,
+        "text": "water the plants",
+        "due": AT.isoformat(),
+    }
+    if case == "local-underflow":
+        # The UTC conversion succeeds, but local UTC-5 falls below year 1.
+        bad["due"] = "0001-01-01T00:00:00Z"
+    elif case == "oserror":
+        # Windows can fail during local conversion even when UTC is in range.
+        # Trigger the same failure deterministically on every platform.
+        bad["due"] = "0026-12-10T15:00:00-05:00"
+        in_zone = reminders._in_zone
+
+        def fails_for_bad(moment: datetime, zone: tzinfo | None) -> datetime:
+            if moment.year == 26:
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return in_zone(moment, zone)
+
+        monkeypatch.setattr(reminders, "_in_zone", fails_for_bad)
+    else:
+        # Reminder.read raises OverflowError before any due conversion.
+        bad["id"] = float("inf")
+    data = {
+        "version": 1,
+        "next": 4,
+        "reminders": [
+            {"id": 1, "text": "before", "due": AT.isoformat()},
+            bad,
+            {"id": 3, "text": "after", "due": (AT + timedelta(hours=1)).isoformat()},
+        ],
+    }
+    original = json.dumps(data).encode("utf-8")
+    for operation in (
+        lambda: reminders.pending(path),
+        lambda: reminders.add(path, "new", AT + timedelta(hours=1), "", AT),
+        lambda: reminders.cancel(path, 2),
+        lambda: reminders.take_due(path, AT),
+    ):
+        path.write_bytes(original)
+        with pytest.raises(reminders.ReminderFileError) as error:
+            operation()
+        message = str(error.value)
+        assert repr(bad["text"]) in message
+        assert repr(bad["due"]) in message
+        assert "Fix it in an editor." in message
+        assert path.read_bytes() == original
+        assert not list(tmp_path.glob("*.lock"))
+        assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_legacy_reminder_fields_keep_defaults_and_unknown_keys(tmp_path: Path) -> None:
+    path = tmp_path / "reminders.json"
+    for contents in ("", "{}"):
+        path.write_text(contents, encoding="utf-8")
+        assert reminders.pending(path) == []
+        assert reminders.add(path, "new", AT, "", AT).id == 1
+    data = {
+        "version": "1",
+        "next": "3",
+        "reminders": [
+            {"id": 2, "text": "old", "due": AT.isoformat(), "future": True},
+            {"text": "unreadable entry"},
+        ],
+        "future-key": "keep",
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert reminders.add(path, "new", AT, "", AT).id == 3
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["reminders"][:2] == data["reminders"]
+    assert saved["future-key"] == "keep"
 
 
 CAFE = (
