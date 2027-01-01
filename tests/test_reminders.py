@@ -80,6 +80,9 @@ def wall(moment: datetime) -> tuple[int, ...]:
         ("at 3 o'clock", (12, 10, 15, 0)),
         ("noon", (12, 10, 12, 0)),
         ("midnight", (12, 11, 0, 0)),
+        ("12 midnight", (12, 11, 0, 0)),
+        ("12:00 midnight", (12, 11, 0, 0)),
+        ("12 noon", (12, 10, 12, 0)),
         ("tomorrow 9am", (12, 11, 9, 0)),
         ("9am tomorrow", (12, 11, 9, 0)),
         ("tomorrow at 3", (12, 11, 15, 0)),
@@ -99,6 +102,12 @@ def wall(moment: datetime) -> tuple[int, ...]:
         ("2026-12-24T3:00", (12, 24, 3, 0)),
         ("dec 24 6pm", (12, 24, 18, 0)),
         ("24th December at 18:00", (12, 24, 18, 0)),
+        # The minutes are not the day of the month.
+        ("at 18:30 dec 24", (12, 24, 18, 30)),
+        ("18.30 december 24th", (12, 24, 18, 30)),
+        ("at 18:05 24 dec", (12, 24, 18, 5)),
+        ("dec 12 midnight", (12, 12, 0, 0)),
+        ("dec 11 in the morning", (12, 11, 9, 0)),
     ],
 )
 def test_reads_relative_and_absolute_times(
@@ -215,7 +224,28 @@ def read_at(asked: tuple[int, int, int], text: str) -> tuple[int, int, int]:
         ((11, 0, 30), "next friday night at 1am", (19, 1, 0)),
         ((11, 2, 0), "thursday night at 1am", (18, 1, 0)),
         ((11, 0, 30), "day after tomorrow at night at 1am", (14, 1, 0)),
+        # An evening goes on as a night does (#415).
+        ((10, 20, 0), "friday evening at midnight", (12, 0, 0)),
+        ((10, 20, 0), "friday evening at 12am", (12, 0, 0)),
+        ((10, 20, 0), "friday evening at 1am", (12, 1, 0)),
+        ((10, 20, 0), "this evening at midnight", (11, 0, 0)),
+        ((10, 20, 0), "tomorrow evening at midnight", (12, 0, 0)),
+        ((11, 0, 30), "thursday evening at 1am", (11, 1, 0)),
+        # The midnight that began today has always passed.
+        ((10, 20, 0), "today at midnight", (11, 0, 0)),
+        ((10, 20, 0), "midnight today", (11, 0, 0)),
+        ((11, 0, 30), "today at midnight", (12, 0, 0)),
+        ((10, 20, 0), "tonight at 12 midnight", (11, 0, 0)),
+        ((10, 20, 0), "tonight at 1 in the morning", (11, 1, 0)),
+        ((10, 20, 0), "1:30 in the morning tonight", (11, 1, 30)),
+        ((10, 20, 0), "friday night at 1 o'clock in the morning", (12, 1, 0)),
+        ((10, 20, 0), "12:30 in the morning", (11, 0, 30)),
         # Before midnight, or no night: as it was.
+        ((10, 9, 0), "friday evening", (11, 18, 0)),
+        ((10, 9, 0), "friday evening at 8", (11, 20, 0)),
+        ((10, 9, 0), "friday evening at 5am", (11, 5, 0)),
+        ((10, 9, 0), "tomorrow at 3 in the morning", (11, 3, 0)),
+        ((10, 9, 0), "0:30 in the morning", (11, 0, 30)),
         ((10, 9, 0), "tonight at 8", (10, 20, 0)),
         ((10, 9, 0), "tonight at 11", (10, 23, 0)),
         ((10, 9, 0), "tonight at 5", (10, 17, 0)),
@@ -265,6 +295,9 @@ def test_on_new_years_day_last_evening_was_in_another_year(
         ("friday night at 12", (12, 0, 0)),
         ("tomorrow night at 4", (12, 4, 0)),
         ("12 at night", (11, 0, 0)),
+        ("this evening at 12", (11, 0, 0)),
+        ("friday evening at 12:30", (12, 0, 30)),
+        ("1 in the evening", (11, 1, 0)),
     ],
 )
 def test_an_hour_that_is_not_at_night_is_asked_about_once_too(
@@ -327,6 +360,112 @@ def test_a_number_without_a_unit_is_asked_about(text: str) -> None:
 def test_hours_and_minutes_that_are_no_duration(text: str, error: str) -> None:
     with pytest.raises(TimeError, match=error):
         read_at((10, 14, 0), text)
+
+
+@pytest.mark.parametrize(
+    ("asked", "text", "expected"),
+    [
+        ((10, 20, 0), "in 1h30 tonight", (10, 21, 30)),
+        ((10, 20, 0), "tonight in 1:30", (10, 21, 30)),
+        ((10, 20, 0), "in 2 hours this evening", (10, 22, 0)),
+        ((10, 23, 0), "in 2h30 tonight", (11, 1, 30)),
+        ((11, 0, 30), "in 1h30 tonight", (11, 2, 0)),
+        ((10, 10, 0), "in 1h30 today", (10, 11, 30)),
+        # Today is the whole date, and the night that ends it.
+        ((10, 4, 30), "in 3 hours today", (10, 7, 30)),
+        ((10, 0, 30), "in 23 hours today", (10, 23, 30)),
+        ((10, 20, 0), "in 6 hours today", (11, 2, 0)),
+        # No duration, as before.
+        ((10, 10, 0), "in the evening today", (10, 18, 0)),
+        ((10, 10, 0), "today in the evening at 8", (10, 20, 0)),
+    ],
+)
+def test_a_duration_may_say_that_it_ends_today(
+    asked: tuple[int, int, int], text: str, expected: tuple[int, int, int]
+) -> None:
+    assert read_at(asked, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("asked", "text", "ends"),
+    [
+        ((10, 9, 0), "in 1h30 tonight", "Thu 10 Dec, 10:30, which is not tonight"),
+        ((10, 20, 0), "in 15h30 tonight", "Fri 11 Dec, 11:30, which is not tonight"),
+        ((10, 20, 0), "in 10 hours today", "Fri 11 Dec, 06:00, which is not today"),
+        ((10, 4, 30), "in 3 hours tonight", "Thu 10 Dec, 07:30, which is not tonight"),
+    ],
+)
+def test_a_duration_that_ends_at_another_time_than_said_is_asked_about(
+    monkeypatch: pytest.MonkeyPatch, asked: tuple[int, int, int], text: str, ends: str
+) -> None:
+    monkeypatch.setattr(reminders, "now", lambda: AT)
+    monkeypatch.setattr(reminders, "zone", lambda: AT.tzinfo)
+    with pytest.raises(TimeError, match="Ask the user") as refused:
+        read_at(asked, text)
+    assert ends in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("year", "text", "expected"),
+    [
+        (2025, "feb 29 at 9am", (2028, 2, 29, 9, 0)),
+        (2026, "feb 29 at 9am", (2028, 2, 29, 9, 0)),
+        (2026, "29 february", (2028, 2, 29, 9, 0)),
+        (2028, "feb 29 at 9am", (2032, 2, 29, 9, 0)),
+        (2096, "feb 29 at 9am", (2104, 2, 29, 9, 0)),
+    ],
+)
+def test_the_29th_of_february_is_in_the_next_year_that_has_one(
+    year: int, text: str, expected: tuple[int, ...]
+) -> None:
+    found = parse_when(text, AT.replace(year=year), AT.tzinfo)
+    assert (found.year, *wall(found)) == expected
+
+
+@pytest.mark.parametrize("part", ["afternoon", "evening", "night"])
+@pytest.mark.parametrize("hour", range(1, 13))
+def test_in_the_morning_beside_another_part_of_the_day(hour: int, part: str) -> None:
+    """A time is read only in the night that the other part names. Two parts
+    joined by "and" are two times, and one of them would be lost."""
+    clock = f"{hour} in the morning"
+    in_the_night = part != "afternoon" and hour % 12 <= 4
+    if in_the_night:
+        expected = (12, hour % 12, 0)
+        assert read_at((10, 9, 0), f"friday {part} at {clock}") == expected
+        assert read_at((10, 9, 0), f"{clock} on friday {part}") == expected
+        assert str(repeat(f"every friday {part} at {clock}")) == (
+            f"every Saturday at {hour % 12:02}:00"
+        )
+    else:
+        for text in (f"friday {part} at {clock}", f"{clock} on friday {part}"):
+            with pytest.raises(TimeError, match="could not read"):
+                read_at((10, 9, 0), text)
+        with pytest.raises(TimeError, match="could not read"):
+            parse_repeat(f"every friday {part} at {clock}")
+    for text in (
+        f"every day at {clock} and {part}",
+        f"every monday at {clock} and in the {part}",
+        f"every monday at {clock}, {part}",
+        f"every monday at {clock} and every {part}",
+        f"every monday {part} and at {clock}",
+    ):
+        with pytest.raises(TimeError, match="could not read"):
+            parse_repeat(text)
+    with pytest.raises(TimeError, match="could not read"):
+        read_at((10, 9, 0), f"friday at {clock}, {part}")
+
+
+@pytest.mark.parametrize("asked", [(10, 3, 0), (10, 9, 0)])
+def test_the_morning_is_not_tonight(asked: tuple[int, int, int]) -> None:
+    with pytest.raises(TimeError, match="could not read"):
+        read_at(asked, "tonight at 8 in the morning")
+    assert read_at((11, 0, 30), "tonight at 4am in the morning") == (11, 4, 0)
+
+
+@pytest.mark.parametrize("text", ["feb 30 at 9am", "31 november"])
+def test_a_day_no_year_has_is_no_date(text: str) -> None:
+    with pytest.raises(TimeError, match="is not a date"):
+        parse_when(text, AT, AT.tzinfo)
 
 
 @needs_zones
@@ -856,6 +995,25 @@ def repeat(text: str) -> reminders.Repeat:
         ("every night at 12am", "every day at 00:00", (12, 11, 0, 0)),
         ("every night at 06:00", "every day at 06:00", (12, 11, 6, 0)),
         ("every evening at 5", "every day at 17:00", (12, 10, 17, 0)),
+        # A night goes on after midnight, as "friday night at 1am" does (#415).
+        ("every friday night at 1am", "every Saturday at 01:00", (12, 12, 1, 0)),
+        ("every sunday night at midnight", "every Monday at 00:00", (12, 14, 0, 0)),
+        ("every friday evening at 12am", "every Saturday at 00:00", (12, 12, 0, 0)),
+        ("every friday night at 1 in the morning", "every Saturday at 01:00",
+         (12, 12, 1, 0)),
+        ("every weekday night at 00:30",
+         "every Tuesday, Wednesday, Thursday, Friday and Saturday at 00:30",
+         (12, 11, 0, 30)),
+        ("every night at 1am", "every day at 01:00", (12, 11, 1, 0)),
+        ("every friday night at 11", "every Friday at 23:00", (12, 11, 23, 0)),
+        ("every friday night at 5am", "every Friday at 05:00", (12, 11, 5, 0)),
+        ("every friday at 1am", "every Friday at 01:00", (12, 11, 1, 0)),
+        ("every friday at midnight", "every Friday at 00:00", (12, 11, 0, 0)),
+        ("every friday at 12 midnight", "every Friday at 00:00", (12, 11, 0, 0)),
+        ("every monday at 9 in the morning", "every Monday at 09:00", (12, 14, 9, 0)),
+        ("every monday at 9 in the morning and friday",
+         "every Monday and Friday at 09:00", (12, 11, 9, 0)),
+        ("every morning at 8 in the morning", "every day at 08:00", (12, 11, 8, 0)),
     ],
 )  # fmt: skip
 def test_reads_a_repeat_and_its_first_time(
@@ -907,6 +1065,8 @@ def test_an_hour_that_is_not_at_night_is_asked_about(text: str) -> None:
     assert "do not work" not in str(refused.value)
     for shown in re.findall(r"as in '([^']+)'", str(refused.value)):
         assert str(repeat(shown)) == "every day at 00:00"
+    # The answer goes into the same words: "every friday at 12am" is a day early.
+    assert "then add it to the same words, as in " in str(refused.value)
 
 
 def test_a_repeat_at_no_time_of_day_is_an_error() -> None:
@@ -1237,3 +1397,20 @@ def test_remind_refuses_a_repeat_it_cannot_do(ctx: ToolContext) -> None:
     with pytest.raises(ToolError, match="gives no time of day"):
         RemindTool().run({"when": "every day", "text": "drink water"}, ctx)
     assert not ctx.reminders_file.exists()
+
+
+def test_the_reply_says_why_a_repeat_names_another_day(
+    ctx: ToolContext,
+) -> None:
+    def reply(when: str) -> str:
+        return RemindTool().run({"when": when, "text": "bins"}, ctx)
+
+    said = reply("every friday night at 1am")
+    assert said.startswith(
+        "Reminder 1 set for every Saturday at 01:00, first on Sat 12"
+    )
+    assert "after midnight" in said
+    # The file holds nothing new, and what is read back is what was set.
+    assert entries(ctx.reminders_file)[0]["repeat"] == {"days": ["sat"], "at": "01:00"}
+    for same_day in ("every friday at 1am", "every night at 1am", "every monday at 9"):
+        assert "after midnight" not in reply(same_day)

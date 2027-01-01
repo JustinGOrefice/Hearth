@@ -59,7 +59,7 @@ from hearth.serve import (
     turn_text,
     without_editor_notes,
 )
-from hearth.tools import WHERE_IT_SHOWS
+from hearth.tools import CUT_SHORT, WHERE_IT_SHOWS
 
 from .test_assistant_cli import fake_lemonade, uninterrupted
 from .test_images import jpeg, png, webp
@@ -2848,6 +2848,30 @@ def test_transcript_shows_each_fact_taken_out_of_memory() -> None:
     ]
     # None of it comes back as the model's own words.
     assert turn_text("assistant", "".join(out)) == ""
+
+
+def test_the_lines_below_a_step_line_are_taken_out_of_what_the_model_reads() -> None:
+    # The model could take them for something it had written itself (#466).
+    page, out = transcript()
+    page.text("Let me look.")
+    page.tool_start("glob", "*.pdf")
+    cut = f"{CUT_SHORT}, before every file was looked at. What is not shown here ..."
+    page.tool_end("glob", f"No files matched.\n{cut}", ok=True)
+    page.tool_start("forget", "Boston, Acme")
+    page.tool_end("forget", "Forgot: Lives in Boston\nForgot: Works at Acme", ok=True)
+    page.tool_start("read_file", "a.txt")
+    page.tool_end("read_file", "Error: none", ok=False)
+    own = "> `Forgot: ` begins each line of the list.\n\n> Forgot: the milk"
+    page.text(own)
+    reply = "".join(out)
+    assert f"\n> ⎿ `{CUT_SHORT}, before every file was looked at.`  \n" in reply
+    assert turn_text("assistant", reply) == f"Let me look.\n\n{own}"
+    # An editor may take the spaces from the ends of lines, or the last line's end.
+    tidied = "\n".join(line.rstrip() for line in reply.splitlines())
+    assert turn_text("assistant", tidied) == f"Let me look.\n\n{own}"
+    page, out = transcript()
+    page.tool_end("glob", f"No files matched.\n{cut}", ok=True)
+    assert turn_text("assistant", "".join(out).rstrip()) == ""
 
 
 def test_transcript_parts_the_messages_of_one_reply() -> None:

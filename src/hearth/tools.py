@@ -3460,6 +3460,7 @@ def _is_hidden(folder: Path) -> bool:
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
 CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
+_CUT_SHORT_SHOWN = f"{CUT_SHORT}, before every file was looked at."
 
 
 class _Walk:
@@ -3486,8 +3487,8 @@ class _Walk:
 
     def leave_out(self) -> None:
         self.note = (
-            f"{CUT_SHORT}, before every file was looked at. What is not shown here "
-            "may still exist. To search the rest, give a smaller folder as path."
+            f"{_CUT_SHORT_SHOWN} What is not shown here may still exist. To search "
+            "the rest, give a smaller folder as path."
         )
 
 
@@ -4703,11 +4704,16 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
     still true: "I also have a cat named Milo" took out Luna. Folded into
     "(+1 lines)", only the model's reply could tell the user (#229). For
     remind, where it will show, for the same reason (#397).
+
+    And for glob and grep, that the search was cut short: "No files matched."
+    alone looks as if every folder had been searched (#466).
     """
     shown = lines[:1]
     if tool in (RememberTool.name, ForgetTool.name):
         shown += [line for line in lines[1:] if line.startswith(FORGOT)]
-    if tool == RemindTool.name:
+    elif tool in (GlobTool.name, GrepTool.name):
+        shown += [_CUT_SHORT_SHOWN for line in lines[1:] if line.startswith(CUT_SHORT)]
+    elif tool == RemindTool.name:
         shown += [line for line in lines[1:] if line == WHERE_IT_SHOWS]
     return shown
 
@@ -4810,6 +4816,11 @@ class RemindTool(Tool):
         if repeat:
             first = f"{repeat}, first on {first}"
         answer = f"Reminder {made.id} set for {first}: {text}"
+        if repeat and repeat.day_after:
+            answer += (
+                "\nThat is the day after the one named, because an evening or a "
+                "night goes on after midnight. Tell the user so."
+            )
         home = ctx.reminders_file.parent
         if ctx.no_terminal_chat and not reminders.watcher_running(home, at):
             answer += f"\n{WHERE_IT_SHOWS}"
