@@ -15,6 +15,13 @@ uv sync --extra mcp      # or --extra all, for every optional extra
 Without it, Hearth starts as usual, and says that the servers in `mcp.json`
 need the extra. `hearth --doctor` says whether it is installed.
 
+On Windows the extra also adds `tzdata`, the time zones by name, which Python
+does not have there. With them, the question before a call can say what time
+`America/New_York`'s 1 PM is on your clock (see [Dates and
+times](#dates-and-times)). If you installed the extra before it had `tzdata`,
+run the same command again after you update Hearth. `uv run hearth` adds it too
+(#403).
+
 ## Listing servers
 
 List servers in `~/.hearth/mcp.json` (under `HEARTH_HOME`), in the
@@ -385,10 +392,12 @@ clock too:
   before, with a long argument cut at 200 characters. Read them before you
   answer: the model's reply afterwards can say something else.
 - A time with no time zone is shown as it is, and Hearth does not say whose
-  time it is: the server decides. Google's says it takes yours. A zone
-  Hearth cannot read is shown in quotes, with a line that says so.
-  Windows' names, such as "Eastern Standard Time", are among those, and with
-  Hearth on Windows itself so is every name but UTC.
+  time it is: the server decides. Google's says it takes yours.
+- Hearth reads a time zone by its IANA name, such as `America/New_York`. A zone
+  it cannot read is shown in quotes, with a line that says so. Windows' names,
+  such as "Eastern Standard Time", are among those on every system. With
+  Hearth on Windows, so is every name but UTC if `tzdata` is missing: see
+  [Installing](#installing).
 - An offset in the time counts before a time zone named beside it. If the two
   differ, or Hearth cannot read the zone's name, a line says so: which one the
   server goes by is not known.
