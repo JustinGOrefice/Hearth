@@ -4077,8 +4077,7 @@ def test_web_fetch_leaves_out_a_byte_order_mark(ctx: ToolContext) -> None:
     [
         '<meta name=description content="charset=latin1"><meta charset=utf-8>',
         "<script>'<meta charset=latin1>'</script><meta charset=utf-8/>",
-        '<meta name=a content="charset=latin1"><meta http-equiv=Content-Type '
-        'content="text/html; charset=utf-8">',
+        "<meta content=charset=latin1><meta http-equiv=Content-Type content=charset=utf8>",
     ],
 )
 def test_web_fetch_reads_a_utf8_page_with_a_broken_byte(
