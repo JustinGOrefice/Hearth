@@ -168,9 +168,16 @@ have allowed the call. In a file tool, `a` covers that tool and that computer
 only; in `bash` each such command asks. `\\wsl.localhost` is your own computer.
 Files on the computer that your home folder is on, or the folder Hearth is working
 in (`cd` changes it), are read without a question. So are those on a mapped drive
-(`Z:`) or behind a link: only the path's text tells. In Git Bash a search for
+(`Z:`) or behind a link: only the path's text tells. From a folder on a share, a
+path whose `..` lead out of that share asks. In Git Bash a search for
 `//TODO` looks like such a path and asks too; `// TODO` does not. An option that
-reads the names of files from a list, such as `wc --files0-from`, asks as well.
+reads the names of files from a list, such as `wc --files0-from`, asks as well, also
+when it is the name of a file that `wc *` finds. So does a `git` command that only
+reads, if the repository leads to another computer: in its `.git` file, `commondir`
+or `objects/info/alternates`, or in its `include.path` or `core.worktree` setting. For
+`git status` and `git diff`, so does a folder in the project that is such a repository.
+The address of a remote does not count. What an MCP server opens is not looked at: it
+may run on another computer itself.
 File writes, commands that can change things, web requests and saving
 to memory ask first: answer `y`, `n`, or `a` to allow that tool for
 the rest of the session. `n`, Ctrl-D, or any answer but `y`, `yes`, `a` or
@@ -192,7 +199,8 @@ program, such as `uv run pytest`, that program too, with its own subcommand if i
 has them, as in `uv run git status`; for `make`, one target). It never covers a command that chains,
 pipes, redirects or nests others, one with a variable, a list in braces or a
 parenthesis outside quotes, one with a wildcard in its program or subcommand, one
-with a path on another computer as an argument or as an option's value, one with
+with a path on another computer as an argument, as an option's value, in a
+`file://` address or in a `sed` script, one with
 an option before its subcommand
 (`git -C dir status`), a program that only runs another (`sudo`, `bash -c`,
 `env`, also as `/usr/bin/sudo` or behind `uv run`), `source` and `trap`, a
@@ -532,7 +540,10 @@ photo of a whiteboard, a chart (#169).
 
 - **Attaching.** `/image PATH` attaches an image to your next message, and
   `/image PATH question` asks about it now. `/image` lists what is
-  attached, and `/image clear` takes it back.
+  attached, and `/image clear` takes it back. On Windows, an image on another
+  computer (`\\nas\share\a.png`) is attached by `/image` only, unless your home
+  folder or the folder Hearth is working in is there too: one that a message names is
+  not opened, and Hearth says so.
 - **A path in a message** is attached too: a file dragged into the
   terminal, or a path you type, in quotes if it has spaces. A line that
   begins with a file's path is a message, not a command, so you can drop
