@@ -338,6 +338,8 @@ def test_resuming_in_another_folder_says_when_its_instructions_are_cut(
     later = int(time.time()) + 100
     assert note not in resume(tmp_path, later)
     before = agent.system_tokens
+    # A cd to that folder first had read none of them (#496).
+    agent.ctx.cwd = project.resolve()
     assert note in resume(project, later + 100)
     assert agent.system_tokens > before + 300
 
@@ -364,6 +366,66 @@ def test_resuming_keeps_a_cd_made_in_the_conversation(
     )
     assert cli.resume(agent, session, recorder, ui)
     assert agent.ctx.cwd == project.resolve()
+
+
+@pytest.mark.parametrize("gone", [None, "project", "library"])
+def test_a_resumed_conversation_has_the_instructions_of_the_folder_it_started_in(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+    gone: str | None,
+) -> None:
+    # Not those of the folder a cd had led to (#496), nor of this Hearth's.
+    library = tmp_path / "library"
+    library.mkdir()
+    for folder in (tmp_path, project, library):
+        (folder / "AGENTS.md").write_text(f"Of {folder.name}.")
+    if gone:
+        (tmp_path / gone / "AGENTS.md").unlink()
+        (tmp_path / gone).rmdir()
+    agent, _ = make_agent(settings, tmp_path, ui)
+    session = sessions.Session(
+        cwd=project, working=library, messages=[{"role": "user", "content": "x"}]
+    )
+    assert cli.resume(agent, session, cli.Recorder(agent, ui), ui)
+    works_in = project if gone == "library" else library
+    assert agent.ctx.cwd == works_in.resolve()
+    _, _, given = agent.system_prompt().partition("Project instructions from ")
+    assert given == ("" if gone == "project" else "AGENTS.md:\nOf project.")
+
+
+def test_a_conversation_begun_after_a_cd_is_still_the_projects(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # /reset saved it as started in the folder the cd had led to: hearth -c
+    # did not find it, and /resume took that folder's instructions (#496).
+    (project / "HEARTH.md").write_text("Never push.")
+    library = project / "library"
+    library.mkdir()
+    (library / "AGENTS.md").write_text("Always push.")
+    monkeypatch.chdir(tmp_path)
+    agent, client = make_agent(settings, Path("project"), ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.ctx.cwd = library.resolve()
+    assert cli.handle_command("/reset", agent, client, ui, recorder)
+    agent.messages.append({"role": "user", "content": "hello"})
+    recorder.save()
+    [path] = saved(settings)
+    session = sessions.load(path)
+    assert (session.cwd, session.working) == (project.resolve(), library.resolve())
+
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    assert cli.main(["-c", "-p", "go on", "--cwd", str(project)]) == 0
+    system, *rest = sent[-1]
+    assert user_texts(rest) == ["hello", "go on"]
+    assert f"- Working directory: {library.resolve()}\n" in system["content"]
+    assert "Project instructions from HEARTH.md:\nNever push." in system["content"]
 
 
 def test_sessions_and_resume_commands(
