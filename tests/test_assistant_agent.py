@@ -1763,11 +1763,12 @@ def test_the_same_call_that_keeps_failing_ends_the_turn(
 
     note = agent.run(request)
 
-    # Three in a row, the message, and once more: not 25.
-    assert asked == [when, "at standup", when, when, when, when]
-    assert agent.last_stats.steps == 6
+    # Three times, the message, and once more: not 25. The other call between
+    # the first two does not start the count again (#404).
+    assert asked == [when, "at standup", when, when, when]
+    assert agent.last_stats.steps == 5
     assert user_messages(agent) == [request, FAILED_REPEAT_NUDGE]
-    assert [m["role"] for m in model.requests[5][-2:]] == ["tool", "user"]
+    assert [m["role"] for m in model.requests[4][-2:]] == ["tool", "user"]
     assert agent.last_stats.nudges == 1
     assert note.startswith(
         "(Stopped: the model kept making the same remind call, and it failed each "
@@ -1855,7 +1856,8 @@ def test_failed_calls_that_differ_are_not_stopped(
     settings: Settings, tmp_path: Path
 ) -> None:
     # A model that corrects its edit step by step is doing its work, and so is
-    # one that comes back to a call after others.
+    # one that comes back to a call once after others. A third time is not
+    # (test_calls_that_fail_in_turn_are_stopped).
     (tmp_path / "a.py").write_text("LIMIT = 10\n")
 
     def edit(n: int, old: str) -> Completion:
@@ -1865,10 +1867,7 @@ def test_failed_calls_that_differ_are_not_stopped(
     settings.max_steps = 25
     model = FakeModel(
         *(edit(n, old) for n, old in enumerate(tries)),
-        *(edit(n, tries[n % 2]) for n in range(8)),
-        edit(20, tries[0]),
-        edit(21, tries[1]),
-        edit(22, tries[1]),
+        *(edit(n, old) for n, old in enumerate(tries, start=6)),
         edit(23, "LIMIT = 10"),
         Completion("The limit is 5."),
     )
@@ -1877,6 +1876,40 @@ def test_failed_calls_that_differ_are_not_stopped(
     assert agent.run("set the limit to 5") == "The limit is 5."
     assert (tmp_path / "a.py").read_text() == "LIMIT = 5\n"
     assert agent.last_stats.nudges == 0
+
+
+def test_calls_that_fail_in_turn_are_stopped(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Told after each that it had made this exact call and it had failed, the
+    # model could still go from one to the other until the step limit (#404).
+    (tmp_path / "a.py").write_text("LIMIT = 10\n")
+    settings.max_steps = 25
+
+    def edit(n: int) -> Completion:
+        return one_call("edit_file", n, path="a.py", old_text="limit: 10", new_text="5")
+
+    def read(n: int, path: str) -> Completion:
+        return one_call("read_file", n, path=path)
+
+    # Two calls that both fail, in turn: each is told once, then the turn ends.
+    model = FakeModel(*(read(n, "ab"[n % 2] + ".txt") for n in range(25)))
+    agent = make_agent(model, settings, tmp_path)
+    assert "same read_file call" in agent.run("read them")
+    assert agent.last_stats.steps == 7
+    assert agent.last_stats.nudges == MAX_NUDGES
+    assert user_messages(agent)[1:] == [FAILED_REPEAT_NUDGE] * 2
+
+    # A failing edit, with a read that works between each time.
+    model = FakeModel(
+        *(f(n) for n in range(13) for f in (edit, lambda n: read(n, "a.py")))
+    )
+    agent = make_agent(model, settings, tmp_path)
+    note = agent.run("set the limit to 5")
+    assert note.startswith("(Stopped: the model kept making the same edit_file call")
+    assert agent.last_stats.steps == 7
+    assert user_messages(agent)[1:] == [FAILED_REPEAT_NUDGE]
+    assert (tmp_path / "a.py").read_text() == "LIMIT = 10\n"
 
 
 def test_a_failing_command_is_a_result_and_may_be_run_again_after_an_edit(
@@ -2196,9 +2229,14 @@ def test_a_search_that_came_to_its_end_once_is_not_called_cut_short(
 def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(
     settings: Settings, tmp_path: Path
 ) -> None:
+    # A different failed call each time: the same one three times is a call
+    # that keeps failing, and ends the turn with its own note (#404).
     searches = [call("grep", f"s{n}", pattern=f"stripe{n}") for n in range(3)]
-    reply = Completion("", tool_calls=[*searches, call("read_file", path="stripe.py")])
-    agent = make_agent(FakeModel(reply, reply, reply), settings, tmp_path)
+    replies = [
+        Completion("", tool_calls=[*searches, call("read_file", path=f"stripe{n}.py")])
+        for n in range(3)
+    ]
+    agent = make_agent(FakeModel(*replies), settings, tmp_path)
     assert agent.run("where do we call Stripe?") == UNFOUND_NOTE
     words = [text[:12] for text in user_messages(agent)[1:]]
     assert words == ["Your last 3 "] * 2
