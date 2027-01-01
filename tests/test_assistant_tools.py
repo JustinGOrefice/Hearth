@@ -342,6 +342,47 @@ def test_bash_gets_a_command_as_it_is_written(ctx: ToolContext) -> None:
     assert (ctx.cwd / "made.txt").read_bytes() == text.encode()
 
 
+@pytest.mark.parametrize("end", ["", "\n  EOF", "\n\\"])
+def test_a_heredoc_left_open_ends_with_the_command(ctx: ToolContext, end: str) -> None:
+    # It took in the lines that Hearth runs after the command: they were in the
+    # user's file, and the exit code and the folder were lost (#498).
+    (ctx.cwd / "sub").mkdir()
+    command = f"cd sub; cat > notes.txt <<'EOF'; false\nmilk\neggs{end}"
+    out = BashTool().run({"command": command}, ctx)
+    assert ctx.cwd.name == "sub"
+    assert (ctx.cwd / "notes.txt").read_text() == f"milk\neggs{end}\n"
+    assert out.endswith("[exit code 1]") and "HEARTH" not in out
+
+
+@pytest.mark.parametrize(
+    ("command", "output"), [("echo hi \\", "hi"), ("false \\", "[exit code 1]")]
+)
+def test_a_backslash_at_the_end_joins_nothing_to_a_command(
+    ctx: ToolContext, command: str, output: str
+) -> None:
+    # The first printed "hi __gf_status=0", and the second was a success (#498).
+    assert BashTool().run({"command": command}, ctx) == output
+
+
+@pytest.mark.parametrize(
+    "left_open", ['echo "a', "if true; then echo a", "echo a &&", "x=(1 2"]
+)
+def test_a_mistake_in_a_command_keeps_the_folder_and_an_exit_code(
+    ctx: ToolContext, left_open: str
+) -> None:
+    (ctx.cwd / "sub").mkdir()
+    out = BashTool().run({"command": f"cd sub\n{left_open}"}, ctx)
+    assert ctx.cwd.name == "sub"
+    assert "[stderr]" in out and "[exit code " in out
+
+
+def test_a_command_that_begins_with_a_dash_is_no_option_of_bash(
+    ctx: ToolContext,
+) -> None:
+    out = BashTool().run({"command": "--version"}, ctx)
+    assert "command not found" in out and out.endswith("[exit code 127]")
+
+
 @pytest.mark.parametrize("length", [9_000, 40_000, 100_000])
 def test_bash_runs_all_of_a_long_command(ctx: ToolContext, length: int) -> None:
     # Git Bash dropped what came after about 8,190 characters, with exit code 0, and
@@ -850,6 +891,10 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # A drive of Windows, as Git Bash, WSL and Windows itself name it.
      "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
      "rm -rf //",
+     # A backslash that ends the line is no part of the name, in Git Bash also before
+     # \r\n, as it drops each \r. On Linux that backslash does not join the lines.
+     "rm -rf build ~\\", "rm -rf build ~\\\r\n  dist", "rm -rf build $HO\rME",
+     "echo x\\\r\nrm -rf build ~",
      # mkfs is blocked wherever it could run, not only first in a command (#80).
      "sudo mkfs.ext4 /dev/sdb1", "mkfs -t ext4 /dev/sdb", "/sbin/mkfs.vfat /dev/sdc1",
      "grep -q x f && mkfs.ext4 /dev/sda", "echo mkfs.ext4 /dev/sda | sh",
@@ -1010,6 +1055,8 @@ def test_git_bash_has_more_names_for_a_whole_drive(
         (r'dd if=x.img of="\\\\.\\PhysicalDrive0" bs=4M', True),
         (r"dd if=x.img of=\\\\.\\physicaldrive1", True),
         (r"dd if=x.img 'of=\\.\C:'", True),
+        ("dd if=x.img of=\\\\\\\\.\\\\PhysicalDrive0\\", True),
+        ("dd if=x.img of=\\\\\\\\.\\\\PhysicalDrive0\\\r\n bs=4M", True),
         ("dd if=x.img of=//./PhysicalDrive0", True),
         (r"dd if=x.img of='\\?\Harddisk0Partition1'", True),
         (r"cat x.img > '\\.\PhysicalDrive0'", True),
