@@ -41,6 +41,7 @@ from hearth.agent import (  # noqa: E402
     read_schema_tokens,
     tool_tokens,
 )
+from hearth.bench.long_ids import made_up_id  # noqa: E402
 from hearth.config import Settings  # noqa: E402
 from hearth.llm import Completion, ToolCall  # noqa: E402
 from hearth.mcp_auth import LoginListener, TokenStore, usable_keyring  # noqa: E402
@@ -51,8 +52,9 @@ from hearth.mcp_config import (  # noqa: E402
     ServerConfig,
     parse_server,
 )
-from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
+from hearth.mcp_tools import CallError, Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
+from hearth.short_ids import PREFIX  # noqa: E402
 from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
@@ -2723,6 +2725,83 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
     said = str(failed.value)
     assert said.startswith("t gave no result: the answer was not a tool's result (")
     assert "list_type" in said and "KEY" not in said
+
+
+def test_a_result_that_does_not_fit_the_tools_own_schema_is_cut(
+    home: Path, monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    # The SDK checks it against the outputSchema, and its RuntimeError quotes
+    # all of it (#494), as Python writes it: a long id has a short name in JSON.
+    whole = made_up_id(1)
+    unfit: list[Any] = [["x" * 9000 + "END"], [{"id": whole}], "From: Dana\nHi"]
+    results: list[dict[str, Any]] = [
+        *({"content": [], "structuredContent": {"result": part}} for part in unfit),
+        {"content": [{"type": "text", "text": "hi"}]},
+    ]
+
+    def answers(request: Any) -> Any:
+        ident = json.loads(request.content)["id"]
+        result = {"resultType": "complete", **results.pop(0)}
+        body = {"jsonrpc": "2.0", "id": ident, "result": result}
+        return moved.httpx2.Response(200, json=body)
+
+    ran = (
+        "the MCP server t did run echo, but the result does not fit what the "
+        "server says this tool returns: check before calling it again. "
+    )
+    with http_server() as url:
+        moved = Moved(url)
+        moved.patch(monkeypatch)
+        with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
+            echo = bridge.list_tools()["t_echo"]
+            moved.answers = answers
+            with pytest.raises(CallError) as failed:
+                echo.run({"text": "hi"}, ctx)
+            assert failed.value.ran and failed.value.own == f"{ran}What does not fit: "
+            assert failed.value.quoted.startswith('[\n "xxx')
+            assert failed.value.quoted.endswith('END"\n]')
+            assert "characters omitted" in failed.value.quoted
+            assert len(str(failed.value)) < ctx.output_limit + 400
+            with pytest.raises(CallError) as failed:
+                echo.run({"text": "hi"}, ctx)
+            [shown] = json.loads(failed.value.quoted)
+            assert shown["id"].startswith(PREFIX) and whole not in str(failed.value)
+            assert ctx.short_ids.restore("t", shown) == {"id": whole}
+            with pytest.raises(CallError) as failed:
+                bridge.list_tools()["t_add"].run({"a": 1, "b": 2}, ctx)
+            assert failed.value.quoted == "From: Dana\nHi"
+            with pytest.raises(CallError) as failed:
+                echo.run({"text": "hi"}, ctx)
+            assert str(failed.value) == f"{ran}It has no structured content."
+            assert failed.value.ran and not failed.value.quoted
+            moved.answers = None
+            assert echo.run({"text": "hi"}, ctx) == "echo: hi"
+
+
+def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
+    # A tool in from_others has those marked, and not what Hearth says (#495).
+    server = parse_server("t", {"url": "http://h/mcp"}, {})
+    state = mcp_client.ServerState(server)
+
+    class Fails:
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            raise error
+
+    def fails() -> Exception:
+        with pytest.raises(Exception) as failed:  # noqa: PT011
+            bridge.call_tool("t", "echo", {})
+        return failed.value
+
+    with McpBridge(McpConfig([server]), home) as bridge:
+        bridge.servers["t"] = state
+        assert isinstance(fails(), CallError)  # not running
+        state.client, state.status = Fails(), "running"  # type: ignore[assignment]
+        error: Exception = mcp_client.MCPError(code=-32603, message="robots.txt")
+        assert type(fails()) is ToolError
+        # Any other error the SDK raises stays as it is.
+        error = RuntimeError("Invalid schema for tool echo: 5")
+        assert fails() is error
+        state.client = None
 
 
 def test_a_refused_second_try_of_a_sign_in_is_not_quoted(

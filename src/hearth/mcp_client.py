@@ -62,6 +62,7 @@ from .mcp_auth import (
 )
 from .mcp_config import McpConfig, ServerConfig
 from .mcp_tools import (
+    CallError,
     Form,
     FormAnswer,
     FormError,
@@ -98,7 +99,7 @@ class _Deadline(Exception):
     """A call ran out of its time limit (not a TimeoutError from inside it)."""
 
 
-class _SessionLost(ToolError):
+class _SessionLost(CallError):
     """A call was not run, as the server no longer has Hearth's session."""
 
 
@@ -230,7 +231,7 @@ class _Listed:
         """Refuse a call to a tool that changed: what was approved, and what the
         model knows, is the tool as it was."""
         if now is not self.state and _schema_of(tool, now) != self.schema:
-            raise ToolError(
+            raise CallError(
                 f"Hearth has connected to the MCP server {now.config.name} again, and "
                 f"its tool {tool} is gone or takes other arguments now. It was not run"
             )
@@ -360,7 +361,7 @@ class McpBridge:
         state = self.servers.get(server)
         if state is None or state.status != "running":
             why = f": {state.error_for_model}" if state and state.error else ""
-            raise ToolError(f"the MCP server {server} is not running{why}")
+            raise CallError(f"the MCP server {server} is not running{why}")
         # A character that UTF-8 has no bytes for, as one in a file's name, would
         # end the connection to the server (#395).
         args = json.loads(encode_text(json.dumps(args, ensure_ascii=False)))
@@ -369,7 +370,7 @@ class McpBridge:
         try:
             return self._run(self._call(state, call, args, listed), timeout, call)
         except _Deadline:
-            raise ToolError(
+            raise CallError(
                 f"{server} did not answer within {timeout:g} seconds"
             ) from None
 
@@ -818,7 +819,7 @@ class McpBridge:
                 self._take(state)
         now = self.servers[name]
         if now is state or now.status != "running":
-            raise ToolError(
+            raise CallError(
                 f"the MCP server {name} lost its session, and Hearth could not "
                 f"connect to it again: {now.error_for_model}. {tool} was not run"
             )
@@ -842,7 +843,7 @@ class McpBridge:
         client = state.client
         tool = call.tool
         if client is None:
-            raise ToolError(f"the MCP server {state.config.name} is not running")
+            raise CallError(f"the MCP server {state.config.name} is not running")
         _SERVER.set(state.config.name)
         token = _CALL.set(call)
         state.calls.append(call)
@@ -859,12 +860,12 @@ class McpBridge:
                     raise _SessionLost(
                         f"the MCP server {name} lost its session, so {tool} was not run"
                     ) from None
-                raise ToolError(
+                raise CallError(
                     f"the MCP server {name} lost its session after it was asked to "
                     f"run {tool}, which may have run: check before calling it again"
                 ) from None
             if self.ask is None and _wants_an_answer(exc):
-                raise ToolError(
+                raise CallError(
                     f"{state.config.name} asks the user a question before it "
                     f"runs {tool}, and nobody can answer it here. It can be "
                     "answered in Hearth's own chat in the terminal."
@@ -884,20 +885,31 @@ class McpBridge:
                     with self._lock:
                         self.version += 1
                 if state.error == str(LoginNeeded(name)):
-                    raise ToolError(f"the MCP server {name} {state.error}") from None
+                    raise CallError(f"the MCP server {name} {state.error}") from None
                 said = f"the MCP server {name} stopped during the call"
                 if state.error != "it stopped":
                     said += f": {state.error_for_model}"
-                raise ToolError(said) from None
+                raise CallError(said) from None
             if exc.code not in _SDK_CODES:
                 raise ToolError(str(exc)) from None
             if said := _in_own_words(str(exc), state.config):
-                raise ToolError(f"{state.config.name} gave no result: {said}") from None
+                raise CallError(f"{state.config.name} gave no result: {said}") from None
             raise ToolError(_without_values(str(exc), state.config)) from None
         except ValidationError as exc:  # its text quotes the answer
-            raise ToolError(
+            raise CallError(
                 f"{state.config.name} gave no result: the answer was not a tool's "
                 f"result ({_kinds(exc)})"
+            ) from None
+        except RuntimeError as exc:
+            if (unfit := _unfit(exc, tool)) is None:
+                raise
+            what, part = unfit
+            raise CallError(
+                f"the MCP server {state.config.name} did run {tool}, but the result "
+                "does not fit what the server says this tool returns: check before "
+                f"calling it again. {what}",
+                part,
+                ran=True,
             ) from None
         finally:
             state.calls.remove(call)
@@ -1050,6 +1062,25 @@ def _wants_an_answer(exc: MCPError) -> bool:
     return exc.code == mcp_types.MISSING_REQUIRED_CLIENT_CAPABILITY or (
         exc.code == mcp_types.INVALID_REQUEST and "licitation" in str(exc)
     )
+
+
+def _unfit(exc: RuntimeError, tool: str) -> tuple[str, str] | None:
+    """What is wrong with a result that the SDK refused as it does not fit the
+    tool's outputSchema, and the part that does not fit (#494). None for any other
+    error: only the words tell them apart."""
+    said, wrong = str(exc), exc.__cause__
+    missing = "has an output schema but did not return structured content"
+    if said == f"Tool {tool} {missing}":
+        return "It has no structured content.", ""
+    if not said.startswith(f"Invalid structured content returned by tool {tool}: "):
+        return None
+    if wrong is None or not hasattr(wrong, "instance"):  # the part, in jsonschema's
+        return None
+    part = wrong.instance
+    if not isinstance(part, str):
+        # The words quote it as Python writes it. In JSON a long id is shortened.
+        part = json.dumps(part, ensure_ascii=False, indent=1)
+    return "What does not fit: ", part
 
 
 def _open_log(path: Path | None) -> TextIO:

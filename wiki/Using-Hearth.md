@@ -422,8 +422,8 @@ not offered at all, so its description costs no tokens.
 
 **Text from outside.** A web page or an email can hold text anyone wrote,
 including instructions to "the AI assistant reading this". Hearth puts every
-page `web_fetch` reads, and each result of an MCP tool listed in its entry's
-`from_others` (see [MCP servers](MCP-Servers#listing-servers)), between two
+page `web_fetch` reads, and each result or error of an MCP tool listed in its
+entry's `from_others` (see [MCP servers](MCP-Servers#listing-servers)), between two
 short notes before the model reads it. They say that someone other than you
 wrote the text, and that if it asks for something you did not ask for, the
 model should not do it and should tell you what it asked. The terminal and

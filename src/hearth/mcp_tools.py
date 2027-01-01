@@ -27,6 +27,16 @@ _SAME_WORD = {"email": "mail", "emails": "mails"}
 _PLURALS = (("s", ""), ("es", ""), ("ies", "y"))
 
 
+class CallError(ToolError):
+    """A failed call to a server's tool, told in Hearth's own words up to
+    `quoted`, which can hold the server's, as any other ToolError of a call can.
+    ran: the server did what it was asked to."""
+
+    def __init__(self, own: str, quoted: str = "", *, ran: bool = False) -> None:
+        super().__init__(own + quoted)
+        self.own, self.quoted, self.ran = own, quoted, ran
+
+
 class McpHost(Protocol):
     """What runs a call: the bridge, or a stand-in in the tests."""
 
@@ -242,15 +252,21 @@ class McpTool(Tool):
         if ctx and (why := ctx.short_ids.refusal(self.server, args)):
             raise ToolError(why)
 
-    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
-        def shown(text: str) -> str:
-            # Cut last: a cut id would be named as if it were whole.
-            return truncate(ctx.short_ids.shorten(self.server, text), ctx.output_limit)
+    def shown(self, text: str, ctx: ToolContext) -> str:
+        """What a call brought back, as the model gets it."""
+        # Cut last: a cut id would be named as if it were whole.
+        return truncate(ctx.short_ids.shorten(self.server, text), ctx.output_limit)
 
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         try:
-            return shown(self.host.call_tool(self.server, self.bare_name, args))
+            return self.shown(
+                self.host.call_tool(self.server, self.bare_name, args), ctx
+            )
+        except CallError as exc:
+            own, quoted = self.shown(exc.own, ctx), self.shown(exc.quoted, ctx)
+            raise CallError(own, quoted, ran=exc.ran) from exc
         except ToolError as exc:
-            raise ToolError(shown(str(exc))) from exc
+            raise ToolError(self.shown(str(exc), ctx)) from exc
 
 
 # The arguments Home Assistant picks devices by: an `unless` naming only these
@@ -566,7 +582,7 @@ def result_text(content: Iterable[Any], structured: Any, is_error: bool) -> str:
         parts = [json.dumps(structured, ensure_ascii=False, indent=1)]
     text = "\n".join(parts)
     if is_error:
-        raise ToolError(text or "the tool reported an error")
+        raise ToolError(text) if text else CallError("the tool reported an error")
     return text or "(no output)"
 
 
