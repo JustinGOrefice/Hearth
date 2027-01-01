@@ -392,8 +392,9 @@ _NO_WINDOWS_NAME = re.compile(
 # Options of `git log` that take no value from the next word.
 _GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
-# job makes a command not read-only, whatever its program.
-_UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
+# job makes a command not read-only, whatever its program. In `ls \&& rm x` the
+# first & is plain text, and the second starts such a job.
+_UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|\\&|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 # Redirects that cannot write a file: to /dev/null (`2>/dev/null`, `>/dev/null`,
 # `&>/dev/null`, `>>/dev/null`) or to standard output or error (`2>&1`, `>&2`).
 # A file descriptor counts only at the start of a word, as in bash. Words end
@@ -412,15 +413,18 @@ COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
 # What stands between the simple commands of one that counts as read-only.
 _SEGMENTS = re.compile(r"&&|\|\||;|\|")
 # A whole command in which each `$` is plain text: in single quotes, after a
-# backslash, or before one of the characters named here, as in `grep "foo$"`.
-# Before anything else it starts an expansion, or might.
+# backslash, or before one of the characters named here, as in `grep "foo$"` and
+# `grep "foo$|bar$"`. Before anything else it starts an expansion, or might.
 _PLAIN_DOLLARS = re.compile(
     r"""(?:[^\\'"$]|\\.|'[^']*'|\$(?=[ \t;|&]|\Z)"""
-    r"""|"(?:[^\\"$]|\\.|\$(?=["\\/) \t]))*+")*+""",
+    r"""|"(?:[^\\"$]|\\.|\$(?=["\\/) \t;|&]))*+")*+""",
     re.DOTALL,
 )
 # Quoted text, in which bash expands no braces and a space ends no word.
 _QUOTED = re.compile(r"""\\.|'[^']*'|"(?:[^\\"]|\\.)*+\"""", re.DOTALL)
+# What _SEGMENTS finds outside quotes, in the group. What is quoted is matched to
+# skip it: `grep "a|b" x` is one command (#411).
+_SEPARATOR = re.compile(rf"{_QUOTED.pattern}|({_SEGMENTS.pattern})", re.DOTALL)
 # Characters that are syntax to bash and plain letters to shlex. With a
 # parenthesis a command can define a function, whose name then runs any program.
 # A `<` ends the word before it, so the option in `--comp</dev/null` is `--comp`.
@@ -547,6 +551,9 @@ class ToolContext:
     http_transport: httpx.BaseTransport | None = None
     # Where reminders are kept; beside memory.md when not given.
     reminders_path: Path | None = None
+    # The user is not in a chat in the terminal, which shows reminders itself:
+    # they use VS Code, or hearth -p, which ends with its answer.
+    no_terminal_chat: bool = False
     # The calls in the model's reply being run, by name and arguments, so that
     # remember does not point at a fact a forget beside it takes out (#219).
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -1155,6 +1162,16 @@ _WSL_LAUNCHER_FOLDERS = {"windowsapps", "system32"}
 # script starts do not get it, and without it bash fails instead of doing nothing.
 _SCRIPT = "HEARTH_BASH_SCRIPT"
 _RUN_SCRIPT = f'export -n {_SCRIPT}; eval "${{{_SCRIPT}?}}"'
+# Before a command with a letter outside ASCII, which arrives in UTF-8. The locale
+# of WSL or of Linux can have another charset, such as GBK or Shift JIS, in which
+# the last byte of a letter and the character after it are one. Then bash goes on
+# in UTF-8, or byte by byte where it has no such locale. In UTF-8 the letter here is
+# one character, and in a charset of single bytes, which joins nothing, it is three.
+_READ_AS_UTF8 = (
+    "__gf_c=\u4e2d\n"
+    "case ${#__gf_c} in 1|3) ;; *) { export LC_ALL=C.UTF-8; } 2>/dev/null\n"
+    "case ${#__gf_c} in 1) ;; *) export LC_ALL=C;; esac;; esac\n"
+)
 
 
 @dataclass(frozen=True)
@@ -1453,7 +1470,7 @@ class BashTool(Tool):
                 return None  # //HOST/share is a folder of Linux to its programs
         elif COMPOUND.search(command):
             return None
-        for segment in _SEGMENTS.split(command):
+        for segment in _simple_commands(command):
             try:
                 words = shlex.split(segment)
             except ValueError:
@@ -1481,7 +1498,7 @@ class BashTool(Tool):
         looks = READ_ONLY_GIT | {"branch"}
         return self.kind(args) == "read" and any(
             words[:1] == ["git"] and not looks.isdisjoint(words[1:2])
-            for words in map(shlex.split, _SEGMENTS.split(command))
+            for words in map(shlex.split, _simple_commands(command))
         )
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
@@ -1602,7 +1619,8 @@ class BashTool(Tool):
                 or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
-            and not is_read_only_command(command)
+            # Split in quotes too, as before #411, so that no more is let through.
+            and not is_read_only_command(command, _SEGMENTS.split)
         ):
             return "this command could destroy the system and is never run"
         return None
@@ -1614,7 +1632,10 @@ class BashTool(Tool):
         # Made up for each run: a file that a command prints could hold a fixed
         # one, with a folder on another computer after it for Hearth to look at.
         marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
+        # With Python's own charset another one, bash gets the command in that.
+        sent_as_utf8 = sys.getfilesystemencoding() == "utf-8"
         script = (
+            f"{_READ_AS_UTF8 if sent_as_utf8 and not command.isascii() else ''}"
             f"{_GIT_QUIET if self._reads_git(args) else ''}"
             f"{command}\n__gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
@@ -2067,15 +2088,16 @@ def _computer_in_word(word: str, colon: bool, cwd: Path | None) -> str | None:
 
     A path can begin the word or follow an option, as in `-f//HOST/x` and
     `--file=//HOST/x`. Where colon says so it can follow a colon too, and what
-    git reads there first: `:!//HOST/x`, `:^//HOST/x`, `:(literal)//HOST/x`. A
-    search pattern such as `//TODO` looks the same, and costs a question.
+    git reads there first: `:!//HOST/x`, `:^//HOST/x`, `:(literal)//HOST/x`. To
+    a `file` made for Windows a `;` does what the colon does. A search pattern
+    such as `//TODO` looks the same, and costs a question.
     """
     word = word.lstrip("<")
     if _FOLDER_BASH_IS_IN.match(word) or _WINDOWS_NAMES.search(word.replace("\\", "/")):
         return word
     for begins in _COMPUTER_BEGINS.finditer(word):
         before = word[: begins.start()]
-        if before.endswith((":", ")", "!", "^")):
+        if before.endswith((":", ";", ")", "!", "^")):
             path = colon
         else:
             path = not before or before.startswith("-") or before.endswith("=")
@@ -2089,7 +2111,17 @@ def mark_wildcards(command: str) -> str:
     return _WILDCARD.sub(lambda m: WILDCARD_MARK if m[1] else m[0], command)
 
 
-def is_read_only_command(command: str) -> bool:
+def _simple_commands(command: str) -> list[str]:
+    """The simple commands in one with no newline. A separator in quotes or after a
+    backslash is text, as in bash. One in a comment still splits, which at worst
+    costs a question."""
+    marked = _SEPARATOR.sub(lambda m: "\n" if m[1] else m[0], command)
+    return marked.split("\n")
+
+
+def is_read_only_command(
+    command: str, split: Callable[[str], list[str]] = _simple_commands
+) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
     # A space in place of each, so that removing one never joins two words.
     command = _HARMLESS_REDIRECT.sub(" ", command)
@@ -2099,7 +2131,7 @@ def is_read_only_command(command: str) -> bool:
         or bash_reads_otherwise(command)
     ):
         return False
-    for segment in _SEGMENTS.split(mark_wildcards(command)):
+    for segment in split(mark_wildcards(command)):
         try:
             words = shlex.split(segment)
         except ValueError:
@@ -3333,6 +3365,7 @@ def _is_hidden(folder: Path) -> bool:
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
 CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
+_CUT_SHORT_SHOWN = f"{CUT_SHORT}, before every file was looked at."
 
 
 class _Walk:
@@ -3359,8 +3392,8 @@ class _Walk:
 
     def leave_out(self) -> None:
         self.note = (
-            f"{CUT_SHORT}, before every file was looked at. What is not shown here "
-            "may still exist. To search the rest, give a smaller folder as path."
+            f"{_CUT_SHORT_SHOWN} What is not shown here may still exist. To search "
+            "the rest, give a smaller folder as path."
         )
 
 
@@ -4019,6 +4052,17 @@ _AS_BROWSERS_READ = {
     "shift_jis": "cp932",
     "euc_kr": "cp949",
 }
+# What Python can decode, but no page is in: names of sites, text in a program,
+# and this computer's own encoding.
+_FOR_NO_PAGE = {
+    "charmap",
+    "mbcs",
+    "oem",
+    "punycode",
+    "raw-unicode-escape",
+    "unicode-escape",
+    "utf-7",
+}
 _META_CHARSET = re.compile(
     rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:+-]+)""", re.IGNORECASE
 )
@@ -4056,6 +4100,8 @@ def _decoded_as(name: str, body: bytes, tag: bool = False) -> str | None:
         if tag and "a".encode(name) != b"a":
             return None  # the tag was found as ASCII, so UTF-16 is wrong
         codec = codecs.lookup(name).name
+        if codec in _FOR_NO_PAGE:
+            return None
         return body.decode(_AS_BROWSERS_READ.get(codec, codec), errors="replace")
     except (LookupError, UnicodeError):
         return None
@@ -4558,11 +4604,19 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
     The first line, and for remember and forget each fact taken out. A fact
     taken out can't be got back, and the model may take out one that is
     still true: "I also have a cat named Milo" took out Luna. Folded into
-    "(+1 lines)", only the model's reply could tell the user (#229).
+    "(+1 lines)", only the model's reply could tell the user (#229). For
+    remind, where it will show, for the same reason (#397).
+
+    And for glob and grep, that the search was cut short: "No files matched."
+    alone looks as if every folder had been searched (#466).
     """
     shown = lines[:1]
     if tool in (RememberTool.name, ForgetTool.name):
         shown += [line for line in lines[1:] if line.startswith(FORGOT)]
+    elif tool in (GlobTool.name, GrepTool.name):
+        shown += [_CUT_SHORT_SHOWN for line in lines[1:] if line.startswith(CUT_SHORT)]
+    elif tool == RemindTool.name:
+        shown += [line for line in lines[1:] if line == WHERE_IT_SHOWS]
     return shown
 
 
@@ -4616,6 +4670,13 @@ def _which_fact(
 # Reminders
 # ---------------------------------------------------------------------------
 
+# Without the watcher, a reminder set in VS Code or with hearth -p came due and
+# nothing said so (#397). In VS Code a line of a result is cut at 110 characters.
+WHERE_IT_SHOWS = (
+    "Once due, it shows in the next hearth chat in a terminal, or below "
+    "hearth-agent's next reply in VS Code."
+)
+
 
 class RemindTool(Tool):
     name = "remind"
@@ -4656,13 +4717,16 @@ class RemindTool(Tool):
         first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
         if repeat:
             first = f"{repeat}, first on {first}"
-        why = ""
+        answer = f"Reminder {made.id} set for {first}: {text}"
         if repeat and repeat.day_after:
-            why = (
+            answer += (
                 "\nThat is the day after the one named, because an evening or a "
                 "night goes on after midnight. Tell the user so."
             )
-        return f"Reminder {made.id} set for {first}: {text}{why}"
+        home = ctx.reminders_file.parent
+        if ctx.no_terminal_chat and not reminders.watcher_running(home, at):
+            answer += f"\n{WHERE_IT_SHOWS}"
+        return answer
 
 
 class RemindersTool(Tool):

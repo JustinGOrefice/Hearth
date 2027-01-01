@@ -24,8 +24,10 @@ model again with Ollama's default of 4,096 tokens, whatever window it had been
 loaded with, and a prompt longer than that was cut without a word. `/api/chat`
 takes the window with every request, so Hearth sends
 `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` + the tools' schemas + a margin
-of 768 each time (36,416 at the defaults), the model is loaded once, and
-`hearth --doctor` reports it. On
+of 768 each time (about 36,400 at the defaults, more with [MCP
+servers](MCP-Servers)), the model is loaded once, and
+`hearth --doctor` reports it. The terminal and `hearth serve` ask for the same
+window, so the model stays loaded when you go from one to the other (#396). On
 Ollama the budget is 32,000 unless `HEARTH_CONTEXT_BUDGET` is set, not the
 NPU's 16,000; [How much conversation to send](#how-much-conversation-to-send)
 below says why. A model
@@ -80,14 +82,18 @@ Hearth now treats both as a call cut off at the token limit, as on the NPU
 (see [Keeping steps few and short](Keeping-Steps-Short)). The reply is first
 asked for once more with all the room left in the window, as a cut-off call is
 on the NPU and on Lemonade's llama.cpp backend (#125), but with no more than
-16,384 tokens (see below). An empty reply that has thinking is not asked for
+16,384 tokens (see below), and fewer [on a slow card](#on-a-slow-card).
+An empty reply whose thinking used up the limit is not asked for
 again. The room is worked out from the larger of Ollama's `prompt_eval_count`
 and Hearth's own estimate of the prompt, in case Ollama leaves out of its
 count the start of the prompt it kept from the request before. Ollama 0.40.19
 counted the whole prompt either way. The error has no token count, so there
 the prompt is taken to be one and a half times Hearth's estimate. In 1,914
 saved requests of these two models, Ollama's count was up to 1.4 times the
-estimate, the most in conversations with a CSV file in them. When the longer
+estimate, the most in conversations with a CSV file in them. A prompt of mostly
+digits or Chinese can be 1.9 times the estimate or more, so a closer count of
+the text is used where it comes to more (#402). Not for gpt-oss, which puts up to
+three digits in one token. When the longer
 reply is cut off too, or the window has no room for it, the empty reply is
 answered with the advice to send less at once, and after three in a row the
 request ends with a note that names `HEARTH_MAX_TOKENS`. The error is taken
@@ -123,9 +129,10 @@ words: `bonsai-2:27b` wrote "I'll write the file in parts. First, the header
 and the first batch of functions.", its call was dropped, and Hearth took the
 words as the answer. Hearth now treats such a reply as it does the empty one,
 if its text and thinking have fewer than 0.8 bytes for each token in Ollama's
-`eval_count`. A token of text is at least one byte in any language, so such a
-reply is missing some. In the runs below the words were 81 to 685 bytes of
-2,048-token replies, 0.33 a token at most, and in the saved runs no whole
+`eval_count`, and one with a little thinking and no words too (#402). A token
+of text is at least one byte in any language, so such a reply is missing some.
+In the runs below the words were 81 to 685 bytes of 2,048-token replies, 0.33 a
+token at most, and in the saved runs no whole
 answer of more than 20 tokens had less than 2.2. An answer that fills the
 limit with text is still an answer, and ends with Hearth's note that it
 stopped at the limit and that a higher `HEARTH_MAX_TOKENS` allows longer ones.
@@ -208,6 +215,39 @@ prompts at about 9,000 tokens/s and wrote at about 150, against about 450 and
 passed 3 of 3, then 0 of 3; `two-failing-tests` 1 of 3, then 3 of 3), so treat
 any one task's result as rough. `count-tests` failed every time: the model
 counts the four files `glob` lists as three.
+
+## On a slow card
+
+Ollama sends nothing of a tool call until the call is whole, and Hearth gives
+up on a request after 600 seconds with nothing from the server. Below about 27
+tokens a second, 16,384 tokens take longer than that: a second ask that ran on
+was lost, and no file was written. Below about 34, which leaves a margin, the
+second ask now has less room (#402):
+
+- **The room** is what the model can write in four fifths of the timeout. The
+  rest is for a model that slows down as its context fills, and for a prompt that
+  has to be read again. At 10 tokens a second the room is 4,800 tokens, and at 20
+  it is 9,600. A prompt that took more than a fifth of the timeout to read leaves
+  less.
+- **No second ask** when that is not at least 2,048 tokens more than
+  `HEARTH_MAX_TOKENS`. It would take most of the ten minutes to bring little more
+  of the call, so the model is told at once to send less. With the usual limit of
+  2,048 that is so below 8.5 tokens a second.
+- **The speed** is the one Ollama gives with each reply, from the model's last
+  reply of 50 tokens or more. Loading a model forgets the speeds, and so does
+  Ollama when it loads one again after `HEARTH_KEEP_ALIVE`. Until a model
+  has sent such a reply, its speed is not known and the room is as above. That
+  includes a first reply that ends in the error, which has no speed with it.
+
+To give long calls more time, set `HEARTH_REQUEST_TIMEOUT` to more seconds. At
+1800, a model that writes 10 tokens a second has room for 14,400 tokens, which
+takes it 24 minutes. A request that does time out says how long Hearth waited and
+names the setting, in the terminal and in VS Code. So does the note that ends a
+turn after three cut-off calls in a row, where the time was what left no room. A
+higher `HEARTH_MAX_TOKENS` does not help there: the first ask can then time out.
+
+This was checked with a stand-in for Ollama at 5, 10, 20 and 56 tokens a second,
+not on a slow card.
 
 ## Comparing models
 

@@ -6,16 +6,23 @@ extra) or poppler's `pdftotext`, whichever is there, pypdf first.
 
 Pages, sheets and slides are marked with a line such as `--- page 2 ---`, so
 the model can say where something is and read a range of lines.
+
+Each file is read in a process of its own, which is this file run as a script
+(see document_text). So it imports nothing of Hearth's.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import operator
+import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 import zipfile
 import zlib
@@ -35,7 +42,12 @@ _MAX_PART_BYTES = 64 * 1024 * 1024
 # A workbook's text, which padding cells into their columns can make far
 # larger than the XML it came from.
 _MAX_TEXT_CHARS = 64 * 1024 * 1024
-_PDF_SECONDS = 60
+# What reading one file may take. A workbook of 313,000 rows, 63 MB of XML, took
+# 7 seconds and 1.2 GB; 3,000 pages of PDF took 6 seconds and 0.1 GB.
+_SECONDS = 60
+_MEMORY_GB = 3
+# Each line takes some 60 bytes more than its text once read_file has split them.
+_MAX_LINES = 5_000_000
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -56,6 +68,9 @@ CRYPTO_HINT = (
     "install poppler, which has pdftotext"
 )
 NO_TEXT = "no text found: this PDF may be scanned images"
+# Not what pypdf or pdftotext says about it, which can quote the file.
+_DAMAGED_PDF = "could not be read as a PDF: it may be damaged"
+_LOCKED_PDF = "is a PDF locked with a password"
 
 
 class DocumentError(Exception):
@@ -67,10 +82,44 @@ def is_document(path: Path) -> bool:
 
 
 def document_text(path: Path) -> str:
-    """The text of a .pdf, .docx, .xlsx or .pptx file, with its parts marked."""
-    reader = _READERS[path.suffix.lower()]
+    """The text of a .pdf, .docx, .xlsx or .pptx file, with its parts marked.
+
+    It is read in a process of its own, with a limit on its time and memory that
+    stops it whatever it is doing. And what pypdf and pdftotext print stays out
+    of the terminal.
+    """
+    # -P keeps Hearth's own folder out of the places Python imports from.
+    command = [sys.executable, "-P", __file__, str(path.absolute())]
     try:
-        return reader(path)
+        done = subprocess.run(
+            command,
+            # Not the project's folder, which can hold files for it to find.
+            cwd=Path(sys.executable).parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DocumentError(
+            f"{path}: reading it took over {_SECONDS} seconds"
+        ) from error
+    except OSError as error:
+        why = error.strerror
+        raise DocumentError(f"{path}: reading it could not start: {why}") from error
+    text = done.stdout.decode("utf-8", "surrogatepass")
+    if done.returncode == _REFUSED:
+        raise DocumentError(text)
+    if done.returncode != 0:
+        raise DocumentError(f"{path} could not be read: it may be damaged or too large")
+    return text
+
+
+def _read(path: Path) -> str:
+    """document_text, in this process and without its limits."""
+    kind = path.suffix.lower()
+    try:
+        return _READERS[kind](path)
     except (
         zipfile.BadZipFile,
         KeyError,
@@ -80,10 +129,14 @@ def document_text(path: Path) -> str:
         RuntimeError,  # a member locked with a password
         NotImplementedError,  # a compression zipfile does not know
     ) as error:
-        kind = path.suffix.lower()
+        # Not what the error says, which can quote the file.
         raise DocumentError(
-            f"{path} could not be read as a {kind} file ({error})"
+            f"{path} could not be read as a {kind} file: it may be damaged, or "
+            "locked with a password"
         ) from error
+    except OSError as error:  # no permission, or Word has it open
+        why = error.strerror or "it may be damaged"
+        raise DocumentError(f"{path} could not be read: {why}") from error
 
 
 def _marked(kind: str, parts: Iterable[tuple[str, str]]) -> str:
@@ -124,52 +177,50 @@ class _NeedsCrypto(Exception):
 def _pypdf_pages(path: Path) -> list[str] | None:
     try:
         from pypdf import PdfReader
-        from pypdf.errors import DependencyError, PyPdfError
+        from pypdf.errors import DependencyError
     except ImportError:
         return None
     try:
         reader = PdfReader(path)
         if reader.is_encrypted and not reader.decrypt(""):
-            raise DocumentError(f"{path} is a PDF locked with a password")
-        # Many pages can share one small, compressed stream of text, so a
-        # small file can take hours and gigabytes: stop at a size or a time.
+            raise DocumentError(f"{path} {_LOCKED_PDF}")
         pages = []
-        left = _MAX_TEXT_CHARS
-        deadline = time.monotonic() + _PDF_SECONDS
+        left = _MAX_TEXT_CHARS  # many pages can share one stream of text
         for page in reader.pages:
             text = page.extract_text() or ""
             left -= len(text)
             if left < 0:
                 raise DocumentError(f"{path}: the PDF's text is over 64 MB")
-            if time.monotonic() > deadline:
-                raise DocumentError(
-                    f"{path}: reading the PDF's text took over {_PDF_SECONDS}s"
-                )
             pages.append(text)
         return pages
-    except DocumentError:
+    except (DocumentError, OSError, MemoryError):
         raise
     except DependencyError as error:
         raise _NeedsCrypto(str(error)) from error
-    except (PyPdfError, ValueError, KeyError, OSError) as error:
-        raise DocumentError(f"{path} could not be read as a PDF ({error})") from error
+    except Exception as error:  # noqa: BLE001 - pypdf raises many kinds
+        raise DocumentError(f"{path} {_DAMAGED_PDF}") from error
 
 
 def _pdftotext_pages(path: Path) -> list[str] | None:
     program = shutil.which("pdftotext")
     if program is None:
         return None
+    with path.open("rb"):
+        pass  # no permission, or another program has it: _read says so
     try:
         done = subprocess.run(
             [program, "-enc", "UTF-8", "-layout", str(path), "-"],
             capture_output=True,
-            timeout=_PDF_SECONDS,
+            # Before document_text stops this process, and only this one.
+            timeout=min(_ends - time.monotonic(), _SECONDS) - 5,
         )
     except subprocess.TimeoutExpired as error:
-        raise DocumentError(f"pdftotext took over {_PDF_SECONDS}s") from error
+        raise DocumentError(
+            f"{path}: reading it took over {_SECONDS - 5} seconds"
+        ) from error
     if done.returncode != 0:
-        message = done.stderr.decode("utf-8", errors="replace").strip()
-        raise DocumentError(f"{path} could not be read as a PDF ({message})")
+        locked = b"Incorrect password" in done.stderr
+        raise DocumentError(f"{path} {_LOCKED_PDF if locked else _DAMAGED_PDF}")
     if len(done.stdout) > _MAX_TEXT_CHARS:
         raise DocumentError(f"{path}: the PDF's text is over 64 MB")
     # pdftotext ends each page with a form feed.
@@ -186,7 +237,7 @@ def _xml(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:
     with archive.open(name) as part:
         data = part.read(_MAX_PART_BYTES + 1)
     if len(data) > _MAX_PART_BYTES:
-        raise DocumentError(f"{name} in the file unpacks to over 64 MB")
+        raise DocumentError("a part of the file unpacks to over 64 MB")
     return ElementTree.fromstring(data)
 
 
@@ -619,3 +670,95 @@ _READERS: dict[str, Callable[[Path], str]] = {
 }
 
 FORMATS = ", ".join(_READERS)
+
+
+# -- the process that reads one file -------------------------------------------
+
+_REFUSED = 3  # its exit code when what it wrote is why, and not the text
+_ends = math.inf  # when it will be stopped
+
+
+def _main(path: Path) -> None:
+    """Write a document's text to stdout, or why it can't be read."""
+    global _ends
+    _ends = time.monotonic() + _SECONDS
+    _limit_memory()
+    threading.Thread(target=_watch, daemon=True).start()
+    code = 0
+    try:
+        text = _read(path)
+        if len(text) > _MAX_TEXT_CHARS:
+            raise DocumentError(f"{path}: its text is over 64 MB")
+        if len(text.splitlines()) > _MAX_LINES:
+            raise DocumentError(f"{path}: its text has over {_MAX_LINES:,} lines")
+    except DocumentError as error:
+        text, code = str(error), _REFUSED
+    except MemoryError:
+        text = f"{path}: reading it takes over {_MEMORY_GB} GB of memory"
+        code = _REFUSED
+    sys.stdout.buffer.write(text.encode("utf-8", "surrogatepass"))
+    sys.stdout.flush()
+    os._exit(code)  # without the seconds it takes to clear a large file away
+
+
+def _limit_memory() -> None:
+    """Keep this process, and a pdftotext it starts, under _MEMORY_GB."""
+    if sys.platform == "win32":
+        import ctypes.wintypes
+
+        class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = (
+                ("times", ctypes.c_int64 * 2),
+                ("flags", ctypes.wintypes.DWORD),
+                ("working_set", ctypes.c_size_t * 2),
+                ("processes", ctypes.wintypes.DWORD),
+                ("affinity", ctypes.c_size_t),
+                ("classes", ctypes.wintypes.DWORD * 2),
+                ("io", ctypes.c_uint64 * 6),
+                ("process_memory", ctypes.c_size_t),
+                ("job_memory", ctypes.c_size_t),
+                ("peaks", ctypes.c_size_t * 2),
+            )
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateJobObjectW.restype = ctypes.wintypes.HANDLE
+        kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        job = ctypes.wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
+        # JOB_MEMORY, and KILL_ON_JOB_CLOSE: when this process ends, so does
+        # a pdftotext it started. The handle stays open until then.
+        limits = Limits(flags=0x200 | 0x2000, job_memory=_MEMORY_GB * 1024**3)
+        kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        kernel32.AssignProcessToJobObject(
+            job, ctypes.wintypes.HANDLE(kernel32.GetCurrentProcess())
+        )
+    else:
+        import resource
+
+        most = _MEMORY_GB * 1024**3
+        now, highest = resource.getrlimit(resource.RLIMIT_AS)
+        if now == resource.RLIM_INFINITY or now > most:
+            # It fails on macOS, where _watch looks at this process's memory but
+            # not at pdftotext's.
+            with contextlib.suppress(ValueError, OSError):
+                resource.setrlimit(resource.RLIMIT_AS, (most, highest))
+
+
+def _watch() -> None:
+    """End this process if Hearth was closed and can't, or on macOS if it takes
+    too much memory."""
+    end = time.monotonic() + _SECONDS + 5
+    while time.monotonic() < end:
+        if sys.platform == "darwin":
+            import resource
+
+            most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if most > _MEMORY_GB * 1024**3:
+                break
+        time.sleep(0.1)
+    os._exit(1)
+
+
+if __name__ == "__main__":
+    _main(Path(sys.argv[1]))

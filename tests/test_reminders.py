@@ -19,6 +19,7 @@ from hearth import notify, reminders
 from hearth.permissions import PermissionPolicy
 from hearth.reminders import TimeError, parse_repeat, parse_when
 from hearth.tools import (
+    WHERE_IT_SHOWS,
     RemindersTool,
     RemindTool,
     ToolContext,
@@ -789,6 +790,21 @@ def test_remind_states_the_time_it_understood(ctx: ToolContext) -> None:
     assert first.asked == "in 20 minutes"
 
 
+def test_remind_says_where_it_shows_without_the_watcher(ctx: ToolContext) -> None:
+    # In VS Code and after hearth -p nothing said that it would not show there
+    # (#397). A chat in the terminal shows it, and the watcher does anywhere.
+    asked = {"when": "in 20 minutes", "text": "tea"}
+    answer = "set for Thu 10 Dec, 10:20 (in 20 minutes): tea"
+    ctx.no_terminal_chat = True
+    assert RemindTool().run(asked, ctx) == f"Reminder 1 {answer}\n{WHERE_IT_SHOWS}"
+    reminders.beat(ctx.reminders_file.parent, AT - timedelta(seconds=30))
+    assert RemindTool().run(asked, ctx) == f"Reminder 2 {answer}"
+    reminders.beat(ctx.reminders_file.parent, AT - timedelta(minutes=5))
+    assert RemindTool().run(asked, ctx) == f"Reminder 3 {answer}\n{WHERE_IT_SHOWS}"
+    ctx.no_terminal_chat = False
+    assert RemindTool().run(asked, ctx) == f"Reminder 4 {answer}"
+
+
 def test_remind_errors_tell_the_model_how_to_say_it(ctx: ToolContext) -> None:
     with pytest.raises(ToolError, match="'in 20 minutes', 'at 15:00'"):
         RemindTool().run({"when": "soonish", "text": "tea"}, ctx)
@@ -1263,6 +1279,61 @@ def test_a_repeat_cancelled_while_it_was_shown_stays_cancelled(path: Path) -> No
     assert reminders.cancel(path, 1) is not None
     reminders.give_back(path, taken)
     assert entries(path) == []
+
+
+@pytest.mark.parametrize("stop", [ConnectionError, KeyboardInterrupt])
+def test_what_a_session_could_not_show_goes_back_as_it_was(
+    path: Path, monkeypatch: pytest.MonkeyPatch, stop: type[BaseException]
+) -> None:
+    # As when an editor has gone before it was sent, or at Ctrl-C (#397).
+    monkeypatch.setattr(reminders, "now", lambda: NINE)
+    reminders.add(path, "tea", NINE - timedelta(minutes=1), "at 8:59", AT - DAY)
+    set_repeat(path)
+    before = entries(path)
+    shown: list[str] = []
+
+    def show(text: str) -> None:
+        if text == "standup":
+            raise stop("gone")
+        shown.append(text)
+
+    with pytest.raises(stop, match="gone"):
+        reminders.show_due(path, show)
+    assert shown == ["tea"]
+    # Not marked for a session: the watcher can show it.
+    assert entries(path) == before[1:]
+    assert reminders.next_for_watcher(path) == NINE
+    reminders.show_due(path, shown.append)
+    assert shown == ["tea", "standup"]
+    assert [r.due for r in reminders.pending(path)] == [NINE + DAY]
+
+
+def test_one_that_cannot_go_back_is_named_and_keeps_out_no_other(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reminders, "now", lambda: AT)
+    reminders.add(path, "first", NINE, "", NINE)
+    daily = reminders.parse_repeat("every day at 9:00")
+    reminders.add(path, "daily", NINE, "", NINE, daily)
+    reminders.add(path, "second", NINE, "", NINE)
+    give_back = reminders.give_back
+
+    def fails_once(path: Path, reminder: reminders.Reminder, unshown: bool) -> None:
+        if reminder.text != "second":
+            raise reminders.ReminderFileError("the disk is full")
+        give_back(path, reminder, unshown)
+
+    def gone(text: str) -> None:
+        raise ConnectionError
+
+    monkeypatch.setattr(reminders, "give_back", fails_once)
+    with pytest.raises(reminders.ReminderFileError) as error:
+        reminders.show_due(path, gone)
+    assert str(error.value) == (
+        "reminder 1 (first) is lost: the disk is full; "
+        "reminder 2 (daily) was not shown this time: the disk is full"
+    )
+    assert [r.text for r in reminders.pending(path)] == ["second", "daily"]
 
 
 @pytest.mark.parametrize(

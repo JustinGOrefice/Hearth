@@ -196,14 +196,18 @@ Small models waste steps in a few regular ways, and the agent handles each:
   or with only the few words the model said before the call, or the request
   ends with an error. Hearth answers all three as a cut-off call, and first
   asks for the reply once more in the same way: the bigger limit needs only
-  the request, not the call. An empty reply that has thinking is not asked
-  for again. On Ollama the room is at most 16,384 tokens: Ollama sends
-  nothing of a call until it is whole, so a longer reply that ran on sent
-  nothing until Hearth's 600-second request timeout lost the request. Its
+  the request, not the call. An empty reply whose thinking used up the limit
+  is not asked for again. On Ollama the room is at most 16,384 tokens: Ollama
+  sends nothing of a call until it is whole, so a longer reply that ran on sent
+  nothing until Hearth's 600-second request timeout lost the request. Where
+  the model is too slow to write that many in time, by the speed of its last
+  reply, the room is what it can write, or the model is told at once to send
+  less (#402, see [Running on a GPU](Running-on-a-GPU#on-a-slow-card)). Its
   prompt's size is the larger of Ollama's count and Hearth's own estimate,
   since Ollama may leave out of its count the start of the prompt it kept
   from the request before. The error has no token count, so there the prompt
-  is taken to be one and a half times Hearth's estimate. A few words count
+  is taken to be one and a half times Hearth's estimate, or a closer count of
+  the text where that is more (#402). A few words, or a little thinking, count
   as a dropped call, and not as an answer, when the reply's text and thinking
   have fewer than 0.8 bytes for each token Ollama counted for it: a token of
   text is at least one byte, so some of the reply is missing. The words have
@@ -257,7 +261,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   call comes yet again, the request ends with a note instead of using up its
   steps. A path spelled another way (`api.py`, `./api.py`, the full path),
   or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
-  it gets no remark.
+  it gets no remark. A `glob` or `grep` that runs out of time each time counts
+  too, even when it finds a little more, and the model is told to give a
+  smaller folder (#465).
 - **A call that keeps failing.** Asked for a reminder every weekday, on a
   version that had none that repeat, `bonsai-2:27b` used all 25 steps and
   about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
@@ -537,11 +543,13 @@ Less text in the conversation means less to read on every step:
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
   the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
   the tools' schemas (about 1,600 tokens for Hearth's own) + a margin of 768
-  (20,416 at the defaults, more with `HEARTH_SEARCH_URL` or MCP servers,
+  (about 20,400 at the defaults, more with `HEARTH_SEARCH_URL` or MCP servers,
   whose tools add to the schemas). A model already
-  loaded with at least that much is left as it is. A model that something
-  else loads, such as an editor through `hearth serve`, still gets
-  Lemonade's own choice. `hearth --doctor` loads the model the same way,
+  loaded with at least that much is left as it is. `hearth serve` loads its
+  model in the same way when it starts (#396), but with a larger window where
+  you set one in Lemonade. A model that something else
+  loads still gets Lemonade's own choice, such as another one that an editor
+  asks `hearth serve` for. `hearth --doctor` loads the model the same way,
   reports its window and fails when the window is too small, with the
   Lemonade setting to change: `lemonade config set ctx_size=20416` (or the
   window `hearth --doctor` asks for), then `lemonade unload`.

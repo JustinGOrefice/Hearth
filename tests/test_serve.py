@@ -1,6 +1,9 @@
 """Tests for `hearth serve`, replaying streams shaped like real NPU output."""
 
+import _thread
 import base64
+import concurrent.futures
+import contextlib
 import http.client
 import io
 import json
@@ -8,13 +11,14 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import pytest
 
-from hearth import cli, images
+from hearth import cli, images, reminders
 from hearth.agent import (
     CUT_OFF_ANSWER_NOTE,
     LOOP_NOTE,
@@ -22,7 +26,9 @@ from hearth.agent import (
     THINKING_NOTE,
     Agent,
     AgentUI,
+    context_window,
     over_limit_notice,
+    schema_tokens,
 )
 from hearth.config import Settings
 from hearth.llm import LemonadeClient, ToolCall
@@ -50,11 +56,15 @@ from hearth.serve import (
     numbered_after,
     plain_message,
     rejoined,
+    turn_text,
     without_editor_notes,
 )
+from hearth.tools import CUT_SHORT, WHERE_IT_SHOWS
 
+from .test_assistant_cli import fake_lemonade, uninterrupted
 from .test_images import jpeg, png, webp
-from .test_mcp import EMAIL, FakeBridge, Host
+from .test_mcp import EMAIL, FakeBridge, Host, mcp_tool
+from .test_ollama import fake_ollama
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -2446,6 +2456,308 @@ def test_a_lemonade_error_ends_the_agent_reply(serve, tmp_path: Path) -> None:
     assert "NPU fell over" in chunks[-1]["error"]["message"]
 
 
+# -- reminders (#397) ---------------------------------------------------------------
+
+# Parts of what VS Code 1.151.1 sends: the system prompt of a chat in its agent
+# host, and the user's words as the agent host and its own chat send them.
+CHAT_PROMPT = {
+    "role": "system",
+    "content": "You are an AI assistant using Copilot SDK in VS Code. You help users "
+    "with software engineering tasks.",
+}
+STAMP = "<current_datetime>2026-12-23T12:49:57.529-05:00</current_datetime>\n\n"
+
+
+def by_the_host(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": f"{STAMP}{text}"}
+
+
+def by_the_extension(text: str) -> dict[str, Any]:
+    context = "<context>\nThe current date is 2026-12-23.\n</context>\n"
+    return {
+        "role": "user",
+        "content": f"{context}<userRequest>\n{text}\n</userRequest>",
+    }
+
+
+def remind(settings: Settings, text: str, minutes: float, every: str = "") -> bytes:
+    """Set a reminder due so many minutes from now; returns the file."""
+    at = reminders.now()
+    due = at + timedelta(minutes=minutes)
+    repeat = None
+    if every:
+        repeat = reminders.parse_repeat(f"{every} at {due:%H:%M}")
+        due = due.replace(second=0, microsecond=0)
+    reminders.add(settings.reminders_path, text, due, "", at, repeat)
+    return settings.reminders_path.read_bytes()
+
+
+def still_set(settings: Settings) -> list[str]:
+    return [r.text for r in reminders.pending(settings.reminders_path)]
+
+
+@pytest.mark.parametrize("mode", ["readonly", "auto"])
+@pytest.mark.parametrize("written", [by_the_host, by_the_extension])
+def test_a_due_reminder_shows_below_the_agents_reply(
+    serve, tmp_path: Path, mode: str, written: Callable[[str], dict[str, Any]]
+) -> None:
+    settings = agent_settings(tmp_path, permission_mode=mode)
+    remind(settings, "stretch", 0)
+    remind(settings, "feed the `cat`", -180)
+    remind(settings, "later", 60)
+    seen: list[dict] = []
+    log: list[str] = []
+    replies = in_turn(step("Hello."), step("Bye."))
+    client = serve(lemonade(replies, seen), log, settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, written("Hi.")]
+
+    first = said(ask_agent(client, messages=question))
+    text, late, now = first.split("\n\n")
+    assert text == "Hello."
+    assert late.startswith("> **Reminder:** `feed the 'cat' (due ")
+    assert now == "> **Reminder:** `stretch`"
+    assert still_set(settings) == ["later"]
+
+    # It comes back as part of the reply, and the model does not read it as its
+    # own words. The run is carried on all the same.
+    echo = {"role": "assistant", "content": first}
+    second = said(ask_agent(client, messages=[*question, echo, written("Bye.")]))
+    assert second == "Bye."
+    assert seen[1]["messages"][2] == {"role": "assistant", "content": "Hello."}
+    assert "stretch" not in json.dumps(seen[1]["messages"])
+    assert agent_log(log)[1].endswith("carrying on the conversation")
+
+
+def test_a_message_that_ends_in_an_image_shows_a_reminder_too(
+    serve, tmp_path: Path
+) -> None:
+    # The agent host sends the image after the question, without the time.
+    settings = agent_settings(tmp_path)
+    remind(settings, "stretch", 0)
+    client = serve(lemonade(step("A cat.")), settings=settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, *by_the_agent_host("What is this?", image_part())]
+    assert "<current_datetime>" not in json.dumps(question[-1])
+    shown = said(ask_agent(client, messages=question))
+    assert shown.endswith("> **Reminder:** `stretch`")
+    assert still_set(settings) == []
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"version": "1.0"},
+        {
+            "version": 1,
+            "reminders": [{"id": 1, "text": "x", "due": "0001-01-01T09:00"}],
+        },
+    ],
+    ids=["version", "date"],
+)
+def test_an_odd_reminders_file_does_not_end_the_reply_with_an_error(
+    broken: dict[str, Any], serve, tmp_path: Path
+) -> None:
+    # Written by hand. The answer is whole by then, and VS Code showed an error.
+    settings = agent_settings(tmp_path)
+    settings.home.mkdir()
+    settings.reminders_path.write_text(json.dumps(broken), encoding="utf-8")
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    response = ask_agent(client, messages=[CHAT_PROMPT, by_the_host("Hi.")])
+    assert said(response).startswith("Hello.")
+    assert '"finish_reason":"stop"' in response.text.replace(" ", "")
+    assert response.text.rstrip().endswith("[DONE]")
+
+
+def test_a_repeating_reminder_goes_on_after_it_shows_in_the_editor(
+    serve, tmp_path: Path
+) -> None:
+    settings = agent_settings(tmp_path)
+    remind(settings, "standup", 0, every="every day")
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, by_the_host("Hi.")]
+    shown = [said(ask_agent(client, messages=question)) for _ in range(2)]
+    assert shown == ["Hello.\n\n> **Reminder:** `standup`", "Hello."]
+    [left] = reminders.pending(settings.reminders_path)
+    assert left.due > reminders.now() and left.repeat is not None
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        # A title for the chat, as the agent host asks for one (recorded), and
+        # as the extension does.
+        {
+            "messages": [
+                {"role": "system", "content": "You are an expert in crafting titles."},
+                by_the_host(
+                    "Please write a brief title for the following request: Why does "
+                    "it say that it is using Copilot SDK in VS Code?"
+                ),
+            ]
+        },
+        {
+            "messages": [
+                {"role": "system", "content": "You are an expert in crafting titles."},
+                {"role": "user", "content": "Please write a brief title for: Hi."},
+            ]
+        },
+        # A summary of a long chat, whose own messages have the marks (recorded).
+        {
+            "messages": [
+                CHAT_PROMPT,
+                by_the_host("Hi."),
+                {"role": "assistant", "content": "Hello."},
+                {"role": "user", "content": "Please create a detailed summary of ..."},
+            ]
+        },
+        {
+            "messages": [
+                by_the_extension("Hi."),
+                {"role": "assistant", "content": "Hello."},
+                {
+                    "role": "user",
+                    "content": "Summarize the conversation history so far",
+                },
+            ]
+        },
+        # A script, which may show the reply to nobody.
+        {"messages": [{"role": "user", "content": "Hi."}]},
+        {"messages": [CHAT_PROMPT, by_the_host("Hi.")], "stream": False},
+        # Another model, which the editor chats with itself.
+        {"messages": [CHAT_PROMPT, by_the_host("Hi.")], "model": AGENT},
+    ],
+    ids=["host-title", "title", "host-summary", "summary", "script", "whole", "model"],
+)
+def test_a_reply_that_may_be_shown_to_nobody_takes_no_reminder(
+    serve, tmp_path: Path, request_fields: dict[str, Any]
+) -> None:
+    settings = agent_settings(tmp_path)
+    before = remind(settings, "stretch", -5)
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    response = ask_agent(client, **request_fields)
+    assert reply(response, request_fields.get("stream", True)) == "Hello."
+    assert settings.reminders_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("gone", ["before", "taken", "written"])
+def test_an_editor_that_has_gone_uses_up_no_reminder(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    settings = agent_settings(tmp_path)
+    remind(settings, "stretch", -5)
+    remind(settings, "standup", 0, every="every day")
+    before = json.loads(settings.reminders_path.read_text(encoding="utf-8"))
+    log: list[str] = []
+    client = serve(lemonade(step("Hello.")), log, settings, cwd=tmp_path)
+    request = json.dumps(
+        {
+            "model": "hearth-agent",
+            "stream": True,
+            "messages": [CHAT_PROMPT, by_the_host("Hi.")],
+        }
+    ).encode()
+    taken: list[int] = []
+    keep, take_due, write = Sessions.keep, reminders.take_due, Transcript.reminder
+    with socket.create_connection(
+        (client.base_url.host, client.base_url.port)
+    ) as editor:
+
+        def leave() -> None:
+            # All read: left unread, it would make the next write fail at once.
+            got = b""
+            while b"Hello." not in got:
+                got += editor.recv(4096)
+            editor.close()
+            time.sleep(0.05)
+
+        def keep_and_leave(*args: Any) -> None:
+            keep(*args)
+            if gone == "before":
+                leave()
+
+        def take_and_leave(*args: Any) -> list[reminders.Reminder]:
+            due = take_due(*args)
+            taken.append(len(due))
+            if gone == "taken":
+                leave()
+            return due
+
+        def write_and_leave(*args: Any) -> None:
+            write(*args)
+            if gone == "written":
+                leave()
+
+        monkeypatch.setattr(Sessions, "keep", keep_and_leave)
+        monkeypatch.setattr(reminders, "take_due", take_and_leave)
+        monkeypatch.setattr(Transcript, "reminder", write_and_leave)
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: "  the client stopped the reply" in log)
+    assert taken == ([] if gone == "before" else [2])
+    assert not [line for line in log if "Reminders:" in line]  # it is no error
+    # As they were, also for the watcher, and the repeat only once.
+    after = json.loads(settings.reminders_path.read_text(encoding="utf-8"))
+    entries = sorted(after["reminders"], key=lambda entry: entry["id"])
+    assert entries == before["reminders"]
+
+
+def test_the_chat_says_when_the_reminders_cannot_be_read(serve, tmp_path: Path) -> None:
+    settings = agent_settings(tmp_path)
+    settings.home.mkdir()
+    settings.reminders_path.write_text("{", encoding="utf-8")
+    log: list[str] = []
+    client = serve(lemonade(step("Hello.")), log, settings, cwd=tmp_path)
+    shown = said(ask_agent(client, messages=[CHAT_PROMPT, by_the_host("Hi.")]))
+    assert shown.startswith("Hello.\n\n> **Reminders:** `")
+    assert "is not valid JSON" in shown
+    assert turn_text("assistant", shown) == "Hello."
+    assert any("is not valid JSON" in line for line in log)
+
+
+def test_the_remind_tool_tells_the_editors_agent_where_it_shows(
+    serve, tmp_path: Path
+) -> None:
+    settings = agent_settings(tmp_path, permission_mode="auto")
+    seen: list[dict] = []
+    call = ("remind", {"when": "in 20 minutes", "text": "stretch"})
+    replies = in_turn(step("", call), step("Done."))
+    client = serve(lemonade(replies, seen), settings=settings, cwd=tmp_path)
+    shown = said(ask_agent(client))
+    answer = seen[1]["messages"][-1]["content"]
+    assert answer.endswith(f"(in 20 minutes): stretch\n{WHERE_IT_SHOWS}")
+    # The user reads it too, whole, whatever the model says of it, and it does
+    # not come back as the model's own words.
+    assert shown.endswith(f"stretch`  \n> ⎿ `{WHERE_IT_SHOWS}`  \n\nDone.")
+    assert turn_text("assistant", shown) == "Done."
+    assert still_set(settings) == ["stretch"]
+
+
+def test_a_reminder_below_step_lines_is_a_quote_of_its_own() -> None:
+    page, out = transcript()
+    page.text("Let me look.")
+    page.tool_start("write_file", "a.txt")
+    page.tool_end("write_file", "Not done.", ok=False)
+    page.refused = True
+    page.end_message()
+    page.finish("")
+    page.reminder("call ![the](https://example.com/x)\ndentist")
+    shown = "".join(out)
+    assert shown.endswith(
+        f"> {READ_ONLY_NOTE}\n\n"
+        "> **Reminder:** `call ![the](https://example.com/x) dentist`"
+    )
+    assert turn_text("assistant", shown) == "Let me look."
+    # The model's own words stay, also one in the same form further up.
+    for own in (
+        "> **Reminder:** buy milk",
+        "Put this in the README:\n\n> **Reminder:** `npm run build`\n\nThen commit.",
+    ):
+        assert turn_text("assistant", own) == own
+        below = f"{own}\n\n> **Reminder:** `tea`\n\n> **Reminder:** `stretch`"
+        assert turn_text("assistant", below) == own
+
+
 def transcript() -> tuple[Transcript, list[str]]:
     out: list[str] = []
     return Transcript(out.append, lambda thinking: None), out
@@ -2505,12 +2817,38 @@ def test_transcript_shows_each_fact_taken_out_of_memory() -> None:
     page.tool_end("bash", "one\nForgot: two", ok=True)
     assert "".join(out).splitlines() == [
         "> ⎿ `Remembered: Has a cat named Milo`  ",
-        "> `Forgot: Has a cat named 'Luna' (2026-12-01)`  ",
+        "> ⎿ `Forgot: Has a cat named 'Luna' (2026-12-01)`  ",
         "> ⎿ `Remembered: Has a dog` (+1 lines)  ",
         "> ⎿ `Forgot: Lives in Boston`  ",
-        "> `Forgot: Works at Acme`  ",
+        "> ⎿ `Forgot: Works at Acme`  ",
         "> ⎿ `one` (+1 lines)  ",
     ]
+    # None of it comes back as the model's own words.
+    assert turn_text("assistant", "".join(out)) == ""
+
+
+def test_the_lines_below_a_step_line_are_taken_out_of_what_the_model_reads() -> None:
+    # The model could take them for something it had written itself (#466).
+    page, out = transcript()
+    page.text("Let me look.")
+    page.tool_start("glob", "*.pdf")
+    cut = f"{CUT_SHORT}, before every file was looked at. What is not shown here ..."
+    page.tool_end("glob", f"No files matched.\n{cut}", ok=True)
+    page.tool_start("forget", "Boston, Acme")
+    page.tool_end("forget", "Forgot: Lives in Boston\nForgot: Works at Acme", ok=True)
+    page.tool_start("read_file", "a.txt")
+    page.tool_end("read_file", "Error: none", ok=False)
+    own = "> `Forgot: ` begins each line of the list.\n\n> Forgot: the milk"
+    page.text(own)
+    reply = "".join(out)
+    assert f"\n> ⎿ `{CUT_SHORT}, before every file was looked at.`  \n" in reply
+    assert turn_text("assistant", reply) == f"Let me look.\n\n{own}"
+    # An editor may take the spaces from the ends of lines, or the last line's end.
+    tidied = "\n".join(line.rstrip() for line in reply.splitlines())
+    assert turn_text("assistant", tidied) == f"Let me look.\n\n{own}"
+    page, out = transcript()
+    page.tool_end("glob", f"No files matched.\n{cut}", ok=True)
+    assert turn_text("assistant", "".join(out).rstrip()) == ""
 
 
 def test_transcript_parts_the_messages_of_one_reply() -> None:
@@ -2863,6 +3201,390 @@ def test_main_runs_serve(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert calls[0][1:] == ("127.0.0.1", 13315, None)
     assert calls[1] == ("x", "0.0.0.0", 8080, Path("/p"))
+
+
+# -- loading the model at the start (#396) ------------------------------------------
+
+
+@pytest.fixture
+def served(monkeypatch: pytest.MonkeyPatch) -> list[ProxyServer]:
+    """The servers that `hearth serve` ran: each sends the model one message,
+    and Ctrl-C ends it."""
+    ran: list[ProxyServer] = []
+
+    def one_message(server: ProxyServer) -> None:
+        ran.append(server)
+        hi = [{"role": "user", "content": "hi"}]
+        server.client.chat(hi, model=server.settings.model)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ProxyServer, "serve_forever", one_message)
+    return ran
+
+
+def lemonade_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        base_url="http://lemonade.test/v1", backend="lemonade", home=tmp_path / "home"
+    )
+
+
+def shown_by(ui: cli.TerminalUI) -> str:
+    assert isinstance(ui.out, io.StringIO)
+    return ui.out.getvalue()
+
+
+@pytest.mark.real_schema_tokens
+@pytest.mark.parametrize("backend", ["lemonade", "ollama"])
+@pytest.mark.parametrize(
+    "runs",
+    [("-p hi", "serve"), ("serve", "-p hi"), ("-p hi", "-p hi")],
+    ids=["chat then serve", "serve then chat", "chat twice"],
+)
+def test_serve_and_the_chat_ask_for_one_window_with_the_mcp_tools(
+    backend: str,
+    runs: tuple[str, str],
+    served: list[ProxyServer],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # The model is still loaded from the first run, so the second must ask for
+    # the window it has: on Ollama each request names one, and another window
+    # means another load.
+    asked: list[tuple[str, int | None]] = []
+    real = fake_ollama() if backend == "ollama" else fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(("/load", "/api/generate")):
+            body = json.loads(request.content)
+            size = body.get("ctx_size") or body["options"]["num_ctx"]
+            asked.append(("load", size))
+        elif path.endswith(("/chat/completions", "/api/chat")):
+            size = json.loads(request.content).get("options", {}).get("num_ctx")
+            asked.append(("chat", size))
+        return real.handle_request(request)
+
+    tools = [mcp_tool(tool=f"Tool{n}") for n in range(15)]
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "mcp.json").write_text('{"mcpServers": {"home": {"command": "x"}}}')
+    monkeypatch.setattr(
+        cli, "start_servers", lambda *args, **kwargs: (FakeBridge(tools), [])
+    )
+    monkeypatch.setenv("HEARTH_HOME", str(home))
+    monkeypatch.setenv("HEARTH_BACKEND", backend)
+    monkeypatch.setenv("HEARTH_BASE_URL", "http://model.test/v1")
+    monkeypatch.delenv("HEARTH_MODEL", raising=False)
+    connect, transport = cli.connect, httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        cli, "connect", lambda settings, _=None: connect(settings, transport)
+    )
+
+    for run in runs:
+        port = ["--port", "0"] if run == "serve" else []
+        code = cli.main([*run.split(" ", 1), *port, "--cwd", str(tmp_path)])
+        assert code == 0
+
+    settings = cli.build_settings(cli.parse_args([]))
+    cli.connect(settings).close()  # it sets the server's default budget
+    size = asked[0][1]
+    assert size is not None
+    # Each count of the schemas is rounded, so the sum is a token or two off.
+    assert abs(size - context_window(settings) - schema_tokens(tools)) <= 2
+    chat = ("chat", size if backend == "ollama" else None)
+    assert asked == [("load", size), chat, chat]
+    assert [server.context_tokens for server in served] == [size] * runs.count("serve")
+
+
+@pytest.mark.parametrize(
+    ("before", "loads_it"),
+    [(0, True), (9007, True), (31535, False)],
+    ids=["not loaded", "too small", "room enough"],
+)
+def test_serve_loads_the_model_by_the_rules_of_the_chat(
+    before: int, loads_it: bool, served: list[ProxyServer], tmp_path: Path
+) -> None:
+    settings = lemonade_settings(tmp_path)
+    needed = context_window(settings)
+    loaded = {settings.model: before} if before else {}
+    loads: list[dict[str, Any]] = []
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = fake_lemonade(loaded=loaded, loads=loads)
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
+    wanted = {"model_name": settings.model, "ctx_size": needed}
+    assert loads == ([wanted] if loads_it else [])
+    assert served[0].context_tokens == (needed if loads_it else before)
+    text = shown_by(ui)
+    line = f"Loading {settings.model} with a context window of {needed:,} tokens…\n"
+    assert (line in text) is loads_it
+    if loads_it:  # the URL is shown once the model is ready
+        assert text.index(line) < text.index("Chat Completions URL")
+
+
+@pytest.mark.parametrize(
+    ("chosen", "window"),
+    [(65536, 65536), (4096, None), (-1, None)],
+    ids=["bigger", "smaller", "automatic"],
+)
+def test_serve_keeps_a_bigger_window_that_the_user_set_in_lemonade(
+    chosen: int, window: int | None, served: list[ProxyServer], tmp_path: Path
+) -> None:
+    # An editor's requests go on as they are, and one that fitted Lemonade's
+    # window did not fit Hearth's own (#396). The chat cuts its own to fit.
+    settings = lemonade_settings(tmp_path)
+    loads: list[dict[str, Any]] = []
+    real = fake_lemonade(loads=loads)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/options"):
+            return httpx.Response(200, json={"effective": {"ctx_size": chosen}})
+        return real.handle_request(request)
+
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = httpx.MockTransport(handler)
+    code = cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+    assert code == 0
+    wanted = window or context_window(settings)
+    assert [load["ctx_size"] for load in loads] == [wanted]
+    assert served[0].context_tokens == wanted
+    client = LemonadeClient("http://lemonade.test/v1", transport=transport)
+    client.load(settings.model, 9007)
+    cli.load_or_warn(client, settings, ui)
+    assert loads[-1]["ctx_size"] == context_window(settings)
+
+
+def test_a_failed_load_names_the_window_it_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ProxyServer, "serve_forever", lambda self: None)
+    real = fake_lemonade(load_error="not enough memory")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/options"):
+            return httpx.Response(200, json={"effective": {"ctx_size": 65536}})
+        return real.handle_request(request)
+
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = httpx.MockTransport(handler)
+    settings = lemonade_settings(tmp_path)
+    cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+    text = " ".join(shown_by(ui).split())
+    assert "with a context window of 65,536 tokens: Lemonade returned" in text
+
+
+def test_serve_goes_on_without_a_model_it_cannot_ask_for(
+    served: list[ProxyServer], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HEARTH_MODEL set by a script with Windows' line endings. The editor sends
+    # a name of its own, but Hearth ended before it served anything.
+    windows: list[int] = []
+    monkeypatch.setattr(
+        ProxyServer, "serve_forever", lambda self: windows.append(self.context_tokens)
+    )
+    settings = lemonade_settings(tmp_path)
+    settings.model = "Qwen3.5-4B-NPU\r"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    code = cli.serve(settings, ui, "127.0.0.1", 0, fake_lemonade(), cwd=tmp_path)
+    assert code == 0 and windows == [32768]
+    assert "Could not load 'Qwen3.5-4B-NPU\\r': Invalid non-printable" in shown_by(ui)
+
+
+def test_what_is_not_there_is_said_and_the_rest_is_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    windows: list[int] = []
+    monkeypatch.setattr(
+        ProxyServer, "serve_forever", lambda self: windows.append(self.context_tokens)
+    )
+    settings = lemonade_settings(tmp_path)
+    settings.model = "Qwen3-9B-NPU"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = fake_lemonade(load_error="model not found")
+    code = cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+    assert code == 0 and windows == [32768]
+    text = shown_by(ui)
+    assert "Could not load Qwen3-9B-NPU: " in text and "will choose" not in text
+
+
+def test_a_failed_load_on_ollama_says_what_happens_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each request names its window there: Ollama does not choose one.
+    monkeypatch.setattr(ProxyServer, "serve_forever", lambda self: None)
+    real = fake_ollama()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/generate":
+            return httpx.Response(500, json={"error": "requires more system memory"})
+        return real.handle_request(request)
+
+    settings = Settings(
+        base_url="http://ollama.test:11434",
+        backend="ollama",
+        model="gpt-oss:20b",
+        home=tmp_path / "home",
+    )
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = httpx.MockTransport(handler)
+    code = cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+    text = " ".join(shown_by(ui).split())
+    assert code == 0 and "requires more system memory" in text
+    assert "Each message asks for it again with that window. `hearth --doctor`" in text
+    assert "will choose" not in text
+
+
+def test_what_the_load_raises_comes_out_of_the_wait() -> None:
+    # Lost on the load's own thread, it left `hearth serve` waiting for ever.
+    def fails() -> None:
+        raise ValueError("odd")
+
+    with pytest.raises(ValueError, match="odd"):
+        cli.until_ctrl_c(fails)
+    given = cli.until_ctrl_c(lambda: threading.current_thread().daemon)
+    assert given, "Python waits for any other thread when Hearth ends"
+
+
+@pytest.mark.parametrize("fails", ["the load", "every request"])
+def test_serve_goes_on_when_the_load_fails(
+    fails: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = lemonade_settings(tmp_path)
+    real = fake_lemonade(load_error="not enough memory")
+    answered: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Gone once connect() has found it.
+        if fails == "every request" and answered:
+            raise httpx.ConnectError("refused")
+        answered.append(request.url.path)
+        return real.handle_request(request)
+
+    windows: list[int] = []
+    monkeypatch.setattr(
+        ProxyServer, "serve_forever", lambda self: windows.append(self.context_tokens)
+    )
+    ui, chat = (cli.TerminalUI(out=io.StringIO(), color=False) for _ in range(2))
+    transport = httpx.MockTransport(handler)
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
+    assert windows == [32768]
+    # The chat's own warning, whole.
+    client = LemonadeClient("http://lemonade.test/v1", transport=transport)
+    cli.load_or_warn(client, settings, chat)
+    warning = shown_by(chat)
+    said = " ".join(warning.split())
+    assert "Could not load Qwen3.5-4B-NPU with a context window of" in said
+    assert "Lemonade will choose the window when the model loads." in said
+    assert shown_by(ui).startswith(warning)
+
+
+def test_a_taken_port_is_found_before_the_model_loads(tmp_path: Path) -> None:
+    loads: list[dict[str, Any]] = []
+    settings = lemonade_settings(tmp_path)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = fake_lemonade(loads=loads)
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        code = cli.serve(settings, ui, "127.0.0.1", port, transport, cwd=tmp_path)
+    assert code == 1 and loads == []
+    assert shown_by(ui).startswith(f"Cannot listen on 127.0.0.1:{port}")
+
+
+@pytest.fixture
+def made(monkeypatch: pytest.MonkeyPatch) -> list[ProxyServer]:
+    """The servers that `hearth serve` makes, from before the model loads."""
+    made: list[ProxyServer] = []
+
+    class Noted(ProxyServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(cli, "ProxyServer", Noted)
+    return made
+
+
+def test_a_request_during_the_load_is_answered_after_it(
+    made: list[ProxyServer], tmp_path: Path
+) -> None:
+    order: list[str] = []
+    loading, go_on = threading.Event(), threading.Event()
+    real = fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/load"):
+            loading.set()
+            go_on.wait(10)
+            order.append("loaded")
+        elif request.url.path.endswith("/chat/completions"):
+            order.append("asked")
+        return real.handle_request(request)
+
+    settings = lemonade_settings(tmp_path)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = httpx.MockTransport(handler)
+    command = threading.Thread(
+        target=cli.serve,
+        args=(settings, ui, "127.0.0.1", 0, transport, tmp_path),
+        daemon=True,
+    )
+    command.start()
+    try:
+        assert loading.wait(10)
+        with (
+            httpx.Client(base_url=made[0].url, trust_env=False, timeout=10) as client,
+            concurrent.futures.ThreadPoolExecutor() as pool,
+            contextlib.ExitStack() as held,
+        ):
+            # There is room for more than the 5 that wait by default.
+            for _ in range(8):
+                address = made[0].server_address[:2]
+                held.enter_context(socket.create_connection(address, timeout=1))
+            reply = pool.submit(ask, client)
+            with pytest.raises(TimeoutError):  # neither refused nor answered
+                reply.result(0.3)
+            go_on.set()
+            message = reply.result(10).json()["choices"][0]["message"]
+        assert message["content"] == "Hello from the NPU"
+        assert order == ["loaded", "asked"]
+    finally:
+        go_on.set()
+        if made:
+            made[0].shutdown()
+        command.join(10)
+
+
+def test_ctrl_c_ends_serve_while_the_model_loads(
+    served: list[ProxyServer], made: list[ProxyServer], tmp_path: Path
+) -> None:
+    # Pressed during the wait for Lemonade's answer, which on Windows nothing
+    # wakes: waited for directly, Hearth would end once the model had loaded.
+    real = fake_lemonade()
+    answer = threading.Event()
+    ended: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/load"):
+            # From another thread, so that it comes in the middle of the wait.
+            threading.Timer(0.1, _thread.interrupt_main).start()
+            try:
+                answer.wait(10)
+            finally:
+                ended.append("the load")
+        return real.handle_request(request)
+
+    settings = lemonade_settings(tmp_path)
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    transport = httpx.MockTransport(handler)
+    code = uninterrupted(
+        lambda: cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path)
+    )
+    still_loading = not ended
+    answer.set()
+    assert code == 0 and still_loading and served == []
+    assert shown_by(ui).endswith("tokens…\nStopped.\n")
+    assert made[0].socket.fileno() == -1  # it no longer listens
 
 
 @pytest.mark.parametrize("port", ["99999", "-1", "http"])

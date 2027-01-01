@@ -144,7 +144,8 @@ nothing to go on with. With `hearth -c -p "request"` it is saved, and
 something else than what the command shows. The same goes, outside quotes, for a
 parenthesis or a `<` with no space before it. A command with two backslashes in a
 row is asked about too, though bash gets both of them.
-`ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine.
+`ls ~`, `ls *.py`, `grep 'foo$' x` and `wc -l < a.txt` are fine. So is a `|`, a `;`
+or a `&&` in quotes, as in `grep -E "(a|b)" x`. A `>` or a single `&` asks even there.
 Reading from bash's `/dev/tcp` or `/dev/udp` asks, because it connects to another
 computer. So does a word that starts with a wildcard, as in `rg TODO *.py`, for
 `rg`, `find`, `git`, `tree`, `file` and `date`: they have options that write or
@@ -208,8 +209,9 @@ in Git Bash a backslash alone or `\\?\C:\`), also with other names beside it,
 `\\.\PhysicalDrive0` on Windows), with the device quoted or not
 (a command that only reads, such as
 `grep mkfs notes.txt`, or one that writes to `/dev/null`, `/dev/stderr`, a
-terminal or Git Bash's `/dev/clipboard`, is not), but that list is a
-last-resort safety net, not a sandbox:
+terminal or Git Bash's `/dev/clipboard`, is not; `grep -E "mkfs|dd" notes.txt`,
+with a `|` in its quotes, still is), but that list is a last-resort safety net, not
+a sandbox:
 use `auto` only in folders you can afford to lose.
 
 **Commands on Windows.** Run natively on Windows, the `bash` tool uses
@@ -227,7 +229,9 @@ WSL, started from Windows, a command can have about 32,000 characters, and on
 Linux itself about 131,000. The model is told when a longer one did not run, and to
 use `write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
 another charset, such as `en_US`, Git Bash is started with `en_US.UTF-8`, so that it
-finds a file such as `Café.txt`.
+finds a file such as `Café.txt`. In WSL and on Linux, a command with a letter outside
+ASCII runs in `C.UTF-8` if the locale's charset is one such as GBK or Shift JIS: bash
+would take some of its letters and the characters after them for others.
 
 `glob`, `grep`, `replace_in_files` and `read_file` print paths inside the
 working folder with `/`, as `pkg/b.py`, so the model can copy one into a
@@ -302,8 +306,10 @@ named pipe can wait forever (#461), and `grep` names them in its result.
 **Large folders.** `glob` and `grep` stop after 20 seconds, for example when they
 look in your whole home folder, and give what they found so far (#426). The result
 says that it is not complete, so that the model doesn't tell you that a file doesn't
-exist, and to name a smaller folder. Files in the folder itself come first and those in
-hidden folders last, `AppData` on Windows too.
+exist, and to name a smaller folder. You see that too, in a line below the first one of
+the result (#466). A model that makes the same search again and again while it runs out
+of time is stopped after four, also when each finds a little more (#465). Files in the
+folder itself come first and those in hidden folders last, `AppData` on Windows too.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps
@@ -341,7 +347,10 @@ tables and Excel cells are separated by tabs, sheet by sheet. Excel dates,
 times and percentages read as `2027-01-01`, `14:30` and `19%`, whatever format
 the cell shows them in, and hours added up can pass 24, as in `37:30`. Other
 numbers read as Excel stores them, without their currency or rounding. These
-files can be up to 50 MB.
+files can be up to 50 MB. Each is read in a process of its own, which is
+stopped when it takes over 60 seconds or 3 GB of memory, and a text of over
+64 MB or 5 million lines is refused. `read_file` then says so, and Hearth goes
+on.
 
 - **Word, Excel and PowerPoint** need nothing extra.
 - **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.
@@ -411,6 +420,8 @@ else's text](MCP-Servers#after-someone-elses-text).
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 It is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+Only its first 4,000 characters are used, and fewer on the NPU when there is no
+room for them (see [Running on the NPU](Running-on-the-NPU)).
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time. After the date it lists the
@@ -619,6 +630,14 @@ mode; listing them does not.
 - **In a session.** Reminders that came due while Hearth was closed show when
   it starts. One that comes due during a session shows once the current
   reply has finished, before the next prompt.
+- **In VS Code.** One that came due shows below the next reply of
+  `hearth-agent`, wherever it was set (see [VS Code](VS-Code#agent-work-in-the-editor),
+  #397).
+- **With `hearth -p`.** It shows no reminders and leaves them for the next
+  session, as a script would use them up.
+- **Set where no chat in the terminal is open.** With `-p` and in VS Code, if the
+  watcher isn't running, a line below the call says where the reminder will show:
+  in the next chat in a terminal, or below `hearth-agent`'s next reply in VS Code.
 - **With Hearth closed.** `hearth reminders --watch` is a small process with
   no model: it sleeps until a reminder is due, then shows it as a desktop
   notification (`notify-send` on Linux, `osascript` on macOS, a toast through
