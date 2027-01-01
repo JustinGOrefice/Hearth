@@ -1500,13 +1500,14 @@ def until_ctrl_c[T](call: Callable[[], T]) -> T:
     def run() -> None:
         try:
             result.set_result(call())
-        except BaseException as exc:  # noqa: BLE001 - raised where it is waited for
+        except Exception as exc:  # noqa: BLE001 - raised where it is waited for
             result.set_exception(exc)
 
-    threading.Thread(target=run, daemon=True).start()
-    while not concurrent.futures.wait([result], timeout=0.1).done:
-        pass
-    return result.result()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.1)
+    return result.result(0)
 
 
 # MCP schemas past this many tokens get a warning at startup: on the NPU,

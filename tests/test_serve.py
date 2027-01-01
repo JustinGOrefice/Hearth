@@ -3219,7 +3219,7 @@ def test_a_request_during_the_load_is_answered_after_it(
         assert order == ["loaded", "asked"]
     finally:
         go_on.set()
-        if wait_for(lambda: made):
+        if made:
             made[0].shutdown()
         command.join(10)
 
