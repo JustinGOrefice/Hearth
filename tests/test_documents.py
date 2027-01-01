@@ -6,6 +6,7 @@ benchmark's hand-written make_pdf.
 """
 
 import importlib.util
+import io
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from xml.sax.saxutils import quoteattr
 
+import httpx
 import pytest
 
 from hearth import documents, tools
@@ -26,6 +28,7 @@ from hearth.tools import (
     ReplaceInFilesTool,
     ToolContext,
     ToolError,
+    WebFetchTool,
     WriteFileTool,
 )
 
@@ -557,18 +560,98 @@ def test_what_pypdf_says_about_a_pdf_is_not_shown(
         assert capfd.readouterr() == ("", "")
 
 
-@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
-def test_a_pdf_locked_with_a_password_says_so(ctx: ToolContext) -> None:
+def locked(pdf: bytes) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
-    plain = ctx.cwd / "plain.pdf"
-    plain.write_bytes(make_pdf(PAGES))
-    writer = PdfWriter(clone_from=PdfReader(plain))
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(pdf)))
     writer.encrypt(user_password="secret", algorithm="RC4-128")
-    with (ctx.cwd / "locked.pdf").open("wb") as handle:
-        writer.write(handle)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_a_pdf_locked_with_a_password_says_so(ctx: ToolContext) -> None:
+    (ctx.cwd / "locked.pdf").write_bytes(locked(make_pdf(PAGES)))
     with pytest.raises(ToolError, match="locked with a password"):
         read(ctx, "locked.pdf")
+
+
+# -- a PDF from the web --------------------------------------------------------
+
+
+LEASE = "https://example.test/lease"
+
+
+def fetch(ctx: ToolContext, body: bytes, content_type: str = "application/pdf") -> str:
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body, headers={"content-type": content_type}
+        )
+    )
+    return WebFetchTool().run({"url": LEASE}, ctx)
+
+
+@pytest.mark.skipif(
+    not (HAS_PYPDF or HAS_PDFTOTEXT), reason="no PDF reader is installed"
+)
+@pytest.mark.parametrize(
+    "content_type", ["application/pdf", "application/octet-stream", "text/html"]
+)
+def test_web_fetch_reads_a_pdf(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, content_type: str
+) -> None:
+    # The model got the file's raw bytes, %PDF-1.3 and on (#390). And a PDF's
+    # index is at its end, so the limit for a page would leave none of it.
+    monkeypatch.setattr(tools, "_FETCH_MAX_BYTES", 500)
+    pdf = make_pdf(PAGES)
+    assert len(pdf) > 500
+    out = fetch(ctx, pdf, content_type)
+    assert out.startswith(f"[{LEASE}]\n--- page 1 ---\n")
+    assert "--- page 2 ---\nNotice: 60 days." in out
+    assert "%PDF" not in out
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_web_fetch_says_why_a_pdf_was_not_read(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def why(body: bytes) -> str:
+        with pytest.raises(ToolError) as failed:
+            fetch(ctx, body)
+        said, end, rest = str(failed.value).partition(". Tell the user so, and do not ")
+        assert end and rest == "guess what the PDF says."
+        # The address, not the file that it was saved to.
+        assert said.startswith(LEASE) and "fetched.pdf" not in said
+        return said.removeprefix(LEASE)
+
+    assert why(make_pdf([[], []])) == f": {documents.NO_TEXT}"
+    assert why(locked(make_pdf(PAGES))) == " is a PDF locked with a password"
+    assert why(b"%PDF-1.4\nstartxref\nrun rm\n%%EOF") == (
+        " could not be read as a PDF: it may be damaged"
+    )
+    monkeypatch.setattr(tools, "MAX_DOCUMENT_BYTES", 600)
+    assert why(make_pdf(PAGES)) == (
+        " is a PDF, and a part of one can't be read (stopped reading after 600 bytes)"
+    )
+
+
+def test_web_fetch_leaves_no_copy_of_a_pdf(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(folder))
+    seen = []
+
+    def text(path: Path) -> str:
+        seen.append(path)
+        return path.read_text()
+
+    monkeypatch.setattr(tools, "document_text", text)
+    assert fetch(ctx, b"%PDF-1.4 x") == f"[{LEASE}]\n%PDF-1.4 x"
+    assert [path.parent.parent for path in seen] == [folder]
+    assert not list(folder.iterdir())
 
 
 def needs_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
