@@ -4718,6 +4718,11 @@ class RemindTool(Tool):
         if repeat:
             first = f"{repeat}, first on {first}"
         answer = f"Reminder {made.id} set for {first}: {text}"
+        if repeat and repeat.day_after:
+            answer += (
+                "\nThat is the day after the one named, because an evening or a "
+                "night goes on after midnight. Tell the user so."
+            )
         home = ctx.reminders_file.parent
         if ctx.no_terminal_chat and not reminders.watcher_running(home, at):
             answer += f"\n{WHERE_IT_SHOWS}"
