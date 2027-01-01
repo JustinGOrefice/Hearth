@@ -45,6 +45,7 @@ from mcp import Client, StdioServerParameters
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import (
+    ConnectionClosedError,
     MCPDeprecationWarning,
     MCPError,
     SessionNotFoundError,
@@ -116,6 +117,8 @@ class _Call:
     answers: list[int] = field(default_factory=list)
     # And of the last answer to anything that was asked for it.
     last: int = 0
+    # Whether it was sent, and has not been refused with an HTTP 3xx or 4xx.
+    may_have_run: bool = False
 
     @property
     def not_run(self) -> bool:
@@ -371,7 +374,8 @@ class McpBridge:
             return self._run(self._call(state, call, args, listed), timeout, call)
         except _Deadline:
             raise CallError(
-                f"{server} did not answer within {timeout:g} seconds"
+                f"{server} did not answer within {timeout:g} seconds",
+                call.may_have_run,
             ) from None
 
     def not_running(self, server: str) -> str | None:
@@ -680,7 +684,10 @@ class McpBridge:
             auth=auth,
             timeout=httpx2.Timeout(config.timeout, connect=10.0),
             follow_redirects=True,
-            event_hooks={"response": [functools.partial(_note_answer, state)]},
+            event_hooks={
+                "request": [_note_sending],
+                "response": [functools.partial(_note_answer, state)],
+            },
         ) as http:
             transport = streamable_http_client(config.url, http_client=http)
             async with Client(transport, **common) as client:
@@ -850,6 +857,8 @@ class McpBridge:
         _SERVER.set(state.config.name)
         token = _CALL.set(call)
         state.calls.append(call)
+        # A program gets it at once. For a server on the web, see _note_sending.
+        call.may_have_run = bool(state.config.command)
         try:
             result = await client.call_tool(tool, args)
             state.tries, state.next_try = 0, 0.0  # it works
@@ -865,7 +874,8 @@ class McpBridge:
                     ) from None
                 raise CallError(
                     f"the MCP server {name} lost its session after it was asked to "
-                    f"run {tool}, which may have run: check before calling it again"
+                    f"run {tool}",
+                    may_have_run=True,
                 ) from None
             if self.ask is None and _wants_an_answer(exc):
                 raise CallError(
@@ -888,20 +898,29 @@ class McpBridge:
                     with self._lock:
                         self.version += 1
                 if state.error == str(LoginNeeded(name)):
-                    raise CallError(f"the MCP server {name} {state.error}") from None
+                    raise CallError(
+                        f"the MCP server {name} {state.error}", call.may_have_run
+                    ) from None
                 said = f"the MCP server {name} stopped during the call"
                 if state.error != "it stopped":
                     said += f": {state.error_for_model}"
-                raise CallError(said) from None
+                raise CallError(said, call.may_have_run) from None
+            if isinstance(exc, ConnectionClosedError) or str(exc) == _ERROR_PAGE:
+                # In the SDK's words: the answer did not come, as when a proxy
+                # waits for less time than Hearth does.
+                raise CallError(str(exc), call.may_have_run) from None
             if exc.code not in _SDK_CODES:
                 raise ToolError(str(exc)) from None
             if said := _in_own_words(str(exc), state.config):
-                raise CallError(f"{state.config.name} gave no result: {said}") from None
+                raise CallError(
+                    f"{state.config.name} gave no result: {said}", call.may_have_run
+                ) from None
             raise ToolError(_without_values(str(exc), state.config)) from None
         except ValidationError as exc:  # its text quotes the answer
             raise CallError(
                 f"{state.config.name} gave no result: the answer was not a tool's "
-                f"result ({_kinds(exc)})"
+                f"result ({_kinds(exc)})",
+                call.may_have_run,
             ) from None
         finally:
             state.calls.remove(call)
@@ -996,6 +1015,32 @@ def _settle(reply: asyncio.Future[FormAnswer], answer: FormAnswer) -> None:
         reply.set_result(answer)
 
 
+async def _is_call(request: httpx2.Request) -> bool | None:
+    """Whether a request is the call of a tool itself, or None if it cannot be read."""
+    try:
+        # Read, as the request that follows a redirect is made from a stream.
+        message = json.loads(await request.aread())
+    except ValueError:  # a renewal of the sign-in, which is a form
+        return False
+    except Exception:  # noqa: BLE001 - an error here would end the connection
+        return None
+    return isinstance(message, dict) and message.get("method") == "tools/call"
+
+
+async def _note_sending(request: httpx2.Request) -> None:
+    """Have a tool's call note when it goes out: not before Hearth is signed in and
+    connected."""
+    call = _CALL.get()
+    if call is None or request.method != "POST" or await _is_call(request) is False:
+        return
+
+    async def note(event: str, _: object) -> None:
+        if event.endswith("send_request_headers.started"):
+            call.may_have_run = True
+
+    request.extensions["trace"] = note
+
+
 async def _note_answer(state: ServerState, response: httpx2.Response) -> None:
     """Keep the HTTP status of a server's answer, for a tool's call with it."""
     request = response.request
@@ -1004,16 +1049,12 @@ async def _note_answer(state: ServerState, response: httpx2.Response) -> None:
     state.http_status = response.status_code
     if (call := _CALL.get()) is not None:
         call.last = response.status_code
-        try:
-            # Read, as the request that follows a redirect is made from a stream.
-            message = json.loads(await request.aread())
-        except ValueError:  # a renewal of the sign-in, which is a form
-            return
-        except Exception:  # noqa: BLE001 - an error here would end the connection
+        is_call = await _is_call(request)
+        if is_call is None:
             call.answers.append(0)  # so it is not certain that it was not run
-            return
-        if isinstance(message, dict) and message.get("method") == "tools/call":
+        elif is_call:
             call.answers.append(response.status_code)
+            call.may_have_run = not 300 <= response.status_code < 500
 
 
 def _schema_of(tool: str, state: ServerState) -> dict[str, Any] | None:
@@ -1269,6 +1310,8 @@ def _closest(name: str, offered: list[str]) -> str | None:
 # The SDK's errors that go on to give what the browser came back with, which
 # anything that can reach the listener may have written.
 _REDIRECT_ERRORS = ("State parameter mismatch", "Authorization response iss mismatch")
+# What the SDK says of an HTTP error that came with no MCP message.
+_ERROR_PAGE = "Server returned an error response"
 # The codes of the errors that the SDK makes up from what a server sent.
 _SDK_CODES = (mcp_types.INVALID_REQUEST, mcp_types.PARSE_ERROR)
 # The SDK's errors that quote the address a server gave. That can hold the value

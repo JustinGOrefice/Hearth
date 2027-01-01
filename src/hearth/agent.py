@@ -811,6 +811,12 @@ REPEATED_FAILURE = (
     "You already made this exact call and it failed. Do not repeat it: change "
     "the arguments, use another tool, or tell the user what is blocking you."
 )
+# In its place for a call whose server gave no result: with other arguments, it may
+# send a second message (#517). No model has been run with these words.
+REPEATED_UNSURE = (
+    "You already made this exact call and it may have run. Do not repeat it: check "
+    "with another tool, or tell the user that you do not know whether it did."
+)
 # Added to a result when the call is made for the third time in a turn with
 # nothing changed. Reading a file once more before editing it is ordinary and
 # gets no remark. The wording must not suggest the task is over: a model told
@@ -1074,8 +1080,9 @@ class Agent:
     # Tokens that the tools' schemas took when the user was last told that the
     # window has no room for them.
     _room_told: int = field(default=0, init=False, repr=False)
-    # Failed calls this turn, as name and arguments, to point out repeats.
-    _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
+    # Failed calls this turn, as name and arguments, to point out repeats: each
+    # with what to say of one.
+    _failed_calls: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     # Per call counted in _in_a_row when it fails: the kind of its last failure,
     # and how many times this turn it has failed so since it last worked. Two
     # calls that fail in turn, or a failing one with another call in between,
@@ -1122,11 +1129,12 @@ class Agent:
     # The servers that refused a call that acts this turn and have a tool
     # that only reads, until the reply after one of those has worked: their
     # tools that act wait until then (LOOKED_INSTEAD). Each with those of its
-    # tools that fit the refused call (readers_for). And the servers
+    # tools that fit the refused call (readers_for), and whether it gave no
+    # result for that call rather than refuse it (_held). And the servers
     # looked at in the reply whose calls are running, by Hearth or by the
     # model: a server leaves _look_first only when that reply's calls are
     # done (LOOK_ABOVE).
-    _look_first: dict[str, list[McpTool]] = field(
+    _look_first: dict[str, tuple[list[McpTool], bool]] = field(
         default_factory=dict, init=False, repr=False
     )
     _looked: set[str] = field(default_factory=set, init=False, repr=False)
@@ -1996,15 +2004,16 @@ class Agent:
             # can be someone else's: mcp-server-fetch quotes a site's whole
             # robots.txt. Which errors do is not known, so every one counts.
             self._took_in(tool)
+            unsure = isinstance(exc, CallError) and exc.may_have_run
             if (
                 isinstance(tool, McpTool)
                 and not tool.read_only
                 and not _MISBUILT.search(str(exc))
             ):
-                self._hold_acts(tool)
+                self._hold_acts(tool, unsure)
             text = str(exc)
             own, quoted = (text, "") if isinstance(exc, CallError) else ("", text)
-            failed = self._fail_run(call, "tool-error", tool, own, quoted)
+            failed = self._fail_run(call, "tool-error", tool, own, quoted, unsure)
             if isinstance(tool, McpTool):
                 # If its server stopped, why, in full: only the start of the
                 # error is shown, and `-p` has no next message to say it at.
@@ -2358,12 +2367,19 @@ class Agent:
         if isinstance(tool, McpTool) and tool.outside_text and not self.outside_from:
             self.outside_from = tool.name
 
-    def _hold_acts(self, tool: McpTool) -> None:
+    def _hold_acts(self, tool: McpTool, unsure: bool) -> None:
         """Hold back the tools that act of the server that refused a call to
         this one, if it has tools that only read, until the reply after one of
-        those has worked (LOOKED_INSTEAD, LOOK_ABOVE)."""
+        those has worked (LOOKED_INSTEAD, LOOK_ABOVE). unsure: it gave no result
+        for the call, and may have run it."""
         if readers := self._readers(tool.server):
-            self._look_first[tool.server] = readers_for(tool, readers)
+            self._look_first[tool.server] = readers_for(tool, readers), unsure
+
+    def _held(self, text: str, server: str, **given: str) -> str:
+        """LOOKED_INSTEAD, LOOK_ABOVE or LOOK_FIRST, as it is for this server."""
+        if self._look_first[server][1]:
+            text = text.replace("refused", "gave no result for")
+        return text.format(server=server, **given)
 
     def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
         """Answer a call held back until the model has looked with a look:
@@ -2374,7 +2390,7 @@ class Agent:
         failed call, if no look works.
 
         The look runs without asking, as a tool listed as read_only does."""
-        fit = self._look_first[tool.server]
+        fit, _ = self._look_first[tool.server]
 
         def taken(reader: McpTool) -> dict[str, Any]:
             takes = reader.parameters.get("properties")
@@ -2409,8 +2425,9 @@ class Agent:
             # failed calls nor counts in it, so a model that goes on guessing
             # after it is still stopped.
             self._last_call, self._in_a_row = None, 0
-            note = LOOKED_INSTEAD.format(
-                server=tool.server,
+            note = self._held(
+                LOOKED_INSTEAD,
+                tool.server,
                 reader=reader.name,
                 given=json.dumps(given, ensure_ascii=False) if given else "nothing",
             )
@@ -2425,8 +2442,9 @@ class Agent:
             if reader.outside_text:
                 return f"{note}\n{mark_outside(reader.name, result, note_tag())}"
             return text
-        look = LOOK_FIRST.format(
-            server=tool.server,
+        look = self._held(
+            LOOK_FIRST,
+            tool.server,
             readers=" or ".join(
                 f"{r.name} (it needs {' and '.join(needs)})"
                 if (needs := r.lacks({}))
@@ -2443,15 +2461,20 @@ class Agent:
         Not a failed call, as a call answered with a look is not: the model
         could not have known better when it wrote it."""
         self._last_call, self._in_a_row = None, 0
-        text = LOOK_ABOVE.format(server=tool.server)
+        text = self._held(LOOK_ABOVE, tool.server)
         self.ui.tool_end(tool.name, text, ok=False)
         return text
 
     def _fail(
-        self, call: ToolCall, kind: str, result: str, tool: Tool | None = None
+        self,
+        call: ToolCall,
+        kind: str,
+        result: str,
+        tool: Tool | None = None,
+        unsure: bool = False,
     ) -> str:
         """tool: the tool the call was for, when the call got as far as its
-        arguments being checked, asked about or run."""
+        arguments being checked, asked about or run. unsure: it may have run."""
         error = result
         key = call.name + " " + (call.raw_arguments or json.dumps(call.arguments,
                                                                    sort_keys=True))  # fmt: skip
@@ -2462,9 +2485,11 @@ class Agent:
         # A cut-off call that came with none of its text (Ollama's error names
         # only the tool) cannot be told from the one before it.
         unseen = call.cut_off and not (call.raw_arguments or call.arguments)
-        if key in self._failed_calls and not unseen:
-            result += f"\n{REPEATED_FAILURE}"
-        self._failed_calls.add(key)
+        again = key in self._failed_calls and not unseen
+        if unsure or key not in self._failed_calls:
+            self._failed_calls[key] = REPEATED_UNSURE if unsure else REPEATED_FAILURE
+        if again:
+            result += f"\n{self._failed_calls[key]}"
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
             self._failing.append((tool, text, bool(_MISBUILT.search(result))))
@@ -2498,7 +2523,13 @@ class Agent:
         return result
 
     def _fail_run(
-        self, call: ToolCall, kind: str, tool: Tool, own: str, quoted: str
+        self,
+        call: ToolCall,
+        kind: str,
+        tool: Tool,
+        own: str,
+        quoted: str,
+        unsure: bool = False,
     ) -> str:
         """_fail for a call that was run, whose error is `own`, in Hearth's words,
         and then `quoted`. For an MCP tool that brings text someone else wrote,
@@ -2506,7 +2537,7 @@ class Agent:
         result (#495). web_fetch's errors quote nothing. The user sees the error
         as it came."""
         error = f"Error: {own}{quoted}"
-        failed = self._fail(call, kind, error, tool)
+        failed = self._fail(call, kind, error, tool, unsure)
         if not (quoted and isinstance(tool, McpTool) and tool.outside_text):
             return failed
         marked = mark_outside(tool.name, quoted, note_tag())

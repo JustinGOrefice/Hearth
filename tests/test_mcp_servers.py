@@ -273,8 +273,12 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
 ) -> None:
     with bridge_for(stdio(), home=home) as bridge:
         version = bridge.version
-        with pytest.raises(CallError, match="stopped during the call"):
+        with pytest.raises(CallError) as failed:
             bridge.list_tools()["t_die"].run({}, ctx)
+        assert str(failed.value) == (
+            "the MCP server t stopped during the call. t_die may have run: check "
+            "before calling it again"
+        )
         assert bridge.version > version
         assert bridge.list_tools() == {}
         assert bridge.take_notices() == [
@@ -433,8 +437,12 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
 def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) -> None:
     with bridge_for(stdio(timeout=1), home=home) as bridge:
         slow = bridge.list_tools()["t_slow"]
-        with pytest.raises(CallError, match="did not answer within 1 seconds"):
+        with pytest.raises(CallError) as failed:
             slow.run({"seconds": 30}, ctx)
+        assert str(failed.value) == (
+            "t did not answer within 1 seconds. t_slow may have run: check before "
+            "calling it again"
+        )
         # The server goes on answering, within the usual limit: on a busy
         # laptop one answer can take more than the 1 s the slow call had.
         bridge.servers["t"].config.timeout = CALL_TIMEOUT
@@ -1009,9 +1017,10 @@ def test_a_call_that_needs_a_new_sign_in_says_so_at_once(
         time.sleep(0.5)  # what it asks for after its tools has been answered
         auth.expire_all()  # to Hearth, a token it has just renewed is still good
         assert bridge.not_renewed() == [] and bridge.take_notices() == []
-        with pytest.raises(ToolError) as failed:
+        with pytest.raises(CallError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
         assert str(failed.value) == f"the MCP server mail {said}"
+        assert not failed.value.may_have_run
         assert bridge.take_notices() == [
             f"MCP server mail is not running: {said}. Its tools are left out."
         ]
@@ -1210,11 +1219,12 @@ def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
             update={"token_endpoint": nobody}
         )
         context.token_expiry_time = time.time() - 5
-        with pytest.raises(ToolError) as failed:
+        with pytest.raises(CallError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
         assert str(failed.value) == (
             "the MCP server mail stopped during the call: cannot connect to it"
         )
+        assert not failed.value.may_have_run
         assert bridge.take_notices() == [
             "MCP server mail is not running: cannot connect to it. Its tools are "
             "left out until it is back."
@@ -2725,6 +2735,45 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
     said = str(failed.value)
     assert said.startswith("t gave no result: the answer was not a tool's result (")
     assert "list_type" in said and "KEY" not in said
+    assert failed.value.may_have_run
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "answer", "error", "may_have_run"),
+    [
+        # A proxy gave up on the server before Hearth did.
+        (504, "text/html", "", "Server returned an error response", True),
+        (200, "text/event-stream", ": \n\n",
+         "SSE stream ended without a response", True),
+        (200, "application/json", "{}",
+         "t gave no result: the answer was not an MCP message", True),
+        (403, "text/html", "", "Server returned an error response", False),
+    ],
+)  # fmt: skip
+def test_a_call_whose_answer_did_not_come_may_have_run(
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    kind: str,
+    answer: str,
+    error: str,
+    may_have_run: bool,
+) -> None:
+    def answers(request: Any) -> Any:
+        if b"tools/call" not in request.content:
+            return None
+        headers = {"content-type": kind}
+        return moved.httpx2.Response(status, headers=headers, text=answer)
+
+    with http_server() as url:
+        moved = Moved(url)
+        moved.patch(monkeypatch)
+        with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
+            moved.answers = answers
+            with pytest.raises(CallError) as failed:
+                bridge.call_tool("t", "echo", {"text": "hi"})
+    assert str(failed.value) == error
+    assert failed.value.may_have_run is may_have_run
 
 
 def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(

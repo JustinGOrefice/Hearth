@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -34,6 +35,7 @@ from hearth.mcp_client import (  # noqa: E402
     _Call,
     _may_come_back,
     _note_answer,
+    _note_sending,
 )
 from hearth.mcp_config import McpConfig, ServerConfig, parse_server  # noqa: E402
 from hearth.mcp_tools import CallError  # noqa: E402
@@ -96,6 +98,13 @@ def note(bridge: McpBridge, text: str) -> str:
 def refused_note(bridge: McpBridge, text: str) -> str:
     with pytest.raises(ToolError) as error:
         note(bridge, text)
+    return str(error.value)
+
+
+def told(bridge: McpBridge, name: str, **args: Any) -> str:
+    """What the model is told of a call that failed."""
+    with pytest.raises(CallError) as error:
+        bridge.list_tools()[name].run(args, ToolContext(bridge.home, bridge.home))
     return str(error.value)
 
 
@@ -440,13 +449,15 @@ def test_a_request_that_cannot_be_read_ends_nothing_and_proves_nothing() -> None
             pass
         call = _Call("note")
         mcp_client._CALL.set(call)
+        await _note_sending(request)
+        await request.extensions["trace"]("http11.send_request_headers.started", {})
         state = ServerState(parse_server("home", {"url": "http://x/mcp"}, {}))
         for status in (200, 404):
             await _note_answer(state, httpx2.Response(status, request=request))
         return call
 
     call = asyncio.run(read_already())
-    assert call.answers == [0, 0] and not call.not_run
+    assert call.answers == [0, 0] and not call.not_run and call.may_have_run
 
 
 @both_protocols
@@ -522,11 +533,10 @@ def test_a_call_that_may_have_run_is_not_made_again_when_the_session_is_lost(
         with monkeypatch.context() as unsure:
             # As when a 404 is not all that the call was answered with.
             unsure.setattr(_Call, "not_run", False)
-            with pytest.raises(CallError) as error:
-                note(bridge, "a")
-        assert str(error.value) == (
-            "the MCP server home lost its session after it was asked to run note, "
-            "which may have run: check before calling it again"
+            why = told(bridge, "home_note", text="a")
+        assert why == (
+            "the MCP server home lost its session after it was asked to run note. "
+            "home_note may have run: check before calling it again"
         )
         assert server.ran == [] and server.opened == opened
         assert note(bridge, "b") == "noted b"
@@ -554,8 +564,9 @@ def test_a_call_that_a_server_stopped_in_is_not_made_again(
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
     with running(tmp_path, web(server)) as bridge:
         server.lose = "server"
-        why = refused_note(bridge, "a")
+        why = told(bridge, "home_note", text="a")
         assert "stopped during the call" in why
+        assert why.endswith(". home_note may have run: check before calling it again")
         [notice] = bridge.take_notices()
         assert notice.endswith(". Its tools are left out until it is back.")
         assert bridge.list_tools() == {}
@@ -566,6 +577,89 @@ def test_a_call_that_a_server_stopped_in_is_not_made_again(
         said = note(bridge, "b")
         assert said == "noted b"
         assert server.ran == ["a", "b"]
+
+
+def no_time_once(monkeypatch: pytest.MonkeyPatch, began: threading.Event) -> None:
+    """Let the time of a call run out as soon as something began, and not before."""
+
+    def monotonic() -> float:
+        return time.monotonic() + 1e6 * began.is_set()
+
+    monkeypatch.setattr(mcp_client, "time", SimpleNamespace(monotonic=monotonic))
+
+
+def waiting_server(began: threading.Event) -> RestartingServer:
+    """One with a tool that does not end by itself."""
+
+    async def wait() -> str:
+        began.set()
+        await anyio.sleep_forever()
+        return "never"
+
+    server = RestartingServer()
+    server.tools["wait"] = wait
+    return server
+
+
+@both_protocols
+def test_a_call_that_ran_out_of_time_may_have_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # The server may still finish it, and a second call sent a second message (#517).
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
+    began = threading.Event()
+    with waiting_server(began) as server, running(tmp_path, web(server)) as bridge:
+        no_time_once(monkeypatch, began)
+        why = told(bridge, "home_wait")
+        assert why == (
+            "home did not answer within 120 seconds. home_wait may have run: check "
+            "before calling it again"
+        )
+
+
+def test_a_call_that_ran_out_of_time_before_it_was_sent_did_not_run(
+    tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
+    with running(tmp_path, web(server)) as bridge:
+        began = threading.Event()
+
+        async def start(fresh: ServerState) -> None:
+            began.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(bridge, "_start", start)
+        server.forget()
+        no_time_once(monkeypatch, began)
+        why = told(bridge, "home_note", text="a")
+        assert why == "home did not answer within 120 seconds"
+
+
+def test_of_two_calls_the_one_that_could_not_connect_did_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The chats of `hearth serve` share the connection, which ends for both.
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
+    began = threading.Event()
+    transport = httpx2.AsyncHTTPTransport
+    send = transport.handle_async_request
+
+    async def refuse(self: Any, request: httpx2.Request) -> httpx2.Response:
+        if began.is_set():
+            raise httpx2.ConnectError("no", request=request)
+        return await send(self, request)
+
+    monkeypatch.setattr(transport, "handle_async_request", refuse)
+    said: list[str] = []
+    with waiting_server(began) as server, running(tmp_path, web(server)) as bridge:
+        first = threading.Thread(target=lambda: said.append(told(bridge, "home_wait")))
+        first.start()
+        assert began.wait(30)
+        why = told(bridge, "home_note", text="a")
+        first.join(30)
+    gone = f"the MCP server home stopped during the call: {REFUSED}"
+    assert why == gone
+    assert said == [f"{gone}. home_wait may have run: check before calling it again"]
 
 
 @pytest.mark.parametrize("code", [-32000, types.INVALID_REQUEST, 0])
@@ -579,7 +673,7 @@ def test_a_session_lost_in_another_way_is_not_certain_so_the_server_is_tried_aga
     server.no_session = (400, code, "Bad Request: No valid session ID provided")
     with running(tmp_path, web(server)) as bridge:
         server.forget()
-        why = refused_note(bridge, "a")
+        why = told(bridge, "home_note", text="a")
         assert why == "the MCP server home stopped during the call"
         assert server.ran == []
         bridge.take_notices()

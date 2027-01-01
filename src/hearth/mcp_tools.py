@@ -29,7 +29,13 @@ _PLURALS = (("s", ""), ("es", ""), ("ies", "y"))
 
 class CallError(ToolError):
     """A failed call to a server's tool, told in Hearth's own words. Any other
-    ToolError of a call can hold the server's."""
+    ToolError of a call can hold the server's.
+
+    may_have_run: the call was sent, and what came of it is not known."""
+
+    def __init__(self, text: str, may_have_run: bool = False) -> None:
+        super().__init__(text)
+        self.may_have_run = may_have_run
 
 
 class McpHost(Protocol):
@@ -258,8 +264,14 @@ class McpTool(Tool):
                 self.host.call_tool(self.server, self.bare_name, args), ctx
             )
         except ToolError as exc:
-            error = CallError if isinstance(exc, CallError) else ToolError
-            raise error(self.shown(str(exc), ctx)) from exc
+            said = self.shown(str(exc), ctx)
+            if not isinstance(exc, CallError):
+                raise ToolError(said) from exc
+            # Nothing is lost by reading twice.
+            unsure = exc.may_have_run and not self.read_only
+            if unsure:
+                said += f". {self.name} may have run: check before calling it again"
+            raise CallError(said, unsure) from exc
 
 
 # The arguments Home Assistant picks devices by: an `unless` naming only these
