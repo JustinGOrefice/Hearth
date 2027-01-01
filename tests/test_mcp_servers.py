@@ -1350,8 +1350,6 @@ def test_nothing_secret_is_shown_or_logged_when_a_renewal_fails(
 def test_what_a_failed_renewals_answer_says(
     status: int, body: bytes, code: str, refused: bool
 ) -> None:
-    import asyncio
-
     import httpx2
 
     answer = httpx2.Response(status, content=body)
@@ -1603,8 +1601,6 @@ def test_ctrl_c_ends_a_login_at_once_and_keeps_the_sign_in(
         issue = auth._issue
 
         async def slow(client: Any, code: Any) -> Any:
-            import asyncio
-
             stop()
             await asyncio.sleep(1)
             return issue(code.client_id, code.scopes, code.resource)
@@ -1735,8 +1731,6 @@ def test_a_logout_lasts_for_a_sign_in_from_before_they_had_names(
     tmp_path: Path,
 ) -> None:
     """A running Hearth took no file for that sign-in, and saved it again."""
-    import asyncio
-
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
     TokenStore(server, tmp_path).save_tokens(token())
     running = TokenStore(server, tmp_path)
@@ -1761,8 +1755,6 @@ def test_a_login_between_the_tokens_and_the_client_being_read(
 ) -> None:
     """The client was then taken for none, as it is for another port, and a
     running Hearth registered one more."""
-    import asyncio
-
     from mcp.shared.auth import OAuthClientInformationFull
 
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
@@ -1913,8 +1905,6 @@ def token(access: str = "a" * 40, refresh: str = "r") -> Any:
 
 
 def test_tokens_go_to_the_keyring_and_the_client_to_the_file(tmp_path: Path) -> None:
-    import asyncio
-
     ring = MemoryKeyring()
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
     store = TokenStore(server, tmp_path, keyring=ring)
@@ -2218,8 +2208,6 @@ def test_which_keyrings_count(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_client_of_the_users_own_is_offered_for_any_port(tmp_path: Path) -> None:
-    import asyncio
-
     server = ServerConfig(name="g", url="http://g/mcp", auth="oauth",
                           client_id="id", client_secret="s")  # fmt: skip
     store = TokenStore(server, tmp_path, redirect_uri="http://127.0.0.1:5555/callback")
@@ -2253,8 +2241,6 @@ def test_which_client_ids_stand_for_hearths_own_address(
 def test_the_address_is_kept_beside_a_keyring_and_nothing_secret_with_it(
     tmp_path: Path,
 ) -> None:
-    import asyncio
-
     ring = MemoryKeyring()
     server = ServerConfig(name="home", url="http://h/api/mcp", auth="oauth",
                           client_id="http://127.0.0.1")  # fmt: skip
