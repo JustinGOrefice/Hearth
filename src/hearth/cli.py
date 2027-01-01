@@ -2278,14 +2278,10 @@ def show_due(path: Path, ui: TerminalUI) -> None:
     """Show the reminders that have come due, and take them out of the file:
     at startup, those that came due while Hearth was closed (or the watcher
     was not running), and after each turn, those that came due during it."""
-    at = reminders.now()
     try:
-        due = reminders.take_due(path, at)
+        reminders.show_due(path, lambda text: ui.warn(f"Reminder: {text}"))
     except reminders.ReminderFileError as exc:
         ui.error(f"Reminders: {exc}")
-        return
-    for reminder in due:
-        ui.warn(f"Reminder: {reminders.announcement(reminder, at)}")
 
 
 def watcher_status(settings: Settings) -> str:
@@ -2297,10 +2293,13 @@ def watcher_status(settings: Settings) -> str:
         waiting = len(reminders.pending(settings.reminders_path))
     except reminders.ReminderFileError:
         waiting = 0
-    line = "Reminder watcher: not running, so reminders show only in a session"
+    line = "Reminder watcher: not running, so reminders show only in a chat"
     if waiting:
         line += f" ({waiting} set)"
-    return line + ". `hearth reminders --watch` starts it; the wiki says how at login."
+    return (
+        line + ": in the terminal, or with hearth-agent in VS Code. "
+        "`hearth reminders --watch` starts it; the wiki says how at login."
+    )
 
 
 def deliver(
@@ -3232,6 +3231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if chosen and recorder and not resume(agent, chosen, recorder, ui):
             return 1
         if args.prompt:
+            agent.ctx.no_terminal_chat = True
             agent.sync_mcp_tools()
             agent.read_prompt_limit()
             if cut := agent.project_cut():

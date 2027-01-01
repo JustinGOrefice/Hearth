@@ -179,6 +179,18 @@ How it differs from the editor's own agent:
   for its own agent with a listing of the workspace. They cost about 500
   tokens for every turn of the conversation. What you attach to a message,
   such as a file, is passed on.
+- **A reminder that has come due shows below the reply**, in a quoted line of
+  its own (#397). It shows in the default mode too, though setting one needs
+  `--mode auto`. It comes with the reply to your next message, not before: to
+  see it on time, run the [watcher](Using-Hearth#reminders-and-timers). The model
+  doesn't see it.
+  Each reminder shows once, so Hearth gives it only to a message you wrote in
+  VS Code's chat. It waits for the next one, or the next chat in a terminal,
+  when VS Code asks for something of its own, such as a title for the chat,
+  and when the request comes from a script, another editor or for another
+  model. It also waits when you send a message while a reply is still running,
+  and after VS Code has summarized a long chat. If you stop the reply just as the
+  reminder comes, it can show twice.
 - **An image attached to a message goes to the agent**, so the entry sets
   `"vision": true`. On `Qwen3.5-4B-NPU` each image is read on its own
   first, as in the terminal (see [Images](Using-Hearth#images)): the chat

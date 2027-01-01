@@ -619,6 +619,14 @@ mode; listing them does not.
 - **In a session.** Reminders that came due while Hearth was closed show when
   it starts. One that comes due during a session shows once the current
   reply has finished, before the next prompt.
+- **In VS Code.** One that came due shows below the next reply of
+  `hearth-agent`, wherever it was set (see [VS Code](VS-Code#agent-work-in-the-editor),
+  #397).
+- **With `hearth -p`.** It shows no reminders and leaves them for the next
+  session, as a script would use them up.
+- **Set where no chat in the terminal is open.** With `-p` and in VS Code, if the
+  watcher isn't running, a line below the call says where the reminder will show:
+  in the next chat in a terminal, or below `hearth-agent`'s next reply in VS Code.
 - **With Hearth closed.** `hearth reminders --watch` is a small process with
   no model: it sleeps until a reminder is due, then shows it as a desktop
   notification (`notify-send` on Linux, `osascript` on macOS, a toast through

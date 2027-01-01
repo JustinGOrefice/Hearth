@@ -11,13 +11,14 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import pytest
 
-from hearth import cli, images
+from hearth import cli, images, reminders
 from hearth.agent import (
     CUT_OFF_ANSWER_NOTE,
     LOOP_NOTE,
@@ -55,8 +56,10 @@ from hearth.serve import (
     numbered_after,
     plain_message,
     rejoined,
+    turn_text,
     without_editor_notes,
 )
+from hearth.tools import WHERE_IT_SHOWS
 
 from .test_assistant_cli import fake_lemonade, uninterrupted
 from .test_images import jpeg, png, webp
@@ -2453,6 +2456,308 @@ def test_a_lemonade_error_ends_the_agent_reply(serve, tmp_path: Path) -> None:
     assert "NPU fell over" in chunks[-1]["error"]["message"]
 
 
+# -- reminders (#397) ---------------------------------------------------------------
+
+# Parts of what VS Code 1.151.1 sends: the system prompt of a chat in its agent
+# host, and the user's words as the agent host and its own chat send them.
+CHAT_PROMPT = {
+    "role": "system",
+    "content": "You are an AI assistant using Copilot SDK in VS Code. You help users "
+    "with software engineering tasks.",
+}
+STAMP = "<current_datetime>2026-12-23T12:49:57.529-05:00</current_datetime>\n\n"
+
+
+def by_the_host(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": f"{STAMP}{text}"}
+
+
+def by_the_extension(text: str) -> dict[str, Any]:
+    context = "<context>\nThe current date is 2026-12-23.\n</context>\n"
+    return {
+        "role": "user",
+        "content": f"{context}<userRequest>\n{text}\n</userRequest>",
+    }
+
+
+def remind(settings: Settings, text: str, minutes: float, every: str = "") -> bytes:
+    """Set a reminder due so many minutes from now; returns the file."""
+    at = reminders.now()
+    due = at + timedelta(minutes=minutes)
+    repeat = None
+    if every:
+        repeat = reminders.parse_repeat(f"{every} at {due:%H:%M}")
+        due = due.replace(second=0, microsecond=0)
+    reminders.add(settings.reminders_path, text, due, "", at, repeat)
+    return settings.reminders_path.read_bytes()
+
+
+def still_set(settings: Settings) -> list[str]:
+    return [r.text for r in reminders.pending(settings.reminders_path)]
+
+
+@pytest.mark.parametrize("mode", ["readonly", "auto"])
+@pytest.mark.parametrize("written", [by_the_host, by_the_extension])
+def test_a_due_reminder_shows_below_the_agents_reply(
+    serve, tmp_path: Path, mode: str, written: Callable[[str], dict[str, Any]]
+) -> None:
+    settings = agent_settings(tmp_path, permission_mode=mode)
+    remind(settings, "stretch", 0)
+    remind(settings, "feed the `cat`", -180)
+    remind(settings, "later", 60)
+    seen: list[dict] = []
+    log: list[str] = []
+    replies = in_turn(step("Hello."), step("Bye."))
+    client = serve(lemonade(replies, seen), log, settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, written("Hi.")]
+
+    first = said(ask_agent(client, messages=question))
+    text, late, now = first.split("\n\n")
+    assert text == "Hello."
+    assert late.startswith("> **Reminder:** `feed the 'cat' (due ")
+    assert now == "> **Reminder:** `stretch`"
+    assert still_set(settings) == ["later"]
+
+    # It comes back as part of the reply, and the model does not read it as its
+    # own words. The run is carried on all the same.
+    echo = {"role": "assistant", "content": first}
+    second = said(ask_agent(client, messages=[*question, echo, written("Bye.")]))
+    assert second == "Bye."
+    assert seen[1]["messages"][2] == {"role": "assistant", "content": "Hello."}
+    assert "stretch" not in json.dumps(seen[1]["messages"])
+    assert agent_log(log)[1].endswith("carrying on the conversation")
+
+
+def test_a_message_that_ends_in_an_image_shows_a_reminder_too(
+    serve, tmp_path: Path
+) -> None:
+    # The agent host sends the image after the question, without the time.
+    settings = agent_settings(tmp_path)
+    remind(settings, "stretch", 0)
+    client = serve(lemonade(step("A cat.")), settings=settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, *by_the_agent_host("What is this?", image_part())]
+    assert "<current_datetime>" not in json.dumps(question[-1])
+    shown = said(ask_agent(client, messages=question))
+    assert shown.endswith("> **Reminder:** `stretch`")
+    assert still_set(settings) == []
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"version": "1.0"},
+        {
+            "version": 1,
+            "reminders": [{"id": 1, "text": "x", "due": "0001-01-01T09:00"}],
+        },
+    ],
+    ids=["version", "date"],
+)
+def test_an_odd_reminders_file_does_not_end_the_reply_with_an_error(
+    broken: dict[str, Any], serve, tmp_path: Path
+) -> None:
+    # Written by hand. The answer is whole by then, and VS Code showed an error.
+    settings = agent_settings(tmp_path)
+    settings.home.mkdir()
+    settings.reminders_path.write_text(json.dumps(broken), encoding="utf-8")
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    response = ask_agent(client, messages=[CHAT_PROMPT, by_the_host("Hi.")])
+    assert said(response).startswith("Hello.")
+    assert '"finish_reason":"stop"' in response.text.replace(" ", "")
+    assert response.text.rstrip().endswith("[DONE]")
+
+
+def test_a_repeating_reminder_goes_on_after_it_shows_in_the_editor(
+    serve, tmp_path: Path
+) -> None:
+    settings = agent_settings(tmp_path)
+    remind(settings, "standup", 0, every="every day")
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    question = [CHAT_PROMPT, by_the_host("Hi.")]
+    shown = [said(ask_agent(client, messages=question)) for _ in range(2)]
+    assert shown == ["Hello.\n\n> **Reminder:** `standup`", "Hello."]
+    [left] = reminders.pending(settings.reminders_path)
+    assert left.due > reminders.now() and left.repeat is not None
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        # A title for the chat, as the agent host asks for one (recorded), and
+        # as the extension does.
+        {
+            "messages": [
+                {"role": "system", "content": "You are an expert in crafting titles."},
+                by_the_host(
+                    "Please write a brief title for the following request: Why does "
+                    "it say that it is using Copilot SDK in VS Code?"
+                ),
+            ]
+        },
+        {
+            "messages": [
+                {"role": "system", "content": "You are an expert in crafting titles."},
+                {"role": "user", "content": "Please write a brief title for: Hi."},
+            ]
+        },
+        # A summary of a long chat, whose own messages have the marks (recorded).
+        {
+            "messages": [
+                CHAT_PROMPT,
+                by_the_host("Hi."),
+                {"role": "assistant", "content": "Hello."},
+                {"role": "user", "content": "Please create a detailed summary of ..."},
+            ]
+        },
+        {
+            "messages": [
+                by_the_extension("Hi."),
+                {"role": "assistant", "content": "Hello."},
+                {
+                    "role": "user",
+                    "content": "Summarize the conversation history so far",
+                },
+            ]
+        },
+        # A script, which may show the reply to nobody.
+        {"messages": [{"role": "user", "content": "Hi."}]},
+        {"messages": [CHAT_PROMPT, by_the_host("Hi.")], "stream": False},
+        # Another model, which the editor chats with itself.
+        {"messages": [CHAT_PROMPT, by_the_host("Hi.")], "model": AGENT},
+    ],
+    ids=["host-title", "title", "host-summary", "summary", "script", "whole", "model"],
+)
+def test_a_reply_that_may_be_shown_to_nobody_takes_no_reminder(
+    serve, tmp_path: Path, request_fields: dict[str, Any]
+) -> None:
+    settings = agent_settings(tmp_path)
+    before = remind(settings, "stretch", -5)
+    client = serve(lemonade(step("Hello.")), settings=settings, cwd=tmp_path)
+    response = ask_agent(client, **request_fields)
+    assert reply(response, request_fields.get("stream", True)) == "Hello."
+    assert settings.reminders_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("gone", ["before", "taken", "written"])
+def test_an_editor_that_has_gone_uses_up_no_reminder(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    settings = agent_settings(tmp_path)
+    remind(settings, "stretch", -5)
+    remind(settings, "standup", 0, every="every day")
+    before = json.loads(settings.reminders_path.read_text(encoding="utf-8"))
+    log: list[str] = []
+    client = serve(lemonade(step("Hello.")), log, settings, cwd=tmp_path)
+    request = json.dumps(
+        {
+            "model": "hearth-agent",
+            "stream": True,
+            "messages": [CHAT_PROMPT, by_the_host("Hi.")],
+        }
+    ).encode()
+    taken: list[int] = []
+    keep, take_due, write = Sessions.keep, reminders.take_due, Transcript.reminder
+    with socket.create_connection(
+        (client.base_url.host, client.base_url.port)
+    ) as editor:
+
+        def leave() -> None:
+            # All read: left unread, it would make the next write fail at once.
+            got = b""
+            while b"Hello." not in got:
+                got += editor.recv(4096)
+            editor.close()
+            time.sleep(0.05)
+
+        def keep_and_leave(*args: Any) -> None:
+            keep(*args)
+            if gone == "before":
+                leave()
+
+        def take_and_leave(*args: Any) -> list[reminders.Reminder]:
+            due = take_due(*args)
+            taken.append(len(due))
+            if gone == "taken":
+                leave()
+            return due
+
+        def write_and_leave(*args: Any) -> None:
+            write(*args)
+            if gone == "written":
+                leave()
+
+        monkeypatch.setattr(Sessions, "keep", keep_and_leave)
+        monkeypatch.setattr(reminders, "take_due", take_and_leave)
+        monkeypatch.setattr(Transcript, "reminder", write_and_leave)
+        editor.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Length: %d\r\n\r\n%b" % (len(request), request)
+        )
+        assert wait_for(lambda: "  the client stopped the reply" in log)
+    assert taken == ([] if gone == "before" else [2])
+    assert not [line for line in log if "Reminders:" in line]  # it is no error
+    # As they were, also for the watcher, and the repeat only once.
+    after = json.loads(settings.reminders_path.read_text(encoding="utf-8"))
+    entries = sorted(after["reminders"], key=lambda entry: entry["id"])
+    assert entries == before["reminders"]
+
+
+def test_the_chat_says_when_the_reminders_cannot_be_read(serve, tmp_path: Path) -> None:
+    settings = agent_settings(tmp_path)
+    settings.home.mkdir()
+    settings.reminders_path.write_text("{", encoding="utf-8")
+    log: list[str] = []
+    client = serve(lemonade(step("Hello.")), log, settings, cwd=tmp_path)
+    shown = said(ask_agent(client, messages=[CHAT_PROMPT, by_the_host("Hi.")]))
+    assert shown.startswith("Hello.\n\n> **Reminders:** `")
+    assert "is not valid JSON" in shown
+    assert turn_text("assistant", shown) == "Hello."
+    assert any("is not valid JSON" in line for line in log)
+
+
+def test_the_remind_tool_tells_the_editors_agent_where_it_shows(
+    serve, tmp_path: Path
+) -> None:
+    settings = agent_settings(tmp_path, permission_mode="auto")
+    seen: list[dict] = []
+    call = ("remind", {"when": "in 20 minutes", "text": "stretch"})
+    replies = in_turn(step("", call), step("Done."))
+    client = serve(lemonade(replies, seen), settings=settings, cwd=tmp_path)
+    shown = said(ask_agent(client))
+    answer = seen[1]["messages"][-1]["content"]
+    assert answer.endswith(f"(in 20 minutes): stretch\n{WHERE_IT_SHOWS}")
+    # The user reads it too, whole, whatever the model says of it, and it does
+    # not come back as the model's own words.
+    assert shown.endswith(f"stretch`  \n> ⎿ `{WHERE_IT_SHOWS}`  \n\nDone.")
+    assert turn_text("assistant", shown) == "Done."
+    assert still_set(settings) == ["stretch"]
+
+
+def test_a_reminder_below_step_lines_is_a_quote_of_its_own() -> None:
+    page, out = transcript()
+    page.text("Let me look.")
+    page.tool_start("write_file", "a.txt")
+    page.tool_end("write_file", "Not done.", ok=False)
+    page.refused = True
+    page.end_message()
+    page.finish("")
+    page.reminder("call ![the](https://example.com/x)\ndentist")
+    shown = "".join(out)
+    assert shown.endswith(
+        f"> {READ_ONLY_NOTE}\n\n"
+        "> **Reminder:** `call ![the](https://example.com/x) dentist`"
+    )
+    assert turn_text("assistant", shown) == "Let me look."
+    # The model's own words stay, also one in the same form further up.
+    for own in (
+        "> **Reminder:** buy milk",
+        "Put this in the README:\n\n> **Reminder:** `npm run build`\n\nThen commit.",
+    ):
+        assert turn_text("assistant", own) == own
+        below = f"{own}\n\n> **Reminder:** `tea`\n\n> **Reminder:** `stretch`"
+        assert turn_text("assistant", below) == own
+
+
 def transcript() -> tuple[Transcript, list[str]]:
     out: list[str] = []
     return Transcript(out.append, lambda thinking: None), out
@@ -2512,12 +2817,14 @@ def test_transcript_shows_each_fact_taken_out_of_memory() -> None:
     page.tool_end("bash", "one\nForgot: two", ok=True)
     assert "".join(out).splitlines() == [
         "> ⎿ `Remembered: Has a cat named Milo`  ",
-        "> `Forgot: Has a cat named 'Luna' (2026-12-01)`  ",
+        "> ⎿ `Forgot: Has a cat named 'Luna' (2026-12-01)`  ",
         "> ⎿ `Remembered: Has a dog` (+1 lines)  ",
         "> ⎿ `Forgot: Lives in Boston`  ",
-        "> `Forgot: Works at Acme`  ",
+        "> ⎿ `Forgot: Works at Acme`  ",
         "> ⎿ `one` (+1 lines)  ",
     ]
+    # None of it comes back as the model's own words.
+    assert turn_text("assistant", "".join(out)) == ""
 
 
 def test_transcript_parts_the_messages_of_one_reply() -> None:
