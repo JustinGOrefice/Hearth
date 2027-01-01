@@ -328,12 +328,10 @@ what the page says. Some pages only show their text in a browser, because
 scripts put it there, and `web_fetch` does not run scripts.
 
 A table's rows come one to a line, their cells separated by tabs, and code
-keeps its indentation. A page is read in the encoding that the server names,
-else in the one its `<meta>` tag names, else as UTF-8. A link to a PDF gives
-the PDF's text, with what `read_file` needs for it (see below). A PDF over 2 MB
-is not read, because its index is at its end: download it and let `read_file`
-read it. Word and Excel files, pictures and other files that are not text are
-not recognised yet.
+keeps its indentation. A page is read in the encoding that the server names.
+If it names none, a page that is valid UTF-8 is read as that, and another one in
+the encoding its `<meta>` tag names. PDF, Word and Excel files, pictures and
+other files that are not text are not recognised yet.
 
 **PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
 PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text

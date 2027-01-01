@@ -3875,6 +3875,31 @@ def test_html_to_text_keeps_the_cells_of_a_table_apart(
             "<table><tr><td>a<table><tr><td>b<td>c</table><td>d<tr><td>e</table>",
             "a\nb\tc\td\ne",
         ),
+        # Text in a table, but in none of its cells.
+        (
+            "<table><tr><td>Rent</td><td>900</td></tr>45 people like this</table>",
+            "Rent\t900\n45 people like this",
+        ),
+        ("<table><tr><td>a</td>b<td>c</table>", "a\nb\tc"),
+        ("<table><tr><p>a</p><td>b<td>c</table>", "a\tb\tc"),
+        # Rows without their <tr>.
+        ("<p>Prices</p><table><td>Rent<td>900</table>", "Prices\nRent\t900"),
+        (
+            "<table><tr><td>a</td><td>1</td></tr><td>b</td><td>2</td></table>",
+            "a\t1\nb\t2",
+        ),
+        ("<table><tr><th>a<tbody><td>b<td>2</table>", "a\nb\t2"),
+        # An empty row at the end of a table in a cell.
+        (
+            "<table><tr><td><table><tr><td>x</td></tr><tr></tr></table>Price</td>\n"
+            "<td>900</td></tr></table>",
+            "x\nPrice\t900",
+        ),
+        (
+            "<table><tr><td><table><tr><td>x</td></tr><tr></tr></table></td>\n"
+            "<td>900</td></tr></table>",
+            "x\t900",
+        ),
     ],
 )
 def test_html_to_text_reads_uneven_tables(html: str, text: str) -> None:
@@ -3978,6 +4003,45 @@ def test_web_fetch_reads_the_encoding_a_page_names(
     # The tag is only looked for in HTML.
     if encoding != "utf-8":
         assert "\ufffd" in served(ctx, body, "text/plain")
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        '<meta name=description content="charset=latin1"><meta charset=utf-8>',
+        "<script>'<meta charset=latin1>'</script><meta charset=utf-8>",
+        '<meta charset="windows-1252">',
+        '\ufeff<meta charset="windows-1252">',
+    ],
+)
+def test_web_fetch_reads_a_utf8_page_whatever_it_mentions(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    body = f"{start}<p>café – 5 €".encode()
+    assert served(ctx, body, "text/html") == "café – 5 €"
+    # The limit can end it inside a character.
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body) - 1)
+    text, _, note = served(ctx, body, "text/html").partition("\n")
+    assert text.rstrip("\ufffd ") == "café – 5"
+    assert note.startswith("[stopped reading after")
+
+
+def test_web_fetch_reads_a_page_that_only_ends_like_utf8(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = '<meta charset="windows-1252"><p>café'.encode("cp1252")
+    assert served(ctx, body, "text/html") == "café"
+    monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body))
+    assert served(ctx, body + b"!", "text/html").startswith("café\n[stopped")
+
+
+def test_web_fetch_leaves_out_a_byte_order_mark(ctx: ToolContext) -> None:
+    body = b"\xef\xbb\xbf" + "café".encode()
+    for kind in ("text/plain", "text/plain; charset=utf-8", "text/html"):
+        assert served(ctx, body, kind) == "café"
+    # It decides, also where one byte of the page is broken.
+    page = b"<meta charset=windows-1252><p>" + "café".encode() + b"\xff"
+    assert served(ctx, b"\xef\xbb\xbf" + page, "text/html") == "café\ufffd"
 
 
 def test_web_fetch_reads_a_header_with_an_encoding_for_no_text(
