@@ -76,7 +76,7 @@ def test_a_batch_file_still_finds_the_one_beside_it(tmp_path: Path) -> None:
     (tmp_path / "helper.cmd").write_text("@echo helped\n")
     tools.start_only_programs_on_the_path()
     assert os.environ[NAME]
-    status, out, _ = tools.run_shell(["cmd", "/c", r".\build.cmd"], tmp_path, 30)
+    status, out, *_ = tools.run_shell(["cmd", "/c", r".\build.cmd"], tmp_path, 30)
     assert (status, out.strip()) == (0, "helped")
 
 
@@ -84,7 +84,7 @@ def test_a_batch_file_still_finds_the_one_beside_it(tmp_path: Path) -> None:
 def test_a_value_the_user_set_goes_to_their_commands(tmp_path: Path) -> None:
     os.environ[NAME] = "1"
     tools.start_only_programs_on_the_path()
-    _, out, _ = tools.run_shell(["cmd", "/c", f"echo %{NAME}%"], tmp_path, 30)
+    _, out, *_ = tools.run_shell(["cmd", "/c", f"echo %{NAME}%"], tmp_path, 30)
     assert out.strip() == "1"
 
 

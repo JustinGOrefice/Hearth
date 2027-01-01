@@ -1231,13 +1231,16 @@ def _int(description: str) -> dict[str, Any]:
     return {"type": "integer", "description": description}
 
 
-def truncate(text: str, limit: int) -> str:
-    """Keep the head and tail of long output, where the useful parts usually are."""
+def truncate(text: str, limit: int, left_out: int = 0) -> str:
+    """Keep the head and tail of long output, where the useful parts usually are.
+    left_out: how many characters its middle has lost already."""
     if len(text) <= limit:
-        return text
+        # Only blank lines came after what was left out.
+        note = f"\n... [{left_out} characters omitted] ..." if left_out else ""
+        return text + note
     head = limit * 2 // 3
     tail = limit - head
-    omitted = len(text) - head - tail
+    omitted = left_out + len(text) - head - tail
     return f"{text[:head]}\n... [{omitted} characters omitted] ...\n{text[-tail:]}"
 
 
@@ -1346,7 +1349,7 @@ def bash_folder() -> tuple[str, str] | None:
         return None
     name, script = launcher.own_folder
     try:
-        status, out, _ = run_shell([*launcher.argv, "-c", script], Path.home(), 30)
+        status, out, *_ = run_shell([*launcher.argv, "-c", script], Path.home(), 30)
     except (OSError, ToolError):
         return None
     folder = out.strip()
@@ -1755,7 +1758,10 @@ class BashTool(Tool):
         )
         argv, env = launcher.start(script)
         try:
-            returncode, out, stderr = run_shell(argv, ctx.cwd, timeout, env)
+            returncode, out, stderr, left_out = run_shell(
+                argv, ctx.cwd, timeout, env,
+                room=ctx.output_limit + _SPARE, marker=marker,
+            )  # fmt: skip
         except OSError as exc:
             if not _too_long(exc):
                 raise
@@ -1789,7 +1795,7 @@ class BashTool(Tool):
         # cd in the same command may have worked.
         parts.append(cd_hint(stderr, ctx.cwd))
         output = "\n".join(p for p in parts if p) or "(no output)"
-        return truncate(output, ctx.output_limit)
+        return truncate(output, ctx.output_limit, left_out)
 
 
 def _too_long(exc: OSError) -> bool:
@@ -1839,23 +1845,35 @@ def users_environment() -> dict[str, str]:
     return env
 
 
+# So many characters more than the model is shown are kept at both ends of long
+# output: for the line with the folder, and the messages that the hints look for.
+_SPARE = 1_000_000
+# A command that prints more bytes than this is stopped.
+_MOST_PRINTED = 1_000_000_000
+
+
 def run_shell(
     argv: list[str],
     cwd: Path,
     timeout: float,
     env: dict[str, str] | None = None,
     exact: bool = False,
-) -> tuple[int, str, str]:
-    """Run a shell; returns (exit code, stdout, stderr) as soon as it exits.
-    env: more variables for it. exact: the output holds names of files, so none
-    of it may change.
+    room: int = sys.maxsize,
+    marker: str = "",
+) -> tuple[int, str, str, int]:
+    """Run a shell; returns (exit code, stdout, stderr, left_out) as soon as it
+    exits. env: more variables for it. exact: the output holds names of files, so
+    none of it may change. room: of long output, only so many characters are kept
+    at each end, and left_out is how many there were between them. marker: how
+    the line with the folder begins, which is kept too.
 
     A background job it starts, such as `python -m http.server &`, keeps the
     output pipes open. Waiting for them to close would wait for the job
     (#78), so each pipe is read on a thread of its own: what comes until bash
     has exited is returned, and what the job prints after that is read and
-    thrown away while Hearth runs, so it piles up nowhere. On a timeout, or
-    Ctrl+C, the shell is stopped with every process it started.
+    thrown away while Hearth runs, so it piles up nowhere. On a timeout, on
+    Ctrl+C, or when it has printed too much, the shell is stopped with every
+    process it started.
 
     The shell stays in Hearth's process group, the terminal's foreground one:
     in a group of its own, a password prompt from sudo, ssh or git would stop
@@ -1875,7 +1893,17 @@ def run_shell(
         stderr=subprocess.PIPE,
     )
     assert proc.stdout is not None and proc.stderr is not None
-    out, err = _Drain(proc.stdout), _Drain(proc.stderr)
+    too_much = threading.Event()
+
+    def stop() -> bool:  # called by the thread that reads too much
+        if proc.poll() is not None:  # bash has exited: its jobs may print on
+            return False
+        too_much.set()
+        _stop_tree(proc, tag)
+        return True
+
+    out = _Drain(proc.stdout, stop, room, marker, exact)
+    err = _Drain(proc.stderr, stop, room)
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1889,41 +1917,118 @@ def run_shell(
         raise
     finally:
         # Whatever happened, keep what has come; nothing after it is kept.
-        stdout, stderr = out.take(exact), err.take()
-    return returncode, stdout, stderr
+        (stdout, out_lost), (stderr, err_lost) = out.take(), err.take()
+    if too_much.is_set():
+        raise ToolError(
+            f"command printed more than {_MOST_PRINTED / 1e9:g} GB, and was "
+            "stopped along with everything it started"
+        )
+    return returncode, stdout, stderr, out_lost + err_lost
+
+
+class _Text:
+    """What comes from a pipe, read in one charset. See run_shell for the rest."""
+
+    def __init__(
+        self, charset: str, errors: str, newlines: bool, room: int, marker: str
+    ) -> None:
+        # newlines: as subprocess's text mode reads it, with "\r\n" as "\n".
+        self.decoder = io.IncrementalNewlineDecoder(
+            codecs.getincrementaldecoder(charset)(errors), translate=newlines
+        )
+        self.room = room
+        self.marker = marker
+        self.parts: list[str] = []
+        self.size = 0
+        self.left_out = 0
+
+    def add(self, data: bytes, final: bool = False) -> bool:
+        """Add what comes next. False when it is not in this charset."""
+        try:
+            text = self.decoder.decode(data, final)
+        except UnicodeDecodeError:
+            return False
+        self.parts.append(text)
+        self.size += len(text)
+        if self.size > 3 * self.room:  # not for every piece: it copies it all
+            self._cut()
+        return True
+
+    def _cut(self) -> None:
+        text = "".join(self.parts)
+        end = len(text) - self.room
+        line = ""
+        # The line with the folder is kept too: a background job can print a lot
+        # after it. max and min leave out what the two ends already have of it.
+        if (at := text.rfind(self.marker)) >= 0:
+            ended = text.find(_CWD_END, at) + len(_CWD_END)
+            line = text[max(self.room, at) : min(ended, end)]
+        self.parts = [text[: self.room], line, text[end:]]
+        self.size = sum(map(len, self.parts))
+        self.left_out += len(text) - self.size
 
 
 class _Drain:
     """Reads a pipe to its end on a thread of its own, keeping what comes
-    until take() and throwing away the rest."""
+    until take() and throwing away the rest. After _MOST_PRINTED bytes it calls
+    stop(), which says whether it stopped the command."""
 
     SETTLE = 0.05  # seconds without output that end take()'s wait
     MOST = 0.5  # the longest take() waits for output still coming
 
-    def __init__(self, pipe: io.BufferedReader | Any) -> None:
+    def __init__(
+        self,
+        pipe: io.BufferedReader | Any,
+        stop: Callable[[], bool],
+        room: int,
+        marker: str = "",
+        exact: bool = False,
+    ) -> None:
+        if exact:  # as Python writes the names of files
+            charsets = [(sys.getfilesystemencoding(), "surrogateescape")]
+        elif os.name == "nt":
+            # bash writes UTF-8 there too: read as cp1252, a folder Café came
+            # out as CafÃ©, a path to nothing (#356). Other programs may not, so
+            # it is read in both, and the second counts if the first cannot be.
+            charsets = [("utf-8", "strict"), (locale.getencoding(), "replace")]
+        else:
+            charsets = [(locale.getpreferredencoding(False), "replace")]
+        self.texts = [
+            _Text(charset, errors, not exact, room, marker)
+            for charset, errors in charsets
+        ]
         self.pipe = pipe
-        self.chunks: list[bytes] = []
-        self.keep = True
+        self.stop = stop
         self.last = time.monotonic()
         self.lock = threading.Lock()
         self.done = threading.Event()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
+        size = 0
         try:
             while chunk := self.pipe.read1(65536):
                 with self.lock:
                     self.last = time.monotonic()
-                    if self.keep:
-                        self.chunks.append(chunk)
+                    self._add(chunk)
+                size += len(chunk)
+                if size > _MOST_PRINTED and self.stop():
+                    # With the pipe closed, what still prints ends too: on Windows
+                    # _stop_tree does not find all that Git Bash started.
+                    break
         except (OSError, ValueError):
             pass  # the pipe broke or was closed: what was read is kept
         finally:
             self.pipe.close()
             self.done.set()
 
-    def take(self, exact: bool = False) -> str:
-        """What has come so far, once the pipe has ended or gone quiet.
+    def _add(self, data: bytes, final: bool = False) -> None:
+        """Add it in each charset, without those that it is not in."""
+        self.texts = [text for text in self.texts if text.add(data, final)]
+
+    def take(self) -> tuple[str, int]:
+        """What has come so far, once the pipe has ended or gone quiet, and how
+        many characters were left out of it.
 
         Without a background job the pipe ends with bash. With one, what bash
         wrote before it exited is read within SETTLE.
@@ -1938,21 +2043,9 @@ class _Drain:
                 break
             self.done.wait(0.01)
         with self.lock:
-            self.keep = False
-            data = b"".join(self.chunks)
-            self.chunks.clear()
-        if exact:  # as Python writes the names of files
-            return data.decode(sys.getfilesystemencoding(), "surrogateescape")
-        # As subprocess's text mode reads it: the locale's encoding, "\r\n" as "\n".
-        encoding = None
-        if os.name == "nt":
-            # bash writes UTF-8 there too: read as cp1252, a folder Café came
-            # out as CafÃ©, a path to nothing (#356). Other programs may not.
-            try:
-                data.decode(encoding := "utf-8")
-            except UnicodeDecodeError:
-                encoding = locale.getencoding()
-        return io.TextIOWrapper(io.BytesIO(data), encoding, errors="replace").read()
+            self._add(b"", final=True)
+            text, self.texts = self.texts[0], []  # so nothing more is kept
+        return "".join(text.parts), text.left_out
 
 
 # The environment variable that marks every process one bash call started.
