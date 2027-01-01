@@ -19,6 +19,7 @@ from hearth.llm import (
     LOOPED_CALL,
     PYTHON,
     REPETITION,
+    UNCLEAR_END,
     UNCLEAR_XML,
     ChatClient,
     LemonadeClient,
@@ -994,6 +995,132 @@ def test_a_value_holding_a_closing_tag_cut_off_is_still_cut_off() -> None:
     assert call.cut_off and call.parse_error == CUT_OFF
 
 
+def read_file_call(path: str) -> str:
+    return xml_call("read_file", path=path)
+
+
+BASH = tool_schema("bash", command="string")
+# What a file about tool calls holds: an example that must not run.
+EXAMPLE = xml_call("bash", command="rm -rf build")
+
+
+def json_call(name: str, **arguments: str) -> str:
+    call = json.dumps({"name": name, "arguments": arguments})
+    return f"<tool_call>\n{call}\n</tool_call>"
+
+
+def streamed(text: str) -> str:
+    """What the user sees of a reply that comes in small pieces."""
+    shown = ToolCallTextFilter()
+    return "".join(shown.feed(char) for char in text) + shown.flush()
+
+
+@pytest.mark.parametrize("cut_short", [False, True])
+@pytest.mark.parametrize(
+    ("name", "key", "value"),
+    [
+        (
+            "write_file",
+            "content",
+            "Qwen writes a call between `<tool_call>` and `</tool_call>` tags.\nMore.",
+        ),
+        ("bash", "command", "grep -rn '</tool_call>' src/ | head"),
+        ("write_file", "content", "</tool_call>"),
+        ("write_file", "content", "a </tool_call>\n</tool_call>\nb"),
+    ],
+)
+def test_a_value_holding_the_blocks_closing_tag_is_read_whole(
+    name: str, key: str, value: str, cut_short: bool
+) -> None:
+    # Was cut at the first </tool_call> and run, and the rest became the
+    # reply's text (#490).
+    text = xml_call(name, **{key: value}) + "\nDone."
+    (call,) = parse_text_tool_calls(text, [*TOOLS, BASH], cut_short)
+    assert (call.name, call.arguments) == (name, {key: value})
+    assert call.parse_error is None and not call.cut_off
+    assert strip_tool_call_text(text) == streamed(text).strip() == "Done."
+    # So are two of them in one reply.
+    calls = parse_text_tool_calls(text + text, [*TOOLS, BASH], cut_short)
+    assert [c.arguments for c in calls] == [{key: value}] * 2
+    assert all(c.parse_error is None for c in calls)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"First:\n{read_file_call('a.py')}\nThen:\n{EXAMPLE}\nEnd.",
+        f"One:\n{EXAMPLE}\nEnd.",
+        f"{EXAMPLE}",
+        "As JSON:\n" + json_call("bash", command="rm -rf build") + "\nEnd.",
+        "As Python:\n<tool_call>\nbash(command='rm')\n</tool_call>\nEnd.",
+        # The end of a call, and no start.
+        "x\n</parameter>\n</function>\n</tool_call>\nmore",
+        f"x\n</parameter>\n</function>\n</tool_call>\n{EXAMPLE}\nmore",
+    ],
+)
+def test_an_example_call_in_a_value_does_not_run(content: str) -> None:
+    # write_file wrote the content up to the example's end, and the next
+    # example ran as a bash call of its own (#490).
+    text = xml_call("write_file", path="notes.md", content=content)
+    calls = parse_text_tool_calls(text, [*TOOLS, BASH])
+    assert calls[0].name == "write_file"
+    assert all(c.arguments == {} and c.parse_error == UNCLEAR_END for c in calls)
+    # Cut short after an example, the call is not whole either.
+    if content.startswith(("First", "One")):
+        cut = text[: text.rindex(EXAMPLE) + len(EXAMPLE) + 2]
+        calls = parse_text_tool_calls(cut, [*TOOLS, BASH], cut_short=True)
+        assert calls and all(c.parse_error for c in calls)
+
+
+def test_an_example_call_in_a_json_calls_string_does_not_run() -> None:
+    # The JSON ended at the first </tool_call>, and was sent back as not
+    # valid, but the second example in it ran (#490).
+    example = EXAMPLE.replace("\n", "")
+    content = f"a {example} b {example} c"
+    text = json_call("write_file", path="n.md", content=content)
+    (call,) = parse_text_tool_calls(text, [*TOOLS, BASH])
+    assert call.arguments == {"path": "n.md", "content": content}
+    assert call.parse_error is None and streamed(text) == ""
+    # Not valid JSON, as with new lines in the string: nothing in it runs.
+    broken = f'<tool_call>\n{{"name": "write_file", "content": "{EXAMPLE} {EXAMPLE}"}}'
+    (call,) = parse_text_tool_calls(broken + "\n</tool_call>", [*TOOLS, BASH])
+    assert call.name == "write_file" and "not valid JSON" in (call.parse_error or "")
+
+
+def test_a_call_cut_off_after_a_closing_tag_in_its_value_is_cut_off() -> None:
+    # The </tool_call> in the value made it look whole (#490).
+    text = xml_call("write_file", path="a.md", content="ends at `</tool_call>` tags")
+    for end in ("</tool_call>", "</tool_call>` ta"):
+        cut = text[: text.index(end) + len(end)]
+        (call,) = parse_text_tool_calls(cut, TOOLS, cut_short=True)
+        assert call.cut_off and call.parse_error == CUT_OFF
+
+
+def test_a_call_without_its_end_runs_only_when_nothing_follows() -> None:
+    unended = "<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</tool_call>"
+    (call,) = parse_text_tool_calls(unended, TOOLS)
+    assert call.arguments == {"path": "a.py"} and call.parse_error is None
+    # Otherwise the </tool_call> may be text in the value.
+    for after in ("\nI'll read it.", "\n" + read_file_call("b.py")):
+        calls = parse_text_tool_calls(unended + after, TOOLS)
+        assert all(c.parse_error == UNCLEAR_END for c in calls)
+    # A closing tag that comes twice is not text after the call.
+    (call,) = parse_text_tool_calls(unended + "\n</tool_call>\n", TOOLS)
+    assert call.parse_error is None
+
+
+def test_a_bare_value_holding_its_own_closing_tag_is_read_whole() -> None:
+    # The content was written as "<entry><content>hello" (#490).
+    content = "<entry><content>hello</content></entry>"
+    text = (
+        "<tool_call>\n<function=write_file>\n<path>\na.xml\n</path>\n"
+        f"<content>\n{content}\n</content>\n</function>\n</tool_call>"
+    )
+    (call,) = parse_text_tool_calls(text, TOOLS)
+    assert call.arguments == {"path": "a.xml", "content": content}
+    assert call.parse_error is None
+
+
 def test_xml_parameters_of_other_types_are_still_read_as_json() -> None:
     (call,) = parse_text_tool_calls(xml_call("read_file", path="7", offset="20"), TOOLS)
     assert call.arguments == {"path": "7", "offset": 20}
@@ -1054,14 +1181,14 @@ def test_a_bare_call_keeps_tags_in_a_value_as_text() -> None:
         "path": "a.xml",
         "content": "<root>\n<path>x</path>\n</root>",
     }
-    # A value can end early at a closing tag in it; a name after that is
-    # still not taken over the first.
+    # A value that holds its own closing tag and then another name: where it
+    # ends is not known, and the part before the tag was written (#490).
     text = (
         "<tool_call>\n<function=write_file>\n<path>\na.xml\n</parameter>\n"
         "<content>\n<content>a</content>\n<path>y</path>\n</parameter>\n</function>"
     )
     (call,) = parse_text_tool_calls(text, TOOLS)
-    assert call.arguments["path"] == "a.xml"
+    assert call.arguments == {} and call.parse_error == UNCLEAR_XML
 
 
 def test_xml_values_of_a_made_up_tool_go_by_the_parameter_name() -> None:
@@ -2225,8 +2352,9 @@ def test_an_attribute_call_cut_off_by_the_token_limit_is_cut_off() -> None:
 
 
 def test_an_attribute_call_without_its_end_is_not_read() -> None:
-    # The value held "</tool_call>, which ended the block, and what was
-    # left before it would have been read as write_file of print(.
+    # The value holds "</tool_call>: read as the end of the block, it left a
+    # write_file of print(. Read to the block's own end, the quotes in the
+    # value leave text over.
     text = attribute_call(
         "write_file",
         '<parameter=path="tags.py"',
@@ -2234,7 +2362,7 @@ def test_an_attribute_call_without_its_end_is_not_read() -> None:
     )
     (call,) = parse_text_tool_calls(text, TOOLS)
     assert (call.name, call.arguments, call.form) == ("write_file", {}, ATTRIBUTES)
-    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTES_UNENDED)
+    assert call.parse_error == ATTRIBUTES_UNREAD.format(reason=ATTRIBUTE_LEFT_OVER)
 
 
 def test_unread_attribute_text_is_not_read_by_bare_names() -> None:
