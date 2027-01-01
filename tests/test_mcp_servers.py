@@ -2473,6 +2473,20 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert read_schema_tokens(tools.values()) > 300
 
 
+def test_the_whole_doctor_runs_with_a_server_set_up(
+    settings: Settings,
+) -> None:
+    # It ended in an AttributeError once the model server had answered, as
+    # what stands in for the stopped servers lacked a method (#491).
+    write_config(settings.home, {"t": {"command": sys.executable, "args": [SERVER]}})
+    settings.base_url, settings.backend = "http://lemonade.test/v1", "lemonade"
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    assert cli.doctor(settings, ui, fake_lemonade(npu=True)) == 0
+    text = " ".join(ui.out.getvalue().split())  # type: ignore[attr-defined]
+    assert "MCP server t: running, 15 tools offered, about" in text
+    assert "server reads only the last 4,096 tokens" in text
+
+
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
