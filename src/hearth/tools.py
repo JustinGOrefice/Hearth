@@ -580,14 +580,15 @@ class ToolError(Exception):
 
 
 class StoppedError(ToolError):
-    """A command was stopped. What it printed until then is not in the message,
-    which most callers of run_shell drop or show as it is."""
+    """A command was stopped. What it printed until then is not in the message:
+    only BashTool gives it to the model."""
 
     def __init__(self, why: str, stdout: str, stderr: str, left_out: int) -> None:
         super().__init__(
             f"command {why}, and was stopped along with everything it started"
         )
-        self.stdout, self.stderr, self.left_out = stdout, stderr, left_out
+        self.why, self.stdout, self.stderr = why, stdout, stderr
+        self.left_out = left_out
 
 
 class OtherComputerError(ToolError, OSError):
@@ -1836,7 +1837,11 @@ class BashTool(Tool):
             if not printed:
                 raise
             text = truncate(printed, ctx.output_limit, exc.left_out)
-            raise ToolError(f"{exc}\n{PRINTED_UNTIL_THEN}\n{text}") from None
+            # Why it was stopped comes last too: the agent cuts a long result from
+            # its start, and what was left looked like a command that had ended.
+            raise ToolError(
+                f"{exc}\n{PRINTED_UNTIL_THEN}\n{text}\n[command {exc.why}]"
+            ) from None
         except OSError as exc:
             if not _too_long(exc):
                 raise

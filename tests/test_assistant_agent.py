@@ -1868,7 +1868,8 @@ def test_what_a_stopped_command_printed_is_for_the_model_alone(
         "command timed out after 2s, and was stopped along with everything it started"
     )
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
-    told = f"Error: {stopped}\n[printed until then]\ntest_a PASSED"
+    told = f"Error: {stopped}\n[printed until then]\ntest_a PASSED\n"
+    told += "[command timed out after 2s]"
     assert results == [told, *[f"{told}\n{REPEATED_FAILURE}"] * 3]
     assert note.endswith(f"The last error: {stopped})")
 
@@ -2779,6 +2780,28 @@ def test_a_file_of_numbers_does_not_cost_the_turns_after_it(
     assert model.counts[1] > 4096, "the file alone is too much"
     assert asked_in(model.requests[-1]) == asked
     assert all(count < 4096 for count in model.counts[2:])
+
+
+def test_a_timeout_is_still_told_when_its_output_is_shortened(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A long result loses its start. With only PASSED lines left, the model could
+    # not tell that the tests hung (#525).
+    lines = "".join(f"tests/test_mod.py::test_{n:03} PASSED\n" for n in range(400))
+    error = tools.StoppedError("timed out after 60s", lines, "", 0)
+    monkeypatch.setattr(tools, "run_shell", Mock(side_effect=error))
+    agent = limited_agent(
+        settings,
+        tmp_path,
+        one_call("bash", 1, command="pytest"),
+        Completion("Done."),
+        Completion("No, they hung."),
+    )
+    agent.run("run the tests")
+    agent.run("did they pass?")
+    (sent,) = results_in(agent.client.requests[-1])
+    assert sent.startswith(agent_module.START_REMOVED)
+    assert sent.endswith("PASSED\n[command timed out after 60s]")
 
 
 def test_older_turns_go_to_keep_a_request_under_the_prompt_limit(

@@ -769,6 +769,12 @@ _TIMED_OUT = (
 )
 
 
+def _timed_out(printed: str) -> str:
+    """The error for a command that printed this before its timeout."""
+    end = "[command timed out after 60s]"
+    return f"{_TIMED_OUT}\n[printed until then]\n{printed}\n{end}"
+
+
 @pytest.mark.parametrize(
     ("prints", "shown"),
     [
@@ -776,6 +782,7 @@ _TIMED_OUT = (
         ("echo b runs >&2", "[stderr]\nb runs"),
         ("printf 'some words'", "some words"),
         ("printf '12\\342\\202'", "12"),  # half of a letter
+        ("printf 'caf\\303\\251 \\342\\202' >&2", "[stderr]\ncaf\u00e9"),
         ("echo", None),
     ],
 )
@@ -787,8 +794,7 @@ def test_bash_shows_what_a_command_printed_before_its_timeout(
     command = f"{prints}; echo > written; sleep 30"
     with pytest.raises(ToolError) as caught:
         BashTool().run({"command": command, "timeout": 60}, ctx)
-    printed = f"\n[printed until then]\n{shown}" if shown else ""
-    assert str(caught.value) == _TIMED_OUT + printed
+    assert str(caught.value) == (_timed_out(shown) if shown else _TIMED_OUT)
 
 
 def test_long_output_before_a_timeout_is_cut(
@@ -796,7 +802,8 @@ def test_long_output_before_a_timeout_is_cut(
 ) -> None:
     monkeypatch.setattr(tools, "_SPARE", 1000)
     _time_out_once_written(monkeypatch, ctx.cwd / "written")
-    command = "head -c 10000000 /dev/zero; echo end >&2; echo > written; sleep 30"
+    zeros = "head -c 5000000 /dev/zero"
+    command = f"{zeros}; {zeros} >&2; echo > written; sleep 30"
     tracemalloc.start()
     try:
         with pytest.raises(ToolError) as caught:
@@ -804,8 +811,9 @@ def test_long_output_before_a_timeout_is_cut(
         _, most = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    printed = truncate("\0" * 10_000_000 + "\n[stderr]\nend", ctx.output_limit)
-    assert str(caught.value) == f"{_TIMED_OUT}\n[printed until then]\n{printed}"
+    zeros = "\0" * 5_000_000
+    printed = truncate(f"{zeros}\n[stderr]\n{zeros}", ctx.output_limit)
+    assert str(caught.value) == _timed_out(printed)
     assert most < 2_000_000
 
 
@@ -818,6 +826,7 @@ def test_bash_shows_what_a_command_that_prints_too_much_printed(
     first, *printed = str(caught.value).split("\n")
     assert first.startswith("command printed more than 0.001 GB, and was stopped")
     assert printed[:3] == ["[printed until then]", "first", "y"]
+    assert printed[-1] == "[command printed more than 0.001 GB]"
     assert "characters omitted" in str(caught.value)
 
 
@@ -831,7 +840,7 @@ def test_a_timeout_does_not_show_the_line_with_the_folder(
     command = f"{trap}; cd sub; echo hi"
     with pytest.raises(ToolError) as caught:
         BashTool().run({"command": command, "timeout": 60}, ctx)
-    assert str(caught.value) == f"{_TIMED_OUT}\n[printed until then]\nhi\nlate"
+    assert str(caught.value) == _timed_out("hi\nlate")
     assert ctx.cwd.name == "work"
 
 
@@ -848,11 +857,11 @@ def test_a_timeout_does_not_show_the_start_of_the_line_with_the_folder(
         )
 
     monkeypatch.setattr(tools, "run_shell", run_shell)
-    printed = "\n[printed until then]\nhi" if before else ""
+    error = _timed_out("hi") if before else _TIMED_OUT
     for _ in range(90):
         with pytest.raises(ToolError) as caught:
             BashTool().run({"command": "x"}, ctx)
-        assert str(caught.value) == _TIMED_OUT + printed
+        assert str(caught.value) == error
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")
