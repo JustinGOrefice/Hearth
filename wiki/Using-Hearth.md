@@ -341,7 +341,10 @@ tables and Excel cells are separated by tabs, sheet by sheet. Excel dates,
 times and percentages read as `2027-01-01`, `14:30` and `19%`, whatever format
 the cell shows them in, and hours added up can pass 24, as in `37:30`. Other
 numbers read as Excel stores them, without their currency or rounding. These
-files can be up to 50 MB.
+files can be up to 50 MB. Each is read in a process of its own, which is
+stopped when it takes over 60 seconds or 3 GB of memory, and a text of over
+64 MB or 5 million lines is refused. `read_file` then says so, and Hearth goes
+on.
 
 - **Word, Excel and PowerPoint** need nothing extra.
 - **PDF** needs [pypdf](https://pypi.org/project/pypdf/) or `pdftotext`.

@@ -9,13 +9,16 @@ import importlib.util
 import os
 import re
 import shutil
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from xml.sax.saxutils import quoteattr
 
 import pytest
 
-from hearth import documents
+from hearth import documents, tools
 from hearth.bench.pdf import make_pdf
 from hearth.tools import (
     EditFileTool,
@@ -48,6 +51,11 @@ def ctx(tmp_path: Path) -> ToolContext:
 
 def read(ctx: ToolContext, path: str, **args: int) -> str:
     return ReadFileTool().run({"path": path, **args}, ctx)
+
+
+def read_here(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read documents in this process, where a test can change the reader."""
+    monkeypatch.setattr(tools, "document_text", documents._read)
 
 
 def write_zip(path: Path, parts: dict[str, str]) -> None:
@@ -209,6 +217,7 @@ def test_a_broken_office_file_says_so(ctx: ToolContext) -> None:
 def test_a_part_that_unpacks_too_large_is_refused(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read_here(monkeypatch)
     monkeypatch.setattr(documents, "_MAX_PART_BYTES", 100)
     make_docx(ctx.cwd / "plan.docx")
     with pytest.raises(ToolError, match="unpacks to over"):
@@ -290,12 +299,180 @@ def test_replace_in_files_passes_over_a_pdf_of_plain_text(ctx: ToolContext) -> N
     assert (ctx.cwd / "lease.pdf").read_bytes() == pdf
 
 
+# -- the process that reads a document -----------------------------------------
+
+
+def test_a_document_that_takes_too_long_is_stopped(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Too little text on each slide for the limit on the text to stop it.
+    ids = '<p:sldId r:id="rId1"/>' * 1000
+    write_zip(
+        ctx.cwd / "long.pptx",
+        {
+            "ppt/presentation.xml": (
+                f'<p:presentation xmlns:p="{P}" xmlns:r="{R}">{ids}</p:presentation>'
+            ),
+            "ppt/_rels/presentation.xml.rels": rels({"rId1": "slides/slide1.xml"}),
+            "ppt/slides/slide1.xml": "<s>" + "<x/>" * 500_000 + "</s>",
+        },
+    )
+    monkeypatch.setattr(documents, "_SECONDS", 1)
+    with pytest.raises(ToolError, match=r"long\.pptx: reading it took over 1 sec"):
+        read(ctx, "long.pptx")
+
+
+@pytest.mark.parametrize(
+    ("limit", "text", "why"),
+    [
+        pytest.param(
+            "_MEMORY_GB = 1",
+            "str(len(bytes(2 * 1024**3)))",
+            "reading it takes over 1 GB",
+            marks=pytest.mark.skipif(
+                sys.platform == "darwin", reason="has no limit that Python runs into"
+            ),
+        ),
+        # Few bytes in a file can name the same text many times.
+        ("_MAX_TEXT_CHARS = 10", "'x' * 11", "its text is over 64 MB"),
+        # Hearth's own process splits it at more than new lines.
+        ("_MAX_LINES = 2", "'1\\x85\\u2028\\n'", "its text has over 2 lines"),
+    ],
+)
+def test_a_document_that_would_fill_the_memory_is_refused(
+    limit: str, text: str, why: str
+) -> None:
+    script = (
+        "from pathlib import Path\n"
+        "from hearth import documents\n"
+        f"documents.{limit}\n"
+        f"documents._read = lambda path: {text}\n"
+        "documents._main(Path('a.docx'))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True)
+    assert done.stdout.decode().startswith(f"a.docx: {why}")
+    assert done.returncode == documents._REFUSED
+
+
+def test_pdftotext_is_stopped_before_the_process_that_started_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stopped with it running, that process left it behind on Linux.
+    given = []
+
+    def run(command: list[str], timeout: float, **_: object) -> None:
+        given.append(timeout)
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(documents.shutil, "which", lambda name: "pdftotext")
+    monkeypatch.setattr(documents.subprocess, "run", run)
+    monkeypatch.setattr(documents.time, "monotonic", lambda: 100.0)
+    for ends in (160, 140, 101):
+        monkeypatch.setattr(documents, "_ends", ends)
+        with pytest.raises(documents.DocumentError, match="took over"):
+            documents._pdftotext_pages(Path(__file__))
+    assert given == [55, 35, -4]
+
+
+def test_a_program_that_has_no_time_left_is_stopped_at_once() -> None:
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run(command, capture_output=True, timeout=-4)
+
+
+def test_the_process_that_reads_finds_no_modules_beside_it_or_in_the_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "reader.py"
+    script.write_text(
+        "import os, sys, zipfile\n"
+        "text = os.getcwd() + chr(0xD800)\n"  # pypdf can give half a pair
+        "sys.stdout.buffer.write(text.encode('utf-8', 'surrogatepass'))\n"
+    )
+    (tmp_path / "zipfile.py").write_text("raise SystemExit('not this one')")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(documents, "__file__", str(script))
+    folder = Path(sys.executable).parent
+    assert documents.document_text(Path("a.docx")) == f"{folder}\ud800"
+
+
+def test_a_pdf_that_pdftotext_cannot_open_is_not_called_damaged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(documents, "_pypdf_pages", lambda path: None)
+    monkeypatch.setattr(documents.shutil, "which", lambda name: "pdftotext")
+    with pytest.raises(documents.DocumentError, match="read: No such file"):
+        documents._read(tmp_path / "gone.pdf")
+
+
+def test_macos_has_no_limit_on_memory_so_it_is_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Ended(Exception):
+        pass
+
+    def end(code: int) -> None:
+        raise Ended(code)
+
+    used = iter([1024**3, 4 * 1024**3])
+    resource = SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda who: SimpleNamespace(ru_maxrss=next(used)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", resource)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(documents.os, "_exit", end)
+    with pytest.raises(Ended):
+        documents._watch()
+    assert next(used, None) is None
+
+
+def test_a_reader_that_breaks_says_the_document_could_not_be_read(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "reader.py"
+    script.write_text("print('half of it', flush=True)\nraise TypeError")
+    monkeypatch.setattr(documents, "__file__", str(script))
+    make_docx(ctx.cwd / "plan.docx")
+    with pytest.raises(ToolError, match=r"plan\.docx could not be read: it may be"):
+        read(ctx, "plan.docx")
+
+
+def test_a_document_is_read_without_a_home_folder(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "gone"))
+    make_docx(ctx.cwd / "plan.docx")
+    assert documents.document_text(ctx.cwd / "plan.docx")
+
+
+def test_the_reason_an_office_file_cannot_be_read_does_not_quote_it(
+    ctx: ToolContext,
+) -> None:
+    path = ctx.cwd / "plan.docx"
+    write_zip(path, {"word/document.xml": "<a/>"})
+    path.write_bytes(path.read_bytes().replace(b"word/", b"Paid/", 1))
+    with pytest.raises(ToolError) as caught:
+        read(ctx, "plan.docx")
+    assert str(caught.value) == (
+        f"{path} could not be read as a .docx file: it may be damaged, or locked "
+        "with a password"
+    )
+
+
+def test_a_document_that_cannot_be_opened_says_why(ctx: ToolContext) -> None:
+    with pytest.raises(documents.DocumentError, match="read: No such file"):
+        documents.document_text(ctx.cwd / "gone.docx")
+
+
 # -- PDF -----------------------------------------------------------------------
 
 PAGES = [["Lease", "Rent is $1,450."], ["Notice: 60 days."], ["Deposit back in 30"]]
 
 
 def no_pypdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    read_here(monkeypatch)
     monkeypatch.setattr(documents, "_pypdf_pages", lambda path: None)
 
 
@@ -350,8 +527,34 @@ def test_a_pdf_with_no_text_may_be_scanned(ctx: ToolContext) -> None:
 @pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
 def test_a_broken_pdf_says_so(ctx: ToolContext) -> None:
     (ctx.cwd / "bad.pdf").write_bytes(b"%PDF-1.4\nnothing here")
-    with pytest.raises(ToolError, match="could not be read as a PDF"):
+    with pytest.raises(ToolError, match="could not be read as a PDF: it may be dam"):
         read(ctx, "bad.pdf")
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_the_reason_a_pdf_cannot_be_read_does_not_quote_it(ctx: ToolContext) -> None:
+    pdf = make_pdf([["Rent"]]).replace(b"<< /Length", b"<< /Filter /Paid /Length")
+    assert b"/Paid" in pdf
+    (ctx.cwd / "odd.pdf").write_bytes(pdf)
+    with pytest.raises(ToolError) as caught:
+        read(ctx, "odd.pdf")
+    path = ctx.cwd / "odd.pdf"
+    assert str(caught.value) == f"{path} could not be read as a PDF: it may be damaged"
+
+
+@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
+def test_what_pypdf_says_about_a_pdf_is_not_shown(
+    ctx: ToolContext,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # It can quote the file, as it does this one's first bytes.
+    (ctx.cwd / "odd.pdf").write_bytes(b"Rent due\n" + make_pdf(PAGES)[9:])
+    try:
+        assert "Notice: 60 days." in read(ctx, "odd.pdf")
+    finally:
+        assert not caplog.records
+        assert capfd.readouterr() == ("", "")
 
 
 @pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
@@ -370,6 +573,7 @@ def test_a_pdf_locked_with_a_password_says_so(ctx: ToolContext) -> None:
 
 def needs_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
     """pypdf fails as it does on an AES PDF without cryptography installed."""
+    read_here(monkeypatch)
     import pypdf
     from pypdf.errors import DependencyError
 
@@ -446,6 +650,7 @@ def test_a_table_in_a_table_is_read_once(ctx: ToolContext) -> None:
 def test_a_workbook_padded_too_far_is_refused(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read_here(monkeypatch)
     monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 100_000)
     rows = "".join(
         f'<row r="{n}"><c r="XFD{n}" t="b"><v>1</v></c></row>' for n in range(1, 11)
@@ -534,7 +739,7 @@ def one_row(
     if styles is not None:
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("xl/styles.xml", styles)
-    return documents.document_text(path).removeprefix("--- sheet S ---\n")
+    return documents._read(path).removeprefix("--- sheet S ---\n")
 
 
 def shown(ctx: ToolContext, code: int | str, value: str, settings: str = "") -> str:
@@ -909,6 +1114,7 @@ def test_a_format_is_read_once_for_a_style(
 def test_a_deck_that_lists_a_slide_too_often_is_refused(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read_here(monkeypatch)
     monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 10_000)
     ids = "".join(f'<p:sldId id="{256 + n}" r:id="rId1"/>' for n in range(20))
     write_zip(
@@ -934,20 +1140,11 @@ def test_a_deck_that_lists_a_slide_too_often_is_refused(
 def test_a_pdf_with_too_much_text_is_refused(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read_here(monkeypatch)
     monkeypatch.setattr(documents, "_MAX_TEXT_CHARS", 500)
     (ctx.cwd / "long.pdf").write_bytes(make_pdf([["x" * 60] * 5] * 10))
     with pytest.raises(ToolError, match="PDF's text is over"):
         read(ctx, "long.pdf")
-
-
-@pytest.mark.skipif(not HAS_PYPDF, reason="pypdf is not installed")
-def test_a_pdf_that_reads_too_slowly_is_stopped(
-    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(documents, "_PDF_SECONDS", -1)
-    (ctx.cwd / "lease.pdf").write_bytes(make_pdf(PAGES))
-    with pytest.raises(ToolError, match="took over"):
-        read(ctx, "lease.pdf")
 
 
 @pytest.mark.skipif(not HAS_PDFTOTEXT, reason="pdftotext is not on the PATH")

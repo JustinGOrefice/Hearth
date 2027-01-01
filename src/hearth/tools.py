@@ -4056,6 +4056,8 @@ def _decoded_as(name: str, body: bytes, tag: bool = False) -> str | None:
         if tag and "a".encode(name) != b"a":
             return None  # the tag was found as ASCII, so UTF-16 is wrong
         codec = codecs.lookup(name).name
+        if codec == "punycode":  # for the names of sites, not for pages
+            return None
         return body.decode(_AS_BROWSERS_READ.get(codec, codec), errors="replace")
     except (LookupError, UnicodeError):
         return None
