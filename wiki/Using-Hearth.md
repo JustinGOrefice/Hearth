@@ -213,7 +213,8 @@ servers](MCP-Servers#permissions)), among them every one that acts once an
 email is read (see "Text from outside" below), and for `write_file` on a file
 whose name is not valid UTF-8 (see below); `readonly` refuses all
 changes, and on Windows reading on another computer. Some commands are always
-blocked: `rm -rf` of `/`, of your home folder or of a whole drive (`/c`, `C:/`, and
+blocked: `rm -rf` of `/`, of your home folder (`~`, `$HOME` or its path written out),
+of a folder that holds it (`/home`, `C:\Users`) or of a whole drive (`/c`, `C:/`, and
 in Git Bash a backslash alone or `\\?\C:\`), also with other names beside it,
 `mkfs`, and `dd` onto a disk or output sent to one (`> /dev/sda`, or
 `\\.\PhysicalDrive0` on Windows), with the device quoted or not

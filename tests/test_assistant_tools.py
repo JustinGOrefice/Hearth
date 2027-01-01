@@ -891,6 +891,8 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # A drive of Windows, as Git Bash, WSL and Windows itself name it.
      "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
      "rm -rf //",
+     # The home folder by Windows' variable for it.
+     "rm -rf $USERPROFILE", 'rm -rf build "${USERPROFILE}"/*',
      # A backslash that ends the line is no part of the name, in Git Bash also before
      # \r\n, as it drops each \r. On Linux that backslash does not join the lines.
      "rm -rf build ~\\", "rm -rf build ~\\\r\n  dist", "rm -rf build $HO\rME",
@@ -930,6 +932,90 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
 )  # fmt: skip
 def test_bash_blocks_catastrophic_commands(command: str) -> None:
     assert BashTool().blocked_reason({"command": command})
+
+
+def _home(monkeypatch: pytest.MonkeyPatch, folder: str) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, folder)
+
+
+_UNIX, _WINDOWS, _SPACE = "/home/ann", "C:/Users/ann", "C:/Users/Ann Lee"
+_IN_WSL, _QUOTE = "/mnt/c/Users/ann", "/home/o'neil"
+
+
+@pytest.mark.parametrize(
+    ("home", "command"),
+    [(_UNIX, "rm -rf /home/ann"), (_UNIX, "rm -rf build /home/ann/"),
+     (_UNIX, 'rm -rf "/home/ann"/*'), (_UNIX, "sudo rm -r //home//ann dist"),
+     (_UNIX, "rm -rf build ~ann"), (_UNIX, "sh -c 'cd /tmp && rm -rf x /home/ann'"),
+     (_UNIX, "cat > a.sh <<'EOF'\nrm -rf /home/ann\nEOF\nbash a.sh"),
+     (_UNIX, "rm -rf build \\\n  /home/ann"), (_UNIX, "rm -rf build \\\r\n  /home/ann"),
+     (_UNIX, "echo x\\\r\nrm -rf build /home/ann"),
+     # The folders that hold it.
+     (_UNIX, "rm -rf /home"), (_UNIX, "rm -rf /home/*"),
+     ("/srv/people/ann", "rm -rf build /srv/people"), ("/srv/people/ann", "rm -rf /srv"),
+     ("/root", "rm -rf /root"),
+     # As Git Bash, WSL and Windows itself name it, in small letters or capitals.
+     (_WINDOWS, "rm -rf /c/Users/ann"), (_WINDOWS, "rm -rf build /mnt/c/Users/ann"),
+     (_WINDOWS, "rm -rf C:/Users/ann/"), (_WINDOWS, "rm -rf 'C:\\Users\\ann'"),
+     (_WINDOWS, 'rm -rf "C:\\Users\\ann"'), (_WINDOWS, "rm -rf C:\\\\Users\\\\ann"),
+     (_WINDOWS, "rm -rf c:/users/ANN"), (_WINDOWS, "rm -rf /c/Users"),
+     (_WINDOWS, "rm -rf 'C:\\Users'"),
+     # With a space in it.
+     (_SPACE, 'rm -rf "C:/Users/Ann Lee"'), (_SPACE, "rm -rf build /c/Users/Ann\\ Lee"),
+     (_SPACE, "rm -rf 'C:\\Users\\Ann Lee'"), (_SPACE, "rm -rf C:\\\\Users\\\\Ann\\ Lee"),
+     (_SPACE, 'bash -c "rm -rf /c/Users/Ann\\ Lee"'),
+     # With only a part of it in quotes, or a quote mark in it.
+     (_SPACE, 'rm -rf C:/Users/"Ann Lee"'), (_SPACE, 'rm -rf x "/c/Users/"Ann\\ Lee/*'),
+     (_UNIX, "rm -rf '/home'/ann"), (_QUOTE, "rm -rf build /home/o\\'neil"),
+     # With the system's variable for the user's name.
+     (_UNIX, "rm -rf /home/$USER"), (_UNIX, 'rm -rf build "/home/${USER}"/'),
+     (_WINDOWS, 'rm -rf "/c/Users/$USERNAME"'),
+     # A drive stays one when the home folder's path begins like it.
+     (_IN_WSL, "rm -rf build /mnt/d"), (_IN_WSL, 'rm -rf build /mnt/"d"')],
+)  # fmt: skip
+def test_bash_blocks_rm_of_the_home_folder_written_out(
+    monkeypatch: pytest.MonkeyPatch, home: str, command: str
+) -> None:
+    _home(monkeypatch, home)
+    assert BashTool().blocked_reason({"command": command})
+
+
+@pytest.mark.parametrize(
+    ("home", "command"),
+    [(_UNIX, "rm -rf /home/ann/build"), (_UNIX, "rm -rf ~ann/build /home/ann/x/*"),
+     # Names that only begin or end like it.
+     (_UNIX, "rm -rf /home/ann2"), (_UNIX, "rm -rf /home/ann.old /home/ann-x"),
+     (_UNIX, "rm -rf /homes /homex"), (_UNIX, "rm -rf ~anna"),
+     (_UNIX, "rm -rf build/home/ann ./home"), (_UNIX, "rm -rf /home/bob"),
+     (_WINDOWS, "rm -rf /c/Users/anna C:/Users/ann/build 'C:\\Users\\ann\\x'"),
+     (_SPACE, 'rm -rf "C:/Users/Ann Lee/build"'), (_SPACE, 'rm -rf "C:/Users/Ann"'),
+     (_SPACE, 'rm -rf C:/Users/"Ann Lee"/build C:/Users/"Ann"'),
+     (_UNIX, "rm -rf /home/$USER/build /home/$USER2 /home/${USER}x"),
+     (_UNIX, "for user in bob eve; do rm -rf /home/$user; done"),
+     # The name belongs to another command, or to a text that speaks of rm.
+     (_UNIX, "rm -rf build; ls /home/ann"), (_UNIX, "rm -rf build > /home/ann"),
+     (_UNIX, "docker run --rm -v /home/ann:/x img"),
+     (_UNIX, "docker run --rm img ls -R /home/ann"),
+     (_UNIX, 'git commit -m "Say that rm -rf /home/ann is refused"'),
+     (_UNIX, "cat > n.md <<'EOF'\nNever let rm -r take /home/ann\nEOF"),
+     (_UNIX, 'grep -rn "rm -rf /home/ann" scripts'),
+     # With a whole drive for a home, other names stay what they are.
+     ("/", "rm -rf /home ~2"), ("C:/", "rm -rf /c/Users C:/Users")],
+)  # fmt: skip
+def test_bash_allows_rm_near_the_home_folder(
+    monkeypatch: pytest.MonkeyPatch, home: str, command: str
+) -> None:
+    _home(monkeypatch, home)
+    assert BashTool().blocked_reason({"command": command}) is None
+
+
+def test_bash_checks_rm_without_knowing_the_home_folder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", Mock(side_effect=RuntimeError))
+    assert BashTool().blocked_reason({"command": "rm -rf build ~"})
+    assert BashTool().blocked_reason({"command": "rm -rf /home/ann"}) is None
 
 
 @pytest.mark.parametrize(
@@ -1030,6 +1116,13 @@ def test_bash_allows_ordinary_rm(command: str) -> None:
      ("rm -rf '\\\\?\\C:\\'", True), ("rm -rf build \\\\\\\\?\\\\C:\\\\", True),
      ('rm -rf "\\\\\\\\?\\\\C:\\\\"', True), ("rm -rf '\\\\?\\C:\\'*", True),
      ("rm -rf //?/C:", True), ("rm -rf '\\\\?\\C:\\Users\\me\\build'", False),
+     # After another name for everything, a backslash is a slash too.
+     ("rm -rf build $HOME\\\\", True), ('rm -rf build "${HOME}\\\\"', True),
+     ("rm -rf build $HOME/\\\\", True), ("rm -rf build /c\\\\", True),
+     ("rm -rf build /home/ann\\\\", True), ("rm -rf build $HOME\\\\x", False),
+     # Before a letter or a pattern it is none: a script's \n, or git's own wildcard.
+     ("python - <<'EOF'\ns = s.replace('rm -rf a \\\\\\n', '')\nEOF", False),
+     ("git rm -r '\\*.pyc'", False), ("rm -rf $(find . -name '\\*.pyc')", False),
      ("rm -rf *", False), ("rm -rf build/*", False), ("rm -rf '\\build'", False),
      # No backslash alone gets to rm, or no rm runs.
      ("rm -rf build \\\n  dist", False), ("rm -rf build \\", False),
@@ -1044,6 +1137,7 @@ def test_git_bash_has_more_names_for_a_whole_drive(
     # other bashes one is a file's name.
     launcher = BashLauncher(("bash",), git_bash=git_bash)
     monkeypatch.setattr(tools, "bash_launcher", lambda: launcher)
+    _home(monkeypatch, _UNIX)
     decision = PermissionPolicy("auto").check(BashTool(), {"command": command})
     assert decision.allowed is not (blocked and git_bash)
 
@@ -1076,11 +1170,24 @@ def test_output_onto_a_disk_by_windows_name_is_blocked(
     assert (BashTool().blocked_reason({"command": command}) is not None) is blocked
 
 
-@pytest.mark.parametrize("words", ["rm -r ", "x rm ", "-r "])
-def test_a_long_command_is_looked_at_once(words: str) -> None:
+@pytest.mark.parametrize("words", ["rm -r ", "x rm ", "-r ", "/home/an ", "\\" * 5])
+def test_a_long_command_is_looked_at_once(
+    monkeypatch: pytest.MonkeyPatch, words: str
+) -> None:
+    _home(monkeypatch, _UNIX)
     # Reading to its end from each rm took minutes for a text this long.
     started = time.perf_counter()
     assert BashTool().blocked_reason({"command": "rm " + words * 20_000}) is None
+    assert time.perf_counter() - started < 5
+
+
+def test_many_backslashes_after_a_folder_are_looked_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _home(monkeypatch, "/home/.ann")
+    started = time.perf_counter()
+    command = "rm /home" + "\\" * 200_000
+    assert BashTool().blocked_reason({"command": command}) is None
     assert time.perf_counter() - started < 5
 
 
