@@ -179,8 +179,15 @@ _CLOCK = re.compile(
 
 # "1 in the morning" is 1am, also in "tonight at 1 in the morning".
 _IN_THE_MORNING = re.compile(
-    r"(?<![\w:.])((?:0?[1-9]|1[0-2])(?:[:.h][0-5]\d)?)(?:\s*o'clock)?"
+    r"(?<![\w:.])((?P<hour>0?[1-9]|1[0-2])(?:[:.h][0-5]\d)?)(?:\s*o'clock)?"
     r"\s+in the morning\b"
+)
+# Two times of the day, one of which would be lost: "at 4 in the morning and
+# evening", "every evening and at 4 in the morning". A comma is a space by now.
+_LATER_PART = r"\b(?:afternoon|evening|night)\b"
+_TWO_TIMES = re.compile(
+    rf"\bin the morning\s+(?:and\b.*|(?:(?:at|in|the)\s+)*){_LATER_PART}|"
+    rf"{_LATER_PART}.*\band\b.*\bin the morning\b"
 )
 # "in 1h30 tonight": a duration, and a word for the time it ends at.
 _SAID_DAY = r"today|tonight|this evening"
@@ -227,8 +234,10 @@ def parse_when(text: str, at: datetime, zone: tzinfo | None = None) -> datetime:
 
 
 def _is_in(said: str, found: datetime, local_now: datetime) -> bool:
-    """Whether found is today, or tonight. A day ends at 4:59 here, as a night
-    does, and its evening begins at 17:00."""
+    """Whether found is today, or tonight. A night ends at 4:59, and its evening
+    begins at 17:00. Today goes on as far too, and has all times of its date."""
+    if said == "today" and found.date() == local_now.date():
+        return True
     ends = timedelta(hours=SMALL_HOURS_END + 1)
     moved, today = found - ends, (local_now - ends).date()
     return moved.date() == today and (said == "today" or moved.hour >= 12)
@@ -239,6 +248,21 @@ def _normal(text: str) -> str:
     words = re.sub(r"[,;!?]", " ", words).strip().rstrip(".")
     words = re.sub(r"^remind me\s+", "", " ".join(words.split()))
     return words
+
+
+def _morning_as_am(rest: str, words: str) -> str:
+    """rest, which is words or what is left of them, with "1 in the morning" as
+    "1am". Not beside another part of the day, unless the time is in the night
+    that it names: "friday night at 5 in the morning" cannot be read, and "at 8
+    in the morning and evening" is two times."""
+    found = _IN_THE_MORNING.search(rest)
+    if not found:
+        return rest
+    besides = {*_PART_OF_DAY.findall(_IN_THE_MORNING.sub(" ", words))} - {"morning"}
+    in_the_night = int(found["hour"]) % 12 <= SMALL_HOURS_END
+    if besides and (not in_the_night or besides - _GOES_ON or _TWO_TIMES.search(words)):
+        return rest
+    return _IN_THE_MORNING.sub(r"\1am", rest)
 
 
 def _iso(text: str, zone: tzinfo | None) -> datetime | None:
@@ -302,10 +326,12 @@ def _absolute(
     day_match = _DAY_WORDS.search(rest)
     if day_match:
         rest = rest[: day_match.start()] + " " + rest[day_match.end() :]
-    rest = _IN_THE_MORNING.sub(r"\1am", rest)
+    rest = _morning_as_am(rest, words)
     part_match = _PART_OF_DAY.search(rest)
     part = part_match[0] if part_match else None
     if day_match and day_match["today"] == "tonight":
+        if _IN_THE_MORNING.search(rest):
+            raise unreadable  # "tonight at 8 in the morning"
         part = "tonight"
     if part_match:
         rest = rest[: part_match.start()] + " " + rest[part_match.end() :]
@@ -560,7 +586,8 @@ def parse_repeat(text: str) -> Repeat | None:
     day: "tomorrow" is 9:00, but a wrong guess here would come back every day.
     A part of the day is a time, as it is there: "every morning" is 9:00.
     """
-    words = _IN_THE_MORNING.sub(r"\1am", _normal(text)).split()
+    said = _normal(text)
+    words = _morning_as_am(said, said).split()
     if not _ASKS_FOR_A_REPEAT.intersection(words):
         return None
     original = text.strip()

@@ -370,6 +370,10 @@ def test_hours_and_minutes_that_are_no_duration(text: str, error: str) -> None:
         ((10, 23, 0), "in 2h30 tonight", (11, 1, 30)),
         ((11, 0, 30), "in 1h30 tonight", (11, 2, 0)),
         ((10, 10, 0), "in 1h30 today", (10, 11, 30)),
+        # Today is the whole date, and the night that ends it.
+        ((10, 4, 30), "in 3 hours today", (10, 7, 30)),
+        ((10, 0, 30), "in 23 hours today", (10, 23, 30)),
+        ((10, 20, 0), "in 6 hours today", (11, 2, 0)),
         # No duration, as before.
         ((10, 10, 0), "in the evening today", (10, 18, 0)),
         ((10, 10, 0), "today in the evening at 8", (10, 20, 0)),
@@ -387,6 +391,7 @@ def test_a_duration_may_say_that_it_ends_today(
         ((10, 9, 0), "in 1h30 tonight", "Thu 10 Dec, 10:30, which is not tonight"),
         ((10, 20, 0), "in 15h30 tonight", "Fri 11 Dec, 11:30, which is not tonight"),
         ((10, 20, 0), "in 10 hours today", "Fri 11 Dec, 06:00, which is not today"),
+        ((10, 4, 30), "in 3 hours tonight", "Thu 10 Dec, 07:30, which is not tonight"),
     ],
 )
 def test_a_duration_that_ends_at_another_time_than_said_is_asked_about(
@@ -414,6 +419,46 @@ def test_the_29th_of_february_is_in_the_next_year_that_has_one(
 ) -> None:
     found = parse_when(text, AT.replace(year=year), AT.tzinfo)
     assert (found.year, *wall(found)) == expected
+
+
+@pytest.mark.parametrize("part", ["afternoon", "evening", "night"])
+@pytest.mark.parametrize("hour", range(1, 13))
+def test_in_the_morning_beside_another_part_of_the_day(hour: int, part: str) -> None:
+    """A time is read only in the night that the other part names. Two parts
+    joined by "and" are two times, and one of them would be lost."""
+    clock = f"{hour} in the morning"
+    in_the_night = part != "afternoon" and hour % 12 <= 4
+    if in_the_night:
+        expected = (12, hour % 12, 0)
+        assert read_at((10, 9, 0), f"friday {part} at {clock}") == expected
+        assert read_at((10, 9, 0), f"{clock} on friday {part}") == expected
+        assert str(repeat(f"every friday {part} at {clock}")) == (
+            f"every Saturday at {hour % 12:02}:00"
+        )
+    else:
+        for text in (f"friday {part} at {clock}", f"{clock} on friday {part}"):
+            with pytest.raises(TimeError, match="could not read"):
+                read_at((10, 9, 0), text)
+        with pytest.raises(TimeError, match="could not read"):
+            parse_repeat(f"every friday {part} at {clock}")
+    for text in (
+        f"every day at {clock} and {part}",
+        f"every monday at {clock} and in the {part}",
+        f"every monday at {clock}, {part}",
+        f"every monday at {clock} and every {part}",
+        f"every monday {part} and at {clock}",
+    ):
+        with pytest.raises(TimeError, match="could not read"):
+            parse_repeat(text)
+    with pytest.raises(TimeError, match="could not read"):
+        read_at((10, 9, 0), f"friday at {clock}, {part}")
+
+
+@pytest.mark.parametrize("asked", [(10, 3, 0), (10, 9, 0)])
+def test_the_morning_is_not_tonight(asked: tuple[int, int, int]) -> None:
+    with pytest.raises(TimeError, match="could not read"):
+        read_at(asked, "tonight at 8 in the morning")
+    assert read_at((11, 0, 30), "tonight at 4am in the morning") == (11, 4, 0)
 
 
 @pytest.mark.parametrize("text", ["feb 30 at 9am", "31 november"])
@@ -950,6 +995,9 @@ def repeat(text: str) -> reminders.Repeat:
         ("every friday at midnight", "every Friday at 00:00", (12, 11, 0, 0)),
         ("every friday at 12 midnight", "every Friday at 00:00", (12, 11, 0, 0)),
         ("every monday at 9 in the morning", "every Monday at 09:00", (12, 14, 9, 0)),
+        ("every monday at 9 in the morning and friday",
+         "every Monday and Friday at 09:00", (12, 11, 9, 0)),
+        ("every morning at 8 in the morning", "every day at 08:00", (12, 11, 8, 0)),
     ],
 )  # fmt: skip
 def test_reads_a_repeat_and_its_first_time(
