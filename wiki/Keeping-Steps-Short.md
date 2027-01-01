@@ -25,7 +25,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   ```` ```bash ```` block of one command, is run as a `bash` call when it comes
   straight after that nudge or after the result of the last command run this
   way. The usual permission check applies, and the model is told. A command
-  given as an answer is never run.
+  given as an answer, with no such nudge before it, is never run. The nudge
+  for an empty reply, or for one that was all thinking, counts only once the
+  model has made a call in the request: before that, the command may be the
+  answer that was asked for ("What command would delete these?"), so it is
+  shown, not run (#489).
 - **Calls written as JSON.** The model sometimes writes a call as JSON in its
   reply, often in a ```` ```json ```` block:
   `{"tool_name": "edit_file", "arguments": {...}}` (#218). A reply that is
@@ -34,8 +38,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   `tool` or `tool_call`, and its `arguments` (or `parameters`) hold every
   parameter that tool requires. A parameter the tool does not have, such as
   `"operation": "replace"`, is left out, and the model is told. That is once
-  work has begun in the request, or straight after a nudge to make a call.
-  The usual permission check applies, and the model is told. An edit written
+  work has begun in the request, or straight after a nudge to make a call (not
+  the one for an empty reply or one that was all thinking, as above). The
+  usual permission check applies, and the model is told. An edit written
   as JSON that is not such a call, such as `old_text` and `new_text` in a
   list of `changes`, gets "That is text, not a call", naming `edit_file`'s
   parameters, once per request and not on the last step. Neither happens
