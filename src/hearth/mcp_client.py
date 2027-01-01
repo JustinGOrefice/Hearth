@@ -639,6 +639,9 @@ class McpBridge:
             "message_handler": self._handler(state),
             "client_info": mcp_types.Implementation(name="hearth", version=__version__),
             "mode": _CONNECT_MODE,
+            # A result that does not fit the tool's outputSchema is still one the
+            # model can read. The SDK would raise an error that quotes it (#494).
+            "validate_tool_results": False,
         }
         if self.ask is not None:
             common["elicitation_callback"] = self._questions(state)
@@ -900,17 +903,6 @@ class McpBridge:
                 f"{state.config.name} gave no result: the answer was not a tool's "
                 f"result ({_kinds(exc)})"
             ) from None
-        except RuntimeError as exc:
-            if (unfit := _unfit(exc, tool)) is None:
-                raise
-            why, part = unfit
-            raise CallError(
-                f"{state.config.name} did run {tool}, but the result does not fit its "
-                f"outputSchema ({why}): check before calling it again"
-                + (". What does not fit: " if part else ""),
-                part,
-                ran=True,
-            ) from None
         finally:
             state.calls.remove(call)
             _CALL.reset(token)
@@ -1062,30 +1054,6 @@ def _wants_an_answer(exc: MCPError) -> bool:
     return exc.code == mcp_types.MISSING_REQUIRED_CLIENT_CAPABILITY or (
         exc.code == mcp_types.INVALID_REQUEST and "licitation" in str(exc)
     )
-
-
-def _unfit(exc: RuntimeError, tool: str) -> tuple[str, str] | None:
-    """Why the SDK refused a result that does not fit the tool's outputSchema, in
-    the schema's words, and the part that does not fit (#494). None for any other
-    error: only the words tell them apart."""
-    said = str(exc)
-    wrong: Any = exc.__cause__  # jsonschema's error
-    missing = "has an output schema but did not return structured content"
-    if said == f"Tool {tool} {missing}":
-        return "no structured content", ""
-    if not said.startswith(f"Invalid structured content returned by tool {tool}: "):
-        return None
-    if not hasattr(wrong, "instance"):
-        return None
-    why, part = wrong.validator or "not allowed", wrong.instance
-    if why == "type":
-        why += f": {wrong.validator_value}"
-    elif why == "required":  # this message does not quote the result
-        why = wrong.message
-    # In the field it stands in: in JSON, a long id there gets its short name.
-    if fields := [step for step in wrong.absolute_path if isinstance(step, str)]:
-        part = {fields[-1]: part}
-    return why, json.dumps(part, ensure_ascii=False, indent=1)
 
 
 def _open_log(path: Path | None) -> TextIO:

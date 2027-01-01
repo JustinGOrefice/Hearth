@@ -2727,26 +2727,18 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
     assert "list_type" in said and "KEY" not in said
 
 
-def test_a_result_that_does_not_fit_the_tools_own_schema_is_cut(
+def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(
     home: Path, monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
 ) -> None:
-    # The SDK checks it against the outputSchema, and its RuntimeError quotes
-    # all of it (#494).
-    whole, number = made_up_id(1), {"type": "integer"}
-    fields = {
-        "mail": {"type": "array"},
-        "id": number,
-        "ids": {"type": "array", "items": number},
-        "note": {"minLength": 1},
-        "box": {"required": ["total"], "properties": {"id": number}},
-        "gone": False,
-    }
+    # The SDK would refuse it in an error that quotes all of it, when the call
+    # has been made and the model can read what came back (#494).
+    whole = made_up_id(1)
     results: list[dict[str, Any]] = []
 
     def answers(request: Any) -> Any:
         asked = json.loads(request.content or "{}")
         if asked.get("method") == "tools/list":
-            schema = {"type": "object", "properties": fields}
+            schema = {"type": "object", "properties": {"mail": {"type": "array"}}}
             tool = {"name": "read", "inputSchema": {"type": "object"}}
             result = {"tools": [tool | {"outputSchema": schema}]}
             result |= {"ttlMs": 0, "cacheScope": "private"}
@@ -2758,50 +2750,26 @@ def test_a_result_that_does_not_fit_the_tools_own_schema_is_cut(
         body = {"jsonrpc": "2.0", "id": asked["id"], "result": result}
         return moved.httpx2.Response(200, json=body)
 
-    def refused(**result: Any) -> tuple[str, str]:
+    def read(**result: Any) -> str:
         results.append(result)
-        with pytest.raises(CallError) as failed:
-            read.run({}, ctx)
-        start = "t did run read, but the result does not fit its outputSchema ("
-        end = "): check before calling it again"
-        assert failed.value.ran and failed.value.own.startswith(start)
-        why, _, rest = failed.value.own.removeprefix(start).partition(end)
-        assert rest == (". What does not fit: " if failed.value.quoted else "")
-        return why, failed.value.quoted
+        return tool.run({}, ctx)
 
     with http_server() as url:
         moved = Moved(url)
         moved.patch(monkeypatch)
         moved.answers = answers
         with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
-            read = bridge.list_tools()["t_read"]
-            why, part = refused(structuredContent={"mail": "x" * 9000 + "END"})
-            assert why == "type: array" and len(part) < ctx.output_limit + 100
-            assert part.startswith('{\n "mail": "xxx') and part.endswith('END"\n}')
-            assert "characters omitted" in part
-            # Why, and the field: the value alone would be "null", or nothing.
-            for field, value, rule in (
-                ("mail", None, "type: array"),
-                ("note", "", "minLength"),
-                ("box", {"id": 1}, "'total' is a required property"),
-            ):
-                why, part = refused(structuredContent={"id": 1, field: value})
-                assert (why, json.loads(part)) == (rule, {field: value})
-            # A long id has a short name there, as in a result.
-            for result in (
-                {"id": whole},
-                {"ids": [whole]},
-                {"box": {"id": whole, "total": 1}},
-            ):
-                ctx.short_ids.clear()  # one that has a name gets it anywhere
-                _, part = refused(structuredContent=result)
-                [shown] = json.loads(part).values()
-                assert shown.startswith(PREFIX) and whole not in part
-                assert ctx.short_ids.restore("t", {"id": shown}) == {"id": whole}
-            assert refused(structuredContent={"gone": 1}) == ("not allowed", "1")
-            assert refused() == ("no structured content", "")
-            results.append({"structuredContent": {"id": 1}})
-            assert json.loads(read.run({}, ctx)) == {"id": 1}
+            tool = bridge.list_tools()["t_read"]
+            assert json.loads(read(structuredContent={"mail": None})) == {"mail": None}
+            # Cut, and with short ids, as any other.
+            long = read(structuredContent={"mail": "x" * 9000 + "END"})
+            assert len(long) < ctx.output_limit + 100
+            assert "characters omitted" in long and long.endswith('END"\n}')
+            shown = json.loads(read(structuredContent={"mail": whole}))["mail"]
+            assert shown.startswith(PREFIX)
+            assert ctx.short_ids.restore("t", {"id": shown}) == {"id": whole}
+            # None at all, where the schema says there is one.
+            assert read(content=[{"type": "text", "text": "No mail."}]) == "No mail."
 
 
 def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
@@ -2831,7 +2799,7 @@ def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
         error = mcp_client.MCPError(code=-32700, message=text)
         assert isinstance(fails(), CallError)
         # Any other error the SDK raises stays as it is.
-        error = RuntimeError("Invalid schema for tool echo: 5")
+        error = RuntimeError("robots.txt")
         assert fails() is error
         state.client = None
 

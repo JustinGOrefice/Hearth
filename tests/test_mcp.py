@@ -3881,10 +3881,6 @@ def test_what_hearth_says_of_a_failed_call_is_not_marked(
     down = "the MCP server mail is not running"
     agent = broken(settings, tmp_path, CallError(down), READ)
     assert results(agent) == [f"Error: {down}"]
-    # Only what it quotes is.
-    agent = broken(settings, tmp_path, CallError("It did run. Sent: ", EMAIL), READ)
-    marked = mark_outside(OUTSIDE, EMAIL, TAG)
-    assert results(agent) == [f"Error: It did run. Sent:\n{marked}"]
     # A call refused before it ran.
     needs = {"type": "object", "properties": {"id": {}}, "required": ["id"]}
     reads = McpTool(Host(), "mail", "read_email", "", needs, from_others=True)
@@ -3898,19 +3894,6 @@ def test_what_hearth_says_of_a_failed_call_is_not_marked(
     agent.run("What does Dana's email say?")
     assert results(agent)[0].startswith("Error: ")
     assert "text below" not in results(agent)[0]
-
-
-def test_a_call_that_ran_does_not_hold_the_next_one_back(
-    settings: Settings, tmp_path: Path
-) -> None:
-    # A look is for a call that the server refused (LOOKED_INSTEAD). Told so of
-    # an email that was deleted, a model would delete it again.
-    other = ("mail_delete_email", {"id": "m-42"})
-    refused = broken(settings, tmp_path, ToolError("no such email"), DELETE, other)
-    assert results(refused)[1].startswith("Not run: mail refused a call")
-    error = CallError("It did run. Sent: ", "'ok' is not a list", ran=True)
-    ran = broken(settings, tmp_path, error, DELETE, other)
-    assert results(ran) == ["Error: It did run. Sent: 'ok' is not a list"] * 2
 
 
 def test_what_a_look_that_fails_brings_back_does_not_reach_the_model(

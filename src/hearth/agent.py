@@ -1991,18 +1991,14 @@ class Agent:
             # can be someone else's: mcp-server-fetch quotes a site's whole
             # robots.txt. Which errors do is not known, so every one counts.
             self._took_in(tool)
-            own, quoted, ran = "", str(exc), False
-            if isinstance(exc, CallError):
-                own, quoted, ran = exc.own, exc.quoted, exc.ran
             if (
                 isinstance(tool, McpTool)
                 and not tool.read_only
-                # The server refused nothing: told that it did, the model would
-                # make the call again.
-                and not ran
                 and not _MISBUILT.search(str(exc))
             ):
                 self._hold_acts(tool)
+            text = str(exc)
+            own, quoted = (text, "") if isinstance(exc, CallError) else ("", text)
             failed = self._fail_run(call, "tool-error", tool, own, quoted)
             if isinstance(tool, McpTool):
                 # If its server stopped, why, in full: only the start of the
@@ -2010,7 +2006,7 @@ class Agent:
                 self._pass_on_notices()
             return failed
         except Exception as exc:  # noqa: BLE001 - any tool bug is the model's to hear
-            # Such an error of the SDK's can quote the result too, whole.
+            # Such an error can quote the result too, whole.
             self._took_in(tool)
             text = str(exc)
             if isinstance(tool, McpTool):
