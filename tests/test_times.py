@@ -4,8 +4,11 @@ words (#251)."""
 import copy
 import io
 import json
+import sys
 import time
+import tomllib
 from datetime import datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -296,9 +299,59 @@ def test_a_zone_beside_a_time_with_another_offset_is_pointed_out() -> None:
     ]
 
 
+@needs_zones
+def test_a_start_and_an_end_in_two_named_zones_are_compared() -> None:
+    given = {"startTimeZone": "America/New_York", "endTimeZone": "America/Los_Angeles",
+             "startTime": "2026-12-25T13:00:00"}  # fmt: skip
+    for end, last in (("10:00", NO_LENGTH), ("09:30", END_FIRST)):
+        assert told({**given, "endTime": f"2026-12-25T{end}:00"})[-1] == last
+    assert told({**given, "endTime": "2026-12-25T11:00:00"}) == [
+        f"{DAY}, 1:00 PM (America/New_York) to {DAY}, 11:00 AM (America/Los_Angeles)",
+        f"{HERE}{DAY}, 1:00 PM to 2:00 PM",
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows needs tzdata")
+def test_named_zones_can_be_read_on_windows() -> None:
+    # Without tzdata the tests that need zones are skipped, and none fails (#403).
+    assert NEW_YORK is not None
+
+
+@pytest.mark.parametrize(
+    ("system", "added"), [("win32", True), ("linux", False), ("darwin", False)]
+)
+def test_the_mcp_extra_has_the_zones_for_windows(system: str, added: bool) -> None:
+    requirements = pytest.importorskip("packaging.requirements")
+    project = tomllib.loads(
+        (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    extra = project["project"]["optional-dependencies"]["mcp"]
+    installed = {
+        needed.name
+        for needed in map(requirements.Requirement, extra)
+        if needed.marker is None or needed.marker.evaluate({"sys_platform": system})
+    }
+    assert ("tzdata" in installed) is added
+    assert {"mcp", "keyring"} <= installed
+
+
+def test_without_zone_data_only_utc_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Hearth on Windows, installed before the extra had tzdata (#403).
+    def no_data(name: str) -> tzinfo:
+        raise ZoneInfoNotFoundError(f"No time zone found with key {name}")
+
+    monkeypatch.setattr(times, "ZoneInfo", no_data)
+    at = ("2026-12-25T13:00:00", "2026-12-25T14:00:00")
+    assert told(event(*at, timeZone="America/New_York")) == [
+        f'{DAY}, 1:00 PM to 2:00 PM (time zone "America/New_York")',
+        UNREAD,
+    ]
+    assert told(event(*at, timeZone="UTC"))[0] == f"{DAY}, 1:00 PM to 2:00 PM (UTC)"
+
+
 def test_a_zone_hearth_cannot_read_beside_an_offset_is_pointed_out() -> None:
-    # Microsoft's schema has a Windows name as its example, and with Hearth on
-    # Windows no name can be read. The server may go by it all the same.
+    # Microsoft's schema has a Windows name as its example. The server may go by
+    # it all the same.
     given = outlook(
         "2026-12-25T13:30:00Z", "2026-12-25T14:30:00Z", "Eastern Standard Time"
     )

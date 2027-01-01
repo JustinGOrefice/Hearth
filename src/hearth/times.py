@@ -35,7 +35,8 @@ _ISO = re.compile(
     r"(?:[Tt ]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,][0-9]{1,12})?)?"
     r" ?([Zz]|[+-][0-9]{2}(?::?[0-9]{2})?)?)?"
 )
-# Read without the system's time zone data, which Windows does not have.
+# Read without time zone data, which Windows does not have: there it is tzdata,
+# from the mcp extra (#403).
 _UTC_NAMES = {"utc", "etc/utc", "gmt", "etc/gmt", "z"}
 # How much of a zone's name is shown when Hearth cannot read it.
 _ZONE_NAME_LIMIT = 60

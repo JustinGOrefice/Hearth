@@ -4020,6 +4020,17 @@ _AS_BROWSERS_READ = {
     "shift_jis": "cp932",
     "euc_kr": "cp949",
 }
+# What Python can decode, but no page is in: names of sites, text in a program,
+# and this computer's own encoding.
+_FOR_NO_PAGE = {
+    "charmap",
+    "mbcs",
+    "oem",
+    "punycode",
+    "raw-unicode-escape",
+    "unicode-escape",
+    "utf-7",
+}
 _META_CHARSET = re.compile(
     rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:+-]+)""", re.IGNORECASE
 )
@@ -4057,6 +4068,8 @@ def _decoded_as(name: str, body: bytes, tag: bool = False) -> str | None:
         if tag and "a".encode(name) != b"a":
             return None  # the tag was found as ASCII, so UTF-16 is wrong
         codec = codecs.lookup(name).name
+        if codec in _FOR_NO_PAGE:
+            return None
         return body.decode(_AS_BROWSERS_READ.get(codec, codec), errors="replace")
     except (LookupError, UnicodeError):
         return None

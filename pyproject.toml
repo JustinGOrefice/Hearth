@@ -1,6 +1,6 @@
 [project]
 name = "hearth-assistant"
-version = "0.2.2"
+version = "0.2.3"
 description = "A personal assistant on your own computer, with a local model on a Ryzen AI NPU (Lemonade Server) or a GPU (Ollama)"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -28,10 +28,12 @@ documents = [
     "pypdf[crypto]>=5",
 ]
 # Tools from MCP servers (#159). `keyring` keeps OAuth tokens in the operating
-# system's keyring where there is one.
+# system's keyring where there is one. `tzdata` has the time zones by name,
+# as a calendar's call gives them, which Python does not have on Windows (#403).
 mcp = [
     "mcp>=2.4,<3",
     "keyring>=25",
+    "tzdata>=2026; sys_platform == 'win32'",
 ]
 # Push-to-talk voice in the chat (#168): Parakeet to listen and Phonon to
 # speak, both on the CPU. Both packages change often, so they are pinned, and
@@ -63,6 +65,7 @@ dev = [
     "pytest-cov>=4.0.0",
     "pre-commit>=3.5.0",
     "pypdf>=5",
+    "tzdata>=2026; sys_platform == 'win32'",
 ]
 
 [build-system]
