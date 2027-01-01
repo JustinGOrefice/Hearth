@@ -1609,15 +1609,24 @@ def close_mcp(bridge: McpSource | None) -> None:
             close()
 
 
+def _sync_in_a_command(agent: Agent) -> None:
+    """Bring the MCP servers' tools up to date for a command. Ctrl+C ends only the
+    wait for a server that is tried again (#391): the next message finds it."""
+    with contextlib.suppress(KeyboardInterrupt):
+        agent.sync_mcp_tools()
+
+
 def show_mcp(agent: Agent, ui: TerminalUI) -> None:
     """/mcp: each entry in mcp.json, whether it runs, and its tools."""
     bridge = agent.mcp
     path = agent.settings.mcp_config_path
-    agent.sync_mcp_tools()
+    _sync_in_a_command(agent)
     tools = [t for t in agent.tools.values() if isinstance(t, McpTool)]
     started = getattr(bridge, "servers", None) or {}
     for name, state in started.items():
         status = state.status + (f": {state.error}" if state.error else "")
+        if state.status == "failed" and state.what_next:
+            status += f" · {state.what_next}"
         ui.info(f"{_visible(name)} · {status} · {_visible(state.config.where())}")
         for tool in (t for t in tools if t.server == name):
             marks = [
@@ -2035,7 +2044,7 @@ def resume(
     agent.messages.extend(session.messages)
     # The servers have started, so a file saved before #339 can be read for
     # calls to their tools that read someone else's text.
-    agent.sync_mcp_tools()
+    _sync_in_a_command(agent)
     agent.outside_from = session.outside(
         lambda messages: outside_source(messages, agent.tools)
     )

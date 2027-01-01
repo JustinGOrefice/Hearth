@@ -170,6 +170,9 @@ class Mailbox:
         ]
         return {tool.name: tool for tool in tools}
 
+    def bring_back(self) -> None:
+        pass
+
     def take_notices(self) -> list[str]:
         return []
 

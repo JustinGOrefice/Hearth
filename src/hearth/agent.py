@@ -741,6 +741,11 @@ class ChatModel(Protocol):
         on_reasoning as it streams."""
 
 
+# Tokens that the schemas of tools which came later may take before the user is told
+# that the window was not fitted to them (#391).
+MORE_TOOLS = 1_000
+
+
 class McpSource(Protocol):
     """The MCP bridge, as the agent uses it."""
 
@@ -752,6 +757,9 @@ class McpSource(Protocol):
 
     def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
         """The running servers' tools by name, without the names in `taken`."""
+
+    def bring_back(self) -> None:
+        """Try the servers that failed again, and take back those that answer."""
 
     def take_notices(self) -> list[str]:
         """What there is to tell the user since the last call."""
@@ -1277,18 +1285,30 @@ class Agent:
 
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:
-        a server that stopped has its tools taken away."""
+        a server that stopped has its tools taken away, and one that is back
+        has them again (#391)."""
         if self.mcp is None:
             return
+        self.mcp.bring_back()
         self._pass_on_notices()
-        if self.mcp.version == self._mcp_version:
+        if (version := self.mcp.version) == self._mcp_version:
             return
-        self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
         # view_image comes and goes, so its name is kept for it.
         taken = [*own, ViewImageTool.name]
         self.tools = {**own, **self.mcp.list_tools(taken)}
+        first, self._mcp_version = self._mcp_version is None, version
         self._pass_on_notices()
+        # The window was fitted to the tools there were as Hearth started.
+        fitted = self.settings.schema_tokens
+        now = schema_tokens(self.tools.values())
+        if first or fitted is None or now - fitted <= MORE_TOOLS:
+            return
+        self.ui.notice(
+            f"The MCP servers' tools take about {now - fitted:,} tokens more of every "
+            "request than as Hearth started, and the conversation has that much less "
+            "room. Restart Hearth to make room for them."
+        )
 
     def _pass_on_notices(self) -> None:
         for notice in self.mcp.take_notices() if self.mcp is not None else []:
