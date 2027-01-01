@@ -337,7 +337,7 @@ outlives Hearth. A command that reaches its timeout (120 seconds unless the
 model sets one) is stopped along with everything it started. Password prompts
 from `sudo`, `ssh` or `git` work as in a terminal.
 
-**Web pages.** `web_fetch` reads at most the first 2 MB of a response and
+**Web pages.** `web_fetch` reads at most the first 2 MB of a page and
 stops after 60 seconds, then returns the text it has with a line saying where
 it stopped. Only about 6,000 characters reach the model anyway, so a large
 download no longer fills memory, and a server that keeps sending slowly can
@@ -355,8 +355,12 @@ scripts put it there, and `web_fetch` does not run scripts.
 A table's rows come one to a line, their cells separated by tabs, and code
 keeps its indentation. A page is read in the encoding that the server names.
 If it names none, a page that is valid UTF-8 is read as that, and another one in
-the encoding its `<meta>` tag names. PDF, Word and Excel files, pictures and
-other files that are not text are not recognised yet.
+the encoding its `<meta>` tag names.
+
+A link to a PDF gives the PDF's text, read as `read_file` reads one (see below),
+with the same limit of 50 MB. The 60 seconds for the download hold for it too. A
+PDF that they cut short is not read, because its index is at its end. Word and
+Excel files, pictures and other files that are not text are not recognised yet.
 
 **PDF and Office files.** `read_file` reads the text of PDF, Word, Excel and
 PowerPoint files (`.pdf`, `.docx`, `.xlsx` and `.pptx`) as well as text

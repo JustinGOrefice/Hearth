@@ -328,7 +328,7 @@ REPEATS_BEFORE_NUDGE = 2
 # were refused. 24 were the same call, answered with REPEATED_FAILURE from its
 # second time on. No model has been run with these words yet.
 FAILED_REPEAT_NUDGE = (
-    "You have made the same call three times in a row and it failed each time. "
+    "You have made the same call three times and it failed each time. "
     "Do not make it again: it will not work. Read what the error says is wrong. "
     "If another call can do what was asked, make that one. If not, say what you "
     "tried and what the error said."
@@ -1066,6 +1066,13 @@ class Agent:
     _room_told: int = field(default=0, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
+    # Per call counted in _in_a_row when it fails: the kind of its last failure,
+    # and how many times this turn it has failed so since it last worked. Two
+    # calls that fail in turn, or a failing one with another call in between,
+    # are stopped as one that fails in a row is (#404).
+    _failed_times: dict[str, tuple[str, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     # Per call (tool and arguments): the tool messages holding its newest
     # result, and that result as the tool gave it.
     _latest: dict[str, tuple[list[dict[str, Any]], str]] = field(
@@ -1361,6 +1368,7 @@ class Agent:
         limit_kept(self.messages)
         stats = self.last_stats = TurnStats()
         self._failed_calls.clear()
+        self._failed_times.clear()
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
@@ -2266,6 +2274,8 @@ class Agent:
         again = (same or out_of_time_again) and key == self._last_call
         in_a_row = self._in_a_row + 1 if again else 0
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
+        # A call that works now and then is not one that keeps failing.
+        self._failed_times.pop(key, None)
         self._last_cut_short, self._last_error = cut_short, None
         if earlier is not None and same and in_a_row:
             earlier[0].append(message)
@@ -2456,7 +2466,13 @@ class Agent:
         ):
             self._last_call, self._in_a_row = None, 0
         else:
-            self._in_a_row = self._in_a_row + 1 if failed == self._last_call else 0
+            # Counted over the turn, not only in a row: each time the same, so
+            # a model that goes back to it after another call is stopped too
+            # (#404). In a row, the count is the same as before.
+            last = self._failed_times.get(key)
+            times = last[1] + 1 if last and last[0] == kind else 1
+            self._failed_times[key] = (kind, times)
+            self._in_a_row = times - 1
             self._last_call = failed
             self._last_error = (tool.name if tool else call.name, error)
         self.ui.tool_end(call.name, result, ok=False)
