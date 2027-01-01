@@ -4698,7 +4698,7 @@ class _Fetched:
     stopped: str = ""  # why the rest of the body was not read
     asked: httpx.Request | None = None  # the last one: the page's, or a redirect's
     redirected: bool = False
-    error: BaseException | None = None
+    error: Exception | None = None
     connections: list[Any] = field(default_factory=list)
     left: threading.Event = field(default_factory=threading.Event)  # nobody waits
 
@@ -4780,7 +4780,7 @@ def _fetch_into(
                     client.auth = httpx.Auth()  # not a login that the redirect names
                     got.redirected = True
             raise ToolError("it redirects too many times")
-    except BaseException as exc:  # noqa: BLE001 - told outside the thread
+    except Exception as exc:  # noqa: BLE001 - told outside the thread
         got.error = exc
     finally:
         # One that was ready only after Hearth had left is not the client's yet.
