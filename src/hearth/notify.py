@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import platform
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -46,6 +47,11 @@ $xml.LoadXml("<toast><visual><binding template=`"ToastGeneric`"><text>$title</te
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app}').Show($toast)
 """
+
+# Control characters cannot go in an argument of notify-send or osascript:
+# a NUL byte made subprocess.run raise ValueError and ended the watcher
+# (#500).
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 Run = Callable[[list[str]], subprocess.CompletedProcess[bytes]]
 
@@ -117,13 +123,15 @@ def command(
 def notify(body: str, title: str = TITLE, run: Run = _run) -> str | None:
     """Show a desktop notification. None when it was shown, or why not."""
     # Half an emoji fits in no command line or script, and would end the
-    # watcher (#395).
-    argv = command(encode_text(body).decode(), title)
+    # watcher (#395). Nor can a control character be in one: a NUL byte made
+    # subprocess.run raise ValueError, which also ended the watcher (#500).
+    text = encode_text(body).decode()
+    argv = command(" ".join(_CONTROL.sub(" ", text).split()), title)
     if argv is None:
         return f"Hearth has no way to show a notification on {system()}"
     try:
         done = run(argv)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f"{argv[0]} failed: {exc}"
     if done.returncode != 0:
         error = (done.stderr or b"").decode("utf-8", "replace").strip()
