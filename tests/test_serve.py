@@ -800,7 +800,8 @@ def test_the_agent_reply_without_streaming(serve, tmp_path: Path) -> None:
     log = SlowLog()
     client = serve(lemonade(thinking), log, settings, cwd=tmp_path)
     body = ask_agent(client, stream=False).json()
-    assert "  hearth-agent: 1 step, 0 tool calls, 0 in / 0 out tokens" in log
+    counts = "  hearth-agent: 1 step, 0 tool calls, 0 in / 0 out tokens"
+    assert any(line == counts for line in log)
     assert body["model"] == "hearth-agent"
     assert body["choices"][0]["message"] == {
         "role": "assistant",
