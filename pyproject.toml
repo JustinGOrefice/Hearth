@@ -1,6 +1,6 @@
 [project]
 name = "hearth-assistant"
-version = "0.2.4"
+version = "0.2.5"
 description = "A personal assistant on your own computer, with a local model on a Ryzen AI NPU (Lemonade Server) or a GPU (Ollama)"
 readme = "README.md"
 requires-python = ">=3.13"
