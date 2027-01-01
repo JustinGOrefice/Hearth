@@ -1936,16 +1936,15 @@ def run_shell(
     """
     tag = uuid.uuid4().hex
     too_much = threading.Event()
-    with _Job() as job:
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env={**users_environment(), **(env or {}), _RUN_TAG: tag},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        job.add(proc)
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env={**users_environment(), **(env or {}), _RUN_TAG: tag},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    with contextlib.closing(_Job(proc)) as job:
         assert proc.stdout is not None and proc.stderr is not None
 
         def stop() -> bool:  # called by the thread that reads too much
@@ -1958,7 +1957,7 @@ def run_shell(
         out = _Drain(proc.stdout, stop, room, marker, exact)
         err = _Drain(proc.stderr, stop, room)
         try:
-            returncode = proc.wait(timeout=timeout)
+            returncode = _wait(proc, timeout)
         except subprocess.TimeoutExpired:
             _stop_tree(proc, tag, job)
             raise ToolError(
@@ -2105,25 +2104,32 @@ class _Drain:
 _RUN_TAG = "HEARTH_RUN"
 
 
+def _wait(proc: subprocess.Popen[bytes], timeout: float) -> int:
+    """proc.wait, in short waits, because Ctrl+C can't end a long one on Windows."""
+    deadline = time.monotonic() + timeout
+    while (left := deadline - time.monotonic()) > 0.2:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return proc.wait(0.2)
+    return proc.wait(max(left, 0))
+
+
 class _Job:
     """On Windows, a job object: it holds the shell and everything that starts.
 
     The parent of a program in Git Bash has often gone, so taskkill does not
     find it (#553). Closing the job stops nothing: background jobs run on. It
-    allows no program to leave it, as Git Bash's would.
+    allows no program to leave it, as Git Bash's would: Windows does not start
+    one that asks to (CREATE_BREAKAWAY_FROM_JOB).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        """Called as soon as the shell starts, long before it can start a program."""
         # One thread can stop the command as another closes the job.
         self.lock = threading.Lock()
         self.handle: int | None = None
         if sys.platform == "win32":
-            self.handle = _kernel32().CreateJobObjectW(None, None)
-
-    def add(self, proc: subprocess.Popen[bytes]) -> None:
-        """Called as soon as the shell starts, long before it can start a program."""
-        if sys.platform == "win32" and self.handle:
             shell = int(proc._handle)  # type: ignore[attr-defined]
+            self.handle = _kernel32().CreateJobObjectW(None, None)
             if not _kernel32().AssignProcessToJobObject(self.handle, shell):
                 self.close()
 
@@ -2139,12 +2145,6 @@ class _Job:
             if sys.platform == "win32" and self.handle:
                 _kernel32().CloseHandle(self.handle)
             self.handle = None
-
-    def __enter__(self) -> _Job:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
 
 @functools.cache

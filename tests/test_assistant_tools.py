@@ -1,5 +1,6 @@
 """Tests for the assistant's tools and permission policy."""
 
+import _thread
 import ast
 import contextlib
 import errno
@@ -574,10 +575,10 @@ jobs_run_on = pytest.mark.skipif(
 def test_bash_throws_away_what_a_background_job_prints_later(ctx: ToolContext) -> None:
     # Later output went to a deleted temporary file that grew for as long as
     # the job ran. Now it is read and dropped; the job runs on.
-    job = "(for i in $(seq 40); do echo line $i; sleep 0.05; done; echo end > ended) &"
+    job = "(for i in $(seq 10); do echo line $i; sleep 0.2; done; echo end > ended) &"
     output = BashTool().run({"command": f"echo first; {job}", "timeout": 30}, ctx)
     assert output.startswith("first")
-    assert "line 40" not in output
+    assert "line 10" not in output
     _wait_for(ctx.cwd / "ended")  # it wrote on to the end
 
 
@@ -723,50 +724,48 @@ def _gone(pid: int) -> bool:
     return False
 
 
-def _stop_once_written(
-    monkeypatch: pytest.MonkeyPatch, path: Path, error: BaseException
-) -> None:
-    """Have the wait for the command end with this error once the file is there,
-    however long bash takes to start."""
-    wait = subprocess.Popen.wait
-    waiting = False
+def _time_out_once_written(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Have the command reach its timeout once the file is there, however long bash
+    takes to start."""
 
-    def stopped(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
-        nonlocal waiting
-        if waiting:
-            return wait(self, timeout)
-        waiting = True
+    def wait(proc: subprocess.Popen[bytes], timeout: float) -> int:
         _wait_for(path)
-        raise error
+        raise subprocess.TimeoutExpired("bash", timeout)
 
-    monkeypatch.setattr(subprocess.Popen, "wait", stopped)
+    monkeypatch.setattr(tools, "_wait", wait)
 
 
-@pytest.mark.parametrize(
-    ("error", "raised"),
-    [
-        (subprocess.TimeoutExpired("bash", 60), ToolError),
-        (KeyboardInterrupt(), KeyboardInterrupt),
-    ],
-)
+@pytest.mark.parametrize("ctrl_c", [False, True])
 def test_bash_timeout_or_ctrl_c_stops_what_the_command_started(
-    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
-    error: BaseException, raised: type[BaseException],
-) -> None:  # fmt: skip
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, ctrl_c: bool
+) -> None:
     # Before #78 only bash was killed, and the sleep ran on. On Windows programs
-    # of Git Bash did until #553, the one that bash waits for among them.
-    _stop_once_written(monkeypatch, ctx.cwd / "pid", error)
-    command = "sleep 30 & echo $! > job; bash -c 'echo $$ > pid; sleep 30; :'"
-    with pytest.raises(raised) as caught:
-        BashTool().run({"command": command, "timeout": 60}, ctx)
-    if raised is ToolError:
+    # of Git Bash did until #553, the one that bash waits for among them, and
+    # Ctrl+C was not noticed before the command had ended.
+    def press() -> None:
+        _wait_for(ctx.cwd / "pid")
+        _thread.interrupt_main()
+
+    if ctrl_c:
+        threading.Thread(target=press, daemon=True).start()
+    else:
+        _time_out_once_written(monkeypatch, ctx.cwd / "pid")
+    command = (
+        "sleep 30 & echo $! > job; bash -c 'echo $$ > pid; sleep 30; :'; echo > ended"
+    )
+    with pytest.raises(KeyboardInterrupt if ctrl_c else ToolError) as caught:
+        BashTool().run({"command": command, "timeout": 90}, ctx)
+    if not ctrl_c:
         assert "stopped along with everything it started" in str(caught.value)
     assert _gone(int((ctx.cwd / "job").read_text()))
     assert _gone(int((ctx.cwd / "pid").read_text()))
+    assert not (ctx.cwd / "ended").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")
-@pytest.mark.parametrize("fails", ["CreateJobObjectW", "AssignProcessToJobObject"])
+@pytest.mark.parametrize(
+    "fails", ["CreateJobObjectW", "AssignProcessToJobObject", "TerminateJobObject"]
+)
 def test_bash_is_stopped_without_a_job_object(
     ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, fails: str
 ) -> None:
@@ -774,14 +773,13 @@ def test_bash_is_stopped_without_a_job_object(
     setattr(kernel32, fails, Mock(return_value=None))
     monkeypatch.setattr(tools, "_kernel32", lambda: kernel32)
     assert BashTool().run({"command": "echo hi"}, ctx) == "hi"
-    _stop_once_written(
-        monkeypatch, ctx.cwd / "pid", subprocess.TimeoutExpired("bash", 60)
-    )
+    _time_out_once_written(monkeypatch, ctx.cwd / "pid")
     # A loop in bash itself: a program in it would run on.
-    command = "echo $$ > pid; while [ $SECONDS -lt 30 ]; do :; done"
+    command = "echo $$ > pid; while [ $SECONDS -lt 30 ]; do :; done; echo > ended"
     with pytest.raises(ToolError, match="timed out"):
         BashTool().run({"command": command}, ctx)
     assert _gone(int((ctx.cwd / "pid").read_text()))
+    assert not (ctx.cwd / "ended").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")
@@ -793,10 +791,8 @@ def test_bash_closes_every_job_object(
     BashTool().run({"command": "true"}, ctx)
     with pytest.raises(ToolError, match="timed out"):
         BashTool().run({"command": "sleep 5", "timeout": 1}, ctx)
-    with pytest.raises(OSError):
-        tools.run_shell([str(ctx.cwd / "missing.exe")], ctx.cwd, 5)
-    assert kernel32.CreateJobObjectW.call_count == 3
-    assert kernel32.CloseHandle.call_count == 3
+    assert kernel32.CreateJobObjectW.call_count == 2
+    assert kernel32.CloseHandle.call_count == 2
 
 
 _ASKS_ON_THE_TERMINAL = """
