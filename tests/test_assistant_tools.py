@@ -4068,6 +4068,13 @@ def test_html_to_text_keeps_the_cells_of_a_table_apart(
             "<td>900</td></tr></table>",
             "x\t900",
         ),
+        # White space between cells is not shown, even in a <pre>. The new line
+        # after the table is, as in a browser.
+        (
+            "<pre>Prices:\n<table>\n<tr>\n<td>Rent</td>\n<td>900</td>\n</tr>\n"
+            "<tr>\n<td>Heat</td>\n<td>  80</td>\n</tr>\n</table>\nper month</pre>",
+            "Prices:\nRent\t900\nHeat\t  80\n\nper month",
+        ),
     ],
 )
 def test_html_to_text_reads_uneven_tables(html: str, text: str) -> None:
@@ -4146,6 +4153,30 @@ def served(ctx: ToolContext, body: bytes, content_type: str) -> str:
             "iso-8859-2",
             "Łódź",
         ),
+        # "name" in the place of "http-equiv". A right tag comes first.
+        (
+            '<meta name="Content-Type" content="text/html; charset=windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
+        (
+            '<meta name="Content-Type" content="text/html; charset=latin1">'
+            '<meta charset="windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
+        # Without its closing quote, the tag goes on into the next one.
+        (
+            '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251>'
+            '<meta name="description" content="A lease">',
+            "cp1251",
+            "Договор",
+        ),
+        (
+            '<meta charset="" http-equiv=Content-Type content="charset=windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
         # Browsers read these three as the larger encoding, so pages use it.
         ("<meta charset=iso-8859-1>", "cp1252", "café – 5 €"),
         ("<meta charset=gb2312>", "gbk", "朱镕基"),
@@ -4210,6 +4241,32 @@ def test_web_fetch_leaves_out_a_byte_order_mark(ctx: ToolContext) -> None:
     # It decides, also where one byte of the page is broken.
     page = b"<meta charset=windows-1252><p>" + "café".encode() + b"\xff"
     assert served(ctx, b"\xef\xbb\xbf" + page, "text/html") == "café\ufffd"
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        '<meta name=description content="charset=latin1"><meta charset=utf-8>',
+        "<script>'<meta charset=latin1>'</script><meta charset=utf-8/>",
+        "<meta content=charset=latin1><meta http-equiv=Content-Type content=charset=utf8>",
+    ],
+)
+def test_web_fetch_reads_a_utf8_page_with_a_broken_byte(
+    ctx: ToolContext, start: str
+) -> None:
+    body = f"{start}<p>café".encode() + b"\xff"
+    assert served(ctx, body, "text/html") == "café\ufffd"
+
+
+def test_web_fetch_reads_the_tag_after_japanese_text_like_a_tag(
+    ctx: ToolContext,
+) -> None:
+    # Python 3.13.3 stopped with an AssertionError at the "<![" in this text, and a
+    # later one takes it and the tag behind it for a comment.
+    start = "【村】".encode("iso-2022-jp")
+    assert b"<![" in start
+    body = start + b"<meta charset=iso-2022-jp>" + "日本語".encode("iso-2022-jp")
+    assert served(ctx, body, "text/html") == "【村】日本語"
 
 
 def test_web_fetch_reads_a_header_with_an_encoding_for_no_text(
