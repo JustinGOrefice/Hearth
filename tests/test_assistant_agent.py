@@ -2229,9 +2229,14 @@ def test_a_search_that_came_to_its_end_once_is_not_called_cut_short(
 def test_one_failed_call_does_not_change_what_ends_a_run_of_searches(
     settings: Settings, tmp_path: Path
 ) -> None:
+    # A different failed call each time: the same one three times is a call
+    # that keeps failing, and ends the turn with its own note (#404).
     searches = [call("grep", f"s{n}", pattern=f"stripe{n}") for n in range(3)]
-    reply = Completion("", tool_calls=[*searches, call("read_file", path="stripe.py")])
-    agent = make_agent(FakeModel(reply, reply, reply), settings, tmp_path)
+    replies = [
+        Completion("", tool_calls=[*searches, call("read_file", path=f"stripe{n}.py")])
+        for n in range(3)
+    ]
+    agent = make_agent(FakeModel(*replies), settings, tmp_path)
     assert agent.run("where do we call Stripe?") == UNFOUND_NOTE
     words = [text[:12] for text in user_messages(agent)[1:]]
     assert words == ["Your last 3 "] * 2
