@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import reminders
 from .agent import Agent, AgentUI, McpSource, read_apart
 from .config import Settings, encode_text
 from .images import KEY as ATTACHED
@@ -299,6 +300,11 @@ _STEP_LINE = re.compile(
     rf"^> ([●⎿✗] .*|{re.escape(READ_ONLY_NOTE)}|{re.escape(OUTSIDE_NOTE)})(\n|$)",
     re.MULTILINE,
 )
+# The lines `Transcript.reminder` leaves at its end. One further up is the
+# model's own, as in a README it wrote.
+_REMINDER_LINES = re.compile(
+    r"(?:^> \*\*Reminders?:\*\* `[^`\n]*` *(?:\n+|\Z))+\Z", re.MULTILINE
+)
 # The line a call starts with, which names its tool.
 _CALL_LINE = re.compile(r"^> ● \*\*(?P<tool>[^*\n]+)\*\*", re.MULTILINE)
 # How the refusal of a call held for someone else's text begins, up to the
@@ -377,7 +383,8 @@ class Transcript(AgentUI):
         mark = "⎿" if ok else "✗"
         self._step(" ".join(filter(None, [mark, _code(shown[0], 110), more])))
         for line in shown[1:]:
-            self._step(_code(line, 110))
+            # With the mark, `turn_text` takes it out again.
+            self._step(f"{mark} {_code(line, 110)}")
 
     def tool_failed(self, call: ToolCall, kind: str, error: str) -> None:
         # Only read-only mode is what READ_ONLY_NOTE is about. In auto mode a
@@ -412,6 +419,10 @@ class Transcript(AgentUI):
         if self.held:
             self._begin("steps")
             self._say(f"> {OUTSIDE_NOTE}\n")
+
+    def reminder(self, text: str, label: str = "Reminder") -> None:
+        """A reminder that has come due, below the reply, as in the terminal."""
+        self._paragraph(f"> **{label}:** {_code(text, len(text))}")
 
     def _paragraph(self, text: str) -> None:
         if text:
@@ -455,6 +466,13 @@ ATTACHED_TEXTS = (
     "<attachment ",
 )
 ATTACHED_BLOCK = "<attachments>"
+# What marks a message the user wrote in VS Code's chat (its code, 1.151.1): the
+# extension's tag around their words, and the time the agent host puts first.
+# The agent host's own request for a chat's title has the time too, but not the
+# chat's system prompt, which says this.
+WRITTEN_TAG = "<userRequest>"
+TIME_TAG = "<current_datetime>"
+CHAT_PROMPT = "using Copilot SDK in VS Code"
 
 
 def without_editor_notes(text: str) -> str:
@@ -612,6 +630,22 @@ def _earlier_image(part: dict[str, Any], name: str) -> dict[str, Any]:
     return set_aside(image, image["data"])
 
 
+def read_in_vscode(messages: list[dict[str, Any]]) -> bool:
+    """Whether the reply to this request goes to VS Code's chat, where the user
+    reads it.
+
+    VS Code also asks for what it never shows, such as a title for the chat or
+    a summary of it, and nobody may read what a script gets. So this goes by
+    what marks a message of the chat, not by what marks the others: a reminder
+    given to one that is not known here would be lost (#397).
+    """
+    said = "".join(_texts(rejoined(messages)[-1]))
+    prompts = (m for m in messages if m["role"] == "system")
+    return WRITTEN_TAG in said or (
+        TIME_TAG in said and any(CHAT_PROMPT in "".join(_texts(m)) for m in prompts)
+    )
+
+
 def answered_messages(messages: list[dict[str, Any]]) -> int:
     """How many of the messages the assistant has answered: those before its
     last reply. An empty reply, as one stopped by the user can be, is none."""
@@ -740,7 +774,8 @@ def outside_in_steps(
 def turn_text(role: str, text: str) -> str:
     """What the agent takes of one message's text; empty if nothing."""
     if role == "assistant":
-        text = re.sub(r"\n{3,}", "\n\n", _STEP_LINE.sub("", text))
+        text = _STEP_LINE.sub("", _REMINDER_LINES.sub("", text))
+        text = re.sub(r"\n{3,}", "\n\n", text)
     else:
         text = without_editor_notes(text)
     return text.strip()
@@ -913,6 +948,9 @@ class ProxyServer(ThreadingHTTPServer):
     # On Windows this option lets a second server take a port that is in use,
     # and which of the two then gets a request is anyone's guess.
     allow_reuse_address = os.name != "nt"
+    # How many connections wait while `hearth serve` loads the model and takes
+    # none (#396). Of the usual 5, Windows refuses the sixth.
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -1170,6 +1208,7 @@ class _Handler(BaseHTTPRequestHandler):
                 messages=list(history),  # a copy: the agent adds to it
                 mcp=server.mcp,
             )
+            agent.ctx.no_terminal_chat = True
             agent.sync_mcp_tools()
             listed = server.mcp.from_others() if server.mcp else ()
             agent.outside_from = outside_in_steps(messages, agent.tools, listed)
@@ -1194,6 +1233,10 @@ class _Handler(BaseHTTPRequestHandler):
         if reply := turn_text("assistant", "".join(said)):
             turns.append({"role": "assistant", "content": reply})
         server.sessions.keep(conversation_key(turns), agent)
+        # Streamed, as VS Code asks for it, a reminder is sent at once. In a
+        # reply sent whole it could still be lost after it is off the list.
+        if stream and read_in_vscode(messages):
+            self._show_due(transcript)
         stats = agent.last_stats
         usage = {
             "prompt_tokens": stats.prompt_tokens,
@@ -1217,6 +1260,27 @@ class _Handler(BaseHTTPRequestHandler):
             self._end_events()
         else:
             self._json(200, completion_body(whole, AGENT_MODEL))
+
+    def _show_due(self, transcript: Transcript) -> None:
+        """Show the reminders that have come due, if the editor is still there.
+        The reply is whole by now, so nothing but that ends it with an error."""
+
+        def show(text: str) -> None:
+            transcript.reminder(text)
+            # Writing to an editor that has just gone raises nothing.
+            self._check_client()
+
+        self._check_client()
+        try:
+            reminders.show_due(self.server.settings.reminders_path, show)
+        except ClientGone:
+            raise
+        except Exception as exc:  # noqa: BLE001 - such as an odd date in the file
+            path = self.server.settings.reminders_path
+            known = isinstance(exc, reminders.ReminderFileError)
+            text = str(exc) if known else f"could not read {path}: {exc}"
+            self.server.log(f"  Reminders: {text}")
+            transcript.reminder(text, "Reminders")
 
     def _check_caller(self) -> None:
         """Refuse what a page or an extension in the user's browser sends.

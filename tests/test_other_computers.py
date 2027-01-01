@@ -26,6 +26,7 @@ from hearth.tools import (
     BashLauncher,
     OtherComputerError,
     ToolContext,
+    as_named,
     computer_named,
     default_tools,
     other_computer,
@@ -297,6 +298,26 @@ def test_a_name_the_project_has_does_not_stand_in_for_it(tmp_path: Path) -> None
     assert "mine" not in told
 
 
+@pytest.mark.parametrize("name", CALLS)
+def test_a_name_that_is_not_utf8_is_not_looked_for_there(
+    ctx: ToolContext, name: str
+) -> None:
+    tool = default_tools()[name]
+    for path in (
+        f"{SHARE}/caf\ufffd.txt",
+        f"{SHARE}/d\ufffd/a.txt",
+        "//nas/sh\ufffd/a",
+    ):
+        assert as_named(path, ctx.cwd) == as_named(path) == path
+        policy, asked = asking("n")
+        decision = policy.check(tool, {**CALLS[name], "path": path}, cwd=ctx.cwd)
+        assert decision.declined and asked == [name]
+    # Nor is one that a model names as Python does, for whether it is there.
+    args = {**CALLS[name], "path": f"{SHARE}/caf\udce9.txt"}
+    assert not tool.asks_always(args, ctx.cwd)
+    assert "another computer, nas" in tool.confirm_note(args, ctx.cwd)
+
+
 def test_a_document_there_is_not_written_over(tmp_path: Path) -> None:
     args = {"path": f"{SHARE}/report.docx", "content": "x"}
     policy, asked = asking("y")
@@ -371,6 +392,14 @@ def test_a_path_is_resolved_only_once_its_computer_is_allowed(ctx: ToolContext) 
         ("git log --not ':^//nas/share/x'", "nas"),
         # In quotes `>|/dev/null` is text, and what is after them still a path.
         ("cat 'a >|/dev/null b' //nas/share/x", "nas"),
+        # Nor does a separator in quotes hide the path after it, or in it (#411).
+        ("grep -E 'a|b' //nas/share/x", "nas"),
+        ('grep "a;b" x; cat //nas/share/x', "nas"),
+        ("git log --grep 'a && b' HEAD://nas/share/x", "nas"),
+        ("cat '//nas/share/a;b'", "nas"),
+        ("cat '//;LanmanRedirector/nas/x'", "\\\\;LanmanRedirector\\nas\\x"),
+        ("file -m 'a;//nas/share/x' a.txt", "nas"),
+        ("grep -E 'a|//b' src", None),
         ("2>/dev/null git show HEAD://nas/share/x", "nas"),
         ("2>&1 file -m a://nas/share/x a.txt", "nas"),
         # Git reads a word after some options as something other than it looks.

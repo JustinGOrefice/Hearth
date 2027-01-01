@@ -128,7 +128,8 @@ on the other server instead.
 - Servers start in parallel when Hearth starts, each within its
   `start_timeout` (30 seconds unless its entry says), and stop when it exits.
   One that fails to start, or stops later, gets a notice, and its tools are
-  taken away; the session goes on.
+  taken away; the session goes on. Hearth tries it again by itself: see [When a
+  server stops](#when-a-server-stops).
 - A call that takes longer than its `timeout` ends as an error the model
   hears. Ctrl-C cancels a call.
 - Text in a result is passed on, with a short name in place of each very long
@@ -142,10 +143,53 @@ on the other server instead.
 - A server that says its tools changed has them fetched again.
 
 `/mcp` lists every entry in the file: whether it is running, with its tools,
-turned off, or not usable, with what is wrong.
+turned off, or not usable, with what is wrong. For one that failed, it says
+whether Hearth tries it again or has to be restarted.
 `hearth --doctor` starts each server and lists its tools, with the hints the
 server gives (`readOnlyHint`, `destructiveHint`) and about how many tokens
 each tool's schema takes.
+
+### When a server stops
+
+A server that restarts, or was not up yet when Hearth started, comes back by
+itself (#391).
+
+Hearth tries a stopped server again when you send a message or type `/mcp`, and
+not in between. The first two tries hold that up for at most 2 seconds each, and
+every later one for half a second, so a computer that is off costs you little. A
+server that takes longer to answer is found at a later message. The pauses between
+tries grow from 5 seconds to a minute. Once the server answers, a notice says so,
+its tools are back, and the same permission rules hold for them. If you answered
+"always" for a tool that now takes other arguments, you are asked again.
+
+A server that restarts between two calls has often lost the session it had with
+Hearth. Hearth then opens a new one and makes the call again, without a notice.
+It does this only when the server refused the call without running it, so a
+message is not sent twice. If the tool may have run, the model is told to check
+first. If the restarted server no longer has the tool, or it takes other
+arguments now, no call is made to it until your next message.
+
+| What went wrong | What Hearth does |
+|---|---|
+| a server that was running closed the connection, or refuses it | tries it again |
+| it no longer has Hearth's session, and says so with HTTP 404 | connects again and makes the call once more |
+| the same, but it answers HTTP 400 | tries it again at your next message. The call is not repeated |
+| at the start, no connection, no answer in time, a connection that ends early, or HTTP 404, 408, 429 or 5xx | tries it again |
+| the sign-in service is down or busy | tries it again |
+| a program on your computer ended, or did not answer in time | starts it again, at most 3 times without an answered call |
+| HTTP 401 or 403, or another refusal at the start | leaves it. Correct the entry and restart Hearth |
+| a program that is not there | leaves it. Install it or correct the entry, and restart Hearth |
+| a sign-in to make or renew | leaves it. See [When a sign-in is not renewed](#when-a-sign-in-is-not-renewed), and restart Hearth after it |
+
+Hearth reads `mcp.json` only when it starts. A server that stops while nothing
+is asked of it shows as running until the next call to it. One that hangs, or is
+behind a proxy that answers 502, goes on showing so: its calls fail until it is
+back.
+
+Hearth fits the model's window to the tools there are as it starts (see [What each
+step costs](#what-each-step-costs)). If a server that comes back later brings more
+than about 1,000 tokens of them, the conversation has that much less room. A notice
+says so: restart Hearth to make room.
 
 ### Long ids
 
@@ -548,7 +592,8 @@ service's error code:
   `not signed in` is, and does not change the exit code;
 - at a call that needed the sign-in, to you and to the model, which is told
   that only you can act on it. The server counts as stopped after that, until
-  Hearth is started again.
+  Hearth is started again. If the sign-in service was only down or busy, Hearth
+  [tries again by itself](#when-a-server-stops), and the model is told that.
 
 | Hearth says | What it means | What to do |
 |---|---|---|
@@ -556,7 +601,7 @@ service's error code:
 | `its sign-in has ended`, with `invalid_grant` | the service ended the sign-in: it was revoked, or is too old | `hearth mcp login NAME` |
 | `does not accept Hearth any more` | the service no longer knows the client Hearth registered. The entry has none of its own to check | `hearth mcp login NAME`, which registers it again |
 | `refused`, or `unauthorized_client` | something else | Check the `client_id` and `client_secret` if the entry has them, then `hearth mcp login NAME` |
-| `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Start Hearth again later |
+| `could not be renewed for now`, with a status such as `HTTP 503` | the service is down or busy, which says nothing about the sign-in | Nothing: Hearth tries it again as you send messages |
 | `cannot connect to it` | the server, or its sign-in service, did not answer at all | Check the network and the `url` |
 | `is not signed in` | there is no saved sign-in, or the server no longer takes the one there is and there was nothing to renew it with | `hearth mcp login NAME` |
 
@@ -573,6 +618,12 @@ conversation's budget, and asks the model server for a window that fits them.
 When the servers' schemas pass about 2,000 tokens, Hearth says so at startup:
 a server's `tools` key offers only the tools you name. Many tools also make a
 small model choose worse.
+
+On the NPU the tools also have to fit in the 4,096 tokens that
+`Qwen3.5-4B-NPU`'s server reads of a request. Hearth's own tools and
+instructions take about 2,400. Three small servers were enough to fill the
+rest. The model then loses Hearth's own tools first, and often fails to read or
+write files (see [Running on the NPU](Running-on-the-NPU)).
 
 ## Trust
 

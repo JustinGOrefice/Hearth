@@ -15,6 +15,7 @@ import fnmatch
 import functools
 import glob
 import io
+import itertools
 import json
 import locale
 import math
@@ -44,7 +45,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 import httpx
 
 from . import memory, reminders
-from .config import normalize_search_url
+from .config import encode_text, normalize_search_url
 from .documents import FORMATS as DOCUMENT_FORMATS
 from .documents import (
     MAX_DOCUMENT_BYTES,
@@ -393,8 +394,9 @@ _NO_WINDOWS_NAME = re.compile(
 # Options of `git log` that take no value from the next word.
 _GIT_LOG_FLAG = re.compile(r"--oneline|--all|--stat|-p|-i|-\d+")
 # Anything that can redirect output, run a nested command or start a background
-# job makes a command not read-only, whatever its program.
-_UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
+# job makes a command not read-only, whatever its program. In `ls \&& rm x` the
+# first & is plain text, and the second starts such a job.
+_UNSAFE_SHELL = re.compile(r"[>`\n\r]|<\(|\$\(|\\&|(?<!&)&(?!&)|\b(tee|xargs|sudo)\b")
 # Redirects that cannot write a file: to /dev/null (`2>/dev/null`, `>/dev/null`,
 # `&>/dev/null`, `>>/dev/null`) or to standard output or error (`2>&1`, `>&2`).
 # A file descriptor counts only at the start of a word, as in bash. Words end
@@ -413,15 +415,18 @@ COMPOUND = re.compile(r"[;&|<>`\n\r]|\$\(")
 # What stands between the simple commands of one that counts as read-only.
 _SEGMENTS = re.compile(r"&&|\|\||;|\|")
 # A whole command in which each `$` is plain text: in single quotes, after a
-# backslash, or before one of the characters named here, as in `grep "foo$"`.
-# Before anything else it starts an expansion, or might.
+# backslash, or before one of the characters named here, as in `grep "foo$"` and
+# `grep "foo$|bar$"`. Before anything else it starts an expansion, or might.
 _PLAIN_DOLLARS = re.compile(
     r"""(?:[^\\'"$]|\\.|'[^']*'|\$(?=[ \t;|&]|\Z)"""
-    r"""|"(?:[^\\"$]|\\.|\$(?=["\\/) \t]))*+")*+""",
+    r"""|"(?:[^\\"$]|\\.|\$(?=["\\/) \t;|&]))*+")*+""",
     re.DOTALL,
 )
 # Quoted text, in which bash expands no braces and a space ends no word.
 _QUOTED = re.compile(r"""\\.|'[^']*'|"(?:[^\\"]|\\.)*+\"""", re.DOTALL)
+# What _SEGMENTS finds outside quotes, in the group. What is quoted is matched to
+# skip it: `grep "a|b" x` is one command (#411).
+_SEPARATOR = re.compile(rf"{_QUOTED.pattern}|({_SEGMENTS.pattern})", re.DOTALL)
 # Characters that are syntax to bash and plain letters to shlex. With a
 # parenthesis a command can define a function, whose name then runs any program.
 # A `<` ends the word before it, so the option in `--comp</dev/null` is `--comp`.
@@ -539,6 +544,69 @@ def real_path(path: str, cwd: Path | None = None) -> str | None:
     return None if os.path.normcase(real) == says else real
 
 
+def _shown_forms(name: str) -> set[str]:
+    """A file's name, or a path, as the model gets it: from Hearth's tools with a
+    \ufffd for each byte that is not UTF-8, and from bash with one for each letter
+    that is cut off, which can be two or three bytes."""
+    whole = os.fsencode(name).decode("utf-8", errors="replace")
+    return {encode_text(name).decode(), whole}
+
+
+def _shown_as(folder: Path, name: str) -> list[str]:
+    """The names in a folder that the model is shown as this one, with a \ufffd
+    in it. An empty list for a folder that is too big to be sure of or can't be
+    listed."""
+    if "\ufffd" not in name:
+        return []
+    try:
+        with os.scandir(folder) as entries:
+            names = [e.name for e in itertools.islice(entries, _SEARCH_LIMIT + 1)]
+    except (OSError, ValueError):
+        return []
+    if len(names) > _SEARCH_LIMIT:
+        return []
+    return [found for found in names if name in _shown_forms(found)]
+
+
+def as_named(path: str, cwd: Path | None = None) -> str:
+    """A path with the real names of the files and folders in it (#422).
+
+    A name can hold what UTF-8 has no bytes for, such as a byte of an old disk.
+    The model is shown a \ufffd for it, and no file has the name it gives back.
+    So where a name with one is not there, the only name in its folder that
+    reads the same is used. For the working folder's own path that is the working
+    folder, whatever is beside it. Any other path comes back as it was given, as
+    does one on another computer, where a look would connect to it.
+    """
+    if "\ufffd" not in path or other_computer(path, cwd):
+        return path
+    named, corrected = cwd or Path(), False
+    parts, own = Path(os.path.expanduser(path)).parts, named.parts
+    if (
+        cwd
+        and len(parts) >= len(own)
+        and all(
+            shown in _shown_forms(part) for shown, part in zip(parts, own, strict=False)
+        )
+        and not os.path.lexists(Path(*parts[: len(own)]))
+    ):
+        parts, corrected = parts[len(own) :], True
+    for part in parts:
+        if "\ufffd" in part and not os.path.lexists(named / part):
+            found = _shown_as(named, part)
+            if len(found) == 1:
+                named, corrected = named / found[0], True
+                continue
+        named /= part
+    if not corrected:
+        return path
+    if cwd and named.is_relative_to(cwd):
+        inside = named.relative_to(cwd)
+        # A folder can have the name ~, which at the start is the home folder.
+        named = named if inside.as_posix().startswith("~") else inside
+    return named.as_posix()
+
+
 @dataclass
 class ToolContext:
     cwd: Path
@@ -548,6 +616,9 @@ class ToolContext:
     http_transport: httpx.BaseTransport | None = None
     # Where reminders are kept; beside memory.md when not given.
     reminders_path: Path | None = None
+    # The user is not in a chat in the terminal, which shows reminders itself:
+    # they use VS Code, or hearth -p, which ends with its answer.
+    no_terminal_chat: bool = False
     # The calls in the model's reply being run, by name and arguments, so that
     # remember does not point at a fact a forget beside it takes out (#219).
     reply_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -669,6 +740,15 @@ class ToolContext:
         several files in the project have that name, they are listed.
         """
         message = f"no such {what}: {path}"
+        for part in (path, *path.parents):
+            if part == self.cwd:  # which folder that is, is known
+                break
+            if len(same := _shown_as(part.parent, part.name)) > 1:
+                return ToolError(
+                    f"{message}. {len(same)} names in {part.parent} look the same to "
+                    f"you, as {part.name}, so it is not clear which one is meant. "
+                    "Tell the user so, who can rename them"
+                )
         if not path.is_relative_to(self.cwd):
             message += (
                 f". The working directory is {self.cwd}; give paths relative to it"
@@ -772,7 +852,7 @@ class Tool(ABC):
     def kind(self, args: dict[str, Any]) -> Kind:
         return self.default_kind
 
-    def asks_always(self, args: dict[str, Any]) -> bool:
+    def asks_always(self, args: dict[str, Any], cwd: Path | None = None) -> bool:
         """Whether this call asks in every mode, with no "always" to answer."""
         return self.always_ask
 
@@ -897,13 +977,14 @@ class Tool(ABC):
         with a slash too many: on Linux /lib/x.js can mean lib/x.js or
         web/lib/x.js, though /lib exists.
 
-        A path bash printed is read as the file it names (#356). It is the
-        same file, so the model is not told; the user is shown the new path.
+        A path bash printed is read as the file it names (#356), and a name
+        with a \ufffd as the one it was shown for (#422). It is the same file, so
+        the model is not told; the user is shown the new path.
         """
         given = args.get("path")
         if self.path_kind is None or not isinstance(given, str) or not given:
             return args, ""
-        meant = ctx.from_bash(given)
+        meant = as_named(ctx.from_bash(given), ctx.cwd)
         if meant != given:
             args = {**args, "path": meant}
         if _is_kind(ctx.resolve(meant), self.path_kind):
@@ -1156,6 +1237,16 @@ _WSL_LAUNCHER_FOLDERS = {"windowsapps", "system32"}
 # script starts do not get it, and without it bash fails instead of doing nothing.
 _SCRIPT = "HEARTH_BASH_SCRIPT"
 _RUN_SCRIPT = f'export -n {_SCRIPT}; eval "${{{_SCRIPT}?}}"'
+# Before a command with a letter outside ASCII, which arrives in UTF-8. The locale
+# of WSL or of Linux can have another charset, such as GBK or Shift JIS, in which
+# the last byte of a letter and the character after it are one. Then bash goes on
+# in UTF-8, or byte by byte where it has no such locale. In UTF-8 the letter here is
+# one character, and in a charset of single bytes, which joins nothing, it is three.
+_READ_AS_UTF8 = (
+    "__gf_c=\u4e2d\n"
+    "case ${#__gf_c} in 1|3) ;; *) { export LC_ALL=C.UTF-8; } 2>/dev/null\n"
+    "case ${#__gf_c} in 1) ;; *) export LC_ALL=C;; esac;; esac\n"
+)
 
 
 @dataclass(frozen=True)
@@ -1454,7 +1545,7 @@ class BashTool(Tool):
                 return None  # //HOST/share is a folder of Linux to its programs
         elif COMPOUND.search(command):
             return None
-        for segment in _SEGMENTS.split(command):
+        for segment in _simple_commands(command):
             try:
                 words = shlex.split(segment)
             except ValueError:
@@ -1482,7 +1573,7 @@ class BashTool(Tool):
         looks = READ_ONLY_GIT | {"branch"}
         return self.kind(args) == "read" and any(
             words[:1] == ["git"] and not looks.isdisjoint(words[1:2])
-            for words in map(shlex.split, _SEGMENTS.split(command))
+            for words in map(shlex.split, _simple_commands(command))
         )
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
@@ -1603,7 +1694,8 @@ class BashTool(Tool):
                 or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
-            and not is_read_only_command(command)
+            # Split in quotes too, as before #411, so that no more is let through.
+            and not is_read_only_command(command, _SEGMENTS.split)
         ):
             return "this command could destroy the system and is never run"
         return None
@@ -1615,7 +1707,10 @@ class BashTool(Tool):
         # Made up for each run: a file that a command prints could hold a fixed
         # one, with a folder on another computer after it for Hearth to look at.
         marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
+        # With Python's own charset another one, bash gets the command in that.
+        sent_as_utf8 = sys.getfilesystemencoding() == "utf-8"
         script = (
+            f"{_READ_AS_UTF8 if sent_as_utf8 and not command.isascii() else ''}"
             f"{_GIT_QUIET if self._reads_git(args) else ''}"
             f"{command}\n__gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
@@ -2068,15 +2163,16 @@ def _computer_in_word(word: str, colon: bool, cwd: Path | None) -> str | None:
 
     A path can begin the word or follow an option, as in `-f//HOST/x` and
     `--file=//HOST/x`. Where colon says so it can follow a colon too, and what
-    git reads there first: `:!//HOST/x`, `:^//HOST/x`, `:(literal)//HOST/x`. A
-    search pattern such as `//TODO` looks the same, and costs a question.
+    git reads there first: `:!//HOST/x`, `:^//HOST/x`, `:(literal)//HOST/x`. To
+    a `file` made for Windows a `;` does what the colon does. A search pattern
+    such as `//TODO` looks the same, and costs a question.
     """
     word = word.lstrip("<")
     if _FOLDER_BASH_IS_IN.match(word) or _WINDOWS_NAMES.search(word.replace("\\", "/")):
         return word
     for begins in _COMPUTER_BEGINS.finditer(word):
         before = word[: begins.start()]
-        if before.endswith((":", ")", "!", "^")):
+        if before.endswith((":", ";", ")", "!", "^")):
             path = colon
         else:
             path = not before or before.startswith("-") or before.endswith("=")
@@ -2090,7 +2186,17 @@ def mark_wildcards(command: str) -> str:
     return _WILDCARD.sub(lambda m: WILDCARD_MARK if m[1] else m[0], command)
 
 
-def is_read_only_command(command: str) -> bool:
+def _simple_commands(command: str) -> list[str]:
+    """The simple commands in one with no newline. A separator in quotes or after a
+    backslash is text, as in bash. One in a comment still splits, which at worst
+    costs a question."""
+    marked = _SEPARATOR.sub(lambda m: "\n" if m[1] else m[0], command)
+    return marked.split("\n")
+
+
+def is_read_only_command(
+    command: str, split: Callable[[str], list[str]] = _simple_commands
+) -> bool:
     """Conservative: true only for simple commands that cannot change anything."""
     # A space in place of each, so that removing one never joins two words.
     command = _HARMLESS_REDIRECT.sub(" ", command)
@@ -2100,7 +2206,7 @@ def is_read_only_command(command: str) -> bool:
         or bash_reads_otherwise(command)
     ):
         return False
-    for segment in _SEGMENTS.split(mark_wildcards(command)):
+    for segment in split(mark_wildcards(command)):
         try:
             words = shlex.split(segment)
         except ValueError:
@@ -2363,14 +2469,35 @@ class WriteFileTool(Tool):
     def repair(
         self, args: dict[str, Any], ctx: ToolContext
     ) -> tuple[dict[str, Any], str]:
-        """Read a path bash printed as the file it names (#356).
+        """Read a path bash printed as the file it names (#356), and a name with
+        a \ufffd as the one it was shown for (#422).
 
         Nothing else is corrected: the file may be a new one.
         """
         given = args.get("path")
         if not isinstance(given, str):
             return args, ""
-        return {**args, "path": ctx.from_bash(given, new=True)}, ""
+        meant = as_named(ctx.from_bash(given, new=True), ctx.cwd)
+        return {**args, "path": meant}, ""
+
+    def asks_always(self, args: dict[str, Any], cwd: Path | None = None) -> bool:
+        """To replace a file by a path that as_named found: the model can't write
+        such a name, and may have meant a new file. So the user sees which file
+        it is, in auto mode too (#422)."""
+        path = str(args.get("path"))
+        if encode_text(path).decode() == path or other_computer(path, cwd):
+            return False
+        return os.path.isfile((cwd or Path()) / os.path.expanduser(path))
+
+    def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
+        note = super().confirm_note(args, cwd)
+        if not self.asks_always(args, cwd):
+            return note
+        replaces = (
+            "This replaces a file that is there. The model can't spell its path, "
+            "which is not valid UTF-8, so it may have meant a new file."
+        )
+        return f"{replaces} {note}".rstrip()
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
         path = ctx.resolve(str(args["path"]))
@@ -3334,6 +3461,7 @@ def _is_hidden(folder: Path) -> bool:
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
 CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
+_CUT_SHORT_SHOWN = f"{CUT_SHORT}, before every file was looked at."
 
 
 class _Walk:
@@ -3360,8 +3488,8 @@ class _Walk:
 
     def leave_out(self) -> None:
         self.note = (
-            f"{CUT_SHORT}, before every file was looked at. What is not shown here "
-            "may still exist. To search the rest, give a smaller folder as path."
+            f"{_CUT_SHORT_SHOWN} What is not shown here may still exist. To search "
+            "the rest, give a smaller folder as path."
         )
 
 
@@ -3653,8 +3781,8 @@ def _matching(walk: _Walk, patterns: list[str], ctx: ToolContext) -> Iterator[Pa
     alone = walk.root.is_file()
     folder = walk.root.parent if alone else walk.root
     name_of = ctx.names_in(folder)
-    begins = _folder_shown(folder, ctx)
-    named = [q for q in patterns if alone or (begins and q.startswith(begins))]
+    begins = tuple(_shown_forms(_folder_shown(folder, ctx)) - {""})
+    named = [q for q in patterns if alone or q.startswith(begins)]
     whole = [q for p in patterns if (q := _whole_pattern(p, ctx))]
     by_path = any("/" in q for q in patterns)  # else the name alone decides
     found = False
@@ -3673,6 +3801,9 @@ def _matching(walk: _Walk, patterns: list[str], ctx: ToolContext) -> Iterator[Pa
 
 
 def _glob_match(relative: str, pattern: str) -> bool:
+    # A name in the pattern can be one as the model was shown it (#422).
+    if "\ufffd" in pattern and (shown := _shown_forms(relative)) != {relative}:
+        return any(_glob_match(text, pattern) for text in shown)
     if "/**/" in pattern and _glob_match(relative, pattern.replace("/**/", "/")):
         return True  # src/**/*.py matches src/a.py too
     if pattern.startswith("**/"):
@@ -4652,11 +4783,19 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
     The first line, and for remember and forget each fact taken out. A fact
     taken out can't be got back, and the model may take out one that is
     still true: "I also have a cat named Milo" took out Luna. Folded into
-    "(+1 lines)", only the model's reply could tell the user (#229).
+    "(+1 lines)", only the model's reply could tell the user (#229). For
+    remind, where it will show, for the same reason (#397).
+
+    And for glob and grep, that the search was cut short: "No files matched."
+    alone looks as if every folder had been searched (#466).
     """
     shown = lines[:1]
     if tool in (RememberTool.name, ForgetTool.name):
         shown += [line for line in lines[1:] if line.startswith(FORGOT)]
+    elif tool in (GlobTool.name, GrepTool.name):
+        shown += [_CUT_SHORT_SHOWN for line in lines[1:] if line.startswith(CUT_SHORT)]
+    elif tool == RemindTool.name:
+        shown += [line for line in lines[1:] if line == WHERE_IT_SHOWS]
     return shown
 
 
@@ -4710,6 +4849,13 @@ def _which_fact(
 # Reminders
 # ---------------------------------------------------------------------------
 
+# Without the watcher, a reminder set in VS Code or with hearth -p came due and
+# nothing said so (#397). In VS Code a line of a result is cut at 110 characters.
+WHERE_IT_SHOWS = (
+    "Once due, it shows in the next hearth chat in a terminal, or below "
+    "hearth-agent's next reply in VS Code."
+)
+
 
 class RemindTool(Tool):
     name = "remind"
@@ -4750,7 +4896,16 @@ class RemindTool(Tool):
         first = f"{reminders.describe(due)} ({reminders.until(due, at)})"
         if repeat:
             first = f"{repeat}, first on {first}"
-        return f"Reminder {made.id} set for {first}: {text}"
+        answer = f"Reminder {made.id} set for {first}: {text}"
+        if repeat and repeat.day_after:
+            answer += (
+                "\nThat is the day after the one named, because an evening or a "
+                "night goes on after midnight. Tell the user so."
+            )
+        home = ctx.reminders_file.parent
+        if ctx.no_terminal_chat and not reminders.watcher_running(home, at):
+            answer += f"\n{WHERE_IT_SHOWS}"
+        return answer
 
 
 class RemindersTool(Tool):

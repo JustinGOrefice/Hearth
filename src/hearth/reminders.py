@@ -34,6 +34,7 @@ import json
 import os
 import re
 import time
+from calendar import isleap
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -155,7 +156,8 @@ _PARTS_OF_DAY = {
     "night": (20, True),
     "tonight": (20, True),
 }
-_NIGHT = {"night", "tonight"}
+# Parts that go on after midnight, up to 4:59 of the next day.
+_GOES_ON = {"evening", "night", "tonight"}
 # Hours that _hours reads as noon or later in the afternoon, also at night.
 _NOT_AT_NIGHT = {"12", "1", "2", "3", "4"}
 _FILLER = {"at", "on", "in", "the", "this", "of", "by", "for", "around", "o'clock"}
@@ -165,13 +167,32 @@ _DAY_WORDS = re.compile(
     r"(?P<today>today|tonight)|(?P<next>next\s+)?(?P<weekday>" + _WEEKDAY + r")|"
     r"(?P<iso>\d{4})-(?P<iso_month>\d{1,2})-(?P<iso_day>\d{1,2})|"
     r"(?P<month>" + _MONTH + r")\.?\s+(?P<month_day>\d{1,2})" + _ORDINAL + r"|"
-    r"(?P<day_month>\d{1,2})" + _ORDINAL + r"\s+(?:of\s+)?(?P<month2>" + _MONTH
+    # Not the minutes of "18:30 dec 24".
+    r"(?<!\d[:.])(?P<day_month>\d{1,2})" + _ORDINAL + r"\s+(?:of\s+)?(?P<month2>" + _MONTH
     + r"))\b"
 )  # fmt: skip
 _PART_OF_DAY = re.compile(r"\b(?:tonight|morning|afternoon|evening|night)\b")
 _CLOCK = re.compile(
-    r"(?<![\w:])(?:(?P<noon>noon|midday)|(?P<midnight>midnight)|"
+    r"(?<![\w:])(?:(?:12(?::00)?\s+)?(?:(?P<noon>noon|midday)|(?P<midnight>midnight))|"
     r"(?P<hour>\d{1,2})(?:[:.h](?P<minute>\d{2}))?\s*(?P<half>am|pm)?)(?![\w:])"
+)
+
+# "1 in the morning" is 1am, also in "tonight at 1 in the morning".
+_IN_THE_MORNING = re.compile(
+    r"(?<![\w:.])((?P<hour>0?[1-9]|1[0-2])(?:[:.h][0-5]\d)?)(?:\s*o'clock)?"
+    r"\s+in the morning\b"
+)
+# Two times of the day, one of which would be lost: "at 4 in the morning and
+# evening", "every evening and at 4 in the morning". A comma is a space by now.
+_LATER_PART = r"\b(?:afternoon|evening|night)\b"
+_TWO_TIMES = re.compile(
+    rf"\bin the morning\s+(?:and\b.*|(?:(?:at|in|the)\s+)*){_LATER_PART}|"
+    rf"{_LATER_PART}.*\band\b.*\bin the morning\b"
+)
+# "in 1h30 tonight": a duration, and a word for the time it ends at.
+_SAID_DAY = r"today|tonight|this evening"
+_IN_AND_DAY = re.compile(
+    rf"(?:(?P<before>{_SAID_DAY})\s+)?(?P<offset>in\s.+?)(?:\s+(?P<after>{_SAID_DAY}))?"
 )
 
 
@@ -191,7 +212,9 @@ def parse_when(text: str, at: datetime, zone: tzinfo | None = None) -> datetime:
         if _utc(found) <= _utc(at):
             raise TimeError(f"{text.strip()} has already passed.")
         return found
-    if (offset := _relative(words, text.strip())) is not None:
+    in_day = _IN_AND_DAY.fullmatch(words)
+    offset = _relative(in_day["offset"] if in_day else words, text.strip())
+    if offset is not None:
         days, seconds = offset
         if not days and not seconds:
             raise TimeError(f"{text.strip()} is no time from now.")
@@ -199,8 +222,25 @@ def parse_when(text: str, at: datetime, zone: tzinfo | None = None) -> datetime:
         if days:  # the same time of day, whatever a clock change does in between
             wall = local_now.replace(tzinfo=None) + timedelta(days=days)
             start = _localize(wall, zone)
-        return _in_zone(_utc(start) + timedelta(seconds=seconds), zone)
+        found = _in_zone(_utc(start) + timedelta(seconds=seconds), zone)
+        said = in_day and (in_day["before"] or in_day["after"])
+        if said and not _is_in(said, found, local_now):
+            raise TimeError(
+                f"{text.strip()!r} is not clear: that long from now is "
+                f"{describe(found)}, which is not {said}. Ask the user which is meant."
+            )
+        return found
     return _absolute(words, text.strip(), local_now, zone)
+
+
+def _is_in(said: str, found: datetime, local_now: datetime) -> bool:
+    """Whether found is today, or tonight. A night ends at 4:59, and its evening
+    begins at 17:00. Today goes on as far too, and has all times of its date."""
+    if said == "today" and found.date() == local_now.date():
+        return True
+    ends = timedelta(hours=SMALL_HOURS_END + 1)
+    moved, today = found - ends, (local_now - ends).date()
+    return moved.date() == today and (said == "today" or moved.hour >= 12)
 
 
 def _normal(text: str) -> str:
@@ -208,6 +248,21 @@ def _normal(text: str) -> str:
     words = re.sub(r"[,;!?]", " ", words).strip().rstrip(".")
     words = re.sub(r"^remind me\s+", "", " ".join(words.split()))
     return words
+
+
+def _morning_as_am(rest: str, words: str) -> str:
+    """rest, which is words or what is left of them, with "1 in the morning" as
+    "1am". Not beside another part of the day, unless the time is in the night
+    that it names: "friday night at 5 in the morning" cannot be read, and "at 8
+    in the morning and evening" is two times."""
+    found = _IN_THE_MORNING.search(rest)
+    if not found:
+        return rest
+    besides = {*_PART_OF_DAY.findall(_IN_THE_MORNING.sub(" ", words))} - {"morning"}
+    in_the_night = int(found["hour"]) % 12 <= SMALL_HOURS_END
+    if besides and (not in_the_night or besides - _GOES_ON or _TWO_TIMES.search(words)):
+        return rest
+    return _IN_THE_MORNING.sub(r"\1am", rest)
 
 
 def _iso(text: str, zone: tzinfo | None) -> datetime | None:
@@ -271,9 +326,12 @@ def _absolute(
     day_match = _DAY_WORDS.search(rest)
     if day_match:
         rest = rest[: day_match.start()] + " " + rest[day_match.end() :]
+    rest = _morning_as_am(rest, words)
     part_match = _PART_OF_DAY.search(rest)
     part = part_match[0] if part_match else None
     if day_match and day_match["today"] == "tonight":
+        if _IN_THE_MORNING.search(rest):
+            raise unreadable  # "tonight at 8 in the morning"
         part = "tonight"
     if part_match:
         rest = rest[: part_match.start()] + " " + rest[part_match.end() :]
@@ -286,10 +344,8 @@ def _absolute(
         raise unreadable
     today = local_now.date()
     hours = _hours(clock, part, bool(day_match), original)
-    if part in _NIGHT:
-        # The same words: without "night" the time would be a day earlier.
-        how = "add it to the same words, as in 'tonight at 12am'"
-        _ask_am_or_pm(clock, original, how)
+    if part in _GOES_ON:
+        _ask_am_or_pm(clock, original, "tonight at 12am")
     if not day_match:
         # The next time the clock shows one of the hours: today, or tomorrow.
         for day in (today, today + timedelta(days=1)):
@@ -299,9 +355,9 @@ def _absolute(
                     return found
         raise unreadable  # cannot happen: tomorrow is always ahead
     [(hour, minute)] = hours
-    # A night starts on the evening of its day, so "friday night at 1am" is on
-    # Saturday (#392). As far as 4:59, which _ask_am_or_pm asks about too.
-    late = part in _NIGHT and hour <= SMALL_HOURS_END
+    # The midnight that began today has always passed: the one that ends it is meant.
+    ends_today = bool(day_match["today"] and clock and clock["midnight"])
+    late = _is_late(part, hour) or ends_today
 
     def on(day: date) -> datetime:
         return _localize(_on(day, hour, minute) + timedelta(days=late), zone)
@@ -312,14 +368,9 @@ def _absolute(
         today -= timedelta(days=1)
     day, may_roll = _day(day_match, today, original)
     last_evening = today - timedelta(days=1)
-    try:
-        # Only if late: a time before midnight is one of the evening to come,
-        # also where a clock change has moved last evening's past midnight.
-        goes_on = late and _day(day_match, last_evening, original)[0] == last_evening
-    except TimeError:
-        # On 1 January 2027 "feb 29" is in 2028. Seen from last evening it is
-        # no date: neither 2026 nor 2027 has one.
-        goes_on = False
+    # Only if late: a time before midnight is one of the evening to come,
+    # also where a clock change has moved last evening's past midnight.
+    goes_on = late and _day(day_match, last_evening, original)[0] == last_evening
     if goes_on and _utc(on(last_evening)) > _utc(local_now):
         # At 00:30, "tonight at 1am" is in half an hour. "tonight at 12am" is
         # not refused as passed then: it is the midnight still to come, at the
@@ -330,7 +381,7 @@ def _absolute(
     if passed and may_roll == "week":
         found = on(day + timedelta(days=7))
     elif passed and may_roll == "year":
-        found = on(_next_year(day))
+        found = on(_from_year(day.year + 1, day.month, day.day))
     if _utc(found) <= _utc(local_now):
         raise TimeError(f"{original} has already passed ({describe(found)}).")
     return found
@@ -364,13 +415,21 @@ def _hours(
     return [(hour, minute), ((hour + 12) % 24, minute)]
 
 
-def _ask_am_or_pm(clock: re.Match[str] | None, original: str, how: str) -> None:
+def _is_late(part: str | None, hour: int) -> bool:
+    """Whether the time is on the day after the one named. A night starts on
+    the evening of its day, so "friday night at 1am" is on Saturday (#392). As
+    far as 4:59, which _ask_am_or_pm asks about too."""
+    return part in _GOES_ON and hour <= SMALL_HOURS_END
+
+
+def _ask_am_or_pm(clock: re.Match[str] | None, original: str, example: str) -> None:
     """Refuse a night's "at 12" or "at 1": Hearth can do it once it knows which
-    is meant. how: what to do with the answer."""
+    is meant. The answer goes into the same words: without "night" the time
+    would be a day earlier."""
     if clock and not clock["half"] and clock["hour"] in _NOT_AT_NIGHT:
         raise TimeError(
             f"{original!r} is not clear. Ask the user if the time is am or pm, "
-            f"then {how}."
+            f"then add it to the same words, as in {example!r}."
         )
 
 
@@ -394,19 +453,17 @@ def _day(found: re.Match[str], today: date, original: str) -> tuple[date, str]:
                         int(found["iso_day"])), ""  # fmt: skip
         month = _MONTHS[found["month"] or found["month2"]]
         day = int(found["month_day"] or found["day_month"])
-        try:
-            return date(today.year, month, day), "year"
-        except ValueError:  # 29 February, in a year without one
-            return date(today.year + 1, month, day), ""
+        return _from_year(today.year, month, day), "year"
     except ValueError as exc:
         raise TimeError(f"{original} is not a date: {exc}.") from exc
 
 
-def _next_year(day: date) -> date:
-    try:
-        return day.replace(year=day.year + 1)
-    except ValueError:
-        return day.replace(year=day.year + 4)
+def _from_year(year: int, month: int, day: int) -> date:
+    """That day in the year, or in the next one that has it: 29 February is up
+    to eight years on. ValueError for a day that no year has."""
+    if (month, day) == (2, 29):
+        year = next(y for y in range(year, year + 9) if isleap(y))
+    return date(year, month, day)
 
 
 def _on(day: date, hour: int, minute: int) -> datetime:
@@ -466,6 +523,9 @@ class Repeat:
     days: frozenset[int]  # Monday is 0
     hour: int
     minute: int
+    # The days are each one after those the user named: "friday night at 1am"
+    # is on Saturday. For the reply, and not kept in the file.
+    day_after: bool = field(default=False, compare=False)
 
     def __str__(self) -> str:
         """every weekday at 09:00, or every Monday and Thursday at 18:00."""
@@ -526,7 +586,8 @@ def parse_repeat(text: str) -> Repeat | None:
     day: "tomorrow" is 9:00, but a wrong guess here would come back every day.
     A part of the day is a time, as it is there: "every morning" is 9:00.
     """
-    words = _normal(text).split()
+    said = _normal(text)
+    words = _morning_as_am(said, said).split()
     if not _ASKS_FOR_A_REPEAT.intersection(words):
         return None
     original = text.strip()
@@ -568,10 +629,12 @@ def parse_repeat(text: str) -> Repeat | None:
         )
     part = parts[0] if parts else None
     [(hour, minute)] = _hours(clock, part, True, original)
-    if part in ("evening", "night"):
-        how = "give it with the days alone, as in 'every day at 12am'"
-        _ask_am_or_pm(clock, original, how)
-    return Repeat(frozenset().union(*named) or _EVERY_DAY, hour, minute)
+    if part in _GOES_ON:
+        _ask_am_or_pm(clock, original, "every night at 12am")
+    days = frozenset().union(*named) or _EVERY_DAY
+    if days == _EVERY_DAY or not _is_late(part, hour):
+        return Repeat(days, hour, minute)
+    return Repeat(frozenset((day + 1) % 7 for day in days), hour, minute, True)
 
 
 def describe(due: datetime) -> str:
@@ -873,9 +936,36 @@ def take_due(path: Path, at: datetime, watcher: bool = False) -> list[Reminder]:
     return result
 
 
-def give_back(path: Path, reminder: Reminder) -> None:
+def show_due(path: Path, show: Callable[[str], None]) -> None:
+    """Show the reminders that have come due, as a session does, and take them
+    out of the file. One that show fails for goes back, with those after it:
+    shown twice is better than lost."""
+    at = now()
+    due = take_due(path, at)
+    try:
+        while due:
+            show(announcement(due[0], at))
+            del due[0]
+    except BaseException as stopped:
+        kept_out: list[str] = []
+        for reminder in due:
+            try:
+                give_back(path, reminder, unshown=False)
+            except ReminderFileError as exc:
+                # A repeat's next time is in the file already.
+                lost = "was not shown this time" if reminder.repeat else "is lost"
+                kept_out.append(
+                    f"reminder {reminder.id} ({reminder.text}) {lost}: {exc}"
+                )
+        if kept_out:
+            raise ReminderFileError("; ".join(kept_out)) from stopped
+        raise
+
+
+def give_back(path: Path, reminder: Reminder, unshown: bool = True) -> None:
     """Put back a reminder the watcher took but could not show, so that the
-    next session shows it. The watcher does not take it again.
+    next session shows it. The watcher does not take it again, unless unshown
+    is False: then a session took it, and the watcher may be able to show it.
 
     A repeat is still in the file, at its next time: that entry goes back to
     the time not shown, so there is never a second one. When it is no longer
@@ -887,7 +977,8 @@ def give_back(path: Path, reminder: Reminder) -> None:
         "id": reminder.id, "text": reminder.text,
         "due": _stamp(reminder.due), "asked": reminder.asked,
     }  # fmt: skip
-    entry = {**entry, "unshown": True}
+    if unshown:
+        entry = {**entry, "unshown": True}
 
     def change(data: dict[str, Any]) -> None:
         if not (reminder.repeat or reminder.unread_repeat):

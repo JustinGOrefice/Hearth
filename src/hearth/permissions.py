@@ -12,7 +12,8 @@ user listed as always_ask asks in every mode but readonly, and "always" does
 not cover it: unlocking a door is the case in mind (#159, #160). Where the
 user also said which calls of such a tool need not ask every time (`unless`),
 those are treated as any other external tool's, and "always" covers that
-much only: the tool with those values.
+much only: the tool with those values. write_file asks so too before it
+replaces a file whose path the model can't write (#422).
 
 Once text someone else wrote is in the conversation, such as an email a tool
 in its entry's from_others read, every MCP call that acts is held as one in
@@ -255,6 +256,9 @@ class PermissionPolicy:
     # subcommand that is a group, "bash:uv run pytest" for a subcommand that
     # runs a program).
     always_allow: set[str] = field(default_factory=set)
+    # By such a key, the arguments the tool took then. An MCP server can have
+    # another tool under the name later, as after a restart (#391).
+    _took: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_mode(self.mode)
@@ -284,7 +288,7 @@ class PermissionPolicy:
             refusal += STARTS_A_PROGRAM.format(settings=truncate(settings, 300))
         if outside is not None and not tool.asks_after_outside_text(args):
             outside = None  # not held for it
-        always = tool.asks_always(args) or outside is not None
+        always = tool.asks_always(args, cwd) or outside is not None
         if kind == "read" and not always:
             return Decision(True)
         if self.mode == "readonly":
@@ -294,7 +298,9 @@ class PermissionPolicy:
         if self.mode == "auto":
             return Decision(True)
         key = self._key(tool, args, cwd)
-        if key is not None and key in self.always_allow:
+        if key in self.always_allow and (
+            self._took.get(key, tool.parameters) == tool.parameters
+        ):
             return Decision(True)
         return self._ask(tool, args, key, cwd=cwd)
 
@@ -320,6 +326,7 @@ class PermissionPolicy:
         if answer in {"a", "always"}:
             if key is not None:
                 self.always_allow.add(key)
+                self._took[key] = tool.parameters
             return Decision(True)
         if answer in {"y", "yes"}:
             return Decision(True)

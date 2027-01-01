@@ -3,7 +3,9 @@
 import io
 import json
 import re
+import socket
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -27,18 +29,23 @@ from hearth.agent import (
     REPEATED_FAILURE,
     STOPPED_CALL_NOTE,
     STOPPED_CALL_NUDGE,
+    TOO_SLOW_NOTE,
     UNCOUNTED_PROMPT,
     Agent,
     AgentUI,
     context_window,
     estimate_tokens,
     is_turn_start,
+    read_apart,
+    read_schema_tokens,
+    read_tokens,
     schema_tokens,
 )
 from hearth.bench.run import pick_models, warm_up
 from hearth.config import Settings, parse_keep_alive
 from hearth.llm import (
     CUT_OFF,
+    LEAST_MEASURED,
     LOOPED_CALL,
     REPETITION,
     LemonadeClient,
@@ -51,6 +58,8 @@ from hearth.llm import (
 )
 from hearth.permissions import PermissionPolicy
 from hearth.serve import ProxyServer
+
+from .test_assistant_cli import fake_lemonade
 
 TOOLS = [
     {
@@ -1063,6 +1072,108 @@ def test_the_room_after_an_error_keeps_a_wide_margin_over_hearths_estimate(
     assert (tmp_path / "long.py").read_text() == LONG
 
 
+DIGITS = "".join(str(n * n % 9973) for n in range(6_000))[:22_000]
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens", "called"),
+    [
+        # These models give each digit a token of its own.
+        (DIGITS, 22_000, False),
+        (DIGITS, 22_000, True),
+        # 1.9 times Hearth's estimate.
+        ("端口必须打开" * 6_334, 20_630, False),
+    ],
+    ids=["digits", "digits in an earlier call", "Chinese"],
+)
+def test_the_room_after_an_error_allows_for_a_prompt_of_digits_or_chinese(
+    text: str, tokens: int, called: bool, tmp_path: Path
+) -> None:
+    # The room and the prompt came to more than the window (#402).
+    write = {"name": "write_file", "arguments": {"path": "n.csv", "content": text}}
+    earlier = [lines(end(tool_calls=[{"function": write}]))]
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        *(earlier if called else []),
+        cut_error(),
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG if called else text)
+
+    assert requests[-2].content.count(text.encode()) == 1  # not trimmed
+    prompt = [{"role": "system", "content": agent.system_prompt()}]
+    rest = read_tokens(prompt) + read_schema_tokens(agent.tools.values())
+    assert 2048 < num_predict(requests)[-2] < WINDOW - tokens - rest
+
+
+def room_after_an_error(
+    tmp_path: Path, text: str, *earlier: bytes, model: str = "ornith-1.5:9b"
+) -> int | None:
+    """The room of the second ask after Ollama's error, or None for no such ask."""
+    requests: list[httpx.Request] = []
+    chats = [*earlier, cut_error(), lines(end(tool_calls=[LONG_WRITE]))]
+    done = lines(message(content="It is written."), end())
+    agent = ollama_agent(tmp_path, *chats, done, done, requests=requests)
+    agent.settings.model = model
+    agent.context_tokens = WINDOW
+    agent.run(text)
+    room = num_predict(requests)[len(earlier) + 1]
+    return room if room > 2048 else None
+
+
+@pytest.mark.parametrize("letters", ["端口必须打开", "порт должен быть открыт "])
+def test_a_file_in_another_script_is_not_counted_by_its_letters_codes(
+    letters: str, tmp_path: Path
+) -> None:
+    # Hearth keeps a call's letters as codes, \\u7aef, of six tokens each. Counted
+    # so, 6,000 characters written earlier left no room for a second ask.
+    content = letters * (6_000 // len(letters))
+    write = {"name": "write_file", "arguments": {"path": "a.txt", "content": content}}
+    earlier = lines(end(tool_calls=[{"function": write}]))
+    room = room_after_an_error(tmp_path, WRITE_LONG, earlier)
+    assert room is not None and room > 15_000
+
+
+def test_numbers_are_not_counted_digit_by_digit_for_gpt_oss(tmp_path: Path) -> None:
+    # It puts up to three digits in a token, so these take it about 11,000. At a
+    # token for each digit, the room came to half of this.
+    rows = "\n".join(
+        f"{n * 7919 % 99991:05},{n * 104729 % 99991:05}" for n in range(2_200)
+    )
+    room = room_after_an_error(tmp_path, rows, model="gpt-oss:20b")
+    assert room == OLLAMA_LONGER_REPLY
+    other = room_after_an_error(tmp_path, rows)
+    assert other is not None and other < OLLAMA_LONGER_REPLY
+
+
+def test_the_room_after_an_error_is_that_beside_what_was_sent(tmp_path: Path) -> None:
+    # Of a long conversation only the end goes out, and only that counts.
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        cut_error(),
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+    for n in range(80):
+        said = f"{n}: " + "Keep the port open for now. " * 70
+        agent.messages.append({"role": "user", "content": said})
+        agent.messages.append({"role": "assistant", "content": "Noted."})
+
+    agent.run(WRITE_LONG)
+
+    sent = json.loads(requests[0].content)["messages"]
+    assert len(sent) < len(agent.messages) / 2
+    assert num_predict(requests)[1] > 2048
+
+
 def test_a_cut_off_call_in_an_error_is_not_asked_for_again_without_room(
     tmp_path: Path,
 ) -> None:
@@ -1399,15 +1510,17 @@ def test_an_answer_that_fills_the_limit_is_not_taken_for_a_dropped_call(
     assert agent.last_stats.nudges == 0
 
 
-def test_a_call_dropped_after_a_short_think_and_a_few_words_is_asked_for_again(
-    tmp_path: Path,
+@pytest.mark.parametrize("words", [WORDS, ""], ids=["a few words", "no words"])
+def test_a_call_dropped_after_a_short_think_is_asked_for_again(
+    words: str, tmp_path: Path
 ) -> None:
-    # The thinking and the words are 1 or 2% of the tokens between them.
+    # The thinking and the words are 1 or 2% of the tokens between them. With no
+    # words, the model got only the advice to send less (#402).
     requests: list[httpx.Request] = []
     agent = ollama_agent(
         tmp_path,
-        cut_reply(WORDS, thinking="The user wants thirty functions.", prompt=22_000),
-        lines(message(content=WORDS), end(tool_calls=[LONG_WRITE])),
+        cut_reply(words, thinking="The user wants thirty functions.", prompt=22_000),
+        lines(message(content=words), end(tool_calls=[LONG_WRITE])),
         lines(message(content="It is written."), end()),
         requests=requests,
     )
@@ -1450,7 +1563,7 @@ def test_an_answer_cut_off_after_the_second_ask_names_the_limit_it_had(
         cut_reply(WORDS, prompt=34_500),
         # Thinking that used up the limit: more room would only let it think
         # longer.
-        lines(message(thinking="I will write all thirty at once."), end("length")),
+        cut_reply(thinking=FULL_ANSWER),
     ],
 )
 def test_agent_says_a_reply_with_no_answer_at_the_limit_was_cut_off(
@@ -1721,10 +1834,14 @@ def test_the_two_errors_and_dropped_calls_share_one_limit(tmp_path: Path) -> Non
 
 
 def ask_serve(
-    tmp_path: Path, chats: list[bytes | httpx.Response], **body: Any
+    tmp_path: Path,
+    chats: list[bytes | httpx.Response],
+    upstream: OllamaClient | None = None,
+    **body: Any,
 ) -> httpx.Response:
-    """What `hearth serve` answers one request, with an Ollama that sends chats."""
-    upstream = client_for(replies(*chats))
+    """What `hearth serve` answers one request, with an Ollama that sends chats,
+    or the one that upstream is for."""
+    upstream = upstream or client_for(replies(*chats))
     settings = Settings(
         home=tmp_path / "home", model="bonsai-2:27b", permission_mode="auto"
     )
@@ -1781,6 +1898,402 @@ def test_hearth_agent_goes_on_after_an_error_that_names_no_call(
     reply = response.json()["choices"][0]["message"]["content"]
     assert reply.endswith("It is written.")
     assert (tmp_path / "long.py").exists()
+
+
+# -- a card too slow for the longer reply (#402) --------------------------------
+
+
+class SlowOllama:
+    """An Ollama that takes its time over a file of needs tokens: reading
+    seconds for the prompt, then speed tokens a second, and a little slower
+    past the first ask's limit. Told to send less, it sends a short file,
+    unless it is stubborn.
+
+    Nothing waits: a request that takes longer than its timeout fails as it
+    would then.
+    """
+
+    def __init__(
+        self, speed: float, needs: int, reading: float = 2.0, stubborn: bool = False
+    ) -> None:
+        self.speed, self.needs, self.reading = speed, needs, reading
+        self.stubborn = stubborn
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        body = json.loads(request.content)
+        last, limit = body["messages"][-1], body["options"]["num_predict"]
+        if last["role"] == "tool":
+            tokens, reply = 20, {"content": "It is written."}
+        elif last["content"] == CUT_OFF_NUDGE and not self.stubborn:
+            tokens, reply = 900, {"tool_calls": [SHORT_WRITE]}
+        else:
+            tokens, reply = self.needs, {"tool_calls": [LONG_WRITE]}
+        written = min(tokens, limit)
+        speed = self.speed * (0.85 if written > num_predict(self.requests)[0] else 1)
+        if self.reading + written / speed > request.extensions["timeout"]["read"]:
+            raise httpx.ReadTimeout("timed out", request=request)
+        # A call past the limit is dropped: nothing of it comes.
+        ending = end("length") if tokens > limit else end(**reply)
+        return httpx.Response(
+            200, content=lines(timed(ending, written, speed, self.reading))
+        )
+
+
+def timed(
+    ending: dict[str, Any], tokens: int, speed: float, reading: float
+) -> dict[str, Any]:
+    """The line that ends a reply of so many tokens, with Ollama's times."""
+    return {
+        **ending,
+        "eval_count": tokens,
+        "eval_duration": int(tokens / speed * 1e9),
+        "prompt_eval_duration": int(reading * 1e9),
+    }
+
+
+def slow_client(ollama: SlowOllama, **env: str) -> OllamaClient:
+    """Hearth's own client for it, with the settings in env."""
+    client = cli.make_client(
+        "ollama",
+        "http://ollama.test:11434",
+        Settings.from_env(env),
+        httpx.MockTransport(ollama),
+    )
+    assert isinstance(client, OllamaClient)
+    return client
+
+
+RUNS_ON = 100_000
+SHORT = SHORT_WRITE["function"]["arguments"]["content"]  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("speed", "needs", "asked", "file"),
+    [
+        # Before, the second ask had 16,384 in every row, and the first, the
+        # third and the last ended the request at the timeout, with no file.
+        (10, 8_799, [2048, 4800, 2048, 2048], SHORT),
+        (20, 8_799, [2048, 9600, 2048], LONG),
+        (20, RUNS_ON, [2048, 9600, 2048, 2048], SHORT),
+        (56, 8_799, [2048, OLLAMA_LONGER_REPLY, 2048], LONG),
+        # Ten minutes would bring 350 tokens more: told to send less at once.
+        (5, 8_799, [2048, 2048, 2048], SHORT),
+    ],
+    ids=["10", "20", "20, runs on", "56", "5"],
+)
+def test_a_second_ask_has_no_more_room_than_can_be_written_in_time(
+    speed: float, needs: int, asked: list[int], file: str, tmp_path: Path
+) -> None:
+    ollama = SlowOllama(speed, needs)
+    agent = ollama_agent(tmp_path)
+    agent.client = slow_client(ollama)
+    agent.context_tokens = WINDOW
+
+    reply = agent.run(WRITE_LONG)
+
+    assert reply == "It is written."
+    assert num_predict(ollama.requests) == asked
+    assert (tmp_path / "long.py").read_text() == file
+    told = [m["content"] for m in agent.messages if m["role"] == "user"][1:]
+    assert told == ([CUT_OFF_NUDGE] if file == SHORT else [])
+    assert isinstance(agent.ui, Notices)
+    assert agent.ui.notices == ([asking_again(asked[1])] if asked[1] > 2048 else [])
+
+
+@pytest.mark.parametrize(
+    ("limit", "speed", "room"),
+    [
+        # 2,048 tokens more than the first ask, or there is no second one.
+        (2048, 8.5, None),
+        (2048, 8.6, 4_128),
+        (4096, 12.7, None),
+        (4096, 12.9, 6_192),
+        # Of twice the limit there is less, but it is 6,208 tokens more.
+        (8192, 30, 14_400),
+    ],
+)
+def test_a_second_ask_on_a_slow_card_brings_enough_more(
+    limit: int, speed: float, room: int | None, tmp_path: Path
+) -> None:
+    ollama = SlowOllama(speed, limit + 1_500)
+    agent = ollama_agent(tmp_path)
+    agent.client = slow_client(ollama)
+    agent.settings.max_tokens = limit
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG)
+
+    second = num_predict(ollama.requests)[1]
+    assert second == (room or limit)
+    assert (tmp_path / "long.py").read_text() == (LONG if room else SHORT)
+
+
+def test_a_long_read_is_not_charged_to_the_second_ask(tmp_path: Path) -> None:
+    # Ollama has the prompt in its cache by then. With 100 seconds taken off as
+    # well as the margin, there were 4,000 tokens, and so no second ask.
+    ollama = SlowOllama(10, 4_000, reading=100)
+    agent = ollama_agent(tmp_path)
+    agent.client = slow_client(ollama)
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG)
+
+    assert num_predict(ollama.requests) == [2048, 4_800, 2048]
+    assert (tmp_path / "long.py").read_text() == LONG
+
+
+@pytest.mark.parametrize(
+    ("speed", "window", "note"),
+    [
+        (5, WINDOW, TOO_SLOW_NOTE.format(seconds=600)),
+        (10, WINDOW, TOO_SLOW_NOTE.format(seconds=600)),
+        (56, WINDOW, CUT_OFF_NOTE),
+        # It is the window that has no room, as Hearth counts a short one.
+        (20, 4_096, CUT_OFF_NOTE),
+    ],
+)
+def test_the_last_note_names_the_setting_that_helps(
+    speed: float, window: int, note: str, tmp_path: Path
+) -> None:
+    # A higher HEARTH_MAX_TOKENS had the first ask itself time out at 5 a second.
+    agent = ollama_agent(tmp_path)
+    agent.client = slow_client(SlowOllama(speed, RUNS_ON, stubborn=True))
+    agent.context_tokens = window
+
+    reply = agent.run(WRITE_LONG)
+
+    assert reply == note
+    assert ("HEARTH_REQUEST_TIMEOUT" in reply) == (window == WINDOW and speed < 56)
+    assert "600 seconds" in TOO_SLOW_NOTE.format(seconds=600.0)
+
+
+def test_a_longer_timeout_gives_a_slow_card_more_room(tmp_path: Path) -> None:
+    ollama = SlowOllama(10, 8_799)
+    agent = ollama_agent(tmp_path)
+    agent.client = slow_client(ollama, HEARTH_REQUEST_TIMEOUT="1800")
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG)
+
+    assert num_predict(ollama.requests) == [2048, 14_400, 2048]
+    assert (tmp_path / "long.py").read_text() == LONG
+
+
+def test_hearth_agent_works_out_the_room_from_the_speed_too(tmp_path: Path) -> None:
+    ollama = SlowOllama(10, 8_799)
+
+    response = ask_serve(tmp_path, [], slow_client(ollama), model="hearth-agent")
+
+    assert num_predict(ollama.requests) == [2048, 4800, 2048, 2048]
+    reply = response.json()["choices"][0]["message"]["content"]
+    assert reply.endswith("It is written.")
+
+
+READ_IT = {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
+
+
+@pytest.mark.parametrize(
+    ("earlier", "room"),
+    [
+        # 600 x 0.8 x 10.
+        ([(300, 10)], 4_800),
+        # The latest counts.
+        ([(300, 30), (300, 10)], 4_800),
+        # Not one of a few tokens, whose speed can be far off.
+        ([(300, 10), (LEAST_MEASURED - 1, 100)], 4_800),
+        ([(LEAST_MEASURED - 1, 10)], OLLAMA_LONGER_REPLY),
+        ([(LEAST_MEASURED, 10)], 4_800),
+    ],
+)
+def test_after_an_error_the_speed_is_that_of_an_earlier_reply(
+    earlier: list[tuple[int, float]], room: int, tmp_path: Path
+) -> None:
+    # Ollama's error for a cut-off call has no count and no time.
+    (tmp_path / "notes.txt").write_text("thirty functions\n")
+    requests: list[httpx.Request] = []
+    agent = ollama_agent(
+        tmp_path,
+        *[lines(timed(end(tool_calls=[READ_IT]), *reply, 10)) for reply in earlier],
+        cut_error(),
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG)
+
+    assert num_predict(requests)[len(earlier) :] == [2048, room, 2048]
+
+
+def test_the_window_still_limits_a_second_ask_on_a_slow_card(tmp_path: Path) -> None:
+    # 36,416 - 30,000 - 256, where 9,600 could be written in time.
+    requests: list[httpx.Request] = []
+    cut = {**timed(end("length"), 2048, 20, 2), "prompt_eval_count": 30_000}
+    agent = ollama_agent(
+        tmp_path,
+        lines(cut),
+        lines(end(tool_calls=[LONG_WRITE])),
+        lines(message(content="It is written."), end()),
+        requests=requests,
+    )
+    agent.context_tokens = WINDOW
+
+    agent.run(WRITE_LONG)
+
+    assert num_predict(requests) == [2048, 6_160, 2048]
+
+
+def test_a_models_speed_is_not_taken_for_anothers() -> None:
+    reply = lines(timed(end(), 300, 10, 10))
+    client = client_for(fake_ollama(reply))
+    hi = [{"role": "user", "content": "hi"}]
+    assert client.writable_in_time("gpt-oss:20b") is None
+    client.chat(hi, model="gpt-oss:20b")
+    assert client.writable_in_time("gpt-oss:20b") == 4_800
+    assert client.writable_in_time("bonsai-2:27b") is None
+
+    # /model loads the other one, which can move this one to the CPU.
+    client.load("bonsai-2:27b", WINDOW)
+    assert client.writable_in_time("gpt-oss:20b") is None
+
+
+@pytest.mark.parametrize(("reading", "room"), [(120, 4_800), (200, 4_000), (700, 0)])
+def test_a_prompt_that_takes_most_of_the_time_leaves_less_to_write(
+    reading: float, room: int
+) -> None:
+    client = client_for(fake_ollama(lines(timed(end(), 300, 10, reading))))
+    client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b")
+    assert client.writable_in_time("gpt-oss:20b") == room
+
+
+def test_a_speed_from_before_ollama_loaded_the_model_again_is_forgotten() -> None:
+    # It can have had less of the video memory then, as beside a game.
+    slow, call = timed(end(), 300, 6, 1), timed(end(), 25, 60, 1)
+    chats = [
+        slow,
+        {**call, "load_duration": 90_000_000},
+        {**call, "load_duration": 9 * 10**9},
+    ]
+    client = client_for(
+        replies(*map(lines, [*chats, {**slow, "load_duration": 9 * 10**9}]))
+    )
+    rooms = []
+    for _ in range(4):
+        client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b")
+        rooms.append(client.writable_in_time("gpt-oss:20b"))
+    assert rooms == [2_880, 2_880, None, 2_880]
+
+
+@pytest.mark.parametrize("odd", ["30s", float("nan"), float("inf"), [1], -5, 0, None])
+def test_a_time_that_is_no_number_does_not_lose_the_reply(odd: Any) -> None:
+    times = dict.fromkeys(
+        ("eval_duration", "prompt_eval_duration", "load_duration"), odd
+    )
+    client = client_for(fake_ollama(lines(message(content="Hi."), {**end(), **times})))
+    reply = client.chat([{"role": "user", "content": "hi"}], model="gpt-oss:20b")
+    assert reply.content == "Hi."
+    assert client.writable_in_time("gpt-oss:20b") is None
+
+
+@pytest.mark.parametrize("backend", ["ollama", "lemonade"])
+def test_every_request_waits_as_long_as_the_setting_says(
+    backend: str, tmp_path: Path
+) -> None:
+    waits: list[tuple[str, dict[str, float]]] = []
+    fake = fake_ollama() if backend == "ollama" else fake_lemonade()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        waits.append((request.url.path, request.extensions["timeout"]))
+        return fake.handle_request(request)
+
+    env = {"HEARTH_REQUEST_TIMEOUT": "1234.5", "HEARTH_HOME": str(tmp_path)}
+    settings = Settings.from_env({**env, "HEARTH_BACKEND": backend})
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    image = {"name": "shot.png", "type": "image/png", "data": "AAAA"}
+    with cli.connect(settings, httpx.MockTransport(handler)) as client:
+        cli.load_or_warn(client, settings, ui)
+        client.list_models()
+        client.chat([{"role": "user", "content": "hi"}], model=settings.model)
+        read_apart(client, settings, settings.model, image, "What is it?", str)
+
+    asked = [path for path, _ in waits]
+    assert len([path for path in asked if "/chat" in path]) == 2
+    assert any(path.endswith(("/load", "/api/generate")) for path in asked)
+    assert {(wait["read"], wait["connect"]) for _, wait in waits} == {(1234.5, 5)}
+
+
+TIMED_OUT = (
+    "timed out after 0.2 seconds with nothing from the server. To wait longer, set "
+    "HEARTH_REQUEST_TIMEOUT to more seconds."
+)
+
+
+@pytest.fixture
+def silent() -> Iterator[OllamaClient]:
+    """A client for a server that takes requests and never answers them."""
+    settings = Settings.from_env({"HEARTH_REQUEST_TIMEOUT": "0.2"})
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        url = f"http://127.0.0.1:{server.getsockname()[1]}"
+        client = cli.make_client("ollama", url, settings)
+        assert isinstance(client, OllamaClient)
+        with client:
+            yield client
+
+
+def test_the_terminal_says_how_long_it_waited(
+    silent: OllamaClient, tmp_path: Path
+) -> None:
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    agent = ollama_agent(tmp_path)
+    agent.client, agent.ui = silent, ui
+
+    cli.run_turn(agent, WRITE_LONG, ui)
+    cli.load_or_warn(silent, agent.settings, ui)
+
+    shown = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert f"Lost connection to Ollama: {TIMED_OUT}" in shown
+    assert f"Cannot reach Ollama at {silent.base_url}: {TIMED_OUT}" in shown
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "bonsai-2:27b"},
+        {"model": "bonsai-2:27b", "stream": True},
+        {"model": "hearth-agent"},
+    ],
+    ids=["model", "model, streamed", "hearth-agent"],
+)
+def test_vs_code_is_told_how_long_hearth_waited(
+    body: dict[str, Any], silent: OllamaClient, tmp_path: Path
+) -> None:
+    response = ask_serve(tmp_path, [], silent, **body)
+    assert response.status_code == 502
+    message = response.json()["error"]["message"]
+    assert message == f"Lost connection to Ollama: {TIMED_OUT}"
+
+
+def test_a_request_the_server_does_not_take_in_time_names_the_setting_too() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.WriteTimeout("timed out", request=request)
+
+    with pytest.raises(
+        ServerError, match=r"timed out after 600 seconds with .*_TIMEOUT"
+    ):
+        client_for(httpx.MockTransport(handler)).health()
+
+
+def test_a_server_that_cannot_be_reached_is_not_about_the_setting() -> None:
+    # Connecting has 5 seconds, whatever the setting says.
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    with pytest.raises(ServerError) as error:
+        client_for(httpx.MockTransport(handler)).health()
+    assert str(error.value).endswith("ollama.test:11434: timed out")
 
 
 # -- keeping the model loaded (#110) -------------------------------------------

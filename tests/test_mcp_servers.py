@@ -53,9 +53,10 @@ from hearth.mcp_config import (  # noqa: E402
 )
 from hearth.mcp_tools import Form, FormAnswer  # noqa: E402
 from hearth.permissions import PermissionPolicy  # noqa: E402
-from hearth.tools import ToolContext, ToolError, default_tools  # noqa: E402
+from hearth.tools import ToolContext, ToolError  # noqa: E402
 
 from .mcp_servers import OAuthServer, http_server  # noqa: E402
+from .test_assistant_cli import fake_lemonade  # noqa: E402
 
 SERVER = str(Path(__file__).with_name("mcp_servers.py"))
 
@@ -275,7 +276,8 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
         assert bridge.version > version
         assert bridge.list_tools() == {}
         assert bridge.take_notices() == [
-            "MCP server t is not running: it stopped. Its tools are left out."
+            "MCP server t is not running: it stopped. Its tools are left out until "
+            "it is back."
         ]
         assert bridge.take_notices() == []
         with pytest.raises(ToolError, match="not running"):
@@ -303,6 +305,7 @@ def test_a_wrong_name_of_a_stopped_servers_tool_runs_nothing(
     with bridge_for(stdio("google"), home=home) as bridge:
         agent = Agent(Model(), settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
         agent.run("find the mail from my boss")
+        bridge.servers["google"].next_try = float("inf")  # not back yet (#391)
         agent.run("try again")
         assert agent.mcp_servers == []
     results = [m["content"] for m in agent.messages if m["role"] == "tool"]
@@ -420,7 +423,7 @@ def test_a_server_that_does_not_start_is_left_out(home: Path) -> None:
         for server in silent:
             assert (
                 f"MCP server {server.name} is not running: it did not start within "
-                f"{limit} seconds. Its tools are left out."
+                f"{limit} seconds. Its tools are left out until it is back."
             ) in notices
         assert set(t.split("_")[0] for t in bridge.list_tools()) == {"t"}
 
@@ -819,7 +822,7 @@ ENDED = (
 )
 DOWN = (
     "its sign-in could not be renewed for now: the sign-in service answered HTTP "
-    "503. Start Hearth again later"
+    "503. Try again later"
 )
 
 
@@ -969,13 +972,17 @@ def test_a_call_without_a_renewed_sign_in_says_why(
         cli.close_mcp(bridge)
     # Each result the model reads says whose it is to act on, or a model with a
     # shell might look at the secret itself.
+    act = "Only the user can act on this: tell them"
+    if why == DOWN:
+        act = "Hearth tries it again at the user's next message"
     assert [m["content"] for m in agent.messages if m["role"] == "tool"] == [
-        f"Error: the MCP server mail {what}: {why}. Only the user can act on this: "
-        "tell them"
+        f"Error: the MCP server mail {what}: {why}. {act}"
         for what in ("stopped during the call", "is not running")
     ]
     text = ui.out.getvalue()  # type: ignore[attr-defined]
-    notice = f"MCP server mail is not running: {why}. Its tools are left out.\n"
+    # Of the three, only a service that is down may mend by itself (#391).
+    back = " until it is back" if why == DOWN else ""
+    notice = f"MCP server mail is not running: {why}. Its tools are left out{back}.\n"
     assert text.count(notice) == 1
     assert text.index(notice) < text.index('mail_echo {"text": "b"}')
 
@@ -1142,6 +1149,41 @@ def test_a_call_after_its_tools_are_gone_is_the_users_to_act_on_too(
     assert f"{WRONG_SECRET}. Only the user can act on this: tell them. " in last
 
 
+@pytest.mark.parametrize("why", [DOWN, ENDED, WRONG_SECRET])
+def test_a_server_is_tried_again_for_a_sign_in_service_that_was_down(
+    settings: Settings,
+    signed_in: tuple[OAuthServer, ServerConfig, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    why: str,
+) -> None:
+    """Not for a sign-in that only the user can mend (#391): each try would be
+    refused, and the sign-in service asked once more with the same."""
+    auth, server, opened = signed_in
+    monkeypatch.setattr(mcp_client, "_PAUSES", (0.0,))
+    monkeypatch.setattr(mcp_client, "_WAITS", (30.0,))
+    auth.renewal_answer = {
+        DOWN: (503, b""),
+        ENDED: (400, b'{"error": "invalid_grant"}'),
+        WRONG_SECRET: (401, b'{"error": "invalid_client"}'),
+    }[why]
+    with bridge_for(server, home=settings.home) as bridge:
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("mail", "echo", {"text": "hi"})
+        assert why in str(failed.value)
+        bridge.take_notices()
+        auth.renewal_answer = None
+        bridge.bring_back()
+        notices = bridge.take_notices()
+        if why == DOWN:
+            assert notices == ["MCP server mail is running now, with its tools."]
+            said = bridge.call_tool("mail", "echo", {"text": "hi"})
+            assert said == "echo: hi"
+        else:
+            assert notices == []
+            assert bridge.servers["mail"].status == "failed"
+    assert len(opened) == 1  # no browser but for the login
+
+
 def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
     settings: Settings,
     signed_in: tuple[OAuthServer, ServerConfig, list[str]],
@@ -1173,7 +1215,7 @@ def test_a_renewal_that_reaches_nobody_during_a_session_is_not_a_refusal(
         )
         assert bridge.take_notices() == [
             "MCP server mail is not running: cannot connect to it. Its tools are "
-            "left out."
+            "left out until it is back."
         ]
 
 
@@ -1248,6 +1290,33 @@ def test_a_call_works_once_a_renewal_does(
         assert bridge.call_tool("mail", "echo", {"text": "hi"}) == "echo: hi"
         assert bridge.not_renewed() == []
     assert auth.refreshed == 1 and len(opened) == 1
+
+
+def test_what_a_later_try_says_of_the_sign_in_counts(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The service was down as Hearth started, and then refused the renewal (#391).
+    browser(monkeypatch)
+    monkeypatch.setenv("MAIL_SECRET", RIGHT)
+    monkeypatch.setattr(mcp_client, "_PAUSES", (0.0,))
+    monkeypatch.setattr(mcp_client, "_WAITS", (30.0,))
+    auth = OAuthServer()
+    auth.desktop_client("hearth-desktop", RIGHT)
+    with http_server(auth) as url:
+        server = parse_server("mail", desktop_entry(url), {"MAIL_SECRET": RIGHT})
+        login(server, settings.home)
+        run_out(auth, settings.home)
+        auth.renewal_answer = (503, b"")
+        with bridge_for(server, home=settings.home) as bridge:
+            said = bridge.not_running("mail")
+            again = "Hearth tries it again at the user's next message"
+            assert said == f"{DOWN}. {again}"
+            auth.renewal_answer = (401, b'{"error": "invalid_client"}')
+            bridge.bring_back()
+            said = bridge.not_running("mail")
+            user = "Only the user can act on this: tell them"
+            assert said == f"{WRONG_SECRET}. {user}"
+            assert not bridge.servers["mail"].lost
 
 
 def test_a_login_in_another_terminal_clears_the_reason(
@@ -1349,8 +1418,6 @@ def test_nothing_secret_is_shown_or_logged_when_a_renewal_fails(
 def test_what_a_failed_renewals_answer_says(
     status: int, body: bytes, code: str, refused: bool
 ) -> None:
-    import asyncio
-
     import httpx2
 
     answer = httpx2.Response(status, content=body)
@@ -1602,8 +1669,6 @@ def test_ctrl_c_ends_a_login_at_once_and_keeps_the_sign_in(
         issue = auth._issue
 
         async def slow(client: Any, code: Any) -> Any:
-            import asyncio
-
             stop()
             await asyncio.sleep(1)
             return issue(code.client_id, code.scopes, code.resource)
@@ -1734,8 +1799,6 @@ def test_a_logout_lasts_for_a_sign_in_from_before_they_had_names(
     tmp_path: Path,
 ) -> None:
     """A running Hearth took no file for that sign-in, and saved it again."""
-    import asyncio
-
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
     TokenStore(server, tmp_path).save_tokens(token())
     running = TokenStore(server, tmp_path)
@@ -1760,8 +1823,6 @@ def test_a_login_between_the_tokens_and_the_client_being_read(
 ) -> None:
     """The client was then taken for none, as it is for another port, and a
     running Hearth registered one more."""
-    import asyncio
-
     from mcp.shared.auth import OAuthClientInformationFull
 
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
@@ -1912,8 +1973,6 @@ def token(access: str = "a" * 40, refresh: str = "r") -> Any:
 
 
 def test_tokens_go_to_the_keyring_and_the_client_to_the_file(tmp_path: Path) -> None:
-    import asyncio
-
     ring = MemoryKeyring()
     server = ServerConfig(name="mail", url="http://m/mcp", auth="oauth")
     store = TokenStore(server, tmp_path, keyring=ring)
@@ -2217,8 +2276,6 @@ def test_which_keyrings_count(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_client_of_the_users_own_is_offered_for_any_port(tmp_path: Path) -> None:
-    import asyncio
-
     server = ServerConfig(name="g", url="http://g/mcp", auth="oauth",
                           client_id="id", client_secret="s")  # fmt: skip
     store = TokenStore(server, tmp_path, redirect_uri="http://127.0.0.1:5555/callback")
@@ -2252,8 +2309,6 @@ def test_which_client_ids_stand_for_hearths_own_address(
 def test_the_address_is_kept_beside_a_keyring_and_nothing_secret_with_it(
     tmp_path: Path,
 ) -> None:
-    import asyncio
-
     ring = MemoryKeyring()
     server = ServerConfig(name="home", url="http://h/api/mcp", auth="oauth",
                           client_id="http://127.0.0.1")  # fmt: skip
@@ -2411,8 +2466,11 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert "MCP server gone: cannot run" in text
     assert "Tool schemas: about" in text and "from MCP servers" in text
     # And counted for a prompt limit (#380), more than Hearth's own alone.
-    own = read_schema_tokens(default_tools(settings.search_url).values())
-    assert (settings.read_schema_tokens or 0) > own
+    found = settings.mcp_found
+    assert found is not None and list(found.servers) == ["t"]
+    tools = found.list_tools()
+    assert len(tools) == 15 and "t_echo" in tools
+    assert read_schema_tokens(tools.values()) > 300
 
 
 def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
@@ -2442,6 +2500,37 @@ def test_main_starts_the_servers_and_says_when_their_schemas_are_large(
         assert "  t_comment  [drafts]\n" in ui.out.getvalue()  # type: ignore[attr-defined]
     finally:
         cli.close_mcp(bridge)
+
+
+def test_hearth_serve_starts_without_a_server_that_does_not_start(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    servers = {
+        "t": {"command": sys.executable, "args": [SERVER]},
+        "gone": {"command": "no-such-program-hearth"},
+        "hush": {"command": sys.executable, "start_timeout": 1,
+                 "args": ["-c", "import time; time.sleep(60)"]},
+    }  # fmt: skip
+    write_config(settings.home, servers)
+    settings.base_url, settings.backend = "http://lemonade.test/v1", "lemonade"
+    windows: list[int] = []
+    monkeypatch.setattr(
+        cli.ProxyServer,
+        "serve_forever",
+        lambda self: windows.append(self.context_tokens),
+    )
+    ui = cli.TerminalUI(out=io.StringIO(), color=False)
+    loads: list[dict[str, Any]] = []
+    transport = fake_lemonade(loads=loads)
+    without = context_window(settings)
+    assert cli.serve(settings, ui, "127.0.0.1", 0, transport, cwd=tmp_path) == 0
+    text = ui.out.getvalue()  # type: ignore[attr-defined]
+    assert "MCP server gone is not running: cannot run" in text
+    assert "MCP server hush is not running: it did not start within 1 seconds" in text
+    # The window has room for the tools of the one that runs (#396).
+    window = context_window(settings)
+    assert [load["ctx_size"] for load in loads] == windows == [window]
+    assert window > without
 
 
 def test_the_value_of_a_variable_is_not_shown_or_logged(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import secrets
@@ -49,6 +50,7 @@ from .llm import (
     ServerError,
     ToolCall,
     aborted_reply,
+    is_harmony_model,
     new_call_id,
     unparsed_call,
 )
@@ -61,7 +63,7 @@ from .mcp_tools import (
     tools_meant,
 )
 from .permissions import PermissionPolicy
-from .prompt import build_system_prompt
+from .prompt import TRUNCATED, build_system_prompt, read_project_instructions
 from .tokens import last_tokens, text_tokens
 from .tools import (
     CUT_SHORT,
@@ -216,6 +218,14 @@ CUT_OFF_NOTE = (
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
 )
+# The same where the model is too slow for a longer reply. There a higher
+# HEARTH_MAX_TOKENS can make the first ask itself time out (#402).
+TOO_SLOW_NOTE = (
+    "(The model's replies kept reaching the length limit before a tool call "
+    "or an answer was complete, and it is too slow to write longer ones within "
+    "{seconds:g} seconds. Ask for less at once, or set HEARTH_REQUEST_TIMEOUT "
+    "to more seconds.)"
+)
 
 
 def over_limit_notice(model: str, count: int, limit: int) -> str:
@@ -298,6 +308,18 @@ REPEAT_NUDGE = (
 REPEAT_NOTE = (
     "(Stopped: the model kept making the same call and getting the same result. "
     "Try asking again in other words.)"
+)
+# Sent instead when each of the three was a glob or grep that ran out of time. It can
+# get a little further each time, so its result can change (#465).
+REPEAT_NUDGE_CUT_SHORT = (
+    "You have made the same search three times in a row, and each time it was "
+    "stopped before every file was looked at. Do not make it again. Give a smaller "
+    "folder as path, the one most likely to have what you need. If you can already "
+    "answer, give the answer, and say that not every folder was searched."
+)
+REPEAT_NOTE_CUT_SHORT = (
+    "(Stopped: the model kept making the same search, and it ran out of time each "
+    "time. Try asking again, and say which folder to look in.)"
 )
 REPEATS_BEFORE_NUDGE = 2
 # Sent instead when the call failed each of those three times, which leaves no
@@ -556,7 +578,7 @@ _MENTIONS_JSON = re.compile(
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
     UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE, ABORTED_LOOP_NUDGE,
-    STOPPED_CALL_NUDGE,
+    STOPPED_CALL_NUDGE, REPEAT_NUDGE_CUT_SHORT,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -719,6 +741,11 @@ class ChatModel(Protocol):
         on_reasoning as it streams."""
 
 
+# Tokens that the schemas of tools which came later may take before the user is told
+# that the window was not fitted to them (#391).
+MORE_TOOLS = 1_000
+
+
 class McpSource(Protocol):
     """The MCP bridge, as the agent uses it."""
 
@@ -730,6 +757,9 @@ class McpSource(Protocol):
 
     def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
         """The running servers' tools by name, without the names in `taken`."""
+
+    def bring_back(self) -> None:
+        """Try the servers that failed again, and take back those that answer."""
 
     def take_notices(self) -> list[str]:
         """What there is to tell the user since the last call."""
@@ -910,9 +940,9 @@ LONGER_REPLY_MARGIN = 256
 # bonsai-2:27b and ornith-1.5:9b, the count was up to 1.40 times the estimate,
 # and up to 2,536 tokens over it. The worst were conversations holding a CSV
 # file, since these models give each digit a token of its own: the file alone
-# came to 1.9 times its estimate, as text in Chinese does, so a long prompt of
-# little else can still be over. On a short prompt the room is
-# OLLAMA_LONGER_REPLY either way (#125).
+# came to 1.9 times its estimate, as text in Chinese does, so for a long prompt
+# of little else read_tokens counts more than this, and is used (#402). On a
+# short prompt the room is OLLAMA_LONGER_REPLY either way (#125).
 UNCOUNTED_PROMPT = 1.5
 # The most room a second ask has on Ollama. Ollama sends nothing of a tool call
 # until the call is whole, so a reply that runs on sends nothing at all, and
@@ -921,8 +951,13 @@ UNCOUNTED_PROMPT = 1.5
 # out at 600 s. The longest whole call it sent, with or without the cap, took
 # 8,799 tokens (#125).
 OLLAMA_LONGER_REPLY = 16_384
-# A reply that ends at the limit on Ollama with some text and no call held a
-# call that Ollama dropped, if its text and thinking have fewer bytes than
+# On a card too slow to fill that room within the timeout, a second ask gets
+# what can be written in time, if that is at least this many tokens more than
+# the first had. For less it would take most of the timeout and bring little
+# more of the call, so the model is told to send less instead (#402).
+LEAST_GAIN = 2_048
+# A reply that ends at the limit on Ollama with some text or thinking and no
+# call held a call that Ollama dropped, if the two together have fewer bytes than
 # this for each token Ollama counted for it. Every token of text is at least
 # one byte, in any language, so a reply with fewer bytes than tokens is
 # missing some; the rest is for the few that do not show, such as line breaks
@@ -1026,6 +1061,9 @@ class Agent:
     # and a change of model. A saved conversation keeps it.
     outside_from: str | None = None
     _mcp_version: int | None = field(default=None, init=False, repr=False)
+    # Tokens that the tools' schemas took when the user was last told that the
+    # window has no room for them.
+    _room_told: int = field(default=0, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats.
     _failed_calls: set[str] = field(default_factory=set, init=False, repr=False)
     # Per call (tool and arguments): the tool messages holding its newest
@@ -1048,6 +1086,8 @@ class Agent:
     # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
+    # Whether that call was a search that ran out of time, if it worked.
+    _last_cut_short: bool = field(default=False, init=False, repr=False)
     # That call's tool and error, if it failed.
     _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
@@ -1094,10 +1134,15 @@ class Agent:
     # Hearth's own estimate of the last request's prompt, the tools' schemas
     # included, in tokens.
     _sent_tokens: int = field(default=0, init=False, repr=False)
+    # Those messages, to count more closely where the server gave no count.
+    _sent: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
     # The system prompt's read_tokens, for limit_budget.
     _system_tokens: int = field(default=0, init=False, repr=False)
     # Whether the user was told this turn that a request was over prompt_limit.
     _told_over_limit: bool = field(default=False, init=False, repr=False)
+    # Whether the model was too slow for a longer reply in time, when a call
+    # was last cut off this turn (_longer_reply).
+    _too_slow: bool = field(default=False, init=False, repr=False)
     # Whether the user was told that some of this conversation is left out for it.
     _told_left_out: bool = field(default=False, init=False, repr=False)
 
@@ -1180,12 +1225,20 @@ class Agent:
         Before the first request, the system prompt that has to fit under the
         limit is measured too (limit_budget); each request measures its own.
         """
+        before = self.prompt_limit
         if (read := getattr(self.client, "prompt_limit", None)) is not None:
             self.prompt_limit = read(self.settings.model)
-        if self.prompt_limit and not self._system_tokens:
-            system = {"role": "system", "content": self.system_prompt()}
-            self._system_tokens = read_tokens([system])
+        # Another limit leaves the project's instructions another room.
+        if self.prompt_limit and (
+            not self._system_tokens or self.prompt_limit != before
+        ):
+            self.measure_system()
         return self.prompt_limit
+
+    def measure_system(self) -> None:
+        """Measure the system prompt as it is now, for system_tokens."""
+        system = {"role": "system", "content": self.system_prompt()}
+        self._system_tokens = read_tokens([system])
 
     @property
     def reads_apart(self) -> bool:
@@ -1235,18 +1288,31 @@ class Agent:
 
     def sync_mcp_tools(self) -> None:
         """Bring the MCP servers' tools up to date, and pass on their notices:
-        a server that stopped has its tools taken away."""
+        a server that stopped has its tools taken away, and one that is back
+        has them again (#391)."""
         if self.mcp is None:
             return
+        self.mcp.bring_back()
         self._pass_on_notices()
-        if self.mcp.version == self._mcp_version:
+        if (version := self.mcp.version) == self._mcp_version:
             return
-        self._mcp_version = self.mcp.version
         own = {k: t for k, t in self.tools.items() if not isinstance(t, McpTool)}
         # view_image comes and goes, so its name is kept for it.
         taken = [*own, ViewImageTool.name]
         self.tools = {**own, **self.mcp.list_tools(taken)}
+        first, self._mcp_version = self._mcp_version is None, version
         self._pass_on_notices()
+        # The window was fitted to the tools there were as Hearth started.
+        fitted = self.settings.schema_tokens
+        now = schema_tokens(self.tools.values())
+        if first or fitted is None or now <= max(fitted, self._room_told) + MORE_TOOLS:
+            return
+        self._room_told = now
+        self.ui.notice(
+            f"The MCP servers' tools take about {now - fitted:,} tokens more of every "
+            "request than as Hearth started, and the conversation has that much less "
+            "room. Restart Hearth to make room for them."
+        )
 
     def _pass_on_notices(self) -> None:
         for notice in self.mcp.take_notices() if self.mcp is not None else []:
@@ -1312,7 +1378,7 @@ class Agent:
         self._guarded_tests.clear()
         self._refused_tests.clear()
         self._pages.clear()
-        self._told_over_limit = False
+        self._told_over_limit = self._too_slow = False
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
@@ -1435,7 +1501,7 @@ class Agent:
                         note = (
                             STOPPED_CALL_NOTE
                             if completion.aborted
-                            else CUT_OFF_NOTE
+                            else self._cut_off_note()
                             if cut_off
                             else UNREAD_CALL_NOTE
                             if unread
@@ -1497,9 +1563,10 @@ class Agent:
                     self.ui.notice(note)
                     return note
                 if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
-                    self.messages.append({"role": "assistant", "content": CUT_OFF_NOTE})
-                    self.ui.notice(CUT_OFF_NOTE)
-                    return CUT_OFF_NOTE
+                    note = self._cut_off_note()
+                    self.messages.append({"role": "assistant", "content": note})
+                    self.ui.notice(note)
+                    return note
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
                 failing = len(self._failing) >= FAILURES_BEFORE_NUDGE
@@ -1513,6 +1580,8 @@ class Agent:
                         note = (
                             failed_repeat_note(*self._last_error)
                             if stuck and self._last_error
+                            else REPEAT_NOTE_CUT_SHORT
+                            if stuck and self._last_cut_short
                             else REPEAT_NOTE
                             if stuck
                             else UNFOUND_NOTE
@@ -1531,7 +1600,9 @@ class Agent:
                         nudge = FAILED_REPEAT_NUDGE
                     else:
                         nudge = (
-                            REPEAT_NUDGE
+                            REPEAT_NUDGE_CUT_SHORT
+                            if stuck and self._last_cut_short
+                            else REPEAT_NUDGE
                             if stuck
                             else unfound_nudge(self._unfound, self._cut_short)
                             if lost
@@ -1574,9 +1645,10 @@ class Agent:
         worked out from that would run past the window. (On the GPU, Ollama
         0.40.19 counted the whole prompt either way.) When it ends the request
         with an error instead (unparsed_call), there is no count, and the
-        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate. A
-        reply that ended in an error naming no call (aborted_reply) is not
-        asked again: it did not stop at the limit.
+        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate, or
+        what read_tokens counts where that is more, as for one of mostly
+        digits (#402). A reply that ended in an error naming no call
+        (aborted_reply) is not asked again: it did not stop at the limit.
 
         On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
         reply arrives until its call is whole, so a call that runs on, as
@@ -1585,7 +1657,10 @@ class Agent:
         A capped reply that fills its room ends as a dropped call or an error
         again, and gets CUT_OFF_NUDGE or CUT_OFF_ADVICE. With
         HEARTH_MAX_TOKENS at the cap or above, there is no second ask on
-        Ollama.
+        Ollama. Where the model is too slow to fill the room within the
+        request timeout, by the speed of its last reply, the room is what it
+        can write in time, or there is no second ask (LEAST_GAIN, #402). A
+        turn that ends for cut-off calls then names that timeout.
         """
         dropped = self._dropped_call(completion)
         if not dropped and not any(
@@ -1595,7 +1670,7 @@ class Agent:
         ollama = getattr(self.client, "drops_cut_off_calls", False)
         prompt = int(completion.usage.get("prompt_tokens", 0))
         if ollama and not prompt:
-            prompt = int(self._sent_tokens * UNCOUNTED_PROMPT)
+            prompt = max(int(self._sent_tokens * UNCOUNTED_PROMPT), self._recount())
         elif dropped:
             prompt = max(prompt, self._sent_tokens)
         if not prompt:  # with no count at all, the room is not known
@@ -1603,13 +1678,46 @@ class Agent:
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
         if ollama:
             room = min(room, OLLAMA_LONGER_REPLY)
+            writable = getattr(self.client, "writable_in_time", None)
+            in_time = writable(self.settings.model) if writable else None
+            if in_time is not None:
+                self._too_slow = in_time < room
+                if in_time < self.settings.max_tokens + LEAST_GAIN:
+                    return None
+                room = min(room, in_time)
         return room if room > self.settings.max_tokens else None
+
+    def _recount(self) -> int:
+        """About how many tokens the last request's prompt took, counted more
+        closely than _sent_tokens, for a model that gives each digit a token of
+        its own. 0 for gpt-oss, which puts up to three in one: for it this comes
+        to twice the size of a prompt full of numbers."""
+        if is_harmony_model(self.settings.model):
+            return 0
+        # read_tokens leaves out the calls of earlier replies.
+        calls = [
+            call_text(call["function"])
+            for message in self._sent
+            for call in message.get("tool_calls") or ()
+        ]
+        return (
+            read_tokens(self._sent)
+            + sum(map(text_tokens, calls))
+            + read_schema_tokens(self.tools.values())
+        )
+
+    def _cut_off_note(self) -> str:
+        """What ends a turn whose calls kept being cut off."""
+        if not self._too_slow:
+            return CUT_OFF_NOTE
+        return TOO_SLOW_NOTE.format(seconds=self.settings.request_timeout)
 
     def _dropped_call(self, completion: Completion) -> bool:
         """Whether the server left a tool call out of the reply because the
         token limit cut it short: on Ollama, a reply that ends at the limit
-        with no call, and with no text or thinking either. A reply of
-        thinking alone is not one: more room would only let it think longer.
+        with no call, and with no text or thinking either. A reply whose
+        thinking used up the limit is not one: more room would only let it
+        think longer.
 
         A model may say a few words before its call: "I'll write the file in
         parts…", and then nothing more of the reply's 2,048 tokens. Those
@@ -1617,7 +1725,8 @@ class Agent:
         for the tokens the server counted, so a reply with fewer bytes than
         DROPPED_CALL_BYTES for each of them held a call. The server's count
         includes the thinking, so that is added to the text: otherwise a short
-        answer after a long think would look like a dropped call.
+        answer after a long think would look like a dropped call. A short
+        think with no words after it is told the same way (#402).
         """
         if (
             not getattr(self.client, "drops_cut_off_calls", False)
@@ -1628,14 +1737,52 @@ class Agent:
         ):
             return False
         text, thinking = completion.content.strip(), completion.reasoning.strip()
-        if not text:
-            return not thinking
+        if not text and not thinking:
+            return True
         arrived = len((text + thinking).encode(errors="replace"))
         written = int(completion.usage.get("completion_tokens", 0))
         return arrived < written * DROPPED_CALL_BYTES
 
     def system_prompt(self) -> str:
-        """The system prompt of the next request."""
+        """The system prompt of the next request.
+
+        Under a server's prompt limit, the project's instructions get at most
+        half of what the tools and the rest of the prompt leave (#448). The
+        other half is the conversation's: a request over the limit loses the
+        tools first. A full HEARTH.md beside two MCP servers took five of
+        Hearth's own, and Qwen3.5-4B-NPU then failed to write a .gitignore.
+        """
+        return self._build_prompt(project_tokens=self._project_room())
+
+    def _project_room(self) -> int | None:
+        """The most tokens for the project's instructions (system_prompt), or
+        None for no such limit.
+
+        None too where Hearth's own tools leave less than LEAST_ROOM of the
+        limit, as of the 2,048 tokens of gpt-oss-20b-NPU: that model takes
+        fewer for them than Hearth counts, so what fits is not known, and a
+        short HEARTH.md may.
+        """
+        own = [t for t in self.tools.values() if not isinstance(t, McpTool)]
+        if (
+            not self.prompt_limit
+            or self.prompt_limit - read_schema_tokens(own) < LEAST_ROOM
+        ):
+            return None
+        rest = {"role": "system", "content": self._build_prompt(project_tokens=0)}
+        taken = read_schema_tokens(self.tools.values()) + read_tokens([rest])
+        return max(int(self.prompt_limit / PROMPT_LIMIT_MARGIN) - taken, 0) // 2
+
+    def project_cut(self) -> tuple[str, int] | None:
+        """The name of the project's instructions and how many characters of
+        them the model gets, where a prompt limit cuts them (system_prompt)."""
+        sent = read_project_instructions(self.ctx.cwd, self._project_room())
+        if sent is None or sent == read_project_instructions(self.ctx.cwd):
+            return None
+        name, text = sent
+        return name, len(text.removesuffix(TRUNCATED))
+
+    def _build_prompt(self, project_tokens: int | None = None) -> str:
         return build_system_prompt(
             self.ctx.cwd,
             self.settings.memory_path,
@@ -1651,19 +1798,20 @@ class Agent:
             mcp_instructions=self.mcp_instructions,
             voice=self.settings.voice,
             combat=self.settings.combat,
+            project_tokens=project_tokens,
         )
 
     def _complete(
         self, schemas: list[dict[str, Any]], max_tokens: int | None = None
     ) -> Completion:
+        self.read_prompt_limit()  # the system prompt is made to fit it
         whole = [{"role": "system", "content": self.system_prompt()}, *self.messages]
         self._system_tokens = read_tokens(whole[:1])
-        self.read_prompt_limit()
         messages = self._fit_context(whole)
         if messages is not whole:
             self.last_stats.trimmed += 1
         tools = schema_tokens(self.tools.values())
-        self._sent_tokens = estimate_tokens(messages) + tools
+        self._sent, self._sent_tokens = messages, estimate_tokens(messages) + tools
         try:
             completion = self.client.chat(
                 with_images(messages, self.reads_images),
@@ -1865,8 +2013,7 @@ class Agent:
                 self._untested.clear()
                 if self._test_nudged and not self._tests_asked:
                     self._guard_failing(result)
-        if tool.name in ("glob", "grep"):
-            self._cut_short |= result.rpartition("\n")[2].startswith(CUT_SHORT)
+        self._cut_short |= was_cut_short(tool, result)
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -2098,16 +2245,29 @@ class Agent:
         when that result was replaced by a note, and not when it stayed. So
         a result that repeats straight away is given plainly, or as a pointer
         to the first when it is long. run() counts the repeats and steps in.
+
+        A search that runs out of time each time counts as one that repeats,
+        though it can get further and find more (#465). The model is given the
+        newer result all the same.
         """
         key = self._call_key(tool, args)
         earlier = self._latest.get(key)
         same = earlier is not None and earlier[1] == result
         # Absent: the call is new this turn.
         repeats = self._repeats.get(key, -1) + 1 if same else 0
-        in_a_row = self._in_a_row + 1 if same and key == self._last_call else 0
+        cut_short = was_cut_short(tool, result)
+        out_of_time_again = (
+            earlier is not None
+            and cut_short
+            and was_cut_short(tool, earlier[1])
+            # What was looked for may only now have been found.
+            and tool.found_nothing(args, earlier[1]) <= tool.found_nothing(args, result)
+        )
+        again = (same or out_of_time_again) and key == self._last_call
+        in_a_row = self._in_a_row + 1 if again else 0
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
-        self._last_error = None
-        if earlier is not None and in_a_row:
+        self._last_cut_short, self._last_error = cut_short, None
+        if earlier is not None and same and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
         if earlier and (same or tool.shows_state):
@@ -2521,6 +2681,12 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
+def was_cut_short(tool: Tool, result: str) -> bool:
+    """Whether a glob or grep ran out of time, as the last line of its result says."""
+    last_line = result.rpartition("\n")[2]
+    return tool.name in ("glob", "grep") and last_line.startswith(CUT_SHORT)
+
+
 def unfound_nudge(searches: list[str], cut_short: bool = False) -> str:
     """The message sent when searches in a row have found nothing."""
     listing = "\n".join(f"- {search}" for search in searches)
@@ -2776,6 +2942,15 @@ def read_tokens(messages: list[dict[str, Any]]) -> int:
             total += text_tokens(str(content or ""))
         total += sum(map(text_tokens, image_notes(message))) + shown_tokens(message)
     return total + MESSAGE_TOKENS * len(messages)
+
+
+def call_text(function: Mapping[str, Any]) -> str:
+    """A tool call's name and arguments, with a letter such as an accented one
+    as itself: Hearth keeps its code, \\u00e9, and the server reads the letter."""
+    arguments = function["arguments"]
+    with contextlib.suppress(json.JSONDecodeError):  # cut off, or malformed
+        arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
+    return f"{function['name']} {arguments}"
 
 
 def fit_prompt_limit(

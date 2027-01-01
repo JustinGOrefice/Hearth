@@ -1699,6 +1699,9 @@ class FakeBridge:
         self.notices += notices
         return {t.name: t for t in self.tools if (t.server, t.bare_name) in names}
 
+    def bring_back(self) -> None:
+        pass
+
     def take_notices(self) -> list[str]:
         notices, self.notices = self.notices, []
         return notices
@@ -3033,6 +3036,10 @@ class LimitedServer(Model):
         return 4096
 
 
+def large_tool(server: str, words: int) -> McpTool:
+    return McpTool(Host(), server, "turn_on", "word " * words, {})
+
+
 def test_the_doctor_counts_the_servers_tools_towards_the_prompt_limit(
     settings: Settings,
 ) -> None:
@@ -3044,8 +3051,70 @@ def test_the_doctor_counts_the_servers_tools_towards_the_prompt_limit(
 
     assert "Prompt limit: " in said()
     # As doctor_mcp leaves it once it has asked the servers for their tools.
-    settings.read_schema_tokens = 4000
+    settings.mcp_found = FakeBridge([large_tool("home", 2300)])
     assert "tools and instructions take most or all of them" in said()
+
+
+def test_the_note_says_what_is_cut_and_what_takes_the_room(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It said that requests can lose their start, but not what to do (#448).
+    rules = "\n".join(f"- Rule {n}: ask before you change it." for n in range(90))
+    (tmp_path / "HEARTH.md").write_text(rules, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    bridge = FakeBridge(
+        [large_tool("mail", 200), large_tool("home", 600), large_tool("clock", 9)]
+    )
+    agent = Agent(LimitedServer(), settings, PermissionPolicy("ask"), tmp_path,
+                  mcp=bridge, context_tokens=40000)  # fmt: skip
+    agent.sync_mcp_tools()
+
+    def doctor() -> str:
+        out = io.StringIO()
+        ui = cli.TerminalUI(out=out, color=False)
+        cli.check_prompt_limit(LimitedServer(), settings, ui)
+        return out.getvalue().strip()
+
+    note = cli.prompt_limit_note(agent) or ""
+    _, kept = agent.project_cut() or ("", 0)
+    assert 0 < kept < len(rules)
+    assert f"Of HEARTH.md, the model gets only the first {kept:,} characters" in note
+    sizes = re.search(r"take, in tokens: home (\d+), mail (\d+)\. To make room", note)
+    assert sizes, note  # the clock's few are not worth naming
+    home, mail = map(int, sizes.groups())
+    assert 600 < home < 660 and 200 < mail < 260
+    # The doctor says the same, though the servers are stopped by then.
+    settings.mcp_found = bridge
+    assert doctor() == note
+    # Their `instructions` take room as well.
+    bridge.notes = {"home": "Name the area. " * 40}
+    after = cli.prompt_limit_note(agent) or ""
+    _, fewer = agent.project_cut() or ("", 0)
+    assert 0 < fewer < kept and f"first {fewer:,} characters" in after
+    assert doctor() == after
+
+
+def test_the_note_names_only_what_there_is() -> None:
+    def note(budget: int, *more: Any) -> str:
+        return cli.little_room_note("m", 4096, budget, 500, *more) or ""
+
+    tight, roomy = 500 + LEAST_ROOM, 501 + LEAST_ROOM
+    assert note(tight).endswith("where those are (#380).")
+    small = cli.WORTH_NAMING - 1
+    assert note(tight, None, {"home": small}, small) == note(tight)
+    assert note(tight, ("AGENTS.md", 0)).endswith(
+        "Of AGENTS.md, the model gets nothing, as there is no room for it."
+    )
+    assert note(tight, None, {}, 700).endswith(
+        "What Hearth remembers about you takes 700 tokens: /memory lists it."
+    )
+    # With room for a conversation, the note is there only for a cut.
+    assert note(roomy, None, {"home": 900}, 900) == ""
+    assert note(roomy, ("HEARTH.md", 1200)) == (
+        "Note: m's server reads only the last 4,096 tokens of each request. Of "
+        "HEARTH.md, the model gets only the first 1,200 characters, to leave room "
+        "for the conversation. Put what matters most first."
+    )
 
 
 def test_a_limit_the_servers_tools_nearly_fill_is_said(
@@ -3059,9 +3128,9 @@ def test_a_limit_the_servers_tools_nearly_fill_is_said(
     agent.read_prompt_limit()
     assert cli.prompt_limit_note(agent) is None
     system = agent.system_tokens
-    settings.read_schema_tokens = 4000 - system
     budget = prompt_limit_budget(4096, 4000 - system, system)
     assert budget == system + LEAST_ROOM
+    settings.mcp_found = FakeBridge([large_tool("home", 1000)])
     out = io.StringIO()
     ui = cli.TerminalUI(out=out, color=False)
     cli.check_prompt_limit(LimitedServer(), settings, ui)

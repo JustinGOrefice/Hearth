@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import concurrent.futures
 import contextlib
 import dataclasses
 import difflib
@@ -19,10 +20,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple, TextIO
@@ -32,6 +34,7 @@ import httpx
 from . import __version__, memory, notify, reminders, sessions, times, voice
 from .agent import (
     LEAST_ROOM,
+    TOOL_LIST_TOKENS,
     Agent,
     AgentUI,
     McpSource,
@@ -39,9 +42,7 @@ from .agent import (
     context_window,
     is_turn_start,
     outside_source,
-    prompt_limit_budget,
     read_schema_tokens,
-    read_tokens,
     schema_tokens,
     tool_tokens,
 )
@@ -78,6 +79,7 @@ from .mcp_config import INSTALL_HINT, McpConfig, extra_installed, load_config
 from .mcp_tools import Form, FormAnswer, FormField, McpTool
 from .permissions import PermissionPolicy
 from .serve import AGENT_MODEL, SERVE_HOST, SERVE_PORT, ProxyServer
+from .tokens import text_tokens
 from .tools import (
     Tool,
     default_tools,
@@ -248,7 +250,7 @@ class TerminalUI(AgentUI):
                 "  Text someone else wrote is in the conversation, from "
                 f"{_visible(outside)}.\n"
             )
-        if outside is not None or tool.asks_always(args):
+        if outside is not None or tool.asks_always(args, cwd):
             choices = "  [y]es / [n]o: "
         elif covers := tool.always_covers(args, cwd):
             # Less than the whole tool: say how much, in the entry's words.
@@ -1291,6 +1293,37 @@ def check_window(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
     return 1
 
 
+class FoundServers:
+    """The MCP servers as doctor_mcp found them (agent.McpSource), for an agent
+    that only counts what they take of a prompt: they are stopped by then."""
+
+    version = 1
+
+    def __init__(self, tools: dict[str, Tool], instructions: dict[str, str]) -> None:
+        self._tools, self._instructions = tools, instructions
+
+    @property
+    def servers(self) -> list[str]:
+        return list(
+            {t.server: 0 for t in self._tools.values() if isinstance(t, McpTool)}
+        )
+
+    def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
+        return self._tools
+
+    def take_notices(self) -> list[str]:
+        return []
+
+    def not_running(self, server: str) -> str | None:
+        return None
+
+    def instructions(self) -> dict[str, str]:
+        return self._instructions
+
+    def from_others(self) -> set[str]:
+        return set()
+
+
 def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
     """Say how much of a request the loaded model's server reads, where it
     reads only the end of a long one (#380). A warning, not a failure, when
@@ -1302,32 +1335,39 @@ def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -
         settings=settings,
         policy=PermissionPolicy(mode=settings.permission_mode),
         cwd=Path.cwd(),
+        mcp=settings.mcp_found,
     )
-    if not (limit := agent.read_prompt_limit()):
-        return
-    system = read_tokens([{"role": "system", "content": agent.system_prompt()}])
-    tools = settings.read_schema_tokens or read_schema_tokens(agent.tools.values())
-    budget = prompt_limit_budget(limit, tools, system)
-    if note := little_room_note(settings.model, limit, budget, system):
+    agent.sync_mcp_tools()
+    if note := prompt_limit_note(agent):
         ui.warn(note)
+        return
+    if not (limit := agent.prompt_limit):
         return
     ui.info(
         f"Prompt limit: {settings.model}'s server reads only the last {limit:,} "
-        f"tokens of a request, so Hearth keeps about {budget:,} of them for its "
-        "instructions and the conversation (#380)"
+        f"tokens of a request, so Hearth keeps about {agent.limit_budget or 0:,} "
+        "of them for its instructions and the conversation (#380)"
     )
 
 
-def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
+def load_model(
+    client: ChatClient, settings: Settings, ui: TerminalUI, least: int = 0
+) -> None:
     """Have the server load the model with room for Hearth's budget.
 
     Left to choose, Lemonade fits the window to the memory free at load time:
     31,535 tokens one day and 9,007 the next on the same machine. A model
     already loaded with enough room is left alone, as loading it again takes a
     while, unless it lacks the other options Hearth loads it with (a GGUF
-    model's chat template, #349); then it keeps the bigger window.
+    model's chat template, #349); then it keeps the bigger window. least: a
+    window to ask for where Hearth's own need is smaller.
     """
-    needed = context_window(settings)
+    needed = max(context_window(settings), least)
+    if isinstance(client, OllamaClient):
+        # connect() set it before the MCP servers' tools were counted. Each
+        # request asks for it, and Ollama loads the model again for another
+        # window than it has, also when it is not loaded here (#396).
+        client.num_ctx = needed
     try:
         window = client.loaded_window(settings.model)
         if window < needed or not client.loaded_as_hearth_loads(settings.model):
@@ -1400,27 +1440,74 @@ def stopped_note(model: str) -> str:
     )
 
 
-def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int | None:
+def load_or_warn(
+    client: ChatClient, settings: Settings, ui: TerminalUI, least: int = 0
+) -> int | None:
     """load_model, then return the window; if the load fails, carry on without.
 
     None when it failed and the server has no such model. The list is asked only
     then: Lemonade downloads a model it knows as it loads it.
     """
     try:
-        load_model(client, settings, ui)
+        load_model(client, settings, ui, least)
     except ServerError as exc:
         if note := not_there_note(client, settings.model):
             ui.error(f"Could not load {settings.model}: {exc}\n{note}")
             return None
+        then = (
+            "Each message asks for it again with that window."
+            if isinstance(client, OllamaClient)
+            else f"{client.name} will choose the window when the model loads."
+        )
         ui.error(
             f"Could not load {settings.model} with a context window of "
-            f"{context_window(settings):,} tokens: {exc}\n{client.name} will choose the "
-            "window when the model loads. `hearth --doctor` checks it."
+            f"{max(context_window(settings), least):,} tokens: {exc}\n{then} "
+            "`hearth --doctor` checks it."
         )
     else:
         if warning := on_cpu_warning(client, settings):
             ui.warn(warning)
     return context_length(client, settings.model)
+
+
+def load_for_editors(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
+    """load_or_warn for `hearth serve`, with the window the user set in Lemonade
+    where that is bigger: an editor's own requests are not cut to the budget.
+
+    It goes on whatever happens, as an editor may ask for another model. A name
+    that ends in a carriage return, set by a script with Windows' line endings,
+    can't even be asked for."""
+    window, least = None, 0
+    try:
+        with contextlib.suppress(ServerError):  # load_or_warn says it
+            least = client.set_window(settings.model)
+        window = load_or_warn(client, settings, ui, least)
+    except Exception as exc:  # noqa: BLE001
+        ui.error(f"Could not load {settings.model!r}: {exc}")
+    return window or context_length(client, settings.model)
+
+
+def until_ctrl_c[T](call: Callable[[], T]) -> T:
+    """What call gives, or KeyboardInterrupt as soon as Ctrl-C is pressed.
+
+    On Windows it does not wake a wait for a server's answer: pressed while a
+    model loads, it is seen once the model has loaded. So call runs on a
+    thread of its own. Ctrl-C leaves that running, so this is only for a
+    program that then ends.
+    """
+    result: concurrent.futures.Future[T] = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except Exception as exc:  # noqa: BLE001 - raised where it is waited for
+            result.set_exception(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.1)
+    return result.result(0)
 
 
 # MCP schemas past this many tokens get a warning at startup: on the NPU,
@@ -1522,15 +1609,24 @@ def close_mcp(bridge: McpSource | None) -> None:
             close()
 
 
+def _sync_in_a_command(agent: Agent) -> None:
+    """Bring the MCP servers' tools up to date for a command. Ctrl+C ends only the
+    wait for a server that is tried again (#391): the next message finds it."""
+    with contextlib.suppress(KeyboardInterrupt):
+        agent.sync_mcp_tools()
+
+
 def show_mcp(agent: Agent, ui: TerminalUI) -> None:
     """/mcp: each entry in mcp.json, whether it runs, and its tools."""
     bridge = agent.mcp
     path = agent.settings.mcp_config_path
-    agent.sync_mcp_tools()
+    _sync_in_a_command(agent)
     tools = [t for t in agent.tools.values() if isinstance(t, McpTool)]
     started = getattr(bridge, "servers", None) or {}
     for name, state in started.items():
         status = state.status + (f": {state.error}" if state.error else "")
+        if state.status == "failed" and state.what_next:
+            status += f" · {state.what_next}"
         ui.info(f"{_visible(name)} · {status} · {_visible(state.config.where())}")
         for tool in (t for t in tools if t.server == name):
             marks = [
@@ -1716,9 +1812,7 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
         added = schema_tokens(tools.values()) if tools else 0
     # The window checked next is the one a real run asks for, with these.
     settings.schema_tokens = own + added
-    settings.read_schema_tokens = read_schema_tokens(
-        [*default_tools(settings.search_url).values(), *tools.values()]
-    )
+    settings.mcp_found = FoundServers(tools, bridge.instructions())
     ui.info(
         f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
         f"{added:,} from MCP servers)"
@@ -1734,7 +1828,8 @@ def serve(
     transport: httpx.BaseTransport | None = None,
     cwd: Path | None = None,
 ) -> int:
-    """Run the OpenAI-compatible server until Ctrl-C."""
+    """Load the model as the chat does, then run the OpenAI-compatible server
+    until Ctrl-C."""
     if cwd is not None and not cwd.is_dir():
         ui.error(f"{cwd} is not a folder.")
         return 1
@@ -1743,6 +1838,7 @@ def serve(
     except ServerError as exc:
         ui.error(str(exc))
         return 1
+    # Before the model loads: their tools' schemas count towards its window.
     bridge = open_mcp(settings, ui)
     with client, contextlib.ExitStack() as stack:
         stack.callback(close_mcp, bridge)
@@ -1753,13 +1849,23 @@ def serve(
                 settings,
                 log=ui.info,
                 cwd=cwd,
-                context_tokens=context_length(client, settings.model),
                 mcp=bridge,
             )
         except OSError as exc:
             ui.error(f"Cannot listen on {host}:{port}: {exc.strerror or exc}")
             return 1
         with server:
+            # It listens by now, so a port that is taken is found before the
+            # load, and a request sent during the load waits and is answered
+            # after it. Passed on at once, it could have Lemonade load the
+            # model first, with a window of its own choice (#396).
+            try:
+                server.context_tokens = until_ctrl_c(
+                    lambda: load_for_editors(client, settings, ui)
+                )
+            except KeyboardInterrupt:
+                ui.info("Stopped.")
+                return 0
             permissions = server.agent_mode
             if permissions == "readonly":
                 permissions += " (--mode auto lets it change files and run commands)"
@@ -1938,7 +2044,7 @@ def resume(
     agent.messages.extend(session.messages)
     # The servers have started, so a file saved before #339 can be read for
     # calls to their tools that read someone else's text.
-    agent.sync_mcp_tools()
+    _sync_in_a_command(agent)
     agent.outside_from = session.outside(
         lambda messages: outside_source(messages, agent.tools)
     )
@@ -2073,7 +2179,12 @@ def handle_command(
         if recorder is None:
             ui.error("Saved conversations cannot be resumed here.")
         elif chosen := choose_session(agent.settings, ui, arg):
-            resume(agent, chosen, recorder, ui)
+            before = agent.ctx.cwd
+            resumed = resume(agent, chosen, recorder, ui)
+            # Another folder may have another HEARTH.md.
+            if resumed and agent.ctx.cwd != before:
+                if note := prompt_limit_note(agent):
+                    ui.info(note)
     elif command == "models":
         try:
             models = client.list_models()
@@ -2176,14 +2287,10 @@ def show_due(path: Path, ui: TerminalUI) -> None:
     """Show the reminders that have come due, and take them out of the file:
     at startup, those that came due while Hearth was closed (or the watcher
     was not running), and after each turn, those that came due during it."""
-    at = reminders.now()
     try:
-        due = reminders.take_due(path, at)
+        reminders.show_due(path, lambda text: ui.warn(f"Reminder: {text}"))
     except reminders.ReminderFileError as exc:
         ui.error(f"Reminders: {exc}")
-        return
-    for reminder in due:
-        ui.warn(f"Reminder: {reminders.announcement(reminder, at)}")
 
 
 def watcher_status(settings: Settings) -> str:
@@ -2195,10 +2302,13 @@ def watcher_status(settings: Settings) -> str:
         waiting = len(reminders.pending(settings.reminders_path))
     except reminders.ReminderFileError:
         waiting = 0
-    line = "Reminder watcher: not running, so reminders show only in a session"
+    line = "Reminder watcher: not running, so reminders show only in a chat"
     if waiting:
         line += f" ({waiting} set)"
-    return line + ". `hearth reminders --watch` starts it; the wiki says how at login."
+    return (
+        line + ": in the terminal, or with hearth-agent in VS Code. "
+        "`hearth reminders --watch` starts it; the wiki says how at login."
+    )
 
 
 def deliver(
@@ -2807,27 +2917,84 @@ def small_window_note(agent: Agent) -> str | None:
 
 def prompt_limit_note(agent: Agent) -> str | None:
     """A warning when the model's server reads little more of a request than
-    Hearth's tools and instructions take (#380). A limit with room for a
-    conversation is kept to without a word."""
+    Hearth's tools and instructions take (#380), or the project's instructions
+    are cut for that (#448), with what else takes the room. A limit that leaves
+    enough for both is kept to without a word."""
     if not (limit := agent.read_prompt_limit()):
         return None
-    system = agent.system_tokens
-    return little_room_note(agent.settings.model, limit, agent.limit_budget, system)
+    agent.measure_system()  # /resume may have gone to another folder
+    offered = [t for t in agent.tools.values() if isinstance(t, McpTool)]
+    servers = {
+        name: read_schema_tokens([t for t in offered if t.server == name])
+        - TOOL_LIST_TOKENS
+        for name in agent.mcp_servers
+    }
+    remembered, _ = memory.for_prompt(agent.settings.memory_path)
+    return little_room_note(
+        agent.settings.model,
+        limit,
+        agent.limit_budget,
+        agent.system_tokens,
+        agent.project_cut(),
+        servers,
+        text_tokens(remembered),
+    )
+
+
+def cut_note(name: str, kept: int) -> str:
+    """What the model gets of the project's instructions: Agent.project_cut."""
+    if not kept:
+        return f"Of {name}, the model gets nothing, as there is no room for it."
+    return (
+        f"Of {name}, the model gets only the first {kept:,} characters, to leave "
+        "room for the conversation. Put what matters most first."
+    )
+
+
+# Fewer tokens than this are not worth telling the user to take out.
+WORTH_NAMING = 150
 
 
 def little_room_note(
-    model: str, limit: int, budget: int | None, system: int
+    model: str,
+    limit: int,
+    budget: int | None,
+    system: int,
+    cut: tuple[str, int] | None = None,
+    servers: Mapping[str, int] | None = None,
+    remembered: int = 0,
 ) -> str | None:
     """What a prompt limit costs where Hearth's tools and instructions leave a
-    conversation less than LEAST_ROOM of it: budget is prompt_limit_budget's,
-    and system the system prompt's tokens."""
-    if budget is not None and budget - system > LEAST_ROOM:
+    conversation less than LEAST_ROOM of it, or where the project's
+    instructions are cut for it, and what would make room (#448). budget is
+    prompt_limit_budget's, system the system prompt's tokens, cut
+    Agent.project_cut's, servers the tokens of each MCP server's tools, and
+    remembered those of memory.md."""
+    little = budget is None or budget - system <= LEAST_ROOM
+    if not little and not cut:
         return None
-    return (
-        f"Note: {model}'s server reads only the last {limit:,} tokens of each "
+    note = f"Note: {model}'s server reads only the last {limit:,} tokens of each "
+    note += (
         "request, and Hearth's tools and instructions take most or all of them, "
         "so requests can lose their start, where those are (#380)."
+        if little
+        else "request."
     )
+    if cut:
+        note += " " + cut_note(*cut)
+    takes = sorted((servers or {}).items(), key=lambda item: -item[1])
+    sizes = [f"{name} {size:,}" for name, size in takes if size >= WORTH_NAMING]
+    if sizes:
+        note += (
+            f" The MCP servers' tools take, in tokens: {', '.join(sizes)}. To make "
+            "room, name only the tools you need under `tools` in mcp.json."
+        )
+    if remembered >= WORTH_NAMING:
+        note += (
+            f" What Hearth remembers about you takes {remembered:,} tokens: "
+            "/memory lists it."
+        )
+    return note
 
 
 def repl_prompts(style: Style, marks: bool) -> tuple[str, str]:
@@ -3073,6 +3240,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if chosen and recorder and not resume(agent, chosen, recorder, ui):
             return 1
         if args.prompt:
+            agent.ctx.no_terminal_chat = True
+            agent.sync_mcp_tools()
+            agent.read_prompt_limit()
+            if cut := agent.project_cut():
+                ui.info(f"({cut_note(*cut)})")
             piped = piped_input(sys.stdin)
             # As much as a tool's output. At twice that, Qwen3.5-4B-NPU
             # answered wrongly in 3 of the 9 logs whose error was in the text it

@@ -144,7 +144,7 @@ def why_not_renewed(server: ServerConfig, failed: FailedRenewal) -> str:
     if not failed.refused:
         return (
             "its sign-in could not be renewed for now: the sign-in service "
-            f"answered {said}. Start Hearth again later"
+            f"answered {said}. Try again later"
         )
     if failed.code == "invalid_grant":
         return (

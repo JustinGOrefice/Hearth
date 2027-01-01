@@ -94,6 +94,20 @@ def test_a_program_that_the_projects_settings_name_is_asked_about(
     assert "diff.external=" in asked[0]
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["git diff -G 'a|b'", "grep 'a;b' a.txt; git diff", "git log --grep 'a;b'"],
+)
+def test_a_separator_in_quotes_hides_no_git_command(
+    project: Path, program: str, command: str
+) -> None:
+    assert decide(project, command) == (True, "")  # asked about until #411
+    git(project, "config", "diff.external", program)
+    allowed, reason = decide(project, command)
+    assert not allowed
+    assert f"diff.external={program}" in reason
+
+
 def git_alone_runs_it(folder: Path, command: str, ran: Path) -> bool:
     os.utime(folder / "a.txt", (1, 1))  # so that git looks at the file again
     subprocess.run(command.split(), cwd=folder, capture_output=True)

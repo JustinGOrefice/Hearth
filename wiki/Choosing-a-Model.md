@@ -538,8 +538,8 @@ every step anyway, and they ignore `chat_template_kwargs`.
   arguments for it, since a load's arguments replace them, and adds
   `--chat-template-file`.
 - **When the model is loaded without it.** A model Lemonade's web page or
-  another program loaded is loaded again when Hearth starts, unless it was
-  loaded with a template someone chose.
+  another program loaded is loaded again when Hearth starts, `hearth serve`
+  included (#396), unless it was loaded with a template someone chose.
 - **When there is no copy.** The model loads as before in these cases:
   - Lemonade runs on another machine.
   - The model isn't downloaded yet. Lemonade's arguments for it then lack

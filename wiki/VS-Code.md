@@ -9,6 +9,25 @@ It also offers Hearth's own agent as a second model,
 uv run hearth serve      # prints the URL to give the editor
 ```
 
+It starts by loading the model, as the terminal does (#396): the one in
+`HEARTH_MODEL` or `--model`, with Hearth's [context
+window](Keeping-Steps-Short) and room in it for the tools of your [MCP
+servers](MCP-Servers). If you set a larger one in Lemonade (`lemonade config set
+ctx_size=65536`), it asks for that, as an editor's requests are not cut to
+Hearth's budget. On Lemonade, a model already loaded with enough room is left as
+it is. Hearth says what it loads, and shows the URL once that is done. A request
+sent during the load waits, and is answered after it. If the load fails, Hearth
+says why and goes on without it. Ctrl-C ends it at once, also during the load.
+
+If your editor asks for another model than the default, start `hearth serve`
+with that one (`--model NAME`). Otherwise the default is loaded for nothing,
+and Lemonade downloads it first if it isn't there. Lemonade loads any other
+model when a request asks for it, with a window of its own choice, and may
+unload the first one for it. It also does that when it has dropped the model
+since, or another program has loaded another one: start `hearth serve` again to
+have Hearth's window back. On Ollama each request asks for Hearth's window, and a
+model that is loaded with another one is loaded again for the first request.
+
 To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
 
 1. Run **Chat: Manage Language Models** from the Command Palette.
@@ -44,10 +63,10 @@ To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
   needed about 42000, and the other five 30720 or less.
 - **Whether a long chat still fits the model.** For that, the two token limits
   must add up to no more than the model's context window, which
-  `hearth --doctor` reports. At the defaults it is 20,416 for a model that
-  Hearth loaded on Lemonade (see
+  `hearth --doctor` reports. At the defaults it is about 20,400 for the model that
+  `hearth serve` loads on Lemonade (see
   [Keeping steps few and short](Keeping-Steps-Short)), which makes
-  `maxInputTokens` 18368, and 36,416 on Ollama, which makes it 34368. If
+  `maxInputTokens` 18368, and about 36,400 on Ollama, which makes it 34368. If
   Lemonade reports none, Hearth assumes 32,768.
 
 The 42000 above is for images. With it VS Code lets a chat grow past the
@@ -137,7 +156,9 @@ How it differs from the editor's own agent:
 - **Permissions come from `--mode`.** Nobody can be asked from the editor, so
   `ask` acts as `readonly`. With `--mode auto` it writes straight to disk:
   there is no diff to accept in the editor, so commit first and review with
-  Git. An MCP server's tool that would ask in the terminal is refused, and
+  Git. `write_file` doesn't replace a file whose name is not valid UTF-8 (see
+  [Using Hearth](Using-Hearth), #422).
+  An MCP server's tool that would ask in the terminal is refused, and
   the chat says why: one in `always_ask`, and once an email is read, every
   one that acts (see [After someone else's
   text](MCP-Servers#after-someone-elses-text), #339). A run made again from
@@ -160,6 +181,18 @@ How it differs from the editor's own agent:
   for its own agent with a listing of the workspace. They cost about 500
   tokens for every turn of the conversation. What you attach to a message,
   such as a file, is passed on.
+- **A reminder that has come due shows below the reply**, in a quoted line of
+  its own (#397). It shows in the default mode too, though setting one needs
+  `--mode auto`. It comes with the reply to your next message, not before: to
+  see it on time, run the [watcher](Using-Hearth#reminders-and-timers). The model
+  doesn't see it.
+  Each reminder shows once, so Hearth gives it only to a message you wrote in
+  VS Code's chat. It waits for the next one, or the next chat in a terminal,
+  when VS Code asks for something of its own, such as a title for the chat,
+  and when the request comes from a script, another editor or for another
+  model. It also waits when you send a message while a reply is still running,
+  and after VS Code has summarized a long chat. If you stop the reply just as the
+  reminder comes, it can show twice.
 - **An image attached to a message goes to the agent**, so the entry sets
   `"vision": true`. On `Qwen3.5-4B-NPU` each image is read on its own
   first, as in the terminal (see [Images](Using-Hearth#images)): the chat
