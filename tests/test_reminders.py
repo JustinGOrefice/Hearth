@@ -1091,6 +1091,9 @@ def test_an_hour_that_is_not_at_night_is_asked_about(text: str) -> None:
         "every day at 4 in the morning, in the evening",
         "every day at 4 in the morning, every evening",
         "every day at 8am every evening",
+        # An "and" between two days.
+        "8am on mondays and fridays in the evening",
+        "every evening on mondays and fridays at 4 in the morning",
     ],
 )  # fmt: skip
 def test_a_repeat_at_two_times_is_refused(text: str) -> None:
@@ -1136,7 +1139,7 @@ def test_a_part_of_the_day_beside_its_own_time_is_one_time(
 @pytest.mark.parametrize("text", ["evening and ", "in the morning at ", "every day, "])
 def test_a_very_long_repeat_is_read_at_once(text: str) -> None:
     """8,000 characters of "evening and " took 11 seconds (#473)."""
-    long = "every day at 4 in the morning " + text * (8000 // len(text))
+    long = "at 4 in the morning every day " + text * (8000 // len(text))
     start = time.perf_counter()
     with pytest.raises(TimeError):
         parse_repeat(long)

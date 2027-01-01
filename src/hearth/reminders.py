@@ -599,9 +599,9 @@ def parse_repeat(text: str) -> Repeat | None:
     original = text.strip()
     unreadable = TimeError(
         f"Hearth could not read {original!r} as a repeat. A reminder can repeat "
-        f"on days of the week, at one time of day: {REPEAT_EXAMPLES}. Hourly, "
-        "every other week, monthly and yearly do not work. If none of these "
-        "fits, tell the user so."
+        f"on days of the week, at one time of day: {REPEAT_EXAMPLES}. For two "
+        "times, set two reminders. Hourly, every other week, monthly and yearly "
+        "do not work. If none of these fits, tell the user so."
     )
     named: list[frozenset[int]] = []
     parts: list[str] = []
@@ -664,8 +664,9 @@ def _between(shape: str) -> str | None:
     of that part of the day, "" for one time.
 
     shape has a letter for each word of a repeat: e every, d a day, c the clock
-    time, p the part of the day, & and. An "and" between two days is none
-    between two times: "at 6 every monday and thursday evening".
+    time, p the part of the day, & and. An "and" between two days can join the
+    days of one time, "at 6 every monday and thursday evening", or hide a second
+    time, "8am on mondays and fridays in the evening": the hour tells.
     """
     found = re.search(r"c[^p]*p|p[^c]*c", shape)
     if not found:
@@ -676,7 +677,9 @@ def _between(shape: str) -> str | None:
     if day_before and "d" in span:
         return None  # "mondays at 4am, fridays in the evening"
     # "every day at 4am, in the evening", "every day at 4am every evening"
-    return "," if "," in span or (day_before and span.endswith("ep")) else ""
+    return (
+        "," if re.search("[,&]", span) or (day_before and span.endswith("ep")) else ""
+    )
 
 
 def describe(due: datetime) -> str:
