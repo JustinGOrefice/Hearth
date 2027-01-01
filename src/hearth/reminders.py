@@ -800,8 +800,38 @@ def _read(path: Path) -> dict[str, Any]:
         ) from exc
     if not isinstance(data, dict):
         raise ReminderFileError(f"{path} does not hold a JSON object.")
-    if not isinstance(data.get("reminders"), list):
-        data["reminders"] = []
+    # Keep the conversions used when saving and allocating reminder numbers,
+    # but report unreadable values before a caller can change the file.
+    for key, default in (("version", VERSION), ("next", 1)):
+        try:
+            int(data.get(key, default))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ReminderFileError(
+                f'{path} has an unreadable "{key}", so Hearth has left it as it is. '
+                "Fix it in an editor."
+            ) from exc
+    if "reminders" in data and not isinstance(data["reminders"], list):
+        raise ReminderFileError(
+            f'{path} does not hold a list in "reminders", so Hearth has left it as it is. '
+            "Fix it in an editor."
+        )
+    data.setdefault("reminders", [])
+    # An ordinary unreadable entry is still retained, as before. A recognized
+    # reminder whose conversion overflows would otherwise crash pending(),
+    # and writing around it would leave the unreadable file in place.
+    for entry in data["reminders"]:
+        try:
+            found = Reminder.read(entry)
+            if found is not None:
+                _utc(found.due)
+                _in_zone(found.due, zone())
+        except (OverflowError, OSError) as exc:
+            fields = entry if isinstance(entry, dict) else {}
+            raise ReminderFileError(
+                f"{path} has an out-of-range reminder value for {fields.get('text')!r} "
+                f'with "due" {fields.get("due")!r}, so Hearth has left it as it is. '
+                "Fix it in an editor."
+            ) from exc
     return data
 
 
