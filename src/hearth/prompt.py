@@ -9,9 +9,15 @@ from pathlib import Path
 
 from . import memory
 from .config import decode_text, is_wsl
+from .tokens import first_tokens, text_tokens
 
 PROJECT_FILES = ("HEARTH.md", "AGENTS.md", "CLAUDE.md")
 PROJECT_LIMIT = 4000
+# With room for fewer tokens of them than this, the project's instructions are
+# left out (#448): a heading and half a sentence tell the model nothing.
+LEAST_PROJECT = 40
+PROJECT_HEADING = "Project instructions from {name}:\n"
+TRUNCATED = "\n[... truncated]"
 
 IDENTITY = """\
 You are Hearth, a personal assistant on the user's own computer. You run as \
@@ -120,6 +126,7 @@ def build_system_prompt(
     mcp_instructions: Mapping[str, str] | None = None,
     voice: bool = False,
     combat: bool = False,
+    project_tokens: int | None = None,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -134,6 +141,8 @@ def build_system_prompt(
     Those of a server in mcp_servers are given (#302).
     voice: whether replies are read aloud (#168).
     combat: whether replies swear, joke and roast the user.
+    project_tokens: the most tokens that the project's instructions may take,
+    for a server that reads only so many of a prompt (Agent.system_prompt).
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -184,9 +193,10 @@ def build_system_prompt(
     ]
     if notes:
         sections.append("How to use the MCP servers:\n" + "\n".join(notes))
-    if project := read_project_instructions(cwd):
+    if project := read_project_instructions(cwd, project_tokens):
         name, text = project
-        sections.append(f"Project instructions from {name}:\n{text}")
+        if text:
+            sections.append(PROJECT_HEADING.format(name=name) + text)
     remembered, _ = memory.for_prompt(memory_path)
     if remembered:
         sections.append(f"What you remember about the user:\n{remembered}")
@@ -197,10 +207,21 @@ def build_system_prompt(
     return "\n\n".join(sections)
 
 
-def read_project_instructions(cwd: Path) -> tuple[str, str] | None:
+def read_project_instructions(
+    cwd: Path, most: int | None = None
+) -> tuple[str, str] | None:
+    """The name and the text of the project's instructions. most: the tokens
+    that their section may take. The text is cut to that, and is "" where there
+    is no room for LEAST_PROJECT of it."""
     for name in PROJECT_FILES:
         if text := read_limited(cwd / name, PROJECT_LIMIT):
-            return name, text
+            heading = PROJECT_HEADING.format(name=name)
+            if most is None or text_tokens(heading + text) <= most:
+                return name, text
+            room = most - text_tokens(heading + TRUNCATED)
+            if room < LEAST_PROJECT:
+                return name, ""
+            return name, first_tokens(text, room) + TRUNCATED
     return None
 
 
@@ -214,4 +235,4 @@ def read_limited(path: Path, limit: int) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if len(text) <= limit:
         return text
-    return text[:limit].rstrip() + "\n[... truncated]"
+    return text[:limit].rstrip() + TRUNCATED

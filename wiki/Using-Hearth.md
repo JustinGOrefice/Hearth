@@ -414,6 +414,8 @@ else's text](MCP-Servers#after-someone-elses-text).
 **Project instructions.** If the working folder has a `HEARTH.md`,
 `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
 It is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
+Only its first 4,000 characters are used, and fewer on the NPU when there is no
+room for them (see [Running on the NPU](Running-on-the-NPU)).
 Keep it short: it is read again on every step. For the same reason, the
 system prompt gives the date without the time, so it stays the same all day;
 the model can run `date` when it needs the time. After the date it lists the
