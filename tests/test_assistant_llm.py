@@ -2191,7 +2191,7 @@ def read_in_pieces(text: str, size: int, model: str) -> tuple[Completion, str, s
     [
         "A header comes first, and the body follows `<|message|>`. That is all.",
         "gpt-oss runs a command so:\n\n<|channel|>commentary to=functions.bash "
-        '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>\n\nSee?',
+        + '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>\n\nSee?',
         # Begins as a marker does, but is none.
         "<|chat|> is no marker, and <|message|> is one.",
         "<|chan",
@@ -2247,7 +2247,7 @@ def test_gpt_oss_under_another_name_is_known_by_its_first_marker(size: int) -> N
         "<|start|>assistant to=functions.glob<|channel|>commentary json",
         # The longest name an MCP tool can have.
         f"<|start|>assistant<|channel|>commentary to=functions.{'x' * 64} "
-        "<|constrain|>json",
+        + "<|constrain|>json",
     ],
 )
 def test_gpt_oss_under_another_name_can_begin_with_any_header(
