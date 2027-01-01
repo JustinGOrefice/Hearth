@@ -10,15 +10,18 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hearth import tools
+from hearth import computers, tools
 from hearth.agent import PAGES_KEPT, Agent, AgentUI, page_removed
-from hearth.cli import TerminalUI
+from hearth.cli import TerminalUI, attach_named
+from hearth.computers import computer_named, other_computer
 from hearth.config import Settings
+from hearth.images import as_path, image_paths, images_elsewhere, starts_with_a_file
 from hearth.llm import Completion, ToolCall
 from hearth.mcp_tools import McpTool
 from hearth.permissions import READ_ONLY_REFUSAL, PermissionPolicy
@@ -27,12 +30,11 @@ from hearth.tools import (
     OtherComputerError,
     ToolContext,
     as_named,
-    computer_named,
     default_tools,
-    other_computer,
 )
 
 SHARE = "//nas/share"
+GIT_STARTS = tools.git_starts  # the tests have another in its place
 # Each tool with a path, and a call of it for a file on another computer.
 CALLS: dict[str, dict[str, Any]] = {
     "read_file": {"path": f"{SHARE}/notes.txt"},
@@ -52,10 +54,11 @@ class Contact(BaseException):
 @pytest.fixture(autouse=True)
 def windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Paths are read as Windows and Git Bash do, and a look at a share raises."""
-    monkeypatch.setattr(tools, "_WINDOWS", True)
+    for module in (computers, tools):
+        monkeypatch.setattr(module, "_WINDOWS", True)
     monkeypatch.setattr(tools, "bash_launcher", lambda: BashLauncher(("bash",)))
     # It would start bash in the working folder, which is on a share in some.
-    monkeypatch.setattr(tools, "git_starts", lambda folder: None)
+    monkeypatch.setattr(tools, "git_starts", lambda folder, files: None)
 
     def guarded(owner: Any, name: str) -> None:
         real = getattr(owner, name)
@@ -177,7 +180,8 @@ def test_the_text_of_a_path_tells_which_computer_it_is_on(
 def test_elsewhere_than_on_windows_two_slashes_are_a_folder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tools, "_WINDOWS", False)
+    for module in (computers, tools):
+        monkeypatch.setattr(module, "_WINDOWS", False)
     assert computer_named("//nas/share/x") is None
 
 
@@ -439,6 +443,47 @@ def test_a_path_is_resolved_only_once_its_computer_is_allowed(ctx: ToolContext) 
         ("cat a://nas/x", None),
         ("echo a // b", None),
         ("grep -c // a.js", None),
+        ("grep // a.js", None),
+        ("grep -rn // src", None),
+        ("rg -A 3 '--glob=*.js' // src", None),
+        ("grep -rne // src", None),
+        ("grep -n -e // src", None),
+        ("rg -- // src", None),
+        # Past the word that is searched for it is a folder.
+        ("grep -r x //", "//"),
+        ("grep -r // //", "//"),
+        ("grep -re x //", "//"),
+        ("grep -rf // src", "//"),
+        ("grep --file // src", "//"),
+        ("grep -fe // src", "//"),
+        ("rg x //", "//"),
+        ("rg --files //", "//"),
+        ("rg -e x //", "//"),
+        ("rg -r a x //", "//"),
+        ("grep -r // -e x", "//"),
+        ("grep -r // src -f names.txt", "//"),
+        ("rg // --files", "//"),
+        ("grep // src -n", None),
+        ("grep -rA 3 // src", None),
+        ("grep -rn // --include '*.js' src", None),
+        ("rg // -t js", None),
+        ("rg -n -tjs -g '*.ts' // src", None),
+        ("rg -S --no-heading // src", None),
+        ("grep -rL --color // src", None),
+        # What looks like an option's value is what it searches for.
+        ("grep -r 404 //", "//"),
+        ("grep -r '--include=*.m' 42 //", "//"),
+        ("grep -r --color=m 42 //", "//"),
+        ("rg '--glob=*.C' 42 //", "//"),
+        ("rg -t js x //", "//"),
+        ("rg -g // x", "//"),
+        ("rg -- -g x //", "//"),
+        ("grep --include -e x //", "//"),
+        ("grep -Lf // x", "//"),
+        ("grep -r -eItem src //", "//"),
+        ("grep -rfm src //", "//"),
+        ("grep -r // -eItem", "//"),
+        ("echo file://nas/share/x", None),
         ("cat /proc/cpuinfo", None),
         ("cat myproc/sys/a", None),
         ("find . -path './proc/x'", None),
@@ -481,7 +526,8 @@ def test_a_list_of_files_can_name_another_computers(
     bash = default_tools()["bash"]
     assert bash.kind({"command": command}) == "exec"
     assert bash.kind({"command": same_without_it}) == "read"
-    monkeypatch.setattr(tools, "_WINDOWS", False)
+    for module in (computers, tools):
+        monkeypatch.setattr(module, "_WINDOWS", False)
     assert bash.kind({"command": command}) == "read"
 
 
@@ -585,6 +631,538 @@ def test_a_path_far_into_a_long_command_is_seen() -> None:
     assert not policy.check(bash, args).allowed
     assert not PermissionPolicy("readonly").check(bash, args).allowed
     assert asked == ["bash"]
+
+
+@pytest.mark.parametrize(
+    ("path", "leaves"),
+    [
+        ("../x.py", False),
+        ("src/../../x.py", False),
+        ("./a/b/../../x.py", False),
+        ("../../other/x", True),
+        ("../../other/a=b", True),
+        ("./../../other/x", True),
+        ("..\\..\\..\\evil\\share\\x", True),
+        ("src/../../../x", True),
+        ("../.. /x", True),
+        ("/../x", True),
+        ("C:/../../../x", False),
+        ("x..y/..z/...", False),
+    ],
+)
+def test_a_relative_path_can_leave_the_share_of_the_project(
+    path: str, leaves: bool
+) -> None:
+    bash, read = default_tools()["bash"], default_tools()["read_file"]
+    readonly = PermissionPolicy("readonly")
+    quoted = path.replace("\\", "/")
+    for folder in ("//nas/share/project", "//?/UNC/nas/share/project"):
+        cwd = Path(folder)
+        assert (other_computer(path, cwd) is not None) is leaves
+        assert readonly.check(read, {"path": path}, cwd=cwd).allowed is not leaves
+        commands = ["cat '{}'", "grep '--file={}' a", "grep '-f{}' a"]
+        if path[1:2] != ":":  # with a name before it, a drive is one more name
+            commands += ["grep 'a={}' b", "file -m 'a:{}' b"]
+        for command in commands:
+            args = {"command": command.format(quoted)}
+            assert bash.kind(args) == "read"
+            assert readonly.check(bash, args, cwd=cwd).allowed is not leaves
+    # In a folder of this computer it stays on this computer.
+    assert other_computer(path, Path("work")) is None
+
+
+def test_a_path_can_leave_the_share_of_the_home_folder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, "//nas/home/me")
+    bash, readonly = default_tools()["bash"], PermissionPolicy("readonly")
+    for cwd in (Path("//nas/home/me/project"), Path("work")):
+        for path, leaves in (("~/../../../evil/x", True), ("~/../x", False)):
+            args = {"command": f"cat {path}"}
+            assert readonly.check(bash, args, cwd=cwd).allowed is not leaves
+
+
+@pytest.mark.parametrize("folder", ["//nas/share", "//nas", "//", "//?"])
+def test_a_range_of_commits_is_no_path(folder: str) -> None:
+    bash = default_tools()["bash"]
+    assert bash.computer({"command": "git log HEAD^.."}, Path(folder)) is None
+
+
+def test_such_a_path_is_resolved_only_once_it_is_allowed(ctx: ToolContext) -> None:
+    ctx.cwd = Path("//nas/share/project")
+    with pytest.raises(OtherComputerError):
+        ctx.resolve("../../../evil/share/x")
+
+
+@pytest.mark.parametrize("folder", ["../../../evil/share", "..\\..\\..\\evil\\share"])
+def test_a_pattern_does_not_leave_the_share_of_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    looked: list[str] = []
+
+    def looks(answer: Any) -> Any:
+        return lambda path, *args, **kwargs: looked.append(str(path)) or answer
+
+    # The project's folder is there, and empty.
+    monkeypatch.setattr(sys.modules[__name__], "Contact", FileNotFoundError)
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self)
+    for name, answer in (("is_dir", True), ("is_file", False)):
+        monkeypatch.setattr(Path, name, looks(answer))
+    for name in ("walk", "scandir", "listdir"):
+        monkeypatch.setattr(os, name, looks([]))
+    agent = Agent(
+        client=ScriptedModel(("glob", {"pattern": f"{folder}/*.py"})),  # type: ignore[arg-type]
+        settings=Settings(home=tmp_path / "home", max_steps=9),
+        policy=PermissionPolicy("readonly"),
+        cwd=tmp_path,
+        ui=AgentUI(),
+    )
+    agent.ctx.cwd = Path(f"{SHARE}/p")
+    agent.run("go")
+    (told,) = [m["content"] for m in agent.messages if m["role"] == "tool"]
+    assert "No files matched" in told or "another computer" in told
+    assert looked and not any("evil" in path for path in looked)
+
+
+def test_a_files_name_can_be_an_option_that_reads_a_list(tmp_path: Path) -> None:
+    bash = default_tools()["bash"]
+    readonly = PermissionPolicy("readonly")
+    commands = ("wc *", "wc -l *.py", "du -s *", "wc --f*")
+    for command in commands:
+        assert readonly.check(bash, {"command": command}, cwd=tmp_path).allowed
+    (tmp_path / "-l").touch()
+    assert readonly.check(bash, {"command": "wc *"}, cwd=tmp_path).allowed
+    (tmp_path / "--files0-from=list").touch()
+    for command in commands:
+        decision = readonly.check(bash, {"command": command}, cwd=tmp_path)
+        assert not decision.allowed and "--files0-from=list" in decision.reason
+    assert readonly.check(bash, {"command": "wc *"}, cwd=tmp_path / "gone").allowed
+    for command in ("wc ./*", "wc 'a*'", "cat *", "wc a*"):
+        assert readonly.check(bash, {"command": command}, cwd=tmp_path).allowed
+
+
+@pytest.mark.parametrize(
+    ("script", "names"),
+    [
+        ("r //nas/share/x", "nas"),
+        ("r//nas/share/x", "nas"),
+        ("$r //nas/share/x", "nas"),
+        ("/a/R \\\\nas\\share\\x", "nas"),
+        ("1,3w //nas/share/x", "nas"),
+        ("s/a/b/w //nas/share/x", "nas"),
+        ("s/bar//gw //nas/share/x", "nas"),
+        ("{r //nas/share/x", "nas"),
+        ("W //nas/share/x", "nas"),
+        ("s/[/]r //nas/share/", "nas"),
+        ("s/[Uu]ser//g", None),
+        ("s/[a-z]*_ptr//", None),
+        ("r proc/sys/Device/Mup/nas/x", "proc/sys/Device/Mup/nas/x"),
+        ("/x/c for // y", None),
+        ("s/bar//g", None),
+        ("/foo/s/bar//", None),
+        ("1,$ s/bar//2", None),
+        ("s#//nas/share#x#", None),
+        ("r notes.txt", None),
+        ("r /c/notes.txt", None),
+    ],
+)
+def test_always_for_sed_does_not_cover_a_share_in_its_script(
+    script: str, names: str | None
+) -> None:
+    bash = default_tools()["bash"]
+    policy, asked = asking("a", "n")
+    assert policy.check(bash, {"command": "sed 's/a/b/' x"}).allowed
+    commands = [f"sed '{script}' x", f"sed -n -e '{script}' x"]
+    for name in ("/usr/bin/sed", "SED", "gsed", "sed.exe"):
+        commands.append(f"{name} '{script}' x")
+    for command in commands:
+        assert bash.computer({"command": command}) == names
+    args = {"command": f"sed '{script}' x"}
+    if "\\" in script:
+        names = "nas"  # two backslashes ask in any case
+    assert policy.check(bash, args).allowed is (names is None)
+    assert asked == ["bash"] * (1 if names is None else 2)
+
+
+def test_a_sed_script_can_leave_the_share_of_the_project() -> None:
+    bash, cwd = default_tools()["bash"], Path("//nas/share/project")
+    for path, leaves in (("a/../../../x", True), ("../x", False), ("a/../x", False)):
+        found = bash.computer({"command": f"sed 'r {path}' y"}, cwd)
+        assert (found is not None) is leaves
+    for command in ("sed 'r //nas/share/x' y", "git clone file://nas/share/x"):
+        assert bash.computer({"command": command}, cwd) is None
+
+
+def test_a_share_in_the_text_of_a_message_names_no_computer() -> None:
+    args = {"command": "git commit -m 'for //nas/share/x'"}
+    assert default_tools()["bash"].computer(args) is None
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "file:/%2Fnas/share/x",
+        "file:///.//nas/share/x",
+        "file:///%2e//nas/share/x",
+        "file:///x/..//nas/share/x",
+        "file:///C:/..//nas/share/x",
+        "file:///{/nas/share/x}",
+        "file:///[/-/]nas/share/x",
+        "fil{e}:////nas/share/x",
+        "file://\\nas/share/x",
+        "file://nas/share/a/..//C:/x",
+        "file:///.//C:/../..//nas/share/x",
+        "{file,http}://nas/share/x",
+        "{http,https,ftp,sftp,gopher,file}://nas/share/x",
+        "[f-f]ile://nas/share/x",
+        "file:///C:/x" * 60,
+    ],
+)
+def test_always_for_curl_does_not_cover_what_it_makes_of_an_address(
+    address: str,
+) -> None:
+    policy, asked = asking("a", "n")
+    bash = default_tools()["bash"]
+    assert policy.check(bash, {"command": "curl https://a.test/"}).allowed
+    for here in (
+        "file:/C:/x",
+        "file:///C:/a//b",
+        "file:///C:/a/../b",
+        "https://a/{b}",
+        "{http,https}://a/[1-3]",
+        '{"files":[{"file":{"name":"x"}}],"a":{"b":"c"}}',
+        "%{http_code}:%{filename_effective}",
+    ):
+        assert policy.check(bash, {"command": f"curl '{here}'"}).allowed
+    assert not policy.check(bash, {"command": f"curl '{address}'"}).allowed
+    assert asked == ["bash"] * 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "docker ps --format '{{.Names}}:{{.Image}}'",
+        "jq '{name:[.x]}' a.json",
+        "jq '{file:[.x]}' a.json",
+        "kubectl get pods -o jsonpath='{.items[0].metadata.name}:{.status}'",
+        "python x.py '{file:[1]}'",
+        "git commit -m 'Return {a:[1]} from the API'",
+    ],
+)
+def test_braces_in_other_commands_are_no_address(command: str) -> None:
+    assert default_tools()["bash"].computer({"command": command}) is None
+
+
+@pytest.mark.parametrize("option", ["-d @", "--data-binary @", "-F f=@", "-T "])
+def test_always_for_curl_does_not_cover_sending_a_file_from_there(option: str) -> None:
+    bash = default_tools()["bash"]
+    for path in ("//nas/share/x", "../../../nas/share/x"):
+        args = {"command": f"curl {option}{path} https://a.test/"}
+        assert bash.computer(args, Path("//own/share/p")) is not None
+    args = {"command": f"curl {option}x.json https://a.test/"}
+    assert bash.computer(args, Path("//own/share/p")) is None
+
+
+@pytest.mark.parametrize("name", ["wsl.localhost", "wsl$"])
+def test_a_path_can_leave_the_folders_of_wsl(name: str) -> None:
+    bash, readonly = default_tools()["bash"], PermissionPolicy("readonly")
+    cwd = Path(f"//{name}/Ubuntu/home/me")
+    for path, leaves in (("../../../../nas/s/x", True), ("../../etc/hosts", False)):
+        args = {"command": f"cat {path}"}
+        assert readonly.check(bash, args, cwd=cwd).allowed is not leaves
+    for folder in ("//?/C:/project", "C:/project"):
+        assert other_computer("../../../x", Path(folder)) is None
+
+
+@pytest.mark.parametrize(
+    ("address", "names"),
+    [
+        ("file://nas/share/x", "nas"),
+        ("FILE://nas/share/x", "nas"),
+        ("file:////nas/share/x", "nas"),
+        ("file:///%2Fnas/share/x", "nas"),
+        ("file://%6eas/share/x", "nas"),
+        ("file:///C:/x", None),
+        ("file://C:/x", None),
+        ("file:///c/x", None),
+        ("https://git.test/x", None),
+    ],
+)
+def test_always_for_git_clone_does_not_cover_a_share_in_an_address(
+    address: str, names: str | None
+) -> None:
+    bash = default_tools()["bash"]
+    policy, asked = asking("a", "n")
+    assert policy.check(bash, {"command": "git clone https://git.test/y"}).allowed
+    for command in (f"git clone {address}", f"pip install 'x @ {address}'"):
+        assert bash.computer({"command": command}) == names
+    args = {"command": f"git clone {address}"}
+    assert policy.check(bash, args).allowed is (names is None)
+    assert asked == ["bash"] * (1 if names is None else 2)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp " + "a " * 50_000,
+        "sed '" + "r." * 50_000 + "' x",
+        "sed '1" + " " * 50_000 + "x' x",
+        "sed '" + "s/a" * 30_000 + "' x",
+        "git clone " + "file:///" * 15_000,
+        "grep -r x" + " -n" * 30_000 + " //",
+        "cat " + "a=../" * 20_000,
+    ],
+)
+def test_a_long_command_is_looked_at_in_good_time(command: str) -> None:
+    started = time.monotonic()
+    default_tools()["bash"].computer({"command": command}, Path("//nas/share/project"))
+    assert time.monotonic() - started < 10  # it takes well under a second
+
+
+@pytest.fixture
+def no_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """git_starts as it is, but git itself is not started: it would connect."""
+
+    def git_prints(*args: Any) -> str:
+        raise Contact("git was started")
+
+    monkeypatch.setattr(tools, "git_starts", GIT_STARTS)
+    monkeypatch.setattr(tools, "_git_prints", git_prints)
+
+
+@pytest.mark.parametrize(
+    ("file", "text"),
+    [
+        (".git", "gitdir: //nas/share/x\n"),
+        (".git", "gitdir: \\\\nas\\share\\x"),
+        (".git", "gitdir: store\n"),
+        (".git", "gitdir:  store\n"),
+        (".git", "gitdir: ~\n"),
+        ("config", "[include]\npath = //nas/share/x\n"),
+        (".git/commondir", "../store\n"),
+        (".git/worktrees/w/commondir", "//nas/share/x\n"),
+        (".git/worktrees/w/config.worktree", "[core]\nworktree = //nas/share/x\n"),
+        (".git/objects/info/alternates", '"\\057\\057nas/share/x"\n'),
+        (".git/objects/info/alternates", '"a"x//nas/share/x\n'),
+        (".git/config", '[include]\npath = " more"\n'),
+        (".git/config", "[include]\r\npath = ../more.config\r\n"),
+        (".git/config", "[include]\npath = C:nas\n"),
+        (".git/config", "[include]\npath = %(prefix)///nas/share/x\n"),
+        (".git/config", "[extensions]\nrefStorage = files:////nas/share/x\n"),
+        (".git/commondir", "//nas/share/x\n"),
+        (".git/objects/info/alternates", "# a\n//nas/share/x\n"),
+        (".git/objects/info/alternates", '"//nas/share/x"\n'),
+        (".git/objects/info/alternates", "../more\n"),
+        (".git/config", "[include]\n\tpath = //nas/share/x\n"),
+        (".git/config", "[include] path=//nas/share/x"),
+        (".git/config", '[includeIf "gitdir:/"]\r\nPath = "//nas/share/x" ; a\r\n'),
+        (".git/config", "[include]\npath = \\\\\\\\nas\\\\share\\\\x\n"),
+        (".git/config", "[include]\npath = /\\\n/nas/share/x\n"),
+        (".git/config", '[include]\npath = "/"/nas/share/x\n'),
+        (".git/config", "[include]\npath = ../more.config # a\n"),
+        (".git/config", "[core]\n\tworktree = //nas/share/x\n"),
+        (".git/config", "[core]\n\r worktree = \r//nas/share/x\n"),
+        (".git/config", "#" * 2_000_000 + "\n[include]\npath = //nas/share/x\n"),
+        (".git/config.worktree", "[core]\nbare = false\nworktree = //nas/share/x\n"),
+    ],
+)
+@pytest.mark.parametrize("folder", ["", "src"])
+def test_a_repository_that_is_on_another_computer_asks_before_git_looks(
+    no_git: None, tmp_path: Path, file: str, text: str, folder: str
+) -> None:
+    def write(name: str, content: str) -> None:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode())
+
+    write(file, text)
+    write("HEAD", "ref: refs/heads/main\n")
+    for name in ("store/config", " store/config", "~/config", "more.config"):
+        write(name, "[include]\npath = //nas/share/x\n")
+    if file != ".git":
+        write(".git/ more", "[include]\npath = //nas/share/x\n")
+    write(".git/more/info/alternates" if file != ".git" else "a", "//nas/share/x\n")
+    write("src/a.txt", "a")
+    bash = default_tools()["bash"]
+    for command in ("git status", "git log --oneline", "git branch -v", "git remote"):
+        decision = PermissionPolicy("readonly").check(
+            bash, {"command": command}, cwd=tmp_path / folder
+        )
+        assert not decision.allowed and "nas" in decision.reason
+        assert "on another computer" in decision.reason
+
+
+def test_a_repository_can_name_a_file_in_the_home_folder(
+    no_git: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    for name, text in {
+        "home/more": "[include]\npath = //nas/share/x\n",
+        "project/.git/config": "[include]\npath = ~/more\n",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True)
+        (tmp_path / name).write_text(text)
+    args = {"command": "git status"}
+    found = default_tools()["bash"].starts(args, tmp_path / "project")
+    assert found == "a path on another computer, //nas/share/x"
+
+
+@pytest.mark.parametrize(
+    ("text", "asks"),
+    [
+        ("gitdir: ../../../evil/share/x", True),
+        ("gitdir: //evil/share/x", True),
+        ("gitdir: ../store", False),
+        ("gitdir: //nas/share/store", False),
+    ],
+)
+def test_the_repository_of_a_project_on_a_share(
+    monkeypatch: pytest.MonkeyPatch, text: str, asks: bool
+) -> None:
+    project = Path("//nas/share/project")
+    monkeypatch.setattr(Path, "is_file", lambda path: path == project / ".git")
+    monkeypatch.setattr(Path, "is_dir", lambda path: False)
+    monkeypatch.setattr(Path, "read_bytes", lambda path: text.encode())
+    found = default_tools()["bash"].starts({"command": "git remote -v"}, project)
+    assert (found is not None) is asks
+
+
+def test_a_byte_that_is_no_character_in_a_repositorys_settings(
+    no_git: None, tmp_path: Path
+) -> None:
+    (tmp_path / ".git").mkdir()
+    bash, args = default_tools()["bash"], {"command": "git remote -v"}
+    (tmp_path / ".git" / "config").write_bytes(b"[user]\nname = Andr\xe9\n")
+    assert bash.starts(args, tmp_path) is None
+    (tmp_path / ".git" / "config").write_bytes(b"[include]\npath = caf\xe9\n")
+    found = bash.starts(args, tmp_path)
+    assert found == "a path that may be on another computer, caf\\xe9"
+
+
+@pytest.mark.parametrize(
+    ("command", "kind"),
+    [
+        ("git rev-parse --resolve-git-dir docs/link", "exec"),
+        ("git status --ignored", "exec"),
+        ("git status --ignored=matching", "exec"),
+        ("git status --ignore-submodules", "read"),
+        ("git diff --ignore-all-space", "read"),
+        ("git rev-parse --show-toplevel", "read"),
+    ],
+)
+def test_options_that_make_git_look_further_ask(command: str, kind: str) -> None:
+    assert default_tools()["bash"].kind({"command": command}) == kind
+
+
+def test_a_repository_on_this_computer_is_left_to_git(
+    no_git: None, tmp_path: Path
+) -> None:
+    for name, text in {
+        ".git/config": '[remote "o"]\n\turl = //nas/share/x\n'
+        "[include]\n\tpath = more # //nas/share/x\n",
+        ".git/more": "[include]\n\tpath = config\n",
+        ".git/objects/info/alternates": "../../objects\n",
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    # It gets as far as starting git.
+    with pytest.raises(Contact, match="git was started"):
+        default_tools()["bash"].starts({"command": "git status"}, tmp_path)
+
+
+def test_a_repository_that_names_file_after_file_asks(
+    no_git: None, tmp_path: Path
+) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(
+        "".join(f"[include]\npath = c{n}\n" for n in range(99))
+    )
+    settings = default_tools()["bash"].starts({"command": "git status"}, tmp_path)
+    assert settings == "more files that name others than were looked into"
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        "//nas/share/a.png",
+        pytest.param(
+            "\\\\nas\\share\\a.png",
+            marks=pytest.mark.skipif(os.name != "nt", reason="a name elsewhere"),
+        ),
+        "'//nas/share/a b.png'",
+        "file:////nas/share/a.png",
+        pytest.param(
+            "file://nas/share/a.png",
+            marks=pytest.mark.skipif(os.name != "nt", reason="a name elsewhere"),
+        ),
+    ],
+)
+def test_an_image_there_that_a_message_names_is_not_opened(
+    ctx: ToolContext, capsys: pytest.CaptureFixture[str], named: str
+) -> None:
+    class Chat:
+        ctx: ToolContext
+        reads_images = True
+
+    agent = Chat()
+    agent.ctx = ctx
+    pending: list[dict[str, Any]] = []
+    text = f"What is in {named}, and in {named}?"
+    attach_named(text, agent, None, TerminalUI(), pending)  # type: ignore[arg-type]
+    shown = capsys.readouterr().out
+    assert pending == [] and shown.count("on another computer") == 1
+    assert "/image" in shown
+    # Not for a model that reads none, and nothing once it is attached.
+    agent.reads_images = False
+    attach_named(text, agent, None, TerminalUI(), pending)  # type: ignore[arg-type]
+    shown = capsys.readouterr().out
+    assert "on another computer" in shown and "/image" not in shown
+    (word,) = images_elsewhere(text, ctx.cwd)
+    pending.append({"path": str(as_path(word, ctx.cwd))})
+    attach_named(text, agent, None, TerminalUI(), pending)  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        ("see //nas/share/A.PNG", ["//nas/share/A.PNG"]),
+        ("see //nas/share/notes.txt", []),
+        ("see shot.png and C:/x/shot.png", []),
+        ("see file://[x/a.png", []),
+        ("see file:///C:/a.png and file://C:/a.png", []),
+    ],
+)
+def test_which_images_are_said_to_be_elsewhere(
+    ctx: ToolContext, text: str, names: list[str]
+) -> None:
+    assert images_elsewhere(text, ctx.cwd) == names
+    assert image_paths(text, ctx.cwd) == []
+
+
+def test_a_message_can_begin_with_a_path_there(ctx: ToolContext) -> None:
+    for path in ("//nas/share/a.png", "//nas/share/notes.txt"):
+        assert starts_with_a_file(f"{path} what is this?", ctx.cwd)
+    assert not starts_with_a_file("/help", ctx.cwd)
+
+
+def test_an_image_on_the_projects_own_share_is_attached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    looked: list[str] = []
+    monkeypatch.setattr(Path, "is_file", lambda path: not looked.append(str(path)))
+    monkeypatch.setattr(Path, "resolve", lambda path: path)
+    cwd = Path("//nas/share/project")
+    for name in ("a.png", "../a.png", "img/../a.png", "//nas/share/a.png"):
+        assert len(image_paths(f"see {name}", cwd)) == 1
+        assert images_elsewhere(f"see {name}", cwd) == []
+    looked.clear()
+    for name in ("../../../evil/share/a.png", "//evil/share/a.png"):
+        assert image_paths(f"see {name}", cwd) == [] == looked
+        assert images_elsewhere(f"see {name}", cwd) == [name]
 
 
 def test_always_for_a_command_covers_the_projects_own_computer() -> None:

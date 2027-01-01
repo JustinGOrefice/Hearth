@@ -41,10 +41,12 @@ from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Literal, NamedTuple
+from urllib.parse import unquote
 
 import httpx
 
 from . import memory, reminders
+from .computers import computer_named, other_computer, out_of_share
 from .config import encode_text, normalize_search_url
 from .documents import FORMATS as DOCUMENT_FORMATS
 from .documents import (
@@ -299,6 +301,10 @@ UNSAFE_OPTIONS = {
         "--submodule",
         "--remerge-diff",
         "--diff-merges",
+        # It opens the repository that a file of any name leads to, and the other
+        # looks for repositories in the folders that the project ignores.
+        "--resolve-git-dir",
+        "--ignored",
     ),
 }
 # Options that make a program open the files that a list names, from a file or
@@ -338,7 +344,7 @@ _GIT_HARMLESS = re.compile(
     r"|commitgraph|multipackindex|checkstat|trustctime|compression|bigfilethreshold"
     r"|sharedrepository|commentchar|editor|pager|sshcommand"
     r"|hookspath|fsmonitor)"  # _GIT_QUIET switches these two off
-    r"|extensions\.(?:worktreeconfig|objectformat|refstorage|relativeworktrees)"
+    r"|extensions\.(?:worktreeconfig|objectformat|relativeworktrees)"
     r"|remote\.(?:pushdefault"
     r"|.*\.(?:url|pushurl|fetch|push|mirror|prune|prunetags|tagopt|gh-resolved))"
     r"|submodule\.(?:.*\.)?(?:url|active|branch|ignore|recurse|fetchjobs)"
@@ -358,8 +364,10 @@ _GIT_HARMLESS = re.compile(
     r"|github|gitlab|hub|gerrit|gitflow|git-town|oh-my-zsh)\..*",
     re.DOTALL | re.IGNORECASE,
 )
-# What `git lfs install --local` writes.
-_GIT_LFS = re.compile(
+# Settings that are harmless with these values: what `git lfs install --local`
+# writes, and where the branches are kept, which can also be an address.
+_GIT_HARMLESS_VALUE = re.compile(
+    r"extensions\.refstorage\n(?:files|reftable)|"
     r"filter\.lfs\.(?:clean|smudge|process)\n"
     r"git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?"
 )
@@ -449,6 +457,62 @@ _COMPUTER_BEGINS = re.compile(r"[\\/]{2,}(?=[^\\/\s])|[\\/]\?\?[\\/]")
 _WINDOWS_NAMES = re.compile(r"(?:^-\w*|^|[/=:])(?:proc|fd)/(?:.*/)?sys(?:/|\Z)")
 # The folder bash is in, or was in, which can be /: `~+/HOST/x` is //HOST/x there.
 _FOLDER_BASH_IS_IN = re.compile(r"~[-+\d]")
+# An option with a path in the same word: --file=x, -f/x, -fC:/x, -f../x, -f./x.
+_OPTION_BEFORE_PATH = re.compile(
+    r"--[^=]*=|-\w+=|-\w(?=[\\/]|[A-Za-z]:)|-\w+?(?=\.\.|\.[\\/])"
+)
+# An address of a file, which git and others open: file://HOST/share/x is
+# //HOST/share/x to them on Windows. Some take one slash as well, and take out each
+# `.` and `..`.
+_FILE_ADDRESS = re.compile(r"file:(?=[\\/])", re.IGNORECASE)
+# What can be one once curl has filled in braces and brackets, as in
+# `fil{e}://HOST/x` and `file:///{/HOST}/x`.
+_CURL_ADDRESS = re.compile(
+    r"(?<![\w.+,{}\[\]-])([\w.+,{}\[\]-]*+):([\\/{}\[\]]\S*+)", re.IGNORECASE
+)
+_CURL = re.compile(r"(?:.*[\\/])?curl(?:\.exe)?", re.IGNORECASE)
+_DOTS_BEFORE_SLASHES = re.compile(r"[\\/]\.{1,2}(?=[\\/]{2})")
+# Options of both grep and rg that take no value, or have it with them. With any
+# other beside it, // may be a folder: after `-e x`, and before it too, each word
+# without an option is one.
+_SEARCH_OPTION = re.compile(
+    r"-[FHILPUabchilnoqsvwxz]+|-[FHILPUabchilnoqsvwxz]*[ABCm]?\d+"
+    r"|--(?:count|ignore-case|line-number|files-with-matches|word-regexp|no-messages"
+    r"|only-matching|fixed-strings|invert-match|no-filename|with-filename|hidden)"
+    r"|--(?:include|exclude|exclude-dir|glob|type|colou?r|context|max-count)=.*"
+)
+# Those of one alone: to rg, -r and -E take a value.
+_OWN_SEARCH_OPTION = {
+    "grep": re.compile(
+        r"-[ERFHILPUZabchilnoqrsvwxz]+(?:[ABCm]?\d+)?"
+        r"|--(?:recursive|extended-regexp|colou?r)"
+    ),
+    "rg": re.compile(r"-[FHILNPSUabchilnoqsuvwxz]+|-[tT]\w+|--no-heading"),
+}
+# Those that take the next word as their value.
+_SEARCH_VALUE = {
+    "grep": re.compile(
+        r"-[ERFHILPUZabchilnoqrsvwxz]*[ABCm]|--(?:include|exclude|exclude-dir)"
+    ),
+    "rg": re.compile(r"-[FHILNPSUabchilnoqsuvwxz]*[ABCmgtT]|--(?:glob|type|type-not)"),
+}
+# What the word right before the one searched for can be.
+_BEFORE_A_PATTERN = re.compile(r"-[ERFHILPUZabchilnoqrsvwxz]*e|--regexp|--")
+# The program sed, however it is named.
+_SED = re.compile(r"(?:.*[\\/])?g?sed(?:\.exe)?", re.IGNORECASE)
+# As much of a text as is read as one path, so that a long one that holds many
+# does not take long.
+_LONGEST_PATH = 4096
+# Where a sed script can name a file: after r, R, w or W.
+_SED_FILE = re.compile(r"[rRwW][ \t]*(?=\S)(?![\\/]{2,}\s)")
+# A replacement, as `s/bar//g`, in which an r before // is no command. What is
+# after it can be one: `s/a/b/w x` writes a file.
+_SED_LINE = r"(?:\d+|\$|/(?:\\.|[^\\/])*/I?)"
+_SED_REPLACES = re.compile(
+    rf"\s*+(?:{_SED_LINE}(?:\s*+,\s*+{_SED_LINE})?\s*+!?\s*+)?"
+    r"s([^\\\s])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpiIM\d]*\s*",
+    re.DOTALL,
+)
 _CWD_END = "__HEARTH_CWD_END__"
 # A word of a command that ends in a dot, such as `inventory.` or "inventory.".
 # It may still be inside a quoted message (`-m "Update the README. Fix typos"`):
@@ -481,51 +545,7 @@ class OtherComputerError(ToolError, OSError):
     """
 
 
-# Only Windows reads //HOST/share as a folder on another computer: elsewhere it is
-# a folder of this one.
 _WINDOWS = os.name == "nt"
-# Windows' two names for the folders of the Linux systems on this computer.
-_WSL_COMPUTERS = {"wsl.localhost", "wsl$"}
-# A drive of this computer by its long name, as in \\?\C:\Users.
-_LONG_DRIVE = re.compile(r"\\\\[?.]\\[A-Za-z]:(?:\\|\Z)")
-
-
-def computer_named(path: str) -> str | None:
-    r"""The other computer whose files a path names, or None if it names none.
-
-    To open \\HOST\share\x, or only to ask whether it is there, Windows connects
-    to HOST and may sign in there as the user. So the text alone has to tell.
-    Windows has some twenty spellings of such a path, so one that begins like
-    them counts as another computer's unless it is known to be here.
-
-    Where the text does not say for sure which computer it is, the whole text
-    stands for it, so that a yes to one path is no yes to another's: the longer
-    spellings, as \\?\UNC\HOST, and any path with a `..`, as \\A\..\B\x
-    is on B to Git Bash and \\.\C:\..\UNC\HOST leaves the drive it names.
-    """
-    if not _WINDOWS:
-        return None
-    text = path.strip().replace("/", "\\")
-    if text.startswith("\\??\\"):
-        text = f"\\\\?\\{text[4:]}"
-    if not text.startswith("\\\\"):
-        return None
-    names = text.strip("\\").split("\\")
-    if ".." in names:
-        return text
-    if names[0].lower() in _WSL_COMPUTERS or _LONG_DRIVE.match(text):
-        return None
-    # `;` begins the name of a part of Windows: \\;LanmanRedirector\HOST\x.
-    return text if names[0][:1] in ("", "?", ".", ";") else names[0].lower()
-
-
-def other_computer(path: str, cwd: Path | None = None) -> str | None:
-    """As computer_named, but None also for the computer that the working or the
-    home directory is on: Hearth reads there already. A relative path is on the
-    computer of the folder it starts from."""
-    named = computer_named(os.path.expanduser(path))
-    own = (str(cwd or ""), os.path.expanduser("~"))
-    return None if named in map(computer_named, own) else named
 
 
 def real_path(path: str, cwd: Path | None = None) -> str | None:
@@ -1540,7 +1560,8 @@ class BashTool(Tool):
             return None
         # Read as is_read_only_command reads it, so that no word is lost here.
         command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
-        if self.kind(args) == "read":
+        reads = self.kind(args) == "read"
+        if reads:
             if bash_launcher().wsl:
                 return None  # //HOST/share is a folder of Linux to its programs
         elif COMPOUND.search(command):
@@ -1548,33 +1569,48 @@ class BashTool(Tool):
         for segment in _simple_commands(command):
             try:
                 words = shlex.split(segment)
+                filled_in = shlex.split(mark_wildcards(segment))
             except ValueError:
                 continue  # not read-only, and no "always" covers it
-            for word, colon in zip(words, _paths_after_a_colon(words), strict=True):
-                # Listing // alone goes through the computers of the network. To
-                # these it is most often text: `grep -c // a.js`.
-                if word.replace("\\", "/") == "//" and (
-                    words[0] not in ("grep", "rg", "echo")
-                ):
+            colons, sed, curl = _paths_after_a_colon(words), False, False
+            for at, (word, colon) in enumerate(zip(words, colons, strict=True)):
+                # Listing // alone goes through the computers of the network.
+                if word.replace("\\", "/") == "//" and not _is_searched_for(words, at):
                     return word
                 if found := _computer_in_word(word, colon, cwd):
                     return found
+                if not reads and (found := _computer_in_address(word, cwd)):
+                    return found
+                if sed and (found := _computer_in_sed(word, cwd)):
+                    return found
+                if curl and _curl_may_open_a_file(word):
+                    return word
+                sed = sed or _SED.fullmatch(word) is not None
+                curl = curl or (not reads and _CURL.fullmatch(word) is not None)
+            if name := _list_among_files(filled_in, cwd):
+                return f"one that {name} may name"
         return None
 
     def starts(self, args: dict[str, Any], cwd: Path | None = None) -> str | None:
         """The settings of the project that make a git command which only reads
-        start a program or fetch, as `diff.external=sh x.sh`."""
-        return git_starts(cwd or Path.cwd()) if self._reads_git(args) else None
+        start a program or fetch, as `diff.external=sh x.sh`, or what it would
+        open on another computer."""
+        cwd, commands = cwd or Path.cwd(), self._reads_git(args)
+        # `git branch -v` reads commits, which a partial clone may have to fetch.
+        if commands & (READ_ONLY_GIT | {"branch"}):
+            return git_starts(cwd, not commands.isdisjoint(("status", "diff")))
+        # `git remote` only reads the settings.
+        elsewhere = _git_elsewhere("", cwd) if commands else None
+        return _printable(elsewhere) if elsewhere else None
 
-    def _reads_git(self, args: dict[str, Any]) -> bool:
+    def _reads_git(self, args: dict[str, Any]) -> set[str]:
+        """The git commands, such as status, in a command that only reads."""
+        if self.kind(args) != "read":
+            return set()
         # Read as is_read_only_command reads it, so that it can be split.
         command = _HARMLESS_REDIRECT.sub(" ", str(args.get("command", "")))
-        # `git branch -v` reads commits, which a partial clone may have to fetch.
-        looks = READ_ONLY_GIT | {"branch"}
-        return self.kind(args) == "read" and any(
-            words[:1] == ["git"] and not looks.isdisjoint(words[1:2])
-            for words in map(shlex.split, _simple_commands(command))
-        )
+        simple = map(shlex.split, _simple_commands(command))
+        return {words[1] for words in simple if words[:1] == ["git"] and words[1:]}
 
     def confirm_note(self, args: dict[str, Any], cwd: Path | None = None) -> str:
         if settings := self.starts(args, cwd):
@@ -2003,13 +2039,14 @@ def _signal(pids: Iterable[int], signum: int) -> None:
             pass  # it has ended, or its number is another user's by now
 
 
-def git_starts(folder: Path) -> str | None:
+def git_starts(folder: Path, files: bool = False) -> str | None:
     """The settings of the repository a folder is in with which a git command that
     only reads may start a program: all but the _GIT_HARMLESS ones. Or None.
 
     They come with a project that was unpacked or copied, or in a folder of one
     that was cloned. The user's own settings for all projects are their choice.
     Git looks into the repositories inside this one as well, with their settings.
+    files: the command looks at the project's files, as status and diff do.
     """
     found: set[str] = set()
     folders, looked = [""], 0
@@ -2021,13 +2058,16 @@ def git_starts(folder: Path) -> str | None:
         looked += 1
         if looked > _MOST_REPOSITORIES:
             return "settings of too many repositories to read"
+        # Before git starts, which opens such a path at once.
+        if elsewhere := _git_elsewhere(name, folder):
+            return _printable(elsewhere)
         try:
             listed = _git_prints("config --show-scope --list -z", folder, name, until)
-            files = _git_prints("ls-files --stage -z :/", folder, name, until)
+            tracked = _git_prints("ls-files --stage -z :/", folder, name, until)
         except ToolError:
             return "settings that could not be read in time"
         except OSError:
-            listed = files = ""  # no git, or no such folder
+            listed = tracked = ""  # no git, or no such folder
         if not listed and not _bash_has_git(folder):
             return None  # so the command cannot run either
         settings = listed.split("\0")
@@ -2042,9 +2082,11 @@ def git_starts(folder: Path) -> str | None:
             key, _, value = setting.partition("\n")
             if key == "core.worktree" and _is_work_tree(folder, name, until):
                 continue
-            if not (_GIT_HARMLESS.fullmatch(key) or _GIT_LFS.fullmatch(setting)):
+            if not (
+                _GIT_HARMLESS.fullmatch(key) or _GIT_HARMLESS_VALUE.fullmatch(setting)
+            ):
                 found.add(_printable(f"{key}={value}"))
-        for file in files.split("\0"):
+        for file in tracked.split("\0"):
             if file.startswith("160000 "):
                 path = file.partition("\t")[2]
                 # The second: it takes a folder around it for its repository.
@@ -2053,7 +2095,203 @@ def git_starts(folder: Path) -> str | None:
                 ):
                     return "settings that could not be read"
                 folders.append(f"{name}/{path}".lstrip("/"))
+        # Not with a setting that is asked about anyway: git could open what it names.
+        if files and not found:
+            if elsewhere := _git_elsewhere_inside(folder / name, tracked, until):
+                return _printable(elsewhere)
     return "; ".join(sorted(found)) or None
+
+
+# A path that a git setting names: another file of settings, or the folder of the
+# project's files or of its branches. With quotes and `\\`, as it stands in the file.
+_GIT_PATH = re.compile(
+    r"(?:^|\])[ \t\r]*(?:path|worktree|refstorage)[ \t]*=[ \t]*"
+    r'((?:\\\r?\n|\\.|"(?:\\\r?\n|\\.|[^"\\\n])*"|[^"\\\n#;])*)',
+    re.IGNORECASE | re.MULTILINE,
+)
+_GIT_VALUE = re.compile(r'\\\r?\n|\\(.)|"')
+# What git takes off such a path: `%(prefix)/` is the folder it is installed in, but
+# before a whole path it is nothing, and the folder of the branches is an address.
+_GIT_BEFORE_PATH = re.compile(r"^(?:%\(prefix\)/|\w{2,}://)")
+# A name that git may read as another one than Python: with a byte that is no
+# character or that ends it, or from the folder that a drive is in. Or one in quotes
+# that is not plain.
+_GIT_UNSURE = re.compile(r'[\x00-\x1f\udc80-\udcff]|^[A-Za-z]:(?![\\/])|^"')
+_GIT_QUOTED = re.compile(r'"((?:[^"\\]|\\["\\])*)"')
+# How many files that others name are looked into.
+_MOST_GIT_FILES = 50
+
+
+def _git_elsewhere(name: str, folder: Path) -> str | None:
+    """What git would open on another computer for the repository in a folder's
+    folder, by the text of its files, or None. `.git` can be a file that names the
+    repository's folder, and the files in that name more."""
+    if not _WINDOWS or bash_launcher().wsl:
+        return None
+    # Each file or folder to look into, with what it is.
+    to_look: list[tuple[str, Path]] = []
+    for top in (folder / name, *(() if name else folder.parents)):
+        to_look += [("link", top / ".git"), ("repository", top / ".git")]
+        if (top / "HEAD").is_file():
+            to_look.append(("repository", top))
+    followed: set[tuple[str, Path]] = set()
+    while to_look:
+        kind, path = to_look.pop()
+        if kind == "repository":
+            if path.is_dir():
+                alternates = path / "objects" / "info" / "alternates"
+                to_look += [("common", path / "commondir"), ("store", alternates)]
+                to_look += [("config", path / "config")]
+                to_look += [("config", path / "config.worktree")]
+                # Those of its other work trees, whose branches git reads too.
+                to_look += [("repository", tree) for tree in path.glob("worktrees/*")]
+            continue
+        # A list of other stores is in a store, at info/alternates.
+        base = path.parent.parent if kind == "store" else path.parent
+        for named in _git_names(kind, path):
+            if _GIT_UNSURE.search(named):
+                return f"a path that may be on another computer, {named}"
+            if kind == "config":  # in the other files ~ is a folder's name
+                named = _GIT_BEFORE_PATH.sub("", os.path.expanduser(named))
+            there = other_computer(named, folder) if computer_named(named) else None
+            if there or out_of_share(named, str(base)):
+                return f"a path on another computer, {named}"
+            leads_to = Path(os.path.normpath(base / named))
+            if kind == "store":
+                leads_to = leads_to / "info" / "alternates"
+            after = (kind if kind in ("store", "config") else "repository", leads_to)
+            if after in followed:
+                continue
+            followed.add(after)
+            if len(followed) > _MOST_GIT_FILES:
+                return "more files that name others than were looked into"
+            to_look.append(after)
+    return None
+
+
+def _git_names(kind: str, path: Path) -> list[str]:
+    """The paths that one of a repository's files names."""
+    try:
+        if not path.is_file():
+            return []
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
+    except OSError:
+        return []
+    if kind == "config":
+        values = (
+            m[1].strip(" \t\r") for m in _GIT_PATH.finditer(text.lstrip("\ufeff"))
+        )
+        return [_GIT_VALUE.sub(lambda m: m[1] or "", v) for v in values if v]
+    if kind == "store":
+        lines = [line.rstrip("\r") for line in text.split("\n")]
+        return [
+            _GIT_VALUE.sub(lambda m: m[1] or "", x) if _GIT_QUOTED.fullmatch(x) else x
+            for x in lines
+            if x and not x.startswith("#")
+        ]
+    if kind == "link":
+        if not text.startswith("gitdir: "):
+            return []
+        text = text.removeprefix("gitdir: ")
+    return [name] if (name := text.rstrip("\r\n")) else []
+
+
+def _git_elsewhere_inside(folder: Path, tracked: str, until: float) -> str | None:
+    """As _git_elsewhere, for the folders of a repository that hold no file of it:
+    `git status` looks whether each is a repository too, but for the ignored ones.
+    tracked: what `git ls-files --stage -z` prints in that folder."""
+    if not _WINDOWS or bash_launcher().wsl:
+        return None
+    too_many = "more folders than could be looked into in time"
+    try:
+        said = _git_prints(
+            "rev-parse --is-inside-work-tree --show-cdup", folder, "", until
+        )
+        if not said.startswith("true\n"):
+            return None  # so the command has no files to look at either
+        top = os.path.normpath(folder / said.removeprefix("true\n").strip("\n"))
+        known, modules = {top}, set()
+        for file in filter(None, tracked.split("\0")):
+            mode, _, name = file.partition("\t")
+            path = os.path.normpath(folder / _GIT_ODD_BYTE.sub(_as_git_names_it, name))
+            if mode.startswith("160000"):
+                modules.add(path)
+            # Where a file of the project should be git looks in any case.
+            elif os.path.lexists(os.path.join(path, ".git")):
+                if found := _git_elsewhere(os.path.relpath(path, top), Path(top)):
+                    return found
+            while (path := os.path.dirname(path)) not in known and len(path) > len(top):
+                known.add(path)
+        to_list = list(known)
+        while to_list:
+            inside: dict[str, str] = {}
+            for path in to_list:
+                if time.monotonic() > until:
+                    return too_many
+                for one in _folders_in(path):
+                    if one not in known and one not in modules:
+                        name = os.path.relpath(one, top).replace("\\", "/")
+                        inside[name] = one
+            for name in _git_ignores(Path(top), list(inside), until):
+                inside.pop(name, None)
+            for name, path in inside.items():
+                if os.path.lexists(os.path.join(path, ".git")):
+                    if len(path) > _LONGEST_FOLDER:
+                        return f"a repository too far down to look into, {name}"
+                    if found := _git_elsewhere(name, Path(top)):
+                        return found
+            to_list = list(inside.values())
+    except (subprocess.TimeoutExpired, ToolError):
+        return too_many
+    except OSError:
+        return "settings that could not be read"
+    return None
+
+
+# A byte of a file's name that is no character, and the longest path of a folder whose
+# .git Windows lets every program look into: git can be told to go further.
+_GIT_ODD_BYTE = re.compile(r"[\udc80-\udcff]")
+_LONGEST_FOLDER = 200
+
+
+def _as_git_names_it(odd: re.Match[str]) -> str:
+    """What git for Windows makes of such a byte in the name of a file."""
+    byte = ord(odd[0]) - 0xDC00
+    return chr(byte) if byte >= 0xA0 else f"{byte:02x}"
+
+
+def _folders_in(path: str) -> list[str]:
+    """The folders in a folder but .git, and no links."""
+    try:
+        with os.scandir(path) as entries:
+            return [
+                entry.path
+                for entry in entries
+                if entry.name != ".git"  # git can take .GIT for any folder
+                and entry.is_dir(follow_symlinks=False)
+                and not entry.is_junction()
+            ]
+    except (OSError, ValueError):  # gone, not the user's, or no name for Windows
+        if len(path) > _LONGEST_FOLDER:
+            raise OSError(errno.ENAMETOOLONG, "may be too long") from None
+        return []
+
+
+def _git_ignores(top: Path, names: list[str], until: float) -> list[str]:
+    """Which of these folders the repository ignores. Git opens none of them here."""
+    git = shutil.which("git")
+    if not names or not git:
+        return []
+    done = subprocess.run(
+        [git, "-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
+        cwd=top,
+        env=users_environment(),
+        input="\0".join(names).encode("utf-8", "replace"),
+        capture_output=True,
+        timeout=max(until - time.monotonic(), 0.1),
+        check=False,
+    )
+    return done.stdout.decode("utf-8", "replace").split("\0")
 
 
 def _is_work_tree(folder: Path, name: str, until: float) -> bool:
@@ -2170,15 +2408,126 @@ def _computer_in_word(word: str, colon: bool, cwd: Path | None) -> str | None:
     word = word.lstrip("<")
     if _FOLDER_BASH_IS_IN.match(word) or _WINDOWS_NAMES.search(word.replace("\\", "/")):
         return word
+    # A path that only says where it is from the working folder, as `../../x`.
+    for one in (word, word.partition("=")[2]):
+        if one.startswith("~/"):  # bash fills that in
+            if found := out_of_share(one[2:], os.path.expanduser("~")):
+                return found
+    option = _OPTION_BEFORE_PATH.match(word)
+    relative = [word[option.end() :] if option else word]
+    if not option:
+        relative += [word.partition("=")[2], word.partition("@")[2]]
+    if colon:
+        # The `..` of a range, as in `git log HEAD^..`, is no path.
+        relative += [one for one in re.split(r"[:;)!^]", word)[1:] if one != ".."]
+    for one in relative:
+        if found := out_of_share(one, str(cwd or "")):
+            return found
     for begins in _COMPUTER_BEGINS.finditer(word):
         before = word[: begins.start()]
         if before.endswith((":", ";", ")", "!", "^")):
             path = colon
         else:
-            path = not before or before.startswith("-") or before.endswith("=")
+            # After a @ it is the file that curl sends: `-d @//HOST/x`.
+            path = not before or before.startswith("-") or before.endswith(("=", "@"))
         if path and (found := other_computer(word[begins.start() :], cwd)):
             return found
     return None
+
+
+def _computer_in_address(word: str, cwd: Path | None) -> str | None:
+    """The other computer in a file:// address, as `git clone file://HOST/x` has
+    it, or None. file:///C:/x and file://C:/x are here; file:////HOST/x is not. The
+    whole word for one with more addresses than a command needs."""
+    for count, begins in enumerate(_FILE_ADDRESS.finditer(word)):
+        if count == 50:
+            return word
+        path = unquote(word[begins.end() :][:_LONGEST_PATH])
+        # What is left of it once the `..` are taken out may be after any of them.
+        rests = (path[m.end() :][:300] for m in _DOTS_BEFORE_SLASHES.finditer(path))
+        for rest in (path, *rests):
+            name = rest.lstrip("\\/")
+            slashes = rest.removesuffix(name)
+            if slashes in ("/", "///") or re.match(r"[A-Za-z]:", name):
+                continue
+            if found := other_computer(f"//{name}", cwd):
+                return found
+    return None
+
+
+def _curl_may_open_a_file(word: str) -> bool:
+    """Whether a word with braces or brackets may be a file's address to curl, which
+    makes one address of each choice in them. In `{"a":{"b":1}}` none is."""
+    for address in _CURL_ADDRESS.finditer(word):
+        scheme, rest = address[1].lower(), address[2]
+        if scheme == "file":
+            if re.search(r"[{}\[\]]", rest):
+                return True
+        elif re.search(r"[{\[]", scheme):
+            letters = iter(scheme)
+            if "-" in scheme or all(letter in letters for letter in "file"):
+                return True
+    return False
+
+
+def _computer_in_sed(script: str, cwd: Path | None) -> str | None:
+    """The other computer whose file a sed script reads or writes, as in
+    `r //HOST/share/x`, or None."""
+    if replaces := _SED_REPLACES.match(script):
+        # In brackets, as in `s/[/]r //`, a slash ends nothing for sed, so with one
+        # it has to be the whole script.
+        whole = replaces.end() == len(script) and "[" not in script[: replaces.start(1)]
+        if whole or "[" not in script:
+            script = script[replaces.end() :]
+    for begins in _SED_FILE.finditer(script):
+        path = script[begins.end() :][:_LONGEST_PATH]
+        if found := other_computer(path, cwd):
+            return found
+        if _WINDOWS_NAMES.match(path.replace("\\", "/")):
+            return path
+    return None
+
+
+def _is_searched_for(words: list[str], at: int) -> bool:
+    """Whether the // at a place in a command is text: to echo, or what grep and
+    rg search for, as in `grep -c // a.js`. In `grep -r x //` it is a folder."""
+    program = words[0]
+    if program not in ("grep", "rg"):
+        return program == "echo"
+    value = False  # whether the option before a word takes it
+    for index, word in enumerate(words[1:], 1):
+        if value:
+            value = False
+            if index == at:
+                return False
+        elif _SEARCH_VALUE[program].fullmatch(word):
+            value = True
+        elif not word.startswith("-"):
+            if index < at:
+                return False  # this is what it searches for
+        elif not (
+            _SEARCH_OPTION.fullmatch(word)
+            or _OWN_SEARCH_OPTION[program].fullmatch(word)
+            or (index == at - 1 and _BEFORE_A_PATTERN.fullmatch(word))
+        ):
+            return False
+    return True
+
+
+def _list_among_files(words: list[str], cwd: Path | None) -> str | None:
+    """A file here whose name a wildcard of the command makes an option that
+    reads the names of files from a list, as --files0-from=x does of `wc *`."""
+    options = _NAME_LISTS.get(words[0], ()) if words else ()
+    if not options or not any(map(_may_become_an_option, words[1:])):
+        return None
+    try:
+        names = os.listdir(cwd or Path.cwd())
+    except OSError:
+        return None
+    return next(
+        (n for n in sorted(names) if any(_is_unsafe_option(n, o) for o in options)),
+        None,
+    )
 
 
 def mark_wildcards(command: str) -> str:

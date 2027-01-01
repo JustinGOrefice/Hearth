@@ -27,12 +27,15 @@ from __future__ import annotations
 import base64
 import contextlib
 import math
+import os
 import re
 import struct
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
+
+from .computers import other_computer
 
 # A sanity limit, not the model's. Ollama took a 36 MB PNG at 4000 by 3000
 # pixels; a phone's photo is 3 to 12 MB.
@@ -380,24 +383,51 @@ def starts_with_a_file(text: str, cwd: Path, wsl: bool = False) -> bool:
     WSL.
     """
     word, _ = split_path(text)
-    return "/" in word[1:] and _a_file(word, cwd, wsl) is not None
+    return "/" in word[1:] and (
+        _elsewhere(word, cwd) or _a_file(word, cwd, wsl) is not None
+    )
 
 
 def as_path(word: str, cwd: Path, wsl: bool = False) -> Path:
     """The path a word names, as image_paths reads it."""
     if word.startswith("file://"):
-        # On Windows, file:///C:/a.png is C:\a.png, without the first slash.
-        word = url2pathname(urlsplit(word).path)
+        # On Windows, file:///C:/a.png is C:\a.png, without the first slash, and
+        # file://nas/share/a.png is \\nas\share\a.png.
+        host, path = urlsplit(word)[1:3]
+        there = os.name == "nt" and re.fullmatch(r"(?!localhost$)[^:]+", host)
+        word = f"//{host}{unquote(path)}" if there else url2pathname(path)
     elif wsl and (windows := _WINDOWS_PATH.match(word)):
         drive, rest = windows.groups()
         word = f"/mnt/{drive.lower()}/" + rest.replace("\\", "/")
     else:
         word = word.replace("\\ ", " ")
-    path = Path(word).expanduser()
-    return path if path.is_absolute() else cwd / path
+    named = Path(word).expanduser()
+    return named if named.is_absolute() else cwd / named
+
+
+def images_elsewhere(text: str, cwd: Path) -> list[str]:
+    """The images on another computer that a message names, as it names them.
+    image_paths leaves them out: only to ask whether one is there makes Windows
+    connect to that computer, and text that was pasted can name any."""
+    words = (next(filter(None, match.groups())) for match in _WORD.finditer(text))
+    names = (word.rstrip(".,;:!?)") for word in words)
+    return [
+        name
+        for name in dict.fromkeys(names)
+        if name.lower().endswith(SUFFIXES) and _elsewhere(name, cwd)
+    ]
+
+
+def _elsewhere(word: str, cwd: Path) -> bool:
+    try:  # not joined to cwd, so that it is seen where a `..` leads
+        return other_computer(str(as_path(word, Path())), cwd) is not None
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _a_file(word: str, cwd: Path, wsl: bool) -> Path | None:
+    if _elsewhere(word, cwd):
+        return None
     try:
         path = as_path(word, cwd, wsl)
         return path.resolve() if path.is_file() else None

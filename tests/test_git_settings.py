@@ -505,7 +505,7 @@ def test_always_covers_the_settings_it_was_answered_for(
 def test_other_commands_do_not_look(
     command: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(tools, "git_starts", lambda folder: pytest.fail("looked"))
+    monkeypatch.setattr(tools, "git_starts", lambda *args: pytest.fail("looked"))
     assert PermissionPolicy("readonly").check(bash, {"command": command}).allowed
 
 
@@ -523,6 +523,160 @@ def test_git_is_found_wherever_it_stands(
 ) -> None:
     printed(listing("diff.external=x"))
     assert not PermissionPolicy("readonly").check(bash, {"command": command}).allowed
+
+
+@pytest.fixture
+def elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A folder here that counts as one on another computer, so that git can run."""
+
+    def named(path: str, cwd: Path | None = None) -> str | None:
+        return "nas" if "elsewhere" in path else None
+
+    if tools.bash_launcher().wsl:
+        pytest.skip("//HOST/share is a folder of Linux to this git")
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    monkeypatch.setattr(tools, "computer_named", named)
+    monkeypatch.setattr(tools, "other_computer", named)
+    return (tmp_path / "elsewhere" / "x").as_posix()
+
+
+def leads_to(folder: Path, there: str, how: str) -> None:
+    """Make a folder a repository that is, or has its branches, somewhere else."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "f.txt").write_text("f\n")
+    if how == "gitdir":
+        (folder / ".git").write_text(f"gitdir: {there}\n")
+        return
+    for name in ("refs", "objects"):
+        (folder / ".git" / name).mkdir(parents=True)
+    (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (folder / ".git" / "commondir").write_text(f"{there}\n")
+
+
+@pytest.mark.parametrize("how", ["gitdir", "commondir"])
+@pytest.mark.parametrize("inside", ["sub", "a/b/c", "d/new", "a.txt"])
+def test_a_folder_in_the_project_can_be_a_repository_elsewhere(
+    project: Path, elsewhere: str, inside: str, how: str
+) -> None:
+    (project / "d").mkdir()
+    (project / "d" / "b.txt").write_text("b\n")
+    git(project, "add", "d")
+    if inside == "a.txt":
+        (project / inside).unlink()
+    leads_to(project / inside, elsewhere, how)
+    for folder in (project, project / "d"):
+        for command in ("git status", "git diff", "ls; git status --short"):
+            allowed, why = decide(folder, command)
+            assert not allowed and "a path on another computer" in why
+        assert decide(folder, "git log --oneline")[0]
+    if how == "commondir":  # git does look there, so that this test shows something
+        assert "elsewhere" in run(project, "git status 2>&1")
+
+
+@pytest.mark.parametrize(
+    ("tracked", "folder"),
+    [
+        ("Data.txt", "data.txt"),  # ignored under its name on the disk
+        ("d", "d"),  # both a file and a folder with files, as in a merge
+        ("Dat\udce9.txt", "Dat\u00e9.txt"),
+        ("Dat\udc85.txt", "Dat85.txt"),
+    ],
+)
+def test_a_folder_where_a_file_of_the_project_should_be(
+    project: Path, elsewhere: str, tracked: str, folder: str
+) -> None:
+    (project / ".gitignore").write_text("data.txt/\nDat*.txt/\n")
+    leads_to(project / folder, elsewhere, "commondir")
+    (project / "d").mkdir(exist_ok=True)
+    (project / "d" / "b.txt").write_text("b\n")
+    files = [f"100644 {'1' * 40} 2\t{tracked}", f"100644 {'1' * 40} 3\td/b.txt", ""]
+    until = tools.time.monotonic() + 30
+    found = tools._git_elsewhere_inside(project, "\0".join(files), until)
+    if os.name == "nt" or tracked == folder:
+        assert found == f"a path on another computer, {elsewhere}"
+
+
+def test_a_folder_named_like_gits_own_is_looked_into(
+    project: Path, elsewhere: str
+) -> None:
+    git(project, "config", "core.ignorecase", "false")
+    leads_to(project / "sub" / ".GIT", elsewhere, "gitdir")
+    assert not decide(project, "git status")[0]
+
+
+def test_a_repository_far_down_asks(
+    project: Path, elsewhere: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "sub").mkdir()
+    git(project / "sub", "init", "-q")
+    assert decide(project, "git status") == (True, "")
+    monkeypatch.setattr(tools, "_LONGEST_FOLDER", 10)
+    assert "too far down" in decide(project, "git status")[1]
+    with pytest.raises(OSError, match="too long"):
+        tools._folders_in(str(project / "gone"))
+
+
+def test_git_does_not_look_into_these_folders(project: Path, elsewhere: str) -> None:
+    (project / ".gitignore").write_text("ignored/\n")
+    (project / "d").mkdir()
+    (project / "d" / "b.txt").write_text("b\n")
+    git(project, "add", ".")
+    leads_to(project / "ignored" / "deep", elsewhere, "commondir")
+    leads_to(project / "d", elsewhere, "commondir")
+    assert "elsewhere" not in run(project, "git status 2>&1")
+    assert decide(project, "git status") == (True, "")
+    assert not decide(project, "git status --ignored")[0]
+
+
+def test_an_ordinary_repository_in_the_project_costs_no_question(
+    project: Path, elsewhere: str
+) -> None:
+    (project / "tool" / "src").mkdir(parents=True)
+    git(project / "tool", "init", "-q")
+    git(project, "worktree", "add", "-q", "tree")
+    for folder in (project, project / "tool", project / "tree"):
+        for command in ("git status", "git diff", "git branch -v", "git remote -v"):
+            assert decide(folder, command) == (True, "")
+
+
+def test_outside_a_repository_no_folder_is_looked_into(
+    tmp_path: Path, elsewhere: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr(tools, "_folders_in", lambda path: pytest.fail("looked"))
+    (tmp_path / "plain").mkdir()
+    assert decide(tmp_path / "plain", "git status") == (True, "")
+
+
+def test_too_many_folders_to_look_into_ask(
+    project: Path, elsewhere: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = tools.time.monotonic
+
+    def slow(path: str) -> list[str]:
+        monkeypatch.setattr(tools.time, "monotonic", lambda: now() + 99)
+        return [str(project / "more")]
+
+    monkeypatch.setattr(tools, "_folders_in", slow)
+    monkeypatch.setattr(tools, "_git_ignores", lambda *args: [])
+    allowed, why = decide(project, "git status")
+    assert not allowed and "more folders than could be looked into" in why
+
+
+@pytest.mark.parametrize(
+    ("value", "harmless"),
+    [
+        ("files", True),
+        ("reftable", True),
+        ("files:////nas/share/x", False),
+        ("reftable://x", False),
+    ],
+)
+def test_where_the_branches_are_kept_can_be_an_address(
+    value: str, harmless: bool, printed: Callable[..., None]
+) -> None:
+    printed(listing(f"extensions.refstorage={value}"))
+    assert decide(Path.cwd(), "git log")[0] is harmless
 
 
 def test_the_manual_opens_a_browser_on_windows() -> None:

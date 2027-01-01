@@ -67,6 +67,7 @@ from .images import (
     describe,
     image_paths,
     image_readers,
+    images_elsewhere,
     over_half,
     read_image,
     reads_images,
@@ -2152,6 +2153,15 @@ def attach_named(
             ui.info(attach_image(path, agent, client, pending, switch))
         except ImageError as exc:
             ui.warn(f"{exc} The message goes without it.")
+    attached = [Path(image["path"]) for image in pending]
+    for name in images_elsewhere(text, agent.ctx.cwd):
+        if as_path(name, agent.ctx.cwd) in attached:
+            continue
+        ui.warn(
+            f"{name} is on another computer, so it was not opened."
+            # `hearth -p` has no commands.
+            + (" In a chat, /image PATH attaches it." if agent.reads_images else "")
+        )
 
 
 def handle_command(
