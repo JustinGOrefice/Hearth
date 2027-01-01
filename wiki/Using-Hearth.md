@@ -236,7 +236,7 @@ Git Bash used to get one backslash where a command has two in a row, and nothing
 that came after about 8,190 characters: a long file written with `cat > file` was
 cut off, with no more than a warning (#409). Now it gets the whole command. In
 WSL, started from Windows, a command can have about 32,000 characters, and on
-Linux itself about 131,000. A single quote in it counts as 7 of them in WSL, and as 5
+Linux itself about 131,000. Each single quote counts as 7 characters in WSL, and as 5
 on Linux. The model is told when a longer one did not run, and to use
 `write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
 another charset, such as `en_US`, Git Bash is started with `en_US.UTF-8`, so that it
