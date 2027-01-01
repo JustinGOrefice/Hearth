@@ -127,6 +127,7 @@ def build_system_prompt(
     voice: bool = False,
     combat: bool = False,
     project_tokens: int | None = None,
+    project_folder: Path | None = None,
 ) -> str:
     """pythons: the commands that run Python in bash (see tools.bash_pythons).
 
@@ -143,6 +144,8 @@ def build_system_prompt(
     combat: whether replies swear, joke and roast the user.
     project_tokens: the most tokens that the project's instructions may take,
     for a server that reads only so many of a prompt (Agent.system_prompt).
+    project_folder: where those are read, if not in cwd, which a `cd` of
+    the model's may have moved to someone else's folder (#496).
     """
     now = now or datetime.now()
     system = "Linux (WSL2 on Windows)" if is_wsl() else platform.system()
@@ -193,7 +196,7 @@ def build_system_prompt(
     ]
     if notes:
         sections.append("How to use the MCP servers:\n" + "\n".join(notes))
-    if project := read_project_instructions(cwd, project_tokens):
+    if project := read_project_instructions(project_folder or cwd, project_tokens):
         name, text = project
         if text:
             sections.append(PROJECT_HEADING.format(name=name) + text)
@@ -208,13 +211,13 @@ def build_system_prompt(
 
 
 def read_project_instructions(
-    cwd: Path, most: int | None = None
+    folder: Path, most: int | None = None
 ) -> tuple[str, str] | None:
     """The name and the text of the project's instructions. most: the tokens
     that their section may take. The text is cut to that, and is "" where there
     is no room for LEAST_PROJECT of it."""
     for name in PROJECT_FILES:
-        if text := read_limited(cwd / name, PROJECT_LIMIT):
+        if text := read_limited(folder / name, PROJECT_LIMIT):
             heading = PROJECT_HEADING.format(name=name)
             if most is None or text_tokens(heading + text) <= most:
                 return name, text

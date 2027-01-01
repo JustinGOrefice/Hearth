@@ -1036,6 +1036,8 @@ class Agent:
     client: ChatModel
     settings: Settings
     policy: PermissionPolicy
+    # The folder Hearth works in for the user, whose project instructions the
+    # model gets. A `cd` of the model's moves only ctx.cwd.
     cwd: Path
     ui: AgentUI = field(default_factory=AgentUI)
     # Left empty, the default tools for the settings (web_search with a
@@ -1162,8 +1164,9 @@ class Agent:
     def __post_init__(self) -> None:
         if not self.tools:
             self.tools = default_tools(self.settings.search_url)
+        self.cwd = self.cwd.resolve()
         self.ctx = ToolContext(
-            cwd=self.cwd.resolve(),
+            cwd=self.cwd,
             memory_path=self.settings.memory_path,
             reminders_path=self.settings.reminders_path,
             output_limit=self.settings.tool_output_chars,
@@ -1790,8 +1793,8 @@ class Agent:
     def project_cut(self) -> tuple[str, int] | None:
         """The name of the project's instructions and how many characters of
         them the model gets, where a prompt limit cuts them (system_prompt)."""
-        sent = read_project_instructions(self.ctx.cwd, self._project_room())
-        if sent is None or sent == read_project_instructions(self.ctx.cwd):
+        sent = read_project_instructions(self.cwd, self._project_room())
+        if sent is None or sent == read_project_instructions(self.cwd):
             return None
         name, text = sent
         return name, len(text.removesuffix(TRUNCATED))
@@ -1813,6 +1816,7 @@ class Agent:
             voice=self.settings.voice,
             combat=self.settings.combat,
             project_tokens=project_tokens,
+            project_folder=self.cwd,
         )
 
     def _complete(

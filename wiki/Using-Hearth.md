@@ -59,7 +59,8 @@ model you have now, which can be another one. Old turns are trimmed to the
 context budget as in any long conversation. One started in another folder
 moves Hearth to that folder, since its paths are relative to it, and says
 so; one whose folder is gone is not resumed. `/reset` starts a new
-conversation and keeps the old one saved.
+conversation and keeps the old one saved. The new one counts as started in the
+same folder as the old one, also after a `cd`, so `hearth -c` finds it there.
 
 - **Where.** In `~/.hearth/sessions` (under `HEARTH_HOME`), a JSON file per
   conversation. Only the newest 100 are kept.
@@ -449,8 +450,10 @@ or coding in `auto` mode would ask after every page read. `hearth serve`
 has nobody to ask, and refuses such a call, saying why. See [After someone
 else's text](MCP-Servers#after-someone-elses-text).
 
-**Project instructions.** If the working folder has a `HEARTH.md`,
-`AGENTS.md` or `CLAUDE.md`, the first one found goes into the system prompt.
+**Project instructions.** If the folder Hearth was started in (or `--cwd`) has a
+`HEARTH.md`, `AGENTS.md` or `CLAUDE.md`, the first one found goes into the system
+prompt. When the model runs `cd` to another folder, that folder's file is not
+used (#496). A resumed conversation has the file of the folder it was started in.
 It is read as UTF-8, or as UTF-16 when it starts with a byte order mark.
 Only its first 4,000 characters are used, and fewer on the NPU when there is no
 room for them (see [Running on the NPU](Running-on-the-NPU)).
