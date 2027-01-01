@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import concurrent.futures
 import contextlib
 import dataclasses
 import difflib
@@ -19,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -1348,16 +1350,24 @@ def check_prompt_limit(client: ChatClient, settings: Settings, ui: TerminalUI) -
     )
 
 
-def load_model(client: ChatClient, settings: Settings, ui: TerminalUI) -> None:
+def load_model(
+    client: ChatClient, settings: Settings, ui: TerminalUI, least: int = 0
+) -> None:
     """Have the server load the model with room for Hearth's budget.
 
     Left to choose, Lemonade fits the window to the memory free at load time:
     31,535 tokens one day and 9,007 the next on the same machine. A model
     already loaded with enough room is left alone, as loading it again takes a
     while, unless it lacks the other options Hearth loads it with (a GGUF
-    model's chat template, #349); then it keeps the bigger window.
+    model's chat template, #349); then it keeps the bigger window. least: a
+    window to ask for where Hearth's own need is smaller.
     """
-    needed = context_window(settings)
+    needed = max(context_window(settings), least)
+    if isinstance(client, OllamaClient):
+        # connect() set it before the MCP servers' tools were counted. Each
+        # request asks for it, and Ollama loads the model again for another
+        # window than it has, also when it is not loaded here (#396).
+        client.num_ctx = needed
     try:
         window = client.loaded_window(settings.model)
         if window < needed or not client.loaded_as_hearth_loads(settings.model):
@@ -1430,27 +1440,73 @@ def stopped_note(model: str) -> str:
     )
 
 
-def load_or_warn(client: ChatClient, settings: Settings, ui: TerminalUI) -> int | None:
+def load_or_warn(
+    client: ChatClient, settings: Settings, ui: TerminalUI, least: int = 0
+) -> int | None:
     """load_model, then return the window; if the load fails, carry on without.
 
     None when it failed and the server has no such model. The list is asked only
     then: Lemonade downloads a model it knows as it loads it.
     """
     try:
-        load_model(client, settings, ui)
+        load_model(client, settings, ui, least)
     except ServerError as exc:
         if note := not_there_note(client, settings.model):
             ui.error(f"Could not load {settings.model}: {exc}\n{note}")
             return None
+        then = (
+            "Each message asks for it again with that window."
+            if isinstance(client, OllamaClient)
+            else f"{client.name} will choose the window when the model loads."
+        )
         ui.error(
             f"Could not load {settings.model} with a context window of "
-            f"{context_window(settings):,} tokens: {exc}\n{client.name} will choose the "
-            "window when the model loads. `hearth --doctor` checks it."
+            f"{max(context_window(settings), least):,} tokens: {exc}\n{then} "
+            "`hearth --doctor` checks it."
         )
     else:
         if warning := on_cpu_warning(client, settings):
             ui.warn(warning)
     return context_length(client, settings.model)
+
+
+def load_for_editors(client: ChatClient, settings: Settings, ui: TerminalUI) -> int:
+    """load_or_warn for `hearth serve`, with the window the user set in Lemonade
+    where that is bigger: an editor's own requests are not cut to the budget.
+
+    It goes on whatever happens, as an editor may ask for another model. A name
+    that ends in a carriage return, set by a script with Windows' line endings,
+    can't even be asked for."""
+    window, least = None, 0
+    try:
+        with contextlib.suppress(ServerError):  # load_or_warn says it
+            least = client.set_window(settings.model)
+        window = load_or_warn(client, settings, ui, least)
+    except Exception as exc:  # noqa: BLE001
+        ui.error(f"Could not load {settings.model!r}: {exc}")
+    return window or context_length(client, settings.model)
+
+
+def until_ctrl_c[T](call: Callable[[], T]) -> T:
+    """What call gives, or KeyboardInterrupt as soon as Ctrl-C is pressed.
+
+    On Windows it does not wake a wait for a server's answer: pressed while a
+    model loads, it is seen once the model has loaded. So call runs on a
+    thread of its own. Ctrl-C leaves that running, so this is only for a
+    program that then ends.
+    """
+    result: concurrent.futures.Future[T] = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except BaseException as exc:  # noqa: BLE001 - raised where it is waited for
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    while not concurrent.futures.wait([result], timeout=0.1).done:
+        pass
+    return result.result()
 
 
 # MCP schemas past this many tokens get a warning at startup: on the NPU,
@@ -1762,7 +1818,8 @@ def serve(
     transport: httpx.BaseTransport | None = None,
     cwd: Path | None = None,
 ) -> int:
-    """Run the OpenAI-compatible server until Ctrl-C."""
+    """Load the model as the chat does, then run the OpenAI-compatible server
+    until Ctrl-C."""
     if cwd is not None and not cwd.is_dir():
         ui.error(f"{cwd} is not a folder.")
         return 1
@@ -1771,6 +1828,7 @@ def serve(
     except ServerError as exc:
         ui.error(str(exc))
         return 1
+    # Before the model loads: their tools' schemas count towards its window.
     bridge = open_mcp(settings, ui)
     with client, contextlib.ExitStack() as stack:
         stack.callback(close_mcp, bridge)
@@ -1781,13 +1839,23 @@ def serve(
                 settings,
                 log=ui.info,
                 cwd=cwd,
-                context_tokens=context_length(client, settings.model),
                 mcp=bridge,
             )
         except OSError as exc:
             ui.error(f"Cannot listen on {host}:{port}: {exc.strerror or exc}")
             return 1
         with server:
+            # It listens by now, so a port that is taken is found before the
+            # load, and a request sent during the load waits and is answered
+            # after it. Passed on at once, it could have Lemonade load the
+            # model first, with a window of its own choice (#396).
+            try:
+                server.context_tokens = until_ctrl_c(
+                    lambda: load_for_editors(client, settings, ui)
+                )
+            except KeyboardInterrupt:
+                ui.info("Stopped.")
+                return 0
             permissions = server.agent_mode
             if permissions == "readonly":
                 permissions += " (--mode auto lets it change files and run commands)"

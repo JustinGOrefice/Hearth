@@ -537,11 +537,13 @@ Less text in the conversation means less to read on every step:
   9,007 the next. So at start-up, and on `/model`, Hearth has Lemonade load
   the model with a window of `HEARTH_CONTEXT_BUDGET` + `HEARTH_MAX_TOKENS` +
   the tools' schemas (about 1,600 tokens for Hearth's own) + a margin of 768
-  (20,416 at the defaults, more with `HEARTH_SEARCH_URL` or MCP servers,
+  (about 20,400 at the defaults, more with `HEARTH_SEARCH_URL` or MCP servers,
   whose tools add to the schemas). A model already
-  loaded with at least that much is left as it is. A model that something
-  else loads, such as an editor through `hearth serve`, still gets
-  Lemonade's own choice. `hearth --doctor` loads the model the same way,
+  loaded with at least that much is left as it is. `hearth serve` loads its
+  model in the same way when it starts (#396), but with a larger window where
+  you set one in Lemonade. A model that something else
+  loads still gets Lemonade's own choice, such as another one that an editor
+  asks `hearth serve` for. `hearth --doctor` loads the model the same way,
   reports its window and fails when the window is too small, with the
   Lemonade setting to change: `lemonade config set ctx_size=20416` (or the
   window `hearth --doctor` asks for), then `lemonade unload`.

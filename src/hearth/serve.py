@@ -913,6 +913,9 @@ class ProxyServer(ThreadingHTTPServer):
     # On Windows this option lets a second server take a port that is in use,
     # and which of the two then gets a request is anyone's guess.
     allow_reuse_address = os.name != "nt"
+    # How many connections wait while `hearth serve` loads the model and takes
+    # none (#396). Of the usual 5, Windows refuses the sixth.
+    request_queue_size = 64
 
     def __init__(
         self,
