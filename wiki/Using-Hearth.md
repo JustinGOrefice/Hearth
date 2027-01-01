@@ -236,8 +236,9 @@ Git Bash used to get one backslash where a command has two in a row, and nothing
 that came after about 8,190 characters: a long file written with `cat > file` was
 cut off, with no more than a warning (#409). Now it gets the whole command. In
 WSL, started from Windows, a command can have about 32,000 characters, and on
-Linux itself about 131,000. The model is told when a longer one did not run, and to
-use `write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
+Linux itself about 131,000. A single quote in it counts as 7 of them in WSL, and as 5
+on Linux. The model is told when a longer one did not run, and to use
+`write_file` or several shorter commands instead. With a `LANG` or `LC_ALL` of
 another charset, such as `en_US`, Git Bash is started with `en_US.UTF-8`, so that it
 finds a file such as `Café.txt`. In WSL and on Linux, a command with a letter outside
 ASCII runs in `C.UTF-8` if the locale's charset is one such as GBK or Shift JIS: bash
@@ -335,6 +336,12 @@ exist, and to name a smaller folder. You see that too, in a line below the first
 the result (#466). A model that makes the same search again and again while it runs out
 of time is stopped after four, also when each finds a little more (#465). Files in the
 folder itself come first and those in hidden folders last, `AppData` on Windows too.
+
+**Commands that are not finished.** A heredoc without its closing `EOF`, or with
+an indented one, ends where the command does, and bash warns about it. It used to
+take in the lines that Hearth runs after each command, so these were in the file
+that `cat > notes.txt <<EOF` wrote, and the exit code and the folder were lost
+(#498). A `\` at the end of a command does nothing.
 
 **Long-running and background commands.** A `bash` call returns as soon as
 bash itself exits. A background job it starts, such as `npm run dev &`, keeps

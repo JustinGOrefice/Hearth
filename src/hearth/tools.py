@@ -1718,18 +1718,21 @@ class BashTool(Tool):
 
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
-        # The command is read twice: as written, and with its quoting taken
-        # off. The patterns expect a path as bash sees it, so `of="/dev/sda"`,
-        # `> '/dev/sda'` and `of=/dev/"sda"` got past them, and in auto mode
-        # nothing else stood in the way (#156). Taking the quoting off is plain
-        # text removal, so unlike parsing the command it cannot fail.
-        bare = _QUOTING.sub("", command)
-        if any(
-            p.search(text) for p in BLOCKED_COMMANDS for text in (command, bare)
-        ) or (
+        script = f"{command}\n"  # as run() gives it to bash
+        # In Git Bash a backslash joins two lines also when a \r is between them.
+        unix = script.replace("\r\n", "\n")
+        # The command is read three times: as written, with its quoting taken
+        # off, and with its lines joined. The patterns expect a path as bash sees
+        # it, so `of="/dev/sda"`, `> '/dev/sda'` and `of=/dev/"sda"` got past
+        # them, and in auto mode nothing else stood in the way (#156). Taking the
+        # quoting off is plain text removal, so unlike parsing the command it
+        # cannot fail.
+        bare = _QUOTING.sub("", script)
+        texts = {script, bare, unix.replace("\\\n", "")}
+        if any(p.search(text) for p in BLOCKED_COMMANDS for text in texts) or (
             (
-                _removes_everything(command + "\n")  # as run() gives it to bash
-                or _FORMATS_DISK.search(command)
+                any(map(_removes_everything, {script, unix}))
+                or _FORMATS_DISK.search(script)
                 or _FORMATS_DISK.search(bare)
             )
             # Split in quotes too, as before #411, so that no more is let through.
@@ -1747,10 +1750,14 @@ class BashTool(Tool):
         marker = f"__HEARTH_CWD_{uuid.uuid4().hex}__"
         # With Python's own charset another one, bash gets the command in that.
         sent_as_utf8 = sys.getfilesystemencoding() == "utf-8"
+        # In quotes, so that what it leaves open, such as a heredoc, ends with it and
+        # takes in none of the lines after it (#498). The line break is for a \ at
+        # its end, which would be a word of its own without one.
+        quoted = shlex.quote(f"{command}\n")
         script = (
             f"{_READ_AS_UTF8 if sent_as_utf8 and not command.isascii() else ''}"
             f"{_GIT_QUIET if self._reads_git(args) else ''}"
-            f"{command}\n__gf_status=$?\n"
+            f"eval -- {quoted}\n__gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
         argv, env = launcher.start(script)
