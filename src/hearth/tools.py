@@ -4214,6 +4214,53 @@ def _decoded_as(name: str, body: bytes, tag: bool = False) -> str | None:
 # to its own 30 s.
 _FETCH_MAX_BYTES = 2_000_000
 _FETCH_SECONDS = 60
+# What is inside a page's <script> and <style> tags is not counted towards
+# _FETCH_MAX_BYTES, so text after a long script is still reached (#452). No
+# more than this is downloaded all the same.
+_FETCH_MAX_DOWNLOAD = 10_000_000
+_SKIPPED_OPEN = re.compile(rb"<(script|style)\b[^>]*>", re.IGNORECASE)
+_SKIPPED_CLOSE = {
+    b"script": re.compile(rb"</script\s*>", re.IGNORECASE),
+    b"style": re.compile(rb"</style\s*>", re.IGNORECASE),
+}
+# A tag that is still open at the end of what has come may be the start of a
+# <script> tag. After this many bytes with no ">", it is taken as text.
+_OPEN_TAG_BYTES = 4096
+
+
+class _CountedBytes:
+    """How many bytes of an HTML page, read a piece at a time, count towards
+    _FETCH_MAX_BYTES: all but what is inside <script> and <style> (#452).
+
+    Each call goes on from where the last one stopped, so the whole page is
+    looked at once. What is not yet known to be a tag's start counts."""
+
+    def __init__(self) -> None:
+        self.done = 0  # looked at up to here
+        self.counted = 0  # of the bytes before done
+        self.inside: bytes | None = None  # b"script" or b"style"
+
+    def __call__(self, body: bytearray) -> int:
+        while True:
+            if self.inside is None:
+                found = _SKIPPED_OPEN.search(body, self.done)
+                if found is None:
+                    break
+                self.counted += found.end() - self.done
+                self.done, self.inside = found.end(), found[1].lower()
+            else:
+                found = _SKIPPED_CLOSE[self.inside].search(body, self.done)
+                if found is None:
+                    # Its end tag may have come in part.
+                    self.done = max(self.done, len(body) - 16)
+                    return self.counted
+                self.done, self.inside = found.start(), None
+        start = body.rfind(b"<", self.done)
+        if start == -1 or b">" in body[start:] or len(body) - start > _OPEN_TAG_BYTES:
+            start = len(body)
+        self.counted += start - self.done
+        self.done = start
+        return self.counted + len(body) - self.done
 
 
 class WebFetchTool(Tool):
@@ -4242,20 +4289,23 @@ class WebFetchTool(Tool):
                     raise ToolError(f"{url} returned HTTP {response.status_code}")
                 # Read the body a piece at a time, so a huge or endless one
                 # is cut off rather than read whole (#81).
+                html = "html" in response.headers.get("content-type", "")
+                counted = _CountedBytes() if html else len
                 deadline = time.monotonic() + _FETCH_SECONDS
                 body = bytearray()
                 for chunk in response.iter_bytes():
                     body += chunk
-                    if len(body) >= _FETCH_MAX_BYTES:
-                        del body[_FETCH_MAX_BYTES:]
-                        stopped = f"stopped reading after {_FETCH_MAX_BYTES:,} bytes"
+                    over = counted(body) - _FETCH_MAX_BYTES
+                    if over >= 0 or len(body) >= _FETCH_MAX_DOWNLOAD:
+                        # What is over the limit is at the end, as text.
+                        del body[min(len(body) - over, _FETCH_MAX_DOWNLOAD) :]
+                        stopped = f"stopped reading after {len(body):,} bytes"
                         break
                     if time.monotonic() > deadline:
                         stopped = f"stopped reading after {_FETCH_SECONDS} seconds"
                         break
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
-        html = "html" in response.headers.get("content-type", "")
         raw = _response_text(
             bytes(body), response.charset_encoding, html, cut=bool(stopped)
         )
