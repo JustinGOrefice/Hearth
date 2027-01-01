@@ -27,6 +27,7 @@ from typing import Any
 
 from . import reminders
 from .config import encode_text
+from .images import KEY as ATTACHED
 from .images import as_saved
 from .tools import as_named
 
@@ -252,9 +253,7 @@ def load(path: Path, wait: bool = True) -> Session:
         messages = data["messages"]
         todos = data.get("todos") or []
         short_ids = data.get("short_ids") or {}
-        if not isinstance(messages, list) or not all(
-            isinstance(m, dict) and isinstance(m.get("role"), str) for m in messages
-        ):
+        if not isinstance(messages, list) or not all(map(_is_message, messages)):
             raise TypeError("messages is not a list of messages")
         if not isinstance(todos, list) or not all(
             isinstance(t, dict) and isinstance(t.get("content"), str) for t in todos
@@ -297,6 +296,24 @@ def load(path: Path, wait: bool = True) -> Session:
     except (KeyError, TypeError, ValueError) as exc:
         what = f"{exc.args[0]} is missing" if isinstance(exc, KeyError) else str(exc)
         raise BrokenSession(path, f"it is not a Hearth conversation ({what})") from exc
+
+
+def _is_message(message: Any) -> bool:
+    """Whether turns can run with the message in the conversation (#516). It is
+    refused only for what every turn fails on, as the user cannot go on with a
+    conversation that does not load."""
+    if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+        return False
+    # Hearth writes a result as text. Chat Completions also has a list of parts.
+    if message["role"] == "tool" and not isinstance(message.get("content"), str | list):
+        return False
+    calls, images = message.get("tool_calls") or [], message.get(ATTACHED) or []
+    return (
+        isinstance(calls, list)
+        and isinstance(images, list)
+        and all(isinstance(each, dict) for each in [*calls, *images])
+        and all(isinstance(call.get("function") or {}, dict) for call in calls)
+    )
 
 
 def recent(folder: Path) -> tuple[list[Session], list[BrokenSession]]:
