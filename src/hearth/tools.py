@@ -78,7 +78,7 @@ _NAME_ENDS = r"""(?=$|[\s;|&()<>'"`}\],])"""
 # The whole disk or home folder, as rm is given it: /, ~, $HOME, Windows'
 # $USERPROFILE, or a drive of Windows, which is /c in Git Bash and /mnt/c in WSL.
 # The shell ends the word after it, or a wildcard takes all that is in it.
-# _home_as_tilde finds the home folder written out.
+# _home_path finds the home folder written out.
 _EVERYTHING = (
     r"""["']?(/+|(/mnt)?/[a-zA-Z]/*|[a-zA-Z]:[/\\]*|~/*"""
     r"""|\$(HOME|USERPROFILE)/*|\$\{(HOME|USERPROFILE)(:\?[^}]*)?\}/*)"""
@@ -157,8 +157,12 @@ _ASSIGNMENT = re.compile(r"\w+=[^(`]*")
 _RM_WORD = re.compile(r"(.*[({`!])?(?:[^({`!]*/)?rm")
 _RECURSIVE = re.compile(r"-([dfiIvPWx]*[rR]|-r[a-z]*\b)")
 _ALL_OF_IT = re.compile(_EVERYTHING)
-# What Windows' long form of C:\ has before it: \\?\C:\ (#409).
-_LONG_FORM = re.compile(r"//[?.]/+(?=[a-zA-Z]:)")
+# More names of a whole drive in Git Bash, whose programs read a backslash as a slash:
+# one alone, which `rm -rf build \\` with more names on the next line gives rm, and
+# Windows' long form of C:\, which is \\?\C:\ (#409).
+_DRIVE_IN_GIT_BASH = re.compile(
+    r"([/\\]+|[/\\]{2}[?.][/\\]+[a-zA-Z]:[/\\]*)\**",
+)
 # Commands that only keep or print a text they are given. In no other text may an
 # rm be what it is about: a shell, `python -c` and `ssh` run theirs.
 _KEEPS_TEXT = {
@@ -185,9 +189,12 @@ def _unquoted(word: str) -> str:
     return _QUOTES.sub(inside, word)
 
 
-def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
+def _texts_apart(
+    command: str, home: re.Pattern[str]
+) -> tuple[str, list[tuple[str, bool]]]:
     """A command with `_` for each text in it, a word with a space or the like or
-    a heredoc, and those texts, each with whether bash runs something in it."""
+    a heredoc, and those texts, each with whether bash runs something in it. A word
+    that begins with the home folder's path has `~` for it."""
     lines: dict[str, list[int]] = {}  # where they start, to find a heredoc's end
     at = 0
     for line in command.split("\n"):
@@ -208,6 +215,8 @@ def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
                 heredocs.append(part["closes"])
         elif part["word"]:
             word = _unquoted(part["word"])
+            if path := home.match(word):
+                word = f"~{word[path.end() :]}"
             if re.search(r"[\s;|&()<>]", word):
                 runs = _RUNS_INSIDE.search(re.sub(r"'[^']*'", "", part["word"]))
                 texts.append((word, runs is not None))
@@ -232,36 +241,39 @@ def _texts_apart(command: str) -> tuple[str, list[tuple[str, bool]]]:
     return "".join(plain) + command[at:], texts
 
 
-def _home_as_tilde(command: str) -> str:
-    """A command with `~` for the home folder, or a folder that holds it, where its
-    path is written out, in the way of any bash or of Windows."""
+def _home_path() -> re.Pattern[str]:
+    """What finds the home folder's path, or that of a folder that holds it, in the
+    way of any bash or of Windows, where no other name follows."""
     try:
         home = re.fullmatch(r"([a-zA-Z]:)?/+(.*[^/])", Path.home().as_posix())
     except RuntimeError:  # nobody can tell where it is
-        return command
-    if not home:  # a whole drive, which has names enough
-        return command
-    path = name = ""
-    for folder in reversed(home[2].split("/")):
-        # A space and the like may have a backslash before it.
-        folder = re.sub(r"(\\\W)", r"\\\\*\1", re.escape(folder))
-        name = name or folder
+        home = None
+    if not home:  # or it is a whole drive, which has names enough
+        return re.compile(r"(?!)")
+    # A space may have a backslash before it.
+    *above, name = re.escape(home[2]).replace(r"\ ", r"\\*\ ").split("/")
+    user = "(?-i:USER|USERNAME|LOGNAME)"  # /home/$USER is a usual way to write it
+    path = rf"[/\\]+(?:{name}|\${user}|\$\{{{user}\}})"
+    for folder in reversed(above):
         path = rf"[/\\]+{folder}(?:{path})?"
     start = r"(?<![/\\])"
     if home[1]:  # C:, /c or /mnt/c
         start = rf"(?:{home[1]}|{start}[/\\]+(?:mnt[/\\]+)?{home[1][0]})"
-    # With the next letters left as they are, /home/me2 is ~2, which is no such name.
-    return re.sub(rf"{start}{path}|~{name}", "~", command, flags=re.IGNORECASE)
+    return re.compile(rf"(?:{start}{path}|~{name})(?![/\\]*\w)", re.IGNORECASE)
 
 
 def _removes_everything(
-    command: str, about: bool = False, kept: bool = True, inside: int = 0
+    command: str,
+    home: re.Pattern[str],
+    about: bool = False,
+    kept: bool = True,
+    inside: int = 0,
 ) -> bool:
     """Whether an rm that takes folders has the whole disk or home folder among
     the names it is given, as in `rm -rf build ~`. about: this is a text that may
     only be about commands. kept: every command around it only keeps or prints
     its texts. inside: how many quotes or heredocs it is in."""
-    command, texts = _texts_apart(command)
+    command, texts = _texts_apart(command, home)
     for one in _COMMAND_ENDS.split(_REDIRECT.sub(" ", command)):
         words = [w for w in one.split() if not _ASSIGNMENT.fullmatch(w)]
         if not about and (
@@ -279,19 +291,23 @@ def _removes_everything(
             if any(map(_RECURSIVE.match, names)):
                 if any(map(_ALL_OF_IT.match, names)):
                     return True
-                # Git Bash's programs read a backslash as a slash, also one alone
-                # (#409). In a text that is only kept, it may just join two lines.
-                slashed = [_LONG_FORM.sub("", n.replace("\\", "/")) for n in names]
+                # In a text that is only kept, one may just join two lines. One that
+                # begins a name can be a script's \n or a pattern such as '\*.pyc'.
                 if (
                     not about
-                    and any(map(_ALL_OF_IT.match, slashed))
+                    and any(
+                        _DRIVE_IN_GIT_BASH.fullmatch(name)
+                        or name[0] != "\\"
+                        and _ALL_OF_IT.match(name.replace("\\", "/"))
+                        for name in names
+                    )
                     and bash_launcher().git_bash
                 ):
                     return True
             break
     # Nobody writes a command in quotes inside quotes more than a few times.
     return inside < 4 and any(
-        _removes_everything(text, kept and not runs, kept, inside + 1)
+        _removes_everything(text, home, kept and not runs, kept, inside + 1)
         for text, runs in texts
     )
 
@@ -1756,10 +1772,11 @@ class BashTool(Tool):
         texts = (command, bare, unix.replace("\\\n", ""))
         # An rm is looked for once more with the home folder's path as ~.
         scripts = {script, unix}
-        scripts |= set(map(_home_as_tilde, scripts))
+        home = _home_path()
+        scripts |= {home.sub("~", text) for text in scripts}
         if any(p.search(text) for p in BLOCKED_COMMANDS for text in texts) or (
             (
-                any(map(_removes_everything, scripts))
+                any(_removes_everything(text, home) for text in scripts)
                 or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
