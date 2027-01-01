@@ -1719,20 +1719,20 @@ class BashTool(Tool):
     def blocked_reason(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
         script = f"{command}\n"  # as run() gives it to bash
-        # In Git Bash a backslash joins two lines also when a \r is between them.
-        unix = script.replace("\r\n", "\n")
+        # Git Bash drops each \r, so there a \ before \r\n joins two lines too.
+        unix = script.replace("\r", "")
         # The command is read three times: as written, with its quoting taken
         # off, and with its lines joined. The patterns expect a path as bash sees
         # it, so `of="/dev/sda"`, `> '/dev/sda'` and `of=/dev/"sda"` got past
         # them, and in auto mode nothing else stood in the way (#156). Taking the
         # quoting off is plain text removal, so unlike parsing the command it
         # cannot fail.
-        bare = _QUOTING.sub("", script)
-        texts = {script, bare, unix.replace("\\\n", "")}
+        bare = _QUOTING.sub("", command)
+        texts = (command, bare, unix.replace("\\\n", ""))
         if any(p.search(text) for p in BLOCKED_COMMANDS for text in texts) or (
             (
                 any(map(_removes_everything, {script, unix}))
-                or _FORMATS_DISK.search(script)
+                or _FORMATS_DISK.search(command)
                 or _FORMATS_DISK.search(bare)
             )
             # Split in quotes too, as before #411, so that no more is let through.
@@ -1757,7 +1757,9 @@ class BashTool(Tool):
         script = (
             f"{_READ_AS_UTF8 if sent_as_utf8 and not command.isascii() else ''}"
             f"{_GIT_QUIET if self._reads_git(args) else ''}"
-            f"eval -- {quoted}\n__gf_status=$?\n"
+            # On one line: after an array left open, bash 5.3 took the assignment on
+            # the next line for a program's name.
+            f"eval -- {quoted}; __gf_status=$?\n"
             f"printf '\\n{marker}%s{_CWD_END}' {launcher.pwd}\nexit $__gf_status"
         )
         argv, env = launcher.start(script)

@@ -362,7 +362,9 @@ def test_a_backslash_at_the_end_joins_nothing_to_a_command(
     assert BashTool().run({"command": command}, ctx) == output
 
 
-@pytest.mark.parametrize("left_open", ['echo "a', "if true; then echo a", "echo a &&"])
+@pytest.mark.parametrize(
+    "left_open", ['echo "a', "if true; then echo a", "echo a &&", "x=(1 2"]
+)
 def test_a_mistake_in_a_command_keeps_the_folder_and_an_exit_code(
     ctx: ToolContext, left_open: str
 ) -> None:
@@ -766,9 +768,10 @@ def test_bash_timeout_stops_a_job_that_left_the_tree(ctx: ToolContext) -> None:
      # A drive of Windows, as Git Bash, WSL and Windows itself name it.
      "rm -rf /c", "rm -rf /c/*", "rm -rf /mnt/c/", "rm -rf C:/", "rm -rf 'C:\\'",
      "rm -rf //",
-     # A backslash that ends the line is no part of the name, in Git Bash also when
-     # the line ends as in Windows.
-     "rm -rf build ~\\", "rm -rf build ~\\\r\n", "rm -rf build ~\\\r\n  dist",
+     # A backslash that ends the line is no part of the name, in Git Bash also before
+     # \r\n, as it drops each \r. On Linux that backslash does not join the lines.
+     "rm -rf build ~\\", "rm -rf build ~\\\r\n  dist", "rm -rf build $HO\rME",
+     "echo x\\\r\nrm -rf build ~",
      # mkfs is blocked wherever it could run, not only first in a command (#80).
      "sudo mkfs.ext4 /dev/sdb1", "mkfs -t ext4 /dev/sdb", "/sbin/mkfs.vfat /dev/sdc1",
      "grep -q x f && mkfs.ext4 /dev/sda", "echo mkfs.ext4 /dev/sda | sh",
@@ -930,7 +933,7 @@ def test_git_bash_has_more_names_for_a_whole_drive(
         (r"dd if=x.img of=\\\\.\\physicaldrive1", True),
         (r"dd if=x.img 'of=\\.\C:'", True),
         ("dd if=x.img of=\\\\\\\\.\\\\PhysicalDrive0\\", True),
-        ("dd if=x.img of=\\\\\\\\.\\\\PhysicalDrive0\\\n bs=4M", True),
+        ("dd if=x.img of=\\\\\\\\.\\\\PhysicalDrive0\\\r\n bs=4M", True),
         ("dd if=x.img of=//./PhysicalDrive0", True),
         (r"dd if=x.img of='\\?\Harddisk0Partition1'", True),
         (r"cat x.img > '\\.\PhysicalDrive0'", True),
