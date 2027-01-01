@@ -220,10 +220,12 @@ def test_a_message_that_every_turn_would_fail_on_makes_the_file_broken(
 
 def test_messages_as_other_programs_write_them_load(tmp_path: Path) -> None:
     function = {"name": "read_file", "arguments": {"path": "a.py"}}
+    calls = [{"function": function}, {"id": "c2", "function": None}]
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": "Read a.py", "attached": None},
-        {"role": "assistant", "content": None, "tool_calls": [{"function": function}]},
+        {"role": "assistant", "content": None, "tool_calls": calls},
         {"role": "tool", "content": [{"type": "text", "text": "x = 1"}]},
+        {"role": "tool", "tool_call_id": "c2", "content": {"lines": 1}},
         {"role": "assistant", "content": "Done.", "tool_calls": None},
     ]
     session = sessions.Session(cwd=tmp_path, messages=messages)

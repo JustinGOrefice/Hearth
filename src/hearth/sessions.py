@@ -304,8 +304,9 @@ def _is_message(message: Any) -> bool:
     conversation that does not load."""
     if not isinstance(message, dict) or not isinstance(message.get("role"), str):
         return False
-    # Hearth writes a result as text. Chat Completions also has a list of parts.
-    if message["role"] == "tool" and not isinstance(message.get("content"), str | list):
+    # Every turn takes a result's len(), so it must have one. Hearth writes text.
+    content = message.get("content")
+    if message["role"] == "tool" and not isinstance(content, str | list | dict):
         return False
     calls, images = message.get("tool_calls") or [], message.get(ATTACHED) or []
     return (
