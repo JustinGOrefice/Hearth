@@ -1,5 +1,5 @@
 """Hearth: a local personal assistant that runs on your NPU through Lemonade."""
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 __all__ = ["__version__"]
