@@ -597,15 +597,18 @@ mode; listing them does not.
   pm, 1 to 6 is afternoon (`tomorrow at 3` is 15:00). A day with no time is
   9:00. Before 4:00, `tomorrow` is the day that has just begun. Hours count
   real time and days keep the time of day, across a change of the clocks.
-- **Nights.** A night starts on the evening of the day you name, and midnight
-  to 4:59 is the end of it: `friday night at 1am` is 1:00 on Saturday, and
-  `tonight at midnight` is the midnight to come. Without `night`, `friday at
-  midnight` is the start of Friday. At 00:30, `tonight at 1am` is in half an
-  hour. With `night` or `tonight`, 12 and 1 to 4 need am or pm: for `tonight
-  at 12`, Hearth tells the model to ask you which.
+- **Evenings and nights.** A night starts on the evening of the day you name,
+  and midnight to 4:59 is the end of it: `friday night at 1am` is 1:00 on
+  Saturday, `friday evening at midnight` is the end of Friday, and `tonight at
+  midnight` is the midnight to come, as `today at midnight` is. Without
+  `evening` or `night`, `friday at midnight` is the start of Friday. At 00:30,
+  `tonight at 1am` is in half an hour. With `evening`, `night` or `tonight`, 12
+  and 1 to 4 need am or pm, or `in the morning`: for `tonight at 12`, Hearth
+  tells the model to ask you which.
 - **After "in".** `in 1h30` and `in 1:30` are an hour and a half from now; `at
   15h30` is a time of day. A number alone, as in `in 5`, has no unit, so Hearth
-  tells the model to ask you if it is minutes or hours.
+  tells the model to ask you if it is minutes or hours. `in 1h30 tonight` is an
+  hour and a half from now too, if that is tonight; if not, you are asked.
 - **Repeats.** `every day at 8am`, `daily at 9`, `every weekday at 9` (Monday
   to Friday), `every weekend at 10` (Saturday and Sunday), `every monday and
   thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
@@ -614,10 +617,12 @@ mode; listing them does not.
   monday` is refused. As above, with no am or pm, 1 to 6 is afternoon: `every
   weekday at 6` is 18:00. A part of the day is a time: `every morning` is
   9:00, `every afternoon` 15:00, `every evening` 18:00 and `every night`
-  20:00. The time of day stays the same across a change of the clocks. The
-  list shows how a reminder repeats, and cancelling it ends the repeat. Hearth
-  does not do repeats by the hour, every other week, by the month or year, or
-  with an end date; it refuses them and says which it does.
+  20:00. `every friday night at 1am` is every Saturday at 01:00, and the reply
+  says why the day is another one. The time of day stays the same across a
+  change of the clocks. The list shows how a reminder repeats, and cancelling
+  it ends the repeat. Hearth does not do repeats by the hour, every other week,
+  by the month or year, or with an end date; it refuses them and says which it
+  does.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
