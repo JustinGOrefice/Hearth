@@ -26,6 +26,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -4628,16 +4630,18 @@ def _unread_pdf(why: str) -> ToolError:
 # about 6,000 characters reach the model, so a multi-gigabyte download used
 # to fill memory for nothing, and a server that kept sending slowly never let
 # the call return: the 30 s timeout is for each read, not the whole download.
-# The time is checked after each piece, so a read already waiting can add up
-# to its own 30 s. A PDF can be as large as one on the disk, since its index
-# is at its end: none of it can be read from the start alone.
+# A PDF can be as large as one on the disk, since its index is at its end: none
+# of it can be read from the start alone.
 _FETCH_MAX_BYTES = 2_000_000
 _FETCH_SECONDS = 60
+_FETCH_LEFT_AFTER = 5  # seconds more, when nothing arrives that could end it
+_FETCH_REDIRECTS = 20
+_FETCH_PIECE = 65_536  # bytes unpacked at a time
 # What is inside a page's <script> and <style> tags is not counted towards
 # _FETCH_MAX_BYTES, so text after a long script is still reached (#452). No
 # more than this is downloaded all the same.
 _FETCH_MAX_DOWNLOAD = 10_000_000
-_SKIPPED_OPEN = re.compile(rb"<(script|style)\b[^>]*>", re.IGNORECASE)
+_SKIPPED_OPEN = re.compile(rb"<(script|style)\b", re.IGNORECASE)
 _SKIPPED_CLOSE = {
     b"script": re.compile(rb"</script\s*>", re.IGNORECASE),
     b"style": re.compile(rb"</style\s*>", re.IGNORECASE),
@@ -4662,11 +4666,14 @@ class _CountedBytes:
     def __call__(self, body: bytearray) -> int:
         while True:
             if self.inside is None:
-                found = _SKIPPED_OPEN.search(body, self.done)
-                if found is None:
+                # Not one pattern for the whole tag: on "<script <script <script"
+                # that takes the square of the length.
+                tag = _SKIPPED_OPEN.search(body, self.done)
+                end = body.find(b">", tag.end()) + 1 if tag else 0
+                if tag is None or not end:
                     break
-                self.counted += found.end() - self.done
-                self.done, self.inside = found.end(), found[1].lower()
+                self.counted += end - self.done
+                self.done, self.inside = end, tag[1].lower()
             else:
                 found = _SKIPPED_CLOSE[self.inside].search(body, self.done)
                 if found is None:
@@ -4674,12 +4681,208 @@ class _CountedBytes:
                     self.done = max(self.done, len(body) - 16)
                     return self.counted
                 self.done, self.inside = found.start(), None
-        start = body.rfind(b"<", self.done)
+        start = tag.start() if tag else body.rfind(b"<", self.done)
         if start == -1 or b">" in body[start:] or len(body) - start > _OPEN_TAG_BYTES:
             start = len(body)
         self.counted += start - self.done
         self.done = start
         return self.counted + len(body) - self.done
+
+
+@dataclass
+class _Fetched:
+    """What has arrived of a web page so far."""
+
+    response: httpx.Response | None = None  # the page's own, not a redirect
+    body: bytearray = field(default_factory=bytearray)
+    stopped: str = ""  # why the rest of the body was not read
+    asked: httpx.Request | None = None  # the last one: the page's, or a redirect's
+    redirected: bool = False
+    error: BaseException | None = None
+    connections: list[Any] = field(default_factory=list)
+    left: threading.Event = field(default_factory=threading.Event)  # nobody waits
+
+
+def _fetch(url: str, transport: httpx.BaseTransport | None) -> _Fetched:
+    """Get *url*, in a thread that is left behind when the time is up.
+
+    httpx only limits the time of each read. So a server that sends a little
+    now and then, before its reply begins or in it, could hold Hearth up.
+    """
+    got = _Fetched()
+    deadline = time.monotonic() + _FETCH_SECONDS
+
+    def watch(event: str, info: dict[str, Any]) -> None:  # httpcore tells each step
+        if event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+            got.connections.append(info["return_value"])
+        # Not from the clean-up, "response_closed": Python would print the error.
+        if got.left.is_set() and event.endswith(".started") and "closed" not in event:
+            raise httpx.ReadError("nobody waits for it any more")
+
+    try:
+        client = httpx.Client(
+            timeout=30,
+            transport=transport,
+            headers={
+                "User-Agent": "hearth-assistant/0.2",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        request = client.build_request("GET", url, extensions={"trace": watch})
+    except httpx.InvalidURL as exc:  # also the address of a proxy
+        raise ToolError(f"could not fetch {url}: {exc}") from exc
+    thread = threading.Thread(
+        target=_fetch_into,
+        args=(got, client, request, deadline),
+        name="web_fetch",
+        daemon=True,
+    )
+    try:
+        thread.start()
+        # In short waits, because Ctrl+C can't end a long one on Windows.
+        while thread.is_alive() and time.monotonic() < deadline + _FETCH_LEFT_AFTER:
+            thread.join(0.2)
+        if not thread.is_alive():
+            return got
+        if got.response is None:
+            why = f"the server did not answer within {_FETCH_SECONDS} seconds"
+            raise ToolError(f"could not fetch {url}: {why}")
+        why = f"stopped reading after {_FETCH_SECONDS} seconds"
+        return _Fetched(got.response, got.body, why)
+    finally:
+        got.left.set()
+        # Only the thread closes its connection. Closed here, the number of the
+        # connection would go to the next one Hearth opens, and a read that still
+        # waits would take the data of that one. Shut down, no more data comes in, and
+        # the read ends at once. On Windows, and in a TLS handshake, it ends when its
+        # own 30 seconds are over.
+        for connection in got.connections:
+            with contextlib.suppress(OSError):  # closed, or taken over by TLS
+                connection.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+
+
+def _fetch_into(
+    got: _Fetched, client: httpx.Client, request: httpx.Request, deadline: float
+) -> None:
+    try:
+        with client:
+            # httpx would read what comes with a redirect to its end, with no limit.
+            for _ in range(_FETCH_REDIRECTS + 1):
+                got.asked = request
+                reply = client.send(request, stream=True)
+                with contextlib.closing(reply) as response:
+                    if response.next_request is None:
+                        got.response = response
+                        if response.status_code < 400:
+                            _read_body(got, response, deadline)
+                        return
+                    request = response.next_request
+                    client.auth = httpx.Auth()  # not a login that the redirect names
+                    got.redirected = True
+            raise ToolError("it redirects too many times")
+    except BaseException as exc:  # noqa: BLE001 - told outside the thread
+        got.error = exc
+    finally:
+        # One that was ready only after Hearth had left is not the client's yet.
+        for connection in got.connections:
+            connection.close()
+
+
+def _read_body(got: _Fetched, response: httpx.Response, deadline: float) -> None:
+    # Read the body a piece at a time, so a huge or endless one is cut off
+    # rather than read whole (#81).
+    content_type = response.headers.get("content-type", "")
+    counted = _CountedBytes() if "html" in content_type else len
+    for piece in _unpacked(response):
+        if got.left.is_set():  # what has arrived can still be read after a shutdown
+            return
+        got.body += piece
+        keep: int | None = None
+        if _pdf_start(got.body, content_type) is not None:
+            # A PDF counts whole, up to what read_file takes.
+            if len(got.body) >= MAX_DOCUMENT_BYTES:
+                keep = MAX_DOCUMENT_BYTES
+        else:
+            over = counted(got.body) - _FETCH_MAX_BYTES
+            if over >= 0 or len(got.body) >= _FETCH_MAX_DOWNLOAD:
+                # What is over the limit is at the end, as text.
+                keep = min(len(got.body) - over, _FETCH_MAX_DOWNLOAD)
+        if keep is not None:
+            del got.body[keep:]
+            got.stopped = f"stopped reading after {len(got.body):,} bytes"
+            return
+        if time.monotonic() > deadline:
+            got.stopped = f"stopped reading after {_FETCH_SECONDS} seconds"
+            return
+
+
+def _unpacked(response: httpx.Response) -> Iterator[bytes]:
+    """The body, in pieces that can be empty.
+
+    httpx unpacks all that has arrived in one go: 2 KB that were packed twice can
+    hold gigabytes. It also keeps whatever comes after the end of the packed data.
+    """
+    assert isinstance(response.stream, httpx.SyncByteStream)
+    named = response.headers.get_list("content-encoding", split_commas=True)
+    packed = [name for name in map(str.lower, named) if name in _PACKED]
+    if not packed:
+        yield from response.stream
+        return
+    if packed not in (["gzip"], ["deflate"]):
+        raise ToolError("it is compressed in a way that web_fetch does not read")
+    gzip = packed == ["gzip"]
+    unpacker = zlib.decompressobj(zlib.MAX_WBITS | (16 if gzip else 0))
+    begun = False
+    for piece in response.stream:
+        while True:
+            try:
+                out = unpacker.decompress(piece, _FETCH_PIECE)
+            except zlib.error:
+                if gzip or begun:
+                    raise
+                # "deflate" should have a header, but some servers leave it out.
+                unpacker, begun = zlib.decompressobj(-zlib.MAX_WBITS), True
+                continue
+            begun = True
+            yield out
+            if unpacker.eof:
+                return
+            piece = unpacker.unconsumed_tail
+            if not piece:
+                break
+    yield unpacker.flush()
+
+
+_PACKED = ("gzip", "deflate", "br", "zstd")  # the names that a server may use
+
+
+def _why_not_fetched(got: _Fetched) -> str:
+    """Why a request failed, in Hearth's words: httpx quotes what the server sent,
+    and an error is not marked as text that someone else wrote."""
+    error, said = got.error, str(got.error)
+    if isinstance(error, ToolError):
+        return said
+    if isinstance(error, httpx.TimeoutException):
+        return "the server took too long to answer"
+    if isinstance(error, httpx.UnsupportedProtocol):
+        if got.redirected:
+            return "it redirects to an address that is not http or https"
+        return "the address names no server"
+    if isinstance(error, httpx.ProxyError):  # "407 Proxy Authentication Required"
+        status = re.match(r"\d{3}\b", said)
+        return f"the proxy answered {status[0]}" if status else "the proxy failed"
+    if isinstance(error, httpx.NetworkError):  # what the operating system says
+        host = got.asked.url.raw_host.decode("ascii", "replace") if got.asked else ""
+        return said.replace(f"'{host}'", "the server") or type(error).__name__
+    if "disconnected" in said or "closed connection" in said:
+        return "the server closed the connection too early"
+    if isinstance(error, zlib.error):
+        return "its data is damaged"
+    if isinstance(error, httpx.InvalidURL | UnicodeError):  # also in a redirect
+        return "the address or the server's answer is not valid"
+    if isinstance(error, httpx.RemoteProtocolError):
+        return "the server's answer is not valid"
+    return f"the request failed ({type(error).__name__})"
 
 
 class WebFetchTool(Tool):
@@ -4693,47 +4896,16 @@ class WebFetchTool(Tool):
         url = str(args["url"])
         if not url.startswith(("http://", "https://")):
             raise ToolError("only http and https URLs can be fetched")
-        stopped = ""
-        try:
-            with (
-                httpx.Client(
-                    follow_redirects=True,
-                    timeout=30,
-                    transport=ctx.http_transport,
-                    headers={"User-Agent": "hearth-assistant/0.2"},
-                ) as client,
-                client.stream("GET", url) as response,
-            ):
-                if response.status_code >= 400:
-                    raise ToolError(f"{url} returned HTTP {response.status_code}")
-                # Read the body a piece at a time, so a huge or endless one
-                # is cut off rather than read whole (#81).
-                content_type = response.headers.get("content-type", "")
-                html = "html" in content_type
-                counted = _CountedBytes() if html else len
-                deadline = time.monotonic() + _FETCH_SECONDS
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    body += chunk
-                    keep: int | None = None
-                    if _pdf_start(body, content_type) is not None:
-                        # A PDF counts whole, up to what read_file takes.
-                        if len(body) >= MAX_DOCUMENT_BYTES:
-                            keep = MAX_DOCUMENT_BYTES
-                    else:
-                        over = counted(body) - _FETCH_MAX_BYTES
-                        if over >= 0 or len(body) >= _FETCH_MAX_DOWNLOAD:
-                            # What is over the limit is at the end, as text.
-                            keep = min(len(body) - over, _FETCH_MAX_DOWNLOAD)
-                    if keep is not None:
-                        del body[keep:]
-                        stopped = f"stopped reading after {len(body):,} bytes"
-                        break
-                    if time.monotonic() > deadline:
-                        stopped = f"stopped reading after {_FETCH_SECONDS} seconds"
-                        break
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise ToolError(f"could not fetch {url}: {exc}") from exc
+        got = _fetch(url, ctx.http_transport)
+        if got.response is None or got.error:
+            raise ToolError(
+                f"could not fetch {url}: {_why_not_fetched(got)}"
+            ) from got.error
+        response, body, stopped = got.response, got.body, got.stopped
+        if response.status_code >= 400:
+            raise ToolError(f"{url} returned HTTP {response.status_code}")
+        content_type = response.headers.get("content-type", "")
+        html = "html" in content_type
         if (at := _pdf_start(body, content_type)) is not None:
             if stopped:
                 raise _unread_pdf(
