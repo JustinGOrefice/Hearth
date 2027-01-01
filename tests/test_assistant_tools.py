@@ -726,7 +726,9 @@ def _gone(pid: int) -> bool:
 
 def _time_out_once_written(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
     """Have the command reach its timeout once the file is there, however long bash
-    takes to start."""
+    takes to start. All that it printed before is read, however long that takes."""
+    monkeypatch.setattr(tools._Drain, "SETTLE", 30)
+    monkeypatch.setattr(tools._Drain, "MOST", 30)
 
     def wait(proc: subprocess.Popen[bytes], timeout: float) -> int:
         _wait_for(path)
@@ -760,6 +762,106 @@ def test_bash_timeout_or_ctrl_c_stops_what_the_command_started(
     assert _gone(int((ctx.cwd / "job").read_text()))
     assert _gone(int((ctx.cwd / "pid").read_text()))
     assert not (ctx.cwd / "ended").exists()
+
+
+_TIMED_OUT = (
+    "command timed out after 60s, and was stopped along with everything it started"
+)
+
+
+def _timed_out(printed: str) -> str:
+    """The error for a command that printed this before its timeout."""
+    end = "[command timed out after 60s]"
+    return f"{_TIMED_OUT}\n[printed until then]\n{printed}\n{end}"
+
+
+@pytest.mark.parametrize(
+    ("prints", "shown"),
+    [
+        ("echo a PASSED; echo b runs >&2", "a PASSED\n[stderr]\nb runs"),
+        ("echo b runs >&2", "[stderr]\nb runs"),
+        ("printf 'some words'", "some words"),
+        ("printf '12\\342\\202'", "12"),  # half of a letter
+        ("printf 'caf\\303\\251 \\342\\202' >&2", "[stderr]\ncaf\u00e9"),
+        ("echo", None),
+    ],
+)
+def test_bash_shows_what_a_command_printed_before_its_timeout(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, prints: str, shown: str | None
+) -> None:
+    # The model got the first line alone, whatever had come (#525).
+    _time_out_once_written(monkeypatch, ctx.cwd / "written")
+    command = f"{prints}; echo > written; sleep 30"
+    with pytest.raises(ToolError) as caught:
+        BashTool().run({"command": command, "timeout": 60}, ctx)
+    assert str(caught.value) == (_timed_out(shown) if shown else _TIMED_OUT)
+
+
+def test_long_output_before_a_timeout_is_cut(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_SPARE", 1000)
+    _time_out_once_written(monkeypatch, ctx.cwd / "written")
+    zeros = "head -c 5000000 /dev/zero"
+    command = f"{zeros}; {zeros} >&2; echo > written; sleep 30"
+    tracemalloc.start()
+    try:
+        with pytest.raises(ToolError) as caught:
+            BashTool().run({"command": command, "timeout": 60}, ctx)
+        _, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    zeros = "\0" * 5_000_000
+    printed = truncate(f"{zeros}\n[stderr]\n{zeros}", ctx.output_limit)
+    assert str(caught.value) == _timed_out(printed)
+    assert most < 2_000_000
+
+
+def test_bash_shows_what_a_command_that_prints_too_much_printed(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_MOST_PRINTED", 1_000_000)
+    with pytest.raises(ToolError) as caught:
+        BashTool().run({"command": "echo first; yes", "timeout": 60}, ctx)
+    first, *printed = str(caught.value).split("\n")
+    assert first.startswith("command printed more than 0.001 GB, and was stopped")
+    assert printed[:3] == ["[printed until then]", "first", "y"]
+    assert printed[-1] == "[command printed more than 0.001 GB]"
+    assert "characters omitted" in str(caught.value)
+
+
+def test_a_timeout_does_not_show_the_line_with_the_folder(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ctx.cwd / "sub").mkdir()
+    _time_out_once_written(monkeypatch, ctx.cwd / "written")
+    # bash prints that line, and then runs what the trap holds.
+    trap = "trap 'echo late; echo > ../written; sleep 30' EXIT"
+    command = f"{trap}; cd sub; echo hi"
+    with pytest.raises(ToolError) as caught:
+        BashTool().run({"command": command, "timeout": 60}, ctx)
+    assert str(caught.value) == _timed_out("hi\nlate")
+    assert ctx.cwd.name == "work"
+
+
+@pytest.mark.parametrize("before", ["hi\n", "hi", ""])
+def test_a_timeout_does_not_show_the_start_of_the_line_with_the_folder(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, before: str
+) -> None:
+    lengths = iter(range(90))  # the whole line has fewer characters
+
+    def run_shell(*_: Any, marker: str, **__: Any) -> None:
+        line = f"\n{marker}/c/work{tools._CWD_END}"
+        raise tools.StoppedError(
+            "timed out after 60s", before + line[: next(lengths)], "", 0
+        )
+
+    monkeypatch.setattr(tools, "run_shell", run_shell)
+    error = _timed_out("hi") if before else _TIMED_OUT
+    for _ in range(90):
+        with pytest.raises(ToolError) as caught:
+            BashTool().run({"command": "x"}, ctx)
+        assert str(caught.value) == error
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' job objects")

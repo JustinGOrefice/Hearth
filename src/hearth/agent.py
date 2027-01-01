@@ -68,6 +68,7 @@ from .prompt import TRUNCATED, build_system_prompt, read_project_instructions
 from .tokens import last_tokens, text_tokens
 from .tools import (
     CUT_SHORT,
+    PRINTED_UNTIL_THEN,
     OtherComputerError,
     Tool,
     ToolContext,
@@ -2769,7 +2770,8 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
 
 def failed_repeat_note(tool: str, error: str) -> str:
     """The note that ends a request whose same call kept failing: which tool's,
-    and the start of what the last error said."""
+    and the start of what the last error said, without a command's output."""
+    error = error.partition(f"\n{PRINTED_UNTIL_THEN}\n")[0]
     said = " ".join(error.removeprefix("Error: ").split())
     if len(said) > ERROR_QUOTED:
         said = said[: ERROR_QUOTED - 1].rstrip() + "…"
