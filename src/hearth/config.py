@@ -23,6 +23,9 @@ MAX_PORT = 65535
 # Servers Hearth can run on; with none set, it uses the first that answers.
 BACKENDS = ("lemonade", "ollama")
 PERMISSION_MODES = ("ask", "auto", "readonly")
+# The longest request timeout, in seconds: a day. Windows takes no wait of 25
+# days or more, and every request would fail.
+MAX_REQUEST_TIMEOUT = 86_400
 # Tokens of the window kept back for estimation error. The tool schemas are
 # measured and kept back on their own (Settings.schema_tokens, #159): Hearth's
 # own take about 1,600, and each MCP server adds its tools'.
@@ -73,6 +76,9 @@ class Settings:
     # SUPER), but a loaded model holds 11.9 GiB of video memory that games
     # and other programs cannot use. 30 minutes is a guess between the two.
     keep_alive: str | int | None = "30m"
+    # Seconds a request waits while the server sends nothing. Ollama sends
+    # nothing of a tool call until it is whole, so on a slow card a long call
+    # can take longer than this (#402).
     request_timeout: float = 600.0
     debug_log: Path | None = None  # raw requests and streams, for troubleshooting
     # Whether interactive conversations are saved, for `hearth --continue`.
@@ -153,6 +159,8 @@ class Settings:
             settings.search_url = parse_search_url(search_url)
         if keep_alive := env.get("HEARTH_KEEP_ALIVE"):
             settings.keep_alive = parse_keep_alive(keep_alive)
+        if timeout := env.get("HEARTH_REQUEST_TIMEOUT"):
+            settings.request_timeout = parse_request_timeout(timeout)
         return settings
 
 
@@ -193,6 +201,20 @@ def parse_tokens(name: str, value: str) -> int:
             f"{name}={value!r}: give a whole number of tokens above 0, such as 4096"
         )
     return tokens
+
+
+def parse_request_timeout(value: str) -> float:
+    """HEARTH_REQUEST_TIMEOUT: a number of seconds above 0."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds <= MAX_REQUEST_TIMEOUT:  # refuses nan too
+        raise ValueError(
+            f"HEARTH_REQUEST_TIMEOUT={value!r}: give a number of seconds above 0, "
+            f"up to {MAX_REQUEST_TIMEOUT}, such as 1800"
+        )
+    return seconds
 
 
 # A duration as Ollama (Go) reads it: "30m", "1h30m", "90s".

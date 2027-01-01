@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import secrets
@@ -49,6 +50,7 @@ from .llm import (
     ServerError,
     ToolCall,
     aborted_reply,
+    is_harmony_model,
     new_call_id,
     unparsed_call,
 )
@@ -215,6 +217,14 @@ CUT_OFF_NOTE = (
     "(The model's replies kept reaching the length limit before a tool call "
     "or an answer was complete. Ask for less at once, or raise "
     "HEARTH_MAX_TOKENS.)"
+)
+# The same where the model is too slow for a longer reply. There a higher
+# HEARTH_MAX_TOKENS can make the first ask itself time out (#402).
+TOO_SLOW_NOTE = (
+    "(The model's replies kept reaching the length limit before a tool call "
+    "or an answer was complete, and it is too slow to write longer ones within "
+    "{seconds:g} seconds. Ask for less at once, or set HEARTH_REQUEST_TIMEOUT "
+    "to more seconds.)"
 )
 
 
@@ -910,9 +920,9 @@ LONGER_REPLY_MARGIN = 256
 # bonsai-2:27b and ornith-1.5:9b, the count was up to 1.40 times the estimate,
 # and up to 2,536 tokens over it. The worst were conversations holding a CSV
 # file, since these models give each digit a token of its own: the file alone
-# came to 1.9 times its estimate, as text in Chinese does, so a long prompt of
-# little else can still be over. On a short prompt the room is
-# OLLAMA_LONGER_REPLY either way (#125).
+# came to 1.9 times its estimate, as text in Chinese does, so for a long prompt
+# of little else read_tokens counts more than this, and is used (#402). On a
+# short prompt the room is OLLAMA_LONGER_REPLY either way (#125).
 UNCOUNTED_PROMPT = 1.5
 # The most room a second ask has on Ollama. Ollama sends nothing of a tool call
 # until the call is whole, so a reply that runs on sends nothing at all, and
@@ -921,8 +931,13 @@ UNCOUNTED_PROMPT = 1.5
 # out at 600 s. The longest whole call it sent, with or without the cap, took
 # 8,799 tokens (#125).
 OLLAMA_LONGER_REPLY = 16_384
-# A reply that ends at the limit on Ollama with some text and no call held a
-# call that Ollama dropped, if its text and thinking have fewer bytes than
+# On a card too slow to fill that room within the timeout, a second ask gets
+# what can be written in time, if that is at least this many tokens more than
+# the first had. For less it would take most of the timeout and bring little
+# more of the call, so the model is told to send less instead (#402).
+LEAST_GAIN = 2_048
+# A reply that ends at the limit on Ollama with some text or thinking and no
+# call held a call that Ollama dropped, if the two together have fewer bytes than
 # this for each token Ollama counted for it. Every token of text is at least
 # one byte, in any language, so a reply with fewer bytes than tokens is
 # missing some; the rest is for the few that do not show, such as line breaks
@@ -1094,10 +1109,15 @@ class Agent:
     # Hearth's own estimate of the last request's prompt, the tools' schemas
     # included, in tokens.
     _sent_tokens: int = field(default=0, init=False, repr=False)
+    # Those messages, to count more closely where the server gave no count.
+    _sent: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
     # The system prompt's read_tokens, for limit_budget.
     _system_tokens: int = field(default=0, init=False, repr=False)
     # Whether the user was told this turn that a request was over prompt_limit.
     _told_over_limit: bool = field(default=False, init=False, repr=False)
+    # Whether the model was too slow for a longer reply in time, when a call
+    # was last cut off this turn (_longer_reply).
+    _too_slow: bool = field(default=False, init=False, repr=False)
     # Whether the user was told that some of this conversation is left out for it.
     _told_left_out: bool = field(default=False, init=False, repr=False)
 
@@ -1312,7 +1332,7 @@ class Agent:
         self._guarded_tests.clear()
         self._refused_tests.clear()
         self._pages.clear()
-        self._told_over_limit = False
+        self._told_over_limit = self._too_slow = False
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
@@ -1435,7 +1455,7 @@ class Agent:
                         note = (
                             STOPPED_CALL_NOTE
                             if completion.aborted
-                            else CUT_OFF_NOTE
+                            else self._cut_off_note()
                             if cut_off
                             else UNREAD_CALL_NOTE
                             if unread
@@ -1497,9 +1517,10 @@ class Agent:
                     self.ui.notice(note)
                     return note
                 if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
-                    self.messages.append({"role": "assistant", "content": CUT_OFF_NOTE})
-                    self.ui.notice(CUT_OFF_NOTE)
-                    return CUT_OFF_NOTE
+                    note = self._cut_off_note()
+                    self.messages.append({"role": "assistant", "content": note})
+                    self.ui.notice(note)
+                    return note
                 stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
                 failing = len(self._failing) >= FAILURES_BEFORE_NUDGE
@@ -1574,9 +1595,10 @@ class Agent:
         worked out from that would run past the window. (On the GPU, Ollama
         0.40.19 counted the whole prompt either way.) When it ends the request
         with an error instead (unparsed_call), there is no count, and the
-        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate. A
-        reply that ended in an error naming no call (aborted_reply) is not
-        asked again: it did not stop at the limit.
+        prompt is taken to be UNCOUNTED_PROMPT times Hearth's estimate, or
+        what read_tokens counts where that is more, as for one of mostly
+        digits (#402). A reply that ended in an error naming no call
+        (aborted_reply) is not asked again: it did not stop at the limit.
 
         On Ollama the room is at most OLLAMA_LONGER_REPLY. Nothing of the
         reply arrives until its call is whole, so a call that runs on, as
@@ -1585,7 +1607,10 @@ class Agent:
         A capped reply that fills its room ends as a dropped call or an error
         again, and gets CUT_OFF_NUDGE or CUT_OFF_ADVICE. With
         HEARTH_MAX_TOKENS at the cap or above, there is no second ask on
-        Ollama.
+        Ollama. Where the model is too slow to fill the room within the
+        request timeout, by the speed of its last reply, the room is what it
+        can write in time, or there is no second ask (LEAST_GAIN, #402). A
+        turn that ends for cut-off calls then names that timeout.
         """
         dropped = self._dropped_call(completion)
         if not dropped and not any(
@@ -1595,7 +1620,7 @@ class Agent:
         ollama = getattr(self.client, "drops_cut_off_calls", False)
         prompt = int(completion.usage.get("prompt_tokens", 0))
         if ollama and not prompt:
-            prompt = int(self._sent_tokens * UNCOUNTED_PROMPT)
+            prompt = max(int(self._sent_tokens * UNCOUNTED_PROMPT), self._recount())
         elif dropped:
             prompt = max(prompt, self._sent_tokens)
         if not prompt:  # with no count at all, the room is not known
@@ -1603,13 +1628,46 @@ class Agent:
         room = self.context_tokens - prompt - LONGER_REPLY_MARGIN
         if ollama:
             room = min(room, OLLAMA_LONGER_REPLY)
+            writable = getattr(self.client, "writable_in_time", None)
+            in_time = writable(self.settings.model) if writable else None
+            if in_time is not None:
+                self._too_slow = in_time < room
+                if in_time < self.settings.max_tokens + LEAST_GAIN:
+                    return None
+                room = min(room, in_time)
         return room if room > self.settings.max_tokens else None
+
+    def _recount(self) -> int:
+        """About how many tokens the last request's prompt took, counted more
+        closely than _sent_tokens, for a model that gives each digit a token of
+        its own. 0 for gpt-oss, which puts up to three in one: for it this comes
+        to twice the size of a prompt full of numbers."""
+        if is_harmony_model(self.settings.model):
+            return 0
+        # read_tokens leaves out the calls of earlier replies.
+        calls = [
+            call_text(call["function"])
+            for message in self._sent
+            for call in message.get("tool_calls") or ()
+        ]
+        return (
+            read_tokens(self._sent)
+            + sum(map(text_tokens, calls))
+            + read_schema_tokens(self.tools.values())
+        )
+
+    def _cut_off_note(self) -> str:
+        """What ends a turn whose calls kept being cut off."""
+        if not self._too_slow:
+            return CUT_OFF_NOTE
+        return TOO_SLOW_NOTE.format(seconds=self.settings.request_timeout)
 
     def _dropped_call(self, completion: Completion) -> bool:
         """Whether the server left a tool call out of the reply because the
         token limit cut it short: on Ollama, a reply that ends at the limit
-        with no call, and with no text or thinking either. A reply of
-        thinking alone is not one: more room would only let it think longer.
+        with no call, and with no text or thinking either. A reply whose
+        thinking used up the limit is not one: more room would only let it
+        think longer.
 
         A model may say a few words before its call: "I'll write the file in
         parts…", and then nothing more of the reply's 2,048 tokens. Those
@@ -1617,7 +1675,8 @@ class Agent:
         for the tokens the server counted, so a reply with fewer bytes than
         DROPPED_CALL_BYTES for each of them held a call. The server's count
         includes the thinking, so that is added to the text: otherwise a short
-        answer after a long think would look like a dropped call.
+        answer after a long think would look like a dropped call. A short
+        think with no words after it is told the same way (#402).
         """
         if (
             not getattr(self.client, "drops_cut_off_calls", False)
@@ -1628,8 +1687,8 @@ class Agent:
         ):
             return False
         text, thinking = completion.content.strip(), completion.reasoning.strip()
-        if not text:
-            return not thinking
+        if not text and not thinking:
+            return True
         arrived = len((text + thinking).encode(errors="replace"))
         written = int(completion.usage.get("completion_tokens", 0))
         return arrived < written * DROPPED_CALL_BYTES
@@ -1663,7 +1722,7 @@ class Agent:
         if messages is not whole:
             self.last_stats.trimmed += 1
         tools = schema_tokens(self.tools.values())
-        self._sent_tokens = estimate_tokens(messages) + tools
+        self._sent, self._sent_tokens = messages, estimate_tokens(messages) + tools
         try:
             completion = self.client.chat(
                 with_images(messages, self.reads_images),
@@ -2776,6 +2835,15 @@ def read_tokens(messages: list[dict[str, Any]]) -> int:
             total += text_tokens(str(content or ""))
         total += sum(map(text_tokens, image_notes(message))) + shown_tokens(message)
     return total + MESSAGE_TOKENS * len(messages)
+
+
+def call_text(function: Mapping[str, Any]) -> str:
+    """A tool call's name and arguments, with a letter such as an accented one
+    as itself: Hearth keeps its code, \\u00e9, and the server reads the letter."""
+    arguments = function["arguments"]
+    with contextlib.suppress(json.JSONDecodeError):  # cut off, or malformed
+        arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
+    return f"{function['name']} {arguments}"
 
 
 def fit_prompt_limit(

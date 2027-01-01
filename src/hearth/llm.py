@@ -1358,6 +1358,7 @@ class ChatClient:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.timeout = timeout  # seconds to wait while the server sends nothing
         self.debug_log = debug_log
         self.clock = clock  # for Completion.timing; tests give a fake one
         self._http = httpx.Client(
@@ -1435,7 +1436,7 @@ class ChatClient:
             response = self._http.request(method, path, **json_body(body))
         except httpx.HTTPError as exc:
             raise ServerError(
-                f"Cannot reach {self.name} at {self.base_url}: {exc}"
+                f"Cannot reach {self.name} at {self.base_url}: {self._why(exc)}"
             ) from exc
         if response.status_code >= 400:
             error = ServerError(
@@ -1444,6 +1445,18 @@ class ChatClient:
             error.status = response.status_code
             raise error
         return response
+
+    def _why(self, exc: httpx.HTTPError) -> str:
+        """Why a request failed. One that timed out says after how long, and
+        names the setting; connecting has a limit of its own, without one."""
+        if not isinstance(exc, httpx.TimeoutException) or isinstance(
+            exc, httpx.ConnectTimeout
+        ):
+            return str(exc)
+        return (
+            f"timed out after {self.timeout:g} seconds with nothing from the "
+            "server. To wait longer, set HEARTH_REQUEST_TIMEOUT to more seconds."
+        )
 
     def _post(self, path: str, body: dict[str, Any]) -> None:
         self._request("POST", path, body)
@@ -1507,7 +1520,9 @@ class ChatClient:
                 lines = self._debug_lines(response.iter_lines())
                 completion = _collect_stream(
                     _note_first_token(
-                        self._chat_events(lines, on_event), self.clock, first_token
+                        self._chat_events(model, lines, on_event),
+                        self.clock,
+                        first_token,
                     ),
                     on_text,
                     on_reasoning,
@@ -1518,7 +1533,9 @@ class ChatClient:
                     **self._stream_traits(model, tools, options),
                 )
         except httpx.HTTPError as exc:
-            raise ServerError(f"Lost connection to {self.name}: {exc}") from exc
+            raise ServerError(
+                f"Lost connection to {self.name}: {self._why(exc)}"
+            ) from exc
         if first_token:
             completion.timing = Timing(
                 first_token=first_token[0] - start,
@@ -1539,9 +1556,9 @@ class ChatClient:
         raise NotImplementedError
 
     def _chat_events(
-        self, lines: Iterator[str], on_event: EventCallback | None
+        self, model: str, lines: Iterator[str], on_event: EventCallback | None
     ) -> Iterator[dict[str, Any]]:
-        """The streamed reply as OpenAI-style chunks."""
+        """The model's streamed reply as OpenAI-style chunks."""
         raise NotImplementedError
 
     def _stream_traits(
@@ -1849,7 +1866,7 @@ class LemonadeClient(ChatClient):
         return "/chat/completions", body
 
     def _chat_events(
-        self, lines: Iterator[str], on_event: EventCallback | None
+        self, model: str, lines: Iterator[str], on_event: EventCallback | None
     ) -> Iterator[dict[str, Any]]:
         return _sse_events(lines, on_event)
 
@@ -1880,6 +1897,21 @@ OLLAMA_OPTIONS = (
     "frequency_penalty",
     "presence_penalty",
 )
+
+
+# The fewest tokens of a reply whose speed is kept (#402). A short pause, or a
+# token more or less, changes the speed of a few tokens a lot. In 50, one token
+# is 2%, well within what WRITING_SHARE leaves.
+LEAST_MEASURED = 50
+# The share of a request's time that Hearth counts on for writing, at the speed
+# of an earlier reply. The rest is for a speed that falls as the context grows,
+# and for a prompt that has to be read again. On the GPU, bonsai-2:27b wrote
+# about 62 tokens a second in a reply of 2,368 tokens and 56 in one of 33,804
+# (#125). A model partly on the CPU may lose more.
+WRITING_SHARE = 0.8
+# With a model in memory already, Ollama gives a small part of a second as the
+# time it took to load. This many seconds mean that it was loaded again.
+LOADED_AGAIN = 1.0
 
 
 class OllamaClient(ChatClient):
@@ -1943,6 +1975,9 @@ class OllamaClient(ChatClient):
         # How long the model stays loaded after each request; None leaves it
         # to Ollama (5 minutes).
         self.keep_alive = keep_alive
+        # By model, from its last reply of LEAST_MEASURED tokens or more: the
+        # seconds it took to read the prompt, and the tokens a second it wrote.
+        self._speeds: dict[str, tuple[float, float]] = {}
 
     def health(self) -> dict[str, Any]:
         info = self._get_json("/api/version")
@@ -2024,6 +2059,9 @@ class OllamaClient(ChatClient):
         Later requests ask for the same window, so the model stays loaded.
         """
         self.num_ctx = ctx_size
+        # With another window, or after another model, more or less of a model
+        # can be on the CPU: no speed from before holds.
+        self._speeds.clear()
         body: dict[str, Any] = {"model": model, "options": {"num_ctx": ctx_size}}
         if self.keep_alive is not None:
             body["keep_alive"] = self.keep_alive
@@ -2072,9 +2110,45 @@ class OllamaClient(ChatClient):
         return "/api/chat", body
 
     def _chat_events(
-        self, lines: Iterator[str], on_event: EventCallback | None
+        self, model: str, lines: Iterator[str], on_event: EventCallback | None
     ) -> Iterator[dict[str, Any]]:
-        return _ollama_events(lines, on_event)
+        return _ollama_events(lines, on_event, lambda end: self._note_speed(model, end))
+
+    def _note_speed(self, model: str, end: dict[str, Any]) -> None:
+        """Keep how fast model wrote a reply, from the line that ends it."""
+        tokens = int(end.get("eval_count") or 0)
+        writing = _seconds(end.get("eval_duration"))
+        reading = _seconds(end.get("prompt_eval_duration"))
+        if _seconds(end.get("load_duration")) >= LOADED_AGAIN:
+            # As in load: no speed from before holds.
+            self._speeds.pop(model, None)
+        if tokens >= LEAST_MEASURED and writing > 0:
+            self._speeds[model] = reading, tokens / writing
+
+    def writable_in_time(self, model: str) -> int | None:
+        """About how many tokens model can write before a request times out, or
+        None when no reply since the last load has shown its speed.
+
+        Ollama sends nothing of a tool call until the call is whole, so all of
+        it has to be written within the timeout. This is for a request that
+        sends the last prompt again: Ollama has most of it in its cache, so
+        the time it took to read counts only where WRITING_SHARE leaves less.
+        """
+        if (measured := self._speeds.get(model)) is None:
+            return None
+        reading, speed = measured
+        writing = min(self.timeout * WRITING_SHARE, self.timeout - reading)
+        return max(0, int(writing * speed))
+
+
+def _seconds(nanoseconds: Any) -> float:
+    """One of the times Ollama gives with a reply, or 0 for none. Another server
+    with this API may send something else, and by then the reply is there."""
+    try:
+        seconds = float(nanoseconds or 0) / 1e9
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return seconds if math.isfinite(seconds) else 0.0
 
 
 _UNPARSED_CALL = re.compile(
@@ -2327,12 +2401,14 @@ def ollama_format(response_format: Any) -> str | dict[str, Any] | None:
 
 
 def _ollama_events(
-    lines: Iterator[str], on_event: EventCallback | None = None
+    lines: Iterator[str],
+    on_event: EventCallback | None = None,
+    on_end: Callable[[dict[str, Any]], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Ollama's stream of JSON lines as OpenAI-style chunks.
 
     Each tool call comes whole in one line, so each gets the next index; the
-    line that ends the reply has the token counts.
+    line that ends the reply has the token counts and times, and goes to on_end.
     """
     calls = 0
     for line in lines:
@@ -2396,6 +2472,8 @@ def _ollama_events(
                 "prompt_tokens": int(event.get("prompt_eval_count") or 0),
                 "completion_tokens": int(event.get("eval_count") or 0),
             }
+            if on_end:
+                on_end(event)
         yield chunk
         if done:
             return
