@@ -2150,17 +2150,18 @@ class _Job:
 @functools.cache
 def _kernel32() -> Any:
     """Windows' functions for job objects."""
-    if sys.platform == "win32":
-        import ctypes.wintypes
+    if sys.platform != "win32":
+        raise NotImplementedError
+    import ctypes.wintypes
 
-        handle = ctypes.wintypes.HANDLE
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
-        kernel32.CreateJobObjectW.restype = handle
-        kernel32.AssignProcessToJobObject.argtypes = (handle, handle)
-        kernel32.TerminateJobObject.argtypes = (handle, ctypes.wintypes.UINT)
-        kernel32.CloseHandle.argtypes = (handle,)
-        return kernel32
+    handle = ctypes.wintypes.HANDLE
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    kernel32.CreateJobObjectW.restype = handle
+    kernel32.AssignProcessToJobObject.argtypes = (handle, handle)
+    kernel32.TerminateJobObject.argtypes = (handle, ctypes.wintypes.UINT)
+    kernel32.CloseHandle.argtypes = (handle,)
+    return kernel32
 
 
 def _stop_tree(proc: subprocess.Popen[bytes], tag: str, job: _Job) -> None:
