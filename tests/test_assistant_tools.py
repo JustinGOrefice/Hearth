@@ -4264,8 +4264,9 @@ def test_web_fetch_reads_a_utf8_page_whatever_it_mentions(
     body = f"{start}<p>café – 5 €".encode()
     assert served(ctx, body, "text/html") == "café – 5 €"
     # The limit can end it inside a character. A script does not count (#452).
-    script = re.search(rb"<script>(.*)</script>", body)
-    skipped = len(script[1]) if script else 0
+    # The one start with a script has it first, and nothing inside it counts.
+    end = body.find(b"</script>")
+    skipped = end - len(b"<script>") if end != -1 else 0
     monkeypatch.setattr("hearth.tools._FETCH_MAX_BYTES", len(body) - 1 - skipped)
     text, _, note = served(ctx, body, "text/html").partition("\n")
     assert text.rstrip("\ufffd ") == "café – 5"
