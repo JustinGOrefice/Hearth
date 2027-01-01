@@ -371,6 +371,14 @@ def test_a_path_is_resolved_only_once_its_computer_is_allowed(ctx: ToolContext) 
         ("git log --not ':^//nas/share/x'", "nas"),
         # In quotes `>|/dev/null` is text, and what is after them still a path.
         ("cat 'a >|/dev/null b' //nas/share/x", "nas"),
+        # Nor does a separator in quotes hide the path after it, or in it (#411).
+        ("grep -E 'a|b' //nas/share/x", "nas"),
+        ('grep "a;b" x; cat //nas/share/x', "nas"),
+        ("git log --grep 'a && b' HEAD://nas/share/x", "nas"),
+        ("cat '//nas/share/a;b'", "nas"),
+        ("cat '//;LanmanRedirector/nas/x'", "\\\\;LanmanRedirector\\nas\\x"),
+        ("file -m 'a;//nas/share/x' a.txt", "nas"),
+        ("grep -E 'a|//b' src", None),
         ("2>/dev/null git show HEAD://nas/share/x", "nas"),
         ("2>&1 file -m a://nas/share/x a.txt", "nas"),
         # Git reads a word after some options as something other than it looks.
