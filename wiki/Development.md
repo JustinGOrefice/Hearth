@@ -44,9 +44,10 @@ uv sync --dev --extra all
 
 The MCP tests (`tests/test_mcp_servers.py`) run servers written with the SDK's
 own classes (`tests/mcp_servers.py`): over stdio, over Streamable HTTP on a
-local port, and behind a fake OAuth authorization server. Without the `mcp`
-extra they are skipped. A new optional extra joins `all` in `pyproject.toml`,
-and CI installs `all`. Only `mcp_client.py`, `mcp_auth.py` and the
+local port, and behind a fake OAuth authorization server.
+`tests/test_mcp_comes_back.py` stops and restarts such servers. Without the
+`mcp` extra both are skipped. A new optional extra joins `all` in
+`pyproject.toml`, and CI installs `all`. Only `mcp_client.py`, `mcp_auth.py` and the
 benchmark's `fake_mcp.py` import the SDK; the rest of Hearth works without it.
 
 The voice tests (`tests/test_voice.py`) need no microphone, speakers or

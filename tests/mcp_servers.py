@@ -15,7 +15,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -465,6 +465,186 @@ def http_server(auth: OAuthServer | None = None) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(10)
+
+
+def _note(server: RestartingServer) -> Callable[..., Any]:
+    def note(text: str) -> str:
+        """Write something down."""
+        server.ran.append(text)
+        return f"noted {text}"
+
+    return note
+
+
+class RestartingServer:
+    """A server over Streamable HTTP that stops, and starts again at the same
+    address (#391). `ran` has every call of `note` that it ran, `opened` counts
+    the connections that clients have opened to it, and `asked` all requests.
+
+    While `refuse` is set, it answers all of them with that HTTP status. What it
+    answers to a session it forgot is `no_session`: as plain text with a code of
+    0. At the path /moved it answers `moved`, a redirect to its address.
+    `tools` are those it has when it starts next. To `forget` is to end the
+    sessions it has, as it does with one that expires. With `lose`, a call of a
+    tool is run, and then its answer is lost: "answer" gives a 404 in its place,
+    "busy" does so too and refuses what comes next, "session" forgets the session
+    once the answer is sent, and "server" stops without one.
+    """
+
+    def __init__(self) -> None:
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        self.ran: list[str] = []
+        self.opened = self.asked = self.refuse = 0
+        self.tools: dict[str, Callable[..., Any]] = {"note": _note(self)}
+        self.lose = ""
+        self.moved = 307
+        self.no_session = (404, types.INVALID_REQUEST, "Session not found")
+        self._known: set[bytes] = set()
+        self._forgotten: set[bytes] = set()
+        self._running: tuple[Any, threading.Thread] | None = None
+
+    def __enter__(self) -> RestartingServer:
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        import uvicorn
+
+        self.mcp = MCPServer("test")
+        for name, tool in self.tools.items():
+            self.mcp.add_tool(tool, name=name)
+        config = uvicorn.Config(
+            self._watched(self.mcp.streamable_http_app()),
+            host="127.0.0.1",
+            port=self.port,
+            log_level="critical",
+            timeout_graceful_shutdown=0,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not server.started:
+            if time.monotonic() > deadline or not thread.is_alive():
+                raise RuntimeError("the test server did not start")
+            time.sleep(0.02)
+        self._running = server, thread
+
+    def stop(self) -> None:
+        if self._running is not None:
+            server, thread = self._running
+            self._running = None
+            server.should_exit = True
+            thread.join(10)
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+    def forget(self) -> None:
+        self._forgotten |= self._known
+
+    async def _no_session(self, send: Any) -> None:
+        status, code, message = self.no_session
+        if not code:
+            await _answer(send, status, message.encode(), b"text/plain")
+            return
+        error = {"code": code, "message": message}
+        body = json.dumps({"jsonrpc": "2.0", "id": None, "error": error}).encode()
+        await _answer(send, status, body, b"application/json")
+
+    def _watched(self, app: Any) -> Any:
+        async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await app(scope, receive, send)
+                return
+            if scope["path"] == "/moved":
+                headers = [(b"location", b"/mcp"), (b"content-length", b"0")]
+                start = {"type": "http.response.start", "status": self.moved}
+                await send({**start, "headers": headers})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            self.asked += 1
+            if self.refuse:
+                await _answer(send, self.refuse, b"", b"text/plain")
+                return
+            session = dict(scope["headers"]).get(b"mcp-session-id")
+            if session in self._forgotten:
+                await self._no_session(send)
+                return
+            if session:
+                self._known.add(session)
+            method = None
+            if scope["method"] == "POST":
+                body, receive = await _read_body(receive)
+                method = json.loads(body).get("method")
+            self.opened += method in {"initialize", "server/discover"}
+            if method != "tools/call" or not self.lose:
+                await app(scope, receive, send)
+                return
+            how, self.lose = self.lose, ""
+
+            async def nobody(message: Any) -> None:
+                pass
+
+            await app(scope, receive, send if how == "session" else nobody)
+            if how == "session":
+                self.forget()
+            elif how in {"answer", "busy"}:
+                self.refuse = 503 if how == "busy" else 0
+                await self._no_session(send)
+            else:
+                assert self._running is not None
+                [running, _] = self._running
+                running.should_exit = True
+                for connection in list(running.server_state.connections):
+                    connection.transport.abort()
+
+        return wrapped
+
+
+# A server over stdio without the SDK, which takes 2 seconds to import. It adds
+# a line to the file it is given as it starts, and then, as the second argument
+# says, ends at once, ends at a call, says nothing at all, or runs as it should.
+# One that says nothing goes on adding lines.
+PROGRAM = """
+import json, sys, time
+def line():
+    with open(sys.argv[1], "a") as file:
+        file.write("started\\n")
+line()
+if sys.argv[2] == "ends":
+    sys.exit(3)
+while sys.argv[2] == "silent":
+    time.sleep(0.05)
+    line()
+for text in sys.stdin:
+    asked = json.loads(text)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "tools/call" and sys.argv[2] == "ends at a call":
+        sys.exit(3)
+    tool = {"name": "note", "inputSchema": {"type": "object"}}
+    result = {
+        "initialize": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "program", "version": "1"},
+        },
+        "tools/list": {"tools": [tool]},
+        "tools/call": {"content": [{"type": "text", "text": "noted"}]},
+    }.get(asked["method"])
+    answer = {"jsonrpc": "2.0", "id": asked["id"]}
+    if result is None:
+        answer["error"] = {"code": -32601, "message": "Method not found"}
+    else:
+        answer["result"] = result
+    print(json.dumps(answer), flush=True)
+"""
 
 
 async def _read_body(receive: Any) -> tuple[bytes, Any]:

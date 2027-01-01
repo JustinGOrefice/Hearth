@@ -256,6 +256,9 @@ class PermissionPolicy:
     # subcommand that is a group, "bash:uv run pytest" for a subcommand that
     # runs a program).
     always_allow: set[str] = field(default_factory=set)
+    # By such a key, the arguments the tool took then. An MCP server can have
+    # another tool under the name later, as after a restart (#391).
+    _took: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_mode(self.mode)
@@ -295,7 +298,9 @@ class PermissionPolicy:
         if self.mode == "auto":
             return Decision(True)
         key = self._key(tool, args, cwd)
-        if key is not None and key in self.always_allow:
+        if key in self.always_allow and (
+            self._took.get(key, tool.parameters) == tool.parameters
+        ):
             return Decision(True)
         return self._ask(tool, args, key, cwd=cwd)
 
@@ -321,6 +326,7 @@ class PermissionPolicy:
         if answer in {"a", "always"}:
             if key is not None:
                 self.always_allow.add(key)
+                self._took[key] = tool.parameters
             return Decision(True)
         if answer in {"y", "yes"}:
             return Decision(True)

@@ -141,6 +141,9 @@ at each sign-in, so Hearth adds the port itself. Without the `client_id`,
 `uv run hearth --doctor` starts the server and lists its tools and about how
 many tokens their schemas take. `/mcp` in a session does the same.
 
+After a restart of Home Assistant, Hearth connects to it again by itself: see
+[When a server stops](MCP-Servers#when-a-server-stops).
+
 **Without a browser.** A long-lived access token works on the same address:
 
 1. In Home Assistant, sign in as the user Hearth should act as. Open your
