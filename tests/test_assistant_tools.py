@@ -3823,6 +3823,27 @@ def test_web_fetch_decodes_the_declared_charset(ctx: ToolContext) -> None:
     assert WebFetchTool().run({"url": "https://example.test"}, ctx).endswith("\ncafé")
 
 
+@pytest.mark.parametrize(
+    "charset",
+    [
+        *("punycode", "Punycode", "charmap", "unicode_escape", "raw_unicode_escape"),
+        *("utf7", "mbcs", "oem", "idna", "zlib", "made-up"),
+    ],
+)
+def test_web_fetch_reads_a_charset_no_page_is_in_as_utf8(
+    ctx: ToolContext, charset: str
+) -> None:
+    ctx.http_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            content="café-au-lait".encode(),
+            headers={"content-type": f"text/plain; charset={charset}"},
+        )
+    )
+    out = WebFetchTool().run({"url": "https://example.test"}, ctx)
+    assert out.endswith("\ncafé-au-lait")
+
+
 def test_html_to_text_collapses_whitespace() -> None:
     assert html_to_text("<div>a   b</div>\n\n\n<div>c</div>") == "a b\n\nc"
 
