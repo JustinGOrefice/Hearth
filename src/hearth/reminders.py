@@ -807,11 +807,13 @@ def _read(path: Path) -> dict[str, Any]:
             int(data.get(key, default))
         except (TypeError, ValueError, OverflowError) as exc:
             raise ReminderFileError(
-                f"{path} has an unreadable {key}, so Hearth has left it as it is."
+                f'{path} has an unreadable "{key}", so Hearth has left it as it is. '
+                "Fix it in an editor."
             ) from exc
     if "reminders" in data and not isinstance(data["reminders"], list):
         raise ReminderFileError(
-            f"{path} does not hold a list of reminders, so Hearth has left it as it is."
+            f'{path} does not hold a list in "reminders", so Hearth has left it as it is. '
+            "Fix it in an editor."
         )
     data.setdefault("reminders", [])
     # An ordinary unreadable entry is still retained, as before. A recognized
@@ -822,10 +824,13 @@ def _read(path: Path) -> dict[str, Any]:
             found = Reminder.read(entry)
             if found is not None:
                 _utc(found.due)
+                _in_zone(found.due, zone())
         except (OverflowError, OSError) as exc:
+            fields = entry if isinstance(entry, dict) else {}
             raise ReminderFileError(
-                f"{path} has an out-of-range reminder value, "
-                "so Hearth has left it as it is."
+                f"{path} has an out-of-range reminder value for {fields.get('text')!r} "
+                f'with "due" {fields.get("due")!r}, so Hearth has left it as it is. '
+                "Fix it in an editor."
             ) from exc
     return data
 

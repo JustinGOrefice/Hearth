@@ -589,6 +589,12 @@ NUDGES = (
 ASKED_FOR_A_CALL = (
     NUDGE, EMPTY_NUDGE, EDIT_AS_TEXT_NUDGE, UNREAD_CALL_NUDGE, THINKING_NUDGE,
 )  # fmt: skip
+# These two follow a reply that showed no step it meant to take, and ask for
+# the answer as much as for a call. Before any call in the request, a command
+# after one may be the answer itself: asked only for the command that deletes
+# the .pyc files, the model gave it after an empty reply, and it was run
+# (#489). So they count only once a call has been made.
+ASKED_ONCE_BEGUN = (EMPTY_NUDGE, THINKING_NUDGE)
 WRITTEN_COMMAND_NOTE = "(Your reply was this command as text, so it was run with bash.)"
 _FENCED = re.compile(r"\A```[ \t]*(\w*)[ \t]*\n(.*?)\n?[ \t]*```\Z", re.DOTALL)
 _SHELL_FENCES = {"bash", "sh", "shell", "console", "zsh"}
@@ -1420,7 +1426,7 @@ class Agent:
                 looped = completion.finish_reason == REPETITION
                 written = None
                 written_note = WRITTEN_COMMAND_NOTE
-                asked = self._asked_for_a_call()
+                asked = self._asked_for_a_call(stats)
                 if not (completion.tool_calls or looped):
                     if asked and (command := written_command(completion.content)):
                         written = ToolCall(new_call_id(), "bash", {"command": command})
@@ -2161,15 +2167,18 @@ class Agent:
             return None
         return target if target in self._guarded_tests else None
 
-    def _asked_for_a_call(self) -> bool:
+    def _asked_for_a_call(self, stats: TurnStats) -> bool:
         """Whether the reply just added answers a nudge to make a tool call,
-        or the result of a command it wrote as text."""
+        or the result of a command it wrote as text. The nudges in
+        ASKED_ONCE_BEGUN are such a nudge only after a call this turn."""
         if len(self.messages) < 2:
             return False
         before = self.messages[-2]
         if before["role"] == "tool":
             return before.get("tool_call_id") in self._written
         content = before.get("content")
+        if content in ASKED_ONCE_BEGUN and not stats.tool_calls:
+            return False
         # The test nudge asks for a command too, and the model may answer it
         # with the command as text (python -m pytest).
         return before["role"] == "user" and (

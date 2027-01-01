@@ -3040,6 +3040,12 @@ def large_tool(server: str, words: int) -> McpTool:
     return McpTool(Host(), server, "turn_on", "word " * words, {})
 
 
+def as_found(bridge: FakeBridge) -> cli.FoundServers:
+    """The servers as doctor_mcp leaves them, and not a stand-in for them: one
+    had a method that FoundServers lacked, and the doctor failed (#491)."""
+    return cli.FoundServers(bridge.list_tools(), bridge.instructions())
+
+
 def test_the_doctor_counts_the_servers_tools_towards_the_prompt_limit(
     settings: Settings,
 ) -> None:
@@ -3051,7 +3057,7 @@ def test_the_doctor_counts_the_servers_tools_towards_the_prompt_limit(
 
     assert "Prompt limit: " in said()
     # As doctor_mcp leaves it once it has asked the servers for their tools.
-    settings.mcp_found = FakeBridge([large_tool("home", 2300)])
+    settings.mcp_found = as_found(FakeBridge([large_tool("home", 2300)]))
     assert "tools and instructions take most or all of them" in said()
 
 
@@ -3084,10 +3090,11 @@ def test_the_note_says_what_is_cut_and_what_takes_the_room(
     home, mail = map(int, sizes.groups())
     assert 600 < home < 660 and 200 < mail < 260
     # The doctor says the same, though the servers are stopped by then.
-    settings.mcp_found = bridge
+    settings.mcp_found = as_found(bridge)
     assert doctor() == note
     # Their `instructions` take room as well.
     bridge.notes = {"home": "Name the area. " * 40}
+    settings.mcp_found = as_found(bridge)
     after = cli.prompt_limit_note(agent) or ""
     _, fewer = agent.project_cut() or ("", 0)
     assert 0 < fewer < kept and f"first {fewer:,} characters" in after
@@ -3130,7 +3137,7 @@ def test_a_limit_the_servers_tools_nearly_fill_is_said(
     system = agent.system_tokens
     budget = prompt_limit_budget(4096, 4000 - system, system)
     assert budget == system + LEAST_ROOM
-    settings.mcp_found = FakeBridge([large_tool("home", 1000)])
+    settings.mcp_found = as_found(FakeBridge([large_tool("home", 1000)]))
     out = io.StringIO()
     ui = cli.TerminalUI(out=out, color=False)
     cli.check_prompt_limit(LimitedServer(), settings, ui)
