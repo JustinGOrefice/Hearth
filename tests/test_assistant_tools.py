@@ -3823,7 +3823,13 @@ def test_web_fetch_decodes_the_declared_charset(ctx: ToolContext) -> None:
     assert WebFetchTool().run({"url": "https://example.test"}, ctx).endswith("\ncafé")
 
 
-@pytest.mark.parametrize("charset", ["punycode", "Punycode", "zlib", "idna", "made-up"])
+@pytest.mark.parametrize(
+    "charset",
+    [
+        *("punycode", "Punycode", "charmap", "unicode_escape", "raw_unicode_escape"),
+        *("utf7", "mbcs", "oem", "idna", "zlib", "made-up"),
+    ],
+)
 def test_web_fetch_reads_a_charset_no_page_is_in_as_utf8(
     ctx: ToolContext, charset: str
 ) -> None:

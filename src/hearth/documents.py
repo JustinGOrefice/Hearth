@@ -704,17 +704,16 @@ def _main(path: Path) -> None:
 def _limit_memory() -> None:
     """Keep this process, and a pdftotext it starts, under _MEMORY_GB."""
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
+        import ctypes.wintypes
 
         class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
             _fields_ = (
                 ("times", ctypes.c_int64 * 2),
-                ("flags", wintypes.DWORD),
+                ("flags", ctypes.wintypes.DWORD),
                 ("working_set", ctypes.c_size_t * 2),
-                ("processes", wintypes.DWORD),
+                ("processes", ctypes.wintypes.DWORD),
                 ("affinity", ctypes.c_size_t),
-                ("classes", wintypes.DWORD * 2),
+                ("classes", ctypes.wintypes.DWORD * 2),
                 ("io", ctypes.c_uint64 * 6),
                 ("process_memory", ctypes.c_size_t),
                 ("job_memory", ctypes.c_size_t),
@@ -722,9 +721,9 @@ def _limit_memory() -> None:
             )
 
         kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        job = wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
+        kernel32.CreateJobObjectW.restype = ctypes.wintypes.HANDLE
+        kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        job = ctypes.wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
         # JOB_MEMORY, and KILL_ON_JOB_CLOSE: when this process ends, so does
         # a pdftotext it started. The handle stays open until then.
         limits = Limits(flags=0x200 | 0x2000, job_memory=_MEMORY_GB * 1024**3)
@@ -732,7 +731,7 @@ def _limit_memory() -> None:
             job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
         )
         kernel32.AssignProcessToJobObject(
-            job, wintypes.HANDLE(kernel32.GetCurrentProcess())
+            job, ctypes.wintypes.HANDLE(kernel32.GetCurrentProcess())
         )
     else:
         import resource
