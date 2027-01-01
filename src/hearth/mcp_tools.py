@@ -141,7 +141,7 @@ class McpTool(Tool):
         takes = self.parameters.get("properties")
         return set(takes if isinstance(takes, dict) else ()) - set(self.lacks({}))
 
-    def asks_always(self, args: dict[str, Any]) -> bool:
+    def asks_always(self, args: dict[str, Any], cwd: Path | None = None) -> bool:
         return self.always_ask and self.spared(args) is None
 
     def asks_after_outside_text(self, args: dict[str, Any]) -> bool:

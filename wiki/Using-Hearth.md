@@ -201,7 +201,8 @@ targets or a variable, or `run` and `exec` of
 `docker`, `podman` and `kubectl`: those are asked about each time. `auto` runs
 everything, but for the MCP servers' tools that ask every time (see [MCP
 servers](MCP-Servers#permissions)), among them every one that acts once an
-email is read (see "Text from outside" below); `readonly` refuses all
+email is read (see "Text from outside" below), and for `write_file` on a file
+whose name is not valid UTF-8 (see below); `readonly` refuses all
 changes, and on Windows reading on another computer. Some commands are always
 blocked: `rm -rf` of `/`, of your home folder or of a whole drive (`/c`, `C:/`, and
 in Git Bash a backslash alone or `\\?\C:\`), also with other names beside it,
@@ -259,10 +260,25 @@ text used to go into a hidden part of an empty file named `Recipe` (#387).
 
 A file's name can hold bytes that are not UTF-8, as on old disks and in old
 archives on Linux. The model and the saved conversation get `�` for each, and
-the terminal shows `?`. Such a name used to end the session (#395). The model
-can't open the file by the name it was given, so rename the file first. In a
-folder with such a name, `hearth --continue` and `--resume` don't find the
-conversations you had there (#422).
+the terminal shows `?`, or the character's number, as in `caf\udce9.txt`. Such a
+name used to end the session (#395).
+
+The model gives the name back with the `�`, which no file has. Hearth's file tools
+then look in the folder for the one name that reads the same, and use that file
+(#422). A folder's name in a path is found in the same way, and `glob`'s pattern
+can have such a name in it. You are asked about the real name. When several names
+read the same and it is not clear which one is meant, the model is told to say so to
+you: rename one. (`write_file` then makes a new file.) A file whose name really has a
+`�` in it is opened as that file. A name is not looked for in a folder with more than
+20,000 entries, on another computer, or in a `bash` command.
+
+`write_file` always asks before it replaces a file it found in this way, in `auto`
+mode too: the model may have meant a new file. Where nobody can be asked, as in VS
+Code, the file is left as it is. In `auto` mode `edit_file` can still change it.
+
+`hearth --continue` and `--resume` find the conversations you had in a folder with
+such a name. In those saved by Hearth 0.2.3 and older the folder's name has the `�`
+too, and they are found while only one folder reads so.
 
 **Programs Hearth starts.** A project's folder can hold a program named like one of
 your own, such as `bash.exe` or `git`. So Hearth starts programs from the PATH
