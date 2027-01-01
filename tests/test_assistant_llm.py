@@ -22,6 +22,7 @@ from hearth.llm import (
     UNCLEAR_END,
     UNCLEAR_XML,
     ChatClient,
+    Completion,
     LemonadeClient,
     OllamaClient,
     ServerError,
@@ -720,16 +721,18 @@ def test_a_loop_after_a_whole_call_leaves_the_call_alone() -> None:
 
 
 def test_text_ends_inside_a_tool_call() -> None:
-    assert _in_tool_call("I'll write it.\n<tool_call>\n<function=write_file>")
-    assert not _in_tool_call("<tool_call>{}</tool_call>\nuser\nuser")
-    assert not _in_tool_call("no call at all")
+    assert _in_tool_call("I'll write it.\n<tool_call>\n<function=write_file>", False)
+    assert not _in_tool_call("<tool_call>{}</tool_call>\nuser\nuser", False)
+    assert not _in_tool_call("no call at all", False)
     harmony = '<|channel|>commentary to=functions.write_file <|message|>{"a'
-    assert _in_tool_call(harmony)
-    assert not _in_tool_call(harmony + '"}<|call|>')
-    assert not _in_tool_call("<|channel|>analysis<|message|>thinking")
+    assert _in_tool_call(harmony, True)
+    assert not _in_tool_call(harmony, False)  # text, in another model's reply
+    assert not _in_tool_call(harmony + '"}<|call|>', True)
+    assert not _in_tool_call("<|channel|>analysis<|message|>thinking", True)
     assert not _in_tool_call(
         "<|channel|>commentary to=functions.x <|message|>{}<|call|>"
-        "<|start|>assistant<|channel|>final<|message|>done"
+        "<|start|>assistant<|channel|>final<|message|>done",
+        True,
     )
 
 
@@ -2167,6 +2170,149 @@ def test_harmony_reply_with_a_stray_role_prefix() -> None:
         [], model="gpt-oss-20b-NPU", on_text=shown.append
     )
     assert result.content == "8417" and "".join(shown) == "8417"
+
+
+def read_in_pieces(text: str, size: int, model: str) -> tuple[Completion, str, str]:
+    """The reply read from text streamed size characters at a time, with the
+    answer and the thinking that were shown."""
+    pieces = [text[i : i + size] for i in range(0, len(text), size)]
+    body = sse(*(delta(content=p) for p in pieces), delta(finish_reason="stop"))
+    shown: list[str] = []
+    thought: list[str] = []
+    reply = make_client(stream_response(body)).chat(
+        [], model=model, on_text=shown.append, on_reasoning=thought.append
+    )
+    return reply, "".join(shown), "".join(thought)
+
+
+@pytest.mark.parametrize("size", [1, 5, 1000])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A header comes first, and the body follows `<|message|>`. That is all.",
+        "gpt-oss runs a command so:\n\n<|channel|>commentary to=functions.bash "
+        + '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>\n\nSee?',
+        # Begins as a marker does, but is none.
+        "<|chat|> is no marker, and <|message|> is one.",
+        "<|chan",
+        # Begins with a marker, but not with a header.
+        "<|channel|> opens a header, and <|message|> ends it.",
+        "<|start|>assistant opens a turn, and <|message|> its body.",
+        "<|channel|>final is for the answer.",
+        # Begins with a header that goes on for too long to be one.
+        "<|channel|>final is for the answer. "
+        + "".join(f"Line {i} says more. " for i in range(12))
+        + "The body follows <|message|> in each.",
+    ],
+)
+def test_harmony_marks_in_another_models_reply_are_text(text: str, size: int) -> None:
+    # Only what followed the mark was kept, and the example call was run (#492).
+    reply, shown, _ = read_in_pieces(text, size, "Qwen3-4B-Instruct-2507-NPU")
+    assert reply.content == shown == text
+    assert reply.tool_calls == [] and reply.reasoning == ""
+
+
+@pytest.mark.parametrize("size", [*range(1, 13), 1000])
+def test_gpt_oss_under_another_name_is_known_by_its_first_marker(size: int) -> None:
+    # However the marker is cut up: its first piece alone decided what was
+    # shown, and "<|chan" showed the whole reply, marks and thinking too (#492).
+    thinking = "<|channel|>analysis<|message|>Check.<|end|><|start|>assistant"
+    reply, shown, _ = read_in_pieces(
+        f"\n{thinking}<|channel|>final<|message|>8417", size, "user.my-model"
+    )
+    assert reply.content == shown == "8417" and reply.reasoning == "Check."
+    reply, shown, _ = read_in_pieces(
+        f"{thinking}<|channel|>commentary to=functions.glob <|constrain|>json"
+        '<|message|>{"pattern": "*"}<|call|>',
+        size,
+        "user.my-model",
+    )
+    (call,) = reply.tool_calls
+    assert (call.name, call.arguments) == ("glob", {"pattern": "*"})
+    assert reply.content == shown == ""
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<|channel|>final",
+        "<|channel|> final",
+        "assistant<|channel|>final",
+        "<|start|>assistant<|channel|>final",
+        "<|start|> assistant<|channel|> final",
+        "<|channel|>commentary to=functions.glob <|constrain|>json",
+        " to=functions.glob<|channel|>commentary json",
+        "assistant to=functions.glob<|channel|>commentary json",
+        "<|start|>assistant to=functions.glob<|channel|>commentary json",
+        # The longest name an MCP tool can have.
+        f"<|start|>assistant<|channel|>commentary to=functions.{'x' * 64} "
+        + "<|constrain|>json",
+    ],
+)
+def test_gpt_oss_under_another_name_can_begin_with_any_header(
+    header: str, size: int
+) -> None:
+    reply, shown, _ = read_in_pieces(f"{header}<|message|>{{}}", size, "user.my-model")
+    if "to=" in header:
+        (call,) = reply.tool_calls
+        assert call.name in ("glob", "x" * 64) and call.arguments == {}
+        assert reply.content == shown == ""
+    else:
+        assert reply.content == shown == "{}" and reply.tool_calls == []
+
+
+@pytest.mark.parametrize("size", [1, 4, 1000])
+def test_a_call_after_a_harmony_header_in_text_is_not_shown(size: int) -> None:
+    # Whether the header is one is not known when the reply ends.
+    text = "<|channel|>final is what I look for."
+    call = (
+        '<tool_call>\n{"name": "glob", "arguments": {"pattern": "*.py"}}\n</tool_call>'
+    )
+    reply, shown, _ = read_in_pieces(f"{text}\n{call}", size, "m")
+    assert reply.content == shown.strip() == text
+    assert [call.name for call in reply.tool_calls] == ["glob"]
+
+
+def test_an_answer_that_begins_with_a_harmony_header_is_shown_as_it_comes() -> None:
+    text = "<|channel|>final is the channel for the answer, " + "a b c d e f " * 20
+    body = sse(
+        *(delta(content=word + " ") for word in text.split()),
+        {"error": {"message": "stopped"}},
+    )
+    shown: list[str] = []
+    with pytest.raises(ServerError, match="stopped"):
+        make_client(stream_response(body)).chat([], model="m", on_text=shown.append)
+    assert "".join(shown) == text
+
+
+def test_a_reply_that_ends_like_a_marker_is_still_thinking() -> None:
+    reply, shown, thought = read_in_pieces("<|", 1, "Qwen3.5-4B-NPU")
+    assert (reply.content, shown, thought) == ("<|", "", "<|")
+
+
+def test_a_reply_that_ends_like_a_marker_is_the_answer_after_reasoning() -> None:
+    # The server has taken the thinking out of the content already.
+    body = sse(
+        delta(reasoning_content="Think."),
+        delta(content="<", finish_reason="stop"),
+    )
+    shown: list[str] = []
+    thought: list[str] = []
+    reply = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append, on_reasoning=thought.append
+    )
+    assert reply.content == "".join(shown) == "<"
+    assert reply.reasoning == "".join(thought) == "Think."
+
+
+def test_a_loop_after_a_harmony_mark_in_another_models_reply_is_cut() -> None:
+    # It was taken for a call to a tool, which may repeat for longer (#492).
+    text = "It writes `<|channel|>commentary to=functions.bash <|message|>` first."
+    reply, _, _ = read_in_pieces(text + "\nuser\n" * 400, 6, "m")
+    assert reply.finish_reason == REPETITION
+    reply, _, _ = read_in_pieces(text + "\nuser\n" * 400, 6, "gpt-oss-20b-NPU")
+    assert reply.finish_reason == "stop"
 
 
 # -- Parameters written as attributes, and calls written as Python (#224) ------

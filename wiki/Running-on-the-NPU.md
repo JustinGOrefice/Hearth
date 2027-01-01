@@ -19,7 +19,10 @@ handles:
   reply. Only a reply that starts with `<think>`, or one from Qwen3.5, whose
   template opens the thinking itself, has thinking: a `</think>` anywhere
   else is text, such as a `grep` for it while working on Hearth's own code
-  (#88). An XML-style value has no quotes to tell text from a number, so it
+  (#88). So are Harmony's markers in the reply of a model not named `gpt-oss`,
+  unless the reply begins as Harmony does: an example call in an answer about the
+  format was run (#492). An XML-style
+  value has no quotes to tell text from a number, so it
   is read as the type the tool declares: `20` for a line number is a number,
   and the content of a file stays text even when it is JSON (it used to be
   written as Python's `{'debug': True}`). Where a tool takes text or a list,

@@ -341,6 +341,28 @@ def test_a_call_cut_off_by_the_token_limit_is_not_passed_on(serve, stream) -> No
         assert choice["finish_reason"] == "length"
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_example_of_a_harmony_call_is_not_passed_on_as_one(serve, stream) -> None:
+    # The editor got a call of bash, and a reply without the text (#492).
+    text = (
+        "gpt-oss runs a command so:\n\n<|channel|>commentary to=functions.bash "
+        '<|constrain|>json<|message|>{"command": "rm -rf build"}<|call|>'
+    )
+    explained = sse(
+        delta(content=text[:40]), delta(content=text[40:], finish_reason="stop")
+    )
+    response = ask(serve(lemonade(explained)), stream=stream)
+    if stream:
+        chunks = events(response)
+        assert deltas(chunks, "tool_calls") == []
+        assert "".join(deltas(chunks, "content")) == text
+        assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    else:
+        (choice,) = response.json()["choices"]
+        assert choice["message"] == {"role": "assistant", "content": text}
+        assert choice["finish_reason"] == "stop"
+
+
 # -- whole replies ------------------------------------------------------------------
 
 
