@@ -1312,6 +1312,9 @@ class FoundServers:
     def list_tools(self, taken: Iterable[str] = ()) -> dict[str, Tool]:
         return self._tools
 
+    def bring_back(self) -> None:
+        pass  # the doctor tried each server once, and said what failed
+
     def take_notices(self) -> list[str]:
         return []
 
@@ -1813,7 +1816,9 @@ def doctor_mcp(settings: Settings, ui: TerminalUI) -> int:
         added = schema_tokens(tools.values()) if tools else 0
     # The window checked next is the one a real run asks for, with these.
     settings.schema_tokens = own + added
-    settings.mcp_found = FoundServers(tools, bridge.instructions())
+    # Typed, as mcp_found is not: mypy then sees what FoundServers lacks (#491).
+    found: McpSource = FoundServers(tools, bridge.instructions())
+    settings.mcp_found = found
     ui.info(
         f"Tool schemas: about {own + added:,} tokens ({own:,} Hearth's own, "
         f"{added:,} from MCP servers)"
