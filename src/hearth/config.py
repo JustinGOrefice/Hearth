@@ -371,6 +371,16 @@ def encode_text(text: str) -> bytes:
         return pairs.decode("utf-16-le", errors="replace").encode("utf-8")
 
 
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\ufffe\uffff]")
+
+
+def without_controls(text: str) -> str:
+    """A reminder's text on one line, with no control characters. A NUL fits in no
+    command line, and ended the watcher (#500). A Windows toast fails for most of
+    those below U+0020, and for U+FFFE and U+FFFF."""
+    return " ".join(_CONTROLS.sub(" ", text).split())
+
+
 def is_wsl() -> bool:
     try:
         return "microsoft" in Path("/proc/version").read_text().lower()

@@ -37,6 +37,10 @@ except (ImportError, ZoneInfoNotFoundError):  # Windows without tzdata
 needs_zones = pytest.mark.skipif(NEW_YORK is None, reason="no time zone data")
 
 
+# One of each kind that config.without_controls takes out.
+CONTROLS = "a\x00b\x1bc\x7fd\x9fe\ufffef\uffffg"
+
+
 def ny(*args: int) -> datetime:
     return datetime(*args, tzinfo=NEW_YORK)  # type: ignore[misc]
 
@@ -939,9 +943,19 @@ def test_remind_errors_tell_the_model_how_to_say_it(ctx: ToolContext) -> None:
         RemindTool().run({"when": "soonish", "text": "tea"}, ctx)
     with pytest.raises(ToolError, match="already passed"):
         RemindTool().run({"when": "today 9am", "text": "tea"}, ctx)
-    with pytest.raises(ToolError, match="text is empty"):
-        RemindTool().run({"when": "in 5 minutes", "text": " "}, ctx)
+    for text in (" ", "\x00", "\x1b \x07"):
+        with pytest.raises(ToolError, match="text is empty"):
+            RemindTool().run({"when": "in 5 minutes", "text": text}, ctx)
     assert not ctx.reminders_file.exists()
+
+
+def test_remind_saves_no_control_characters(ctx: ToolContext) -> None:
+    # A NUL ended the watcher when the reminder was due (#500).
+    asked = {"when": "in 5\x00minutes", "text": f"{CONTROLS}\nhigh"}
+    answer = RemindTool().run(asked, ctx)
+    assert answer.endswith("10:05 (in 5 minutes): a b c d e f g high")
+    [saved] = json.loads(ctx.reminders_file.read_text(encoding="utf-8"))["reminders"]
+    assert (saved["text"], saved["asked"]) == ("a b c d e f g high", "in 5 minutes")
 
 
 def test_reminders_lists_and_cancels(ctx: ToolContext) -> None:
@@ -1047,11 +1061,19 @@ def test_notify_reports_why_it_failed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("on", ["linux", "macos", "windows", "wsl"])
-def test_a_reminder_with_half_an_emoji_is_shown(
-    monkeypatch: pytest.MonkeyPatch, on: str
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        # A model can write half an emoji. It ended the watcher, which then
+        # showed none of the reminders after it (#395).
+        ("tea \ud83d", "tea \ufffd"),
+        # So did a NUL (#500). A toast failed for some of the others.
+        (CONTROLS, "a b c d e f g"),
+    ],
+)
+def test_a_reminder_with_an_odd_character_is_shown(
+    monkeypatch: pytest.MonkeyPatch, on: str, text: str, shown: str
 ) -> None:
-    # A model can write one. It ended the watcher, which then showed none of
-    # the reminders after it (#395).
     monkeypatch.setattr(notify, "system", lambda: on)
     monkeypatch.setattr(notify.shutil, "which", lambda name: name)
     calls: list[list[str]] = []
@@ -1060,13 +1082,13 @@ def test_a_reminder_with_half_an_emoji_is_shown(
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, b"", b"")
 
-    assert notify.notify("tea \ud83d", run=run) is None
+    assert notify.notify(text, run=run) is None
     body = calls[0][-1]
     if on in ("windows", "wsl"):
         script = base64.b64decode(body).decode("utf-16-le")
         encoded = script.split("$body = Text '")[1].split("'")[0]
         body = base64.b64decode(encoded).decode("utf-8")
-    assert body == "tea \ufffd"
+    assert body == shown
 
 
 def test_a_reminder_given_back_keeps_every_key(tmp_path: Path) -> None:

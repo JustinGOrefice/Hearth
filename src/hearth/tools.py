@@ -49,7 +49,7 @@ import httpx
 
 from . import memory, reminders
 from .computers import computer_named, other_computer, out_of_share
-from .config import encode_text, normalize_search_url
+from .config import encode_text, normalize_search_url, without_controls
 from .documents import FORMATS as DOCUMENT_FORMATS
 from .documents import (
     MAX_DOCUMENT_BYTES,
@@ -5454,8 +5454,8 @@ class RemindTool(Tool):
         return f"{args.get('when', '')}: {args.get('text', '')}"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> str:
-        when = " ".join(str(args["when"]).split())
-        text = " ".join(str(args["text"]).split())
+        when = without_controls(str(args["when"]))
+        text = without_controls(str(args["text"]))
         if not text:
             raise ToolError("text is empty: say what to remind the user of")
         at = reminders.now()

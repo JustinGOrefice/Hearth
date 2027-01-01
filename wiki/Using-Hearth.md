@@ -662,6 +662,8 @@ mode; listing them does not.
   it ends the repeat. Hearth does not do repeats by the hour, every other week,
   by the month or year, or with an end date; it refuses them and says which it
   does.
+- **What they say.** One line of text. A line break or a control character in it
+  becomes a space.
 - **Where they are kept.** `~/.hearth/reminders.json`. The model sees them
   with the `reminders` tool and cancels one with `reminders(cancel=N)`; you
   can use `/reminders` and `/reminders cancel N`, or `hearth reminders` from
