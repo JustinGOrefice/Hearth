@@ -59,7 +59,8 @@ model you have now, which can be another one. Old turns are trimmed to the
 context budget as in any long conversation. One started in another folder
 moves Hearth to that folder, since its paths are relative to it, and says
 so; one whose folder is gone is not resumed. `/reset` starts a new
-conversation and keeps the old one saved.
+conversation and keeps the old one saved. The new one counts as started in the
+same folder as the old one, also after a `cd`, so `hearth -c` finds it there.
 
 - **Where.** In `~/.hearth/sessions` (under `HEARTH_HOME`), a JSON file per
   conversation. Only the newest 100 are kept.

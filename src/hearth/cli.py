@@ -1904,7 +1904,11 @@ class Recorder:
 
     def start(self) -> None:
         """Save to a new file from now on, as for a new conversation."""
-        self.session = sessions.Session(cwd=self.agent.cwd)
+        cwd = self.agent.cwd
+        # hearth -c cannot be run in a folder that is gone by now.
+        if not os.path.isdir(cwd):
+            cwd = self.agent.ctx.cwd
+        self.session = sessions.Session(cwd=cwd)
 
     def save(self) -> None:
         agent, session = self.agent, self.session

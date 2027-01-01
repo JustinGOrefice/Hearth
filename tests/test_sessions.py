@@ -324,14 +324,16 @@ def test_resuming_in_another_folder_says_when_its_instructions_are_cut(
     recorder = cli.Recorder(agent, ui)
     (project / "HEARTH.md").write_text("- Ask me first.\n" * 400, encoding="utf-8")
 
-    def resume(folder: Path, saved: int) -> str:
+    def resume(folder: Path, saved: int, working: Path | None = None) -> str:
         session = sessions.Session(
-            cwd=folder, messages=[{"role": "user", "content": "there"}]
+            cwd=folder,
+            working=working,
+            messages=[{"role": "user", "content": "there"}],
         )
         os.utime(sessions.save(session, settings.sessions_path), (saved, saved))
         shown = len(output(ui))
         assert cli.handle_command("/resume 1", agent, client, ui, recorder)
-        assert agent.ctx.cwd == folder.resolve()
+        assert agent.ctx.cwd == (working or folder).resolve()
         return " ".join(output(ui)[shown:].split())
 
     note = "Of HEARTH.md, the model gets only the first "
@@ -342,6 +344,9 @@ def test_resuming_in_another_folder_says_when_its_instructions_are_cut(
     agent.ctx.cwd = project.resolve()
     assert note in resume(project, later + 100)
     assert agent.system_tokens > before + 300
+    # So does one that a cd had led from there to the folder Hearth is in.
+    assert note not in resume(tmp_path, later + 200)
+    assert note in resume(project, later + 300, working=tmp_path)
 
 
 def test_a_session_whose_folder_is_gone_is_not_resumed(
@@ -426,6 +431,30 @@ def test_a_conversation_begun_after_a_cd_is_still_the_projects(
     assert user_texts(rest) == ["hello", "go on"]
     assert f"- Working directory: {library.resolve()}\n" in system["content"]
     assert "Project instructions from HEARTH.md:\nNever push." in system["content"]
+
+
+def test_a_conversation_begun_with_the_folder_gone_can_be_continued(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Saved as the deleted folder's, no hearth -c would find it.
+    library = tmp_path / "library"
+    library.mkdir()
+    agent, client = make_agent(settings, project, ui)
+    recorder = cli.Recorder(agent, ui)
+    agent.ctx.cwd = library.resolve()
+    project.rmdir()
+    assert cli.handle_command("/reset", agent, client, ui, recorder)
+    agent.messages.append({"role": "user", "content": "hello"})
+    recorder.save()
+
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    assert cli.main(["-c", "-p", "go on", "--cwd", str(library)]) == 0
+    assert user_texts(sent[-1]) == ["hello", "go on"]
 
 
 def test_sessions_and_resume_commands(
