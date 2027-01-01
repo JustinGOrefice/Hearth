@@ -1069,6 +1069,85 @@ def test_an_hour_that_is_not_at_night_is_asked_about(text: str) -> None:
     assert "then add it to the same words, as in " in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "every day at 8am and in the evening", "every evening and at 8am",
+        "every day at 9 and in the evening", "every morning and at 5",
+        "every day at noon and in the evening",
+        "every friday at 4am and in the evening",
+        "every friday at midnight and in the evening",
+        "every evening and at 4 in the morning",
+        "at 4 in the morning every day and in the evening",
+        "every monday at 9 and thursday afternoon",
+        "every friday evening and saturdays at 6",
+        # A second day between the two.
+        "mondays at 4 in the morning, fridays in the evening",
+        "every monday at 9 thursday afternoon",
+        # A comma or a second "every", and a clock time that this part of the day does not have.
+        "every day at 8am, in the evening", "every evening, at 8am",
+        "every morning, at 3pm", "every evening, at noon",
+        "every friday at 4am, in the evening", "every afternoon, at 9am",
+        "every day at 4 in the morning, in the evening",
+        "every day at 4 in the morning, every evening",
+        "every day at 8am every evening",
+        # An "and" between two days.
+        "8am on mondays and fridays in the evening",
+        "every evening on mondays and fridays at 4 in the morning",
+    ],
+)  # fmt: skip
+def test_a_repeat_at_two_times_is_refused(text: str) -> None:
+    """One of them was set and the other lost without a word (#473)."""
+    with pytest.raises(TimeError, match="at one time of day"):
+        parse_repeat(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "understood"),
+    [
+        ("every friday and saturday night at 1 in the morning",
+         "every Saturday and Sunday at 01:00"),
+        ("at 1 in the morning every friday and saturday night",
+         "every Saturday and Sunday at 01:00"),
+        ("every monday and thursday evening at 6", "every Monday and Thursday at 18:00"),
+        ("at 6 every monday and every thursday evening",
+         "every Monday and Thursday at 18:00"),
+        ("at 6 on mondays and on thursdays in the evening",
+         "every Monday and Thursday at 18:00"),
+        ("at 6 every friday evening and every monday",
+         "every Monday and Friday at 18:00"),
+        ("every monday morning at 9 and every friday",
+         "every Monday and Friday at 09:00"),
+        ("every day and at 6 in the evening", "every day at 18:00"),
+        ("every morning on weekdays at 8", "every weekday at 08:00"),
+        ("every evening, at 6", "every day at 18:00"),
+        ("every day at 6, in the evening", "every day at 18:00"),
+        ("every day at 4, in the morning", "every day at 04:00"),
+        ("every weekday, in the morning, at 8:30", "every weekday at 08:30"),
+        ("on weekdays at 6 every evening", "every weekday at 18:00"),
+        ("every friday night, at 1am", "every Saturday at 01:00"),
+        ("every day, at 8am in the evening", "every day at 08:00"),
+        ("remind me, every day at 9!", "every day at 09:00"),
+    ],
+)  # fmt: skip
+def test_a_part_of_the_day_beside_its_own_time_is_one_time(
+    text: str, understood: str
+) -> None:
+    assert str(repeat(text)) == understood
+
+
+@pytest.mark.parametrize("text", ["evening and ", "in the morning at ", "every day, "])
+def test_a_very_long_repeat_is_read_at_once(text: str) -> None:
+    """8,000 characters of "evening and " took 11 seconds (#473)."""
+    long = "at 4 in the morning every day " + text * (8000 // len(text))
+    start = time.perf_counter()
+    with pytest.raises(TimeError):
+        parse_repeat(long)
+    with pytest.raises(TimeError):
+        parse_when(long, AT, AT.tzinfo)
+    assert time.perf_counter() - start < 2
+
+
 def test_a_repeat_at_no_time_of_day_is_an_error() -> None:
     with pytest.raises(TimeError, match="every day at 25:00 is not a time of day"):
         parse_repeat("every day at 25:00")

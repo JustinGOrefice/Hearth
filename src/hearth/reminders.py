@@ -180,14 +180,12 @@ _CLOCK = re.compile(
 # "1 in the morning" is 1am, also in "tonight at 1 in the morning".
 _IN_THE_MORNING = re.compile(
     r"(?<![\w:.])((?P<hour>0?[1-9]|1[0-2])(?:[:.h][0-5]\d)?)(?:\s*o'clock)?"
-    r"\s+in the morning\b"
+    r"(?: ,)?\s+in the morning\b"
 )
-# Two times of the day, one of which would be lost: "at 4 in the morning and
-# evening", "every evening and at 4 in the morning". A comma is a space by now.
-_LATER_PART = r"\b(?:afternoon|evening|night)\b"
+# Two times of the day, one of which would be lost: "at 4 in the morning, in the
+# evening". parse_when reads no "and", and parse_repeat looks at it by itself.
 _TWO_TIMES = re.compile(
-    rf"\bin the morning\s+(?:and\b.*|(?:(?:at|in|the)\s+)*){_LATER_PART}|"
-    rf"{_LATER_PART}.*\band\b.*\bin the morning\b"
+    r"\bin the morning\s+(?:(?:at|in|the|,)\s+)*(?:afternoon|evening|night)\b"
 )
 # "in 1h30 tonight": a duration, and a word for the time it ends at.
 _SAID_DAY = r"today|tonight|this evening"
@@ -243,9 +241,9 @@ def _is_in(said: str, found: datetime, local_now: datetime) -> bool:
     return moved.date() == today and (said == "today" or moved.hour >= 12)
 
 
-def _normal(text: str) -> str:
+def _normal(text: str, comma: str = " ") -> str:
     words = text.lower().replace("a.m.", "am").replace("p.m.", "pm")
-    words = re.sub(r"[,;!?]", " ", words).strip().rstrip(".")
+    words = re.sub(r"[,;!?]", comma, words).strip(" ,\t\r\n").rstrip(".")
     words = re.sub(r"^remind me\s+", "", " ".join(words.split()))
     return words
 
@@ -507,6 +505,14 @@ _REPEAT_DAYS = {
     **{name: frozenset({n}) for name, n in _WEEKDAYS.items()},
 }
 _REPEAT_PARTS = _PARTS_OF_DAY.keys() - {"tonight"}
+# The hours of a part of the day, for a clock time with a comma between the two.
+# Any other is a second time: "every day at 8am, in the evening".
+_PART_HOURS = {
+    "morning": {*range(12)},
+    "afternoon": {*range(12, 19)},
+    "evening": {0, *range(16, 24)},
+    "night": {*range(SMALL_HOURS_END + 1), *range(16, 24)},
+}
 _EVERY = {"every", "each"}
 # Repeats Hearth does not do. Here so that the answer says which it does.
 _OTHER_REPEATS = {
@@ -586,36 +592,46 @@ def parse_repeat(text: str) -> Repeat | None:
     day: "tomorrow" is 9:00, but a wrong guess here would come back every day.
     A part of the day is a time, as it is there: "every morning" is 9:00.
     """
-    said = _normal(text)
+    said = _normal(text, comma=" , ")
     words = _morning_as_am(said, said).split()
     if not _ASKS_FOR_A_REPEAT.intersection(words):
         return None
     original = text.strip()
     unreadable = TimeError(
         f"Hearth could not read {original!r} as a repeat. A reminder can repeat "
-        f"on days of the week, at one time of day: {REPEAT_EXAMPLES}. Hourly, "
-        "every other week, monthly and yearly do not work. If none of these "
-        "fits, tell the user so."
+        f"on days of the week, at one time of day: {REPEAT_EXAMPLES}. For two "
+        "times, set two reminders. Hourly, every other week, monthly and yearly "
+        "do not work. If none of these fits, tell the user so."
     )
     named: list[frozenset[int]] = []
     parts: list[str] = []
     others: list[str] = []
+    shape: list[str] = []  # a letter for each word, for _between
+    places: list[int] = []  # where the others stand in it
     for word, following in zip(words, [*words[1:], ""], strict=True):
         if word in _EVERY:
             # Not "every other friday", "every 2 hours" or "every month".
             if following not in _REPEAT_DAYS and following not in _REPEAT_PARTS:
                 raise unreadable
+            shape.append("e")
         elif word in _REPEAT_DAYS:
             named.append(_REPEAT_DAYS[word])
+            shape.append("d")
         elif word in _REPEAT_PARTS:
             parts.append(word)
+            shape.append("p")
+        elif word == ",":
+            shape.append(",")
         else:
             others.append(word)
+            places.append(len(shape))
+            shape.append("&" if word == "and" else "")
     rest = " ".join(others)
     clock = _CLOCK.search(rest)
     if clock:
         if rest[: clock.start()].endswith("in "):
             raise unreadable  # "in 3 weekdays" is a day, not 15:00
+        shape[places[rest[: clock.start()].count(" ")]] = "c"
         rest = rest[: clock.start()] + " " + rest[clock.end() :]
     # "every morning this weekend" is over on Sunday, so "this" is no filler here.
     if any(word == "this" or word not in {*_FILLER, "and"} for word in rest.split()):
@@ -628,13 +644,42 @@ def parse_repeat(text: str) -> Repeat | None:
             f"both, as in {REPEAT_EXAMPLES}."
         )
     part = parts[0] if parts else None
+    between = _between("".join(shape))
+    if between is None:
+        raise unreadable
     [(hour, minute)] = _hours(clock, part, True, original)
     if part in _GOES_ON:
         _ask_am_or_pm(clock, original, "every night at 12am")
+    if part and between and hour not in _PART_HOURS[part]:
+        raise unreadable
     days = frozenset().union(*named) or _EVERY_DAY
     if days == _EVERY_DAY or not _is_late(part, hour):
         return Repeat(days, hour, minute)
     return Repeat(frozenset((day + 1) % 7 for day in days), hour, minute, True)
+
+
+def _between(shape: str) -> str | None:
+    """How a clock time and a part of the day stand to each other: None for two
+    times, one of which would be lost (#473), "," for two unless the hour is one
+    of that part of the day, "" for one time.
+
+    shape has a letter for each word of a repeat: e every, d a day, c the clock
+    time, p the part of the day, & and. An "and" between two days can join the
+    days of one time, "at 6 every monday and thursday evening", or hide a second
+    time, "8am on mondays and fridays in the evening": the hour tells.
+    """
+    found = re.search(r"c[^p]*p|p[^c]*c", shape)
+    if not found:
+        return ""
+    span, day_before = found[0], "d" in shape[: found.start()]
+    if re.search(r"(?<!d)&|&(?!d)", re.sub("[e,]", "", span)):
+        return None
+    if day_before and "d" in span:
+        return None  # "mondays at 4am, fridays in the evening"
+    # "every day at 4am, in the evening", "every day at 4am every evening"
+    return (
+        "," if re.search("[,&]", span) or (day_before and span.endswith("ep")) else ""
+    )
 
 
 def describe(due: datetime) -> str:

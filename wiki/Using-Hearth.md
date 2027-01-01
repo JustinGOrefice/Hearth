@@ -637,7 +637,8 @@ mode; listing them does not.
   thursday at 6pm`. The reply says the repeat and the first time: `Reminder 3
   set for every weekday at 09:00, first on Fri 11 Dec, 09:00 (in 18 hours):
   join standup`. A repeat needs a time of day, and has only one: `every
-  monday` is refused. As above, with no am or pm, 1 to 6 is afternoon: `every
+  monday` is refused, and so is `every day at 8am and in the evening`, which
+  takes two reminders. As above, with no am or pm, 1 to 6 is afternoon: `every
   weekday at 6` is 18:00. A part of the day is a time: `every morning` is
   9:00, `every afternoon` 15:00, `every evening` 18:00 and `every night`
   20:00. `every friday night at 1am` is every Saturday at 01:00, and the reply
