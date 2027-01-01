@@ -4041,18 +4041,26 @@ class _MetaCharsets(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.names: list[str] = []
+        # From <meta name="Content-Type" content="text/html; charset=...">, which
+        # is wrong: http-equiv belongs there. For a page with no right tag.
+        self.misnamed: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag != "meta":
             return
-        given = dict(attrs)
-        name = given.get("charset")
-        if name is None and (given.get("http-equiv") or "").lower() == "content-type":
-            content = given.get("content") or ""
-            found = re.search(r"charset\s*=\s*[\"']?\s*([\w.:+-]+)", content, re.I)
-            name = found[1] if found else None
-        if name:
-            self.names += re.findall(r"[\w.:+-]+", name)[:1]
+        # The first of two with the same name, as in a browser: without its closing
+        # quote, a tag goes on into the next one and has that one's "content" too.
+        given = {name: value or "" for name, value in reversed(attrs)}
+        named = re.findall(r"[\w.:+-]+", given.get("charset", ""))
+        if named:
+            self.names.append(named[0])
+            return
+        content = given.get("content", "")
+        found = re.search(r"charset\s*=\s*[\"']?\s*([\w.:+-]+)", content, re.I)
+        if found and given.get("http-equiv", "").lower() == "content-type":
+            self.names.append(found[1])
+        elif found and content.lstrip().lower().startswith("text/html"):
+            self.misnamed.append(found[1])
 
 
 def _response_text(body: bytes, header: str | None, html: bool, cut: bool) -> str:
@@ -4073,9 +4081,12 @@ def _response_text(body: bytes, header: str | None, html: bool, cut: bool) -> st
         elif html:
             # The tag belongs in the first 1,024 bytes, but not every page has it there.
             tags = _MetaCharsets()
-            tags.feed(body[:4096].decode("ascii", errors="replace"))
-            if tags.names:
-                text = _decoded_as(tags.names[0], body, tag=True)
+            start = body[:4096].decode("ascii", errors="replace")
+            # Up to Python 3.13.3, "<![" can stop the parser with an AssertionError.
+            # It can be a part of Japanese text, in ISO-2022-JP.
+            tags.feed(start.replace("<![", " "))
+            if names := tags.names or tags.misnamed:
+                text = _decoded_as(names[0], body, tag=True)
     if text is None:
         text = body.decode("utf-8", errors="replace")
     return text.removeprefix("\ufeff")
@@ -4094,22 +4105,42 @@ def _decoded_as(name: str, body: bytes, tag: bool = False) -> str | None:
         return None
 
 
-def _is_pdf(body: bytes | bytearray) -> bool:
-    return body[:1024].lstrip().startswith(b"%PDF-")
+def _pdf_start(body: bytes | bytearray, content_type: str) -> int | None:
+    """Where the PDF in a response begins; None when it is no PDF.
+
+    A few bytes can stand before it, such as a byte order mark or a warning from
+    PHP. A page can write about "%PDF-", so they count only when the server names
+    a PDF, or a file of no kind.
+    """
+    at = body.find(b"%PDF-", 0, 1024)
+    kind = content_type.partition(";")[0].strip().lower()
+    if at < 0 or (
+        body[:at].strip()
+        and kind not in ("application/pdf", "application/octet-stream")
+    ):
+        return None
+    return at
 
 
-def _fetched_pdf_text(url: str, body: bytearray) -> str:
+def _fetched_pdf_text(url: str, pdf: bytearray) -> str:
     """The text of a PDF from *url*, read as read_file reads one (#390)."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        path = Path(folder) / "fetched.pdf"
-        path.write_bytes(body)
-        try:
-            return document_text(path)
-        except DocumentError as error:
-            why = str(error).replace(str(path), url)
-            raise ToolError(
-                f"{why}. Tell the user so, and do not guess what the PDF says."
-            ) from error
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            path = Path(folder) / "fetched.pdf"
+            path.write_bytes(pdf)
+            try:
+                return document_text(path)
+            except DocumentError as error:
+                raise _unread_pdf(str(error).replace(str(path), url)) from error
+    except OSError as error:  # a full disk, or no folder for temporary files
+        why = os.strerror(error.errno) if error.errno else "unknown error"
+        raise _unread_pdf(
+            f"{url} is a PDF, and it could not be saved to be read: {why}"
+        ) from error
+
+
+def _unread_pdf(why: str) -> ToolError:
+    return ToolError(f"{why}. Tell the user so, and do not guess what the PDF says.")
 
 
 # web_fetch stops reading a response after this many bytes, or once the
@@ -4151,10 +4182,12 @@ class WebFetchTool(Tool):
                 # Read the body a piece at a time, so a huge or endless one
                 # is cut off rather than read whole (#81).
                 deadline = time.monotonic() + _FETCH_SECONDS
+                content_type = response.headers.get("content-type", "")
                 body = bytearray()
                 for chunk in response.iter_bytes():
                     body += chunk
-                    most = MAX_DOCUMENT_BYTES if _is_pdf(body) else _FETCH_MAX_BYTES
+                    is_pdf = _pdf_start(body, content_type) is not None
+                    most = MAX_DOCUMENT_BYTES if is_pdf else _FETCH_MAX_BYTES
                     if len(body) >= most:
                         del body[most:]
                         stopped = f"stopped reading after {most:,} bytes"
@@ -4164,15 +4197,15 @@ class WebFetchTool(Tool):
                         break
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ToolError(f"could not fetch {url}: {exc}") from exc
-        if _is_pdf(body):
+        if (at := _pdf_start(body, content_type)) is not None:
             if stopped:
-                raise ToolError(
-                    f"{url} is a PDF, and a part of one can't be read ({stopped}). "
-                    "Tell the user so, and do not guess what the PDF says."
+                raise _unread_pdf(
+                    f"{url} is a PDF, and a part of one can't be read ({stopped})"
                 )
-            text = _fetched_pdf_text(url, body)
+            # pypdf can fail on what stands before it, even on blank lines.
+            text = _fetched_pdf_text(url, body[at:])
             return truncate(f"[{response.url}]\n{text}", ctx.output_limit)
-        html = "html" in response.headers.get("content-type", "")
+        html = "html" in content_type
         raw = _response_text(
             bytes(body), response.charset_encoding, html, cut=bool(stopped)
         )

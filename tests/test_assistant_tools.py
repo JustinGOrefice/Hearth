@@ -4006,6 +4006,30 @@ def served(ctx: ToolContext, body: bytes, content_type: str) -> str:
             "iso-8859-2",
             "Łódź",
         ),
+        # "name" in the place of "http-equiv". A right tag comes first.
+        (
+            '<meta name="Content-Type" content="text/html; charset=windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
+        (
+            '<meta name="Content-Type" content="text/html; charset=latin1">'
+            '<meta charset="windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
+        # Without its closing quote, the tag goes on into the next one.
+        (
+            '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251>'
+            '<meta name="description" content="A lease">',
+            "cp1251",
+            "Договор",
+        ),
+        (
+            '<meta charset="" http-equiv=Content-Type content="charset=windows-1251">',
+            "cp1251",
+            "Договор",
+        ),
         # Browsers read these three as the larger encoding, so pages use it.
         ("<meta charset=iso-8859-1>", "cp1252", "café – 5 €"),
         ("<meta charset=gb2312>", "gbk", "朱镕基"),
@@ -4085,6 +4109,17 @@ def test_web_fetch_reads_a_utf8_page_with_a_broken_byte(
 ) -> None:
     body = f"{start}<p>café".encode() + b"\xff"
     assert served(ctx, body, "text/html") == "café\ufffd"
+
+
+def test_web_fetch_reads_the_tag_after_japanese_text_like_a_tag(
+    ctx: ToolContext,
+) -> None:
+    # Python 3.13.3 stopped with an AssertionError at the "<![" in this text, and a
+    # later one takes it and the tag behind it for a comment.
+    start = "【村】".encode("iso-2022-jp")
+    assert b"<![" in start
+    body = start + b"<meta charset=iso-2022-jp>" + "日本語".encode("iso-2022-jp")
+    assert served(ctx, body, "text/html") == "【村】日本語"
 
 
 def test_web_fetch_reads_a_header_with_an_encoding_for_no_text(

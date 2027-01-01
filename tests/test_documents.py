@@ -5,6 +5,7 @@ The fixtures are built here: the Office files with zipfile, the PDF with the
 benchmark's hand-written make_pdf.
 """
 
+import errno
 import importlib.util
 import io
 import os
@@ -633,6 +634,59 @@ def test_web_fetch_says_why_a_pdf_was_not_read(
     monkeypatch.setattr(tools, "MAX_DOCUMENT_BYTES", 600)
     assert why(make_pdf(PAGES)) == (
         " is a PDF, and a part of one can't be read (stopped reading after 600 bytes)"
+    )
+
+
+@pytest.mark.skipif(
+    not (HAS_PYPDF or HAS_PDFTOTEXT), reason="no PDF reader is installed"
+)
+@pytest.mark.parametrize(
+    "before", [b"\xef\xbb\xbf", b"\n\n", b"<br />Warning: x in y.php on line 3\n"]
+)
+def test_web_fetch_reads_a_pdf_that_does_not_begin_at_once(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, before: bytes
+) -> None:
+    monkeypatch.setattr(tools, "_FETCH_MAX_BYTES", 500)
+    for content_type in ("application/pdf", "Application/Octet-Stream; x=y"):
+        out = fetch(ctx, before + make_pdf(PAGES), content_type)
+        assert out.startswith(f"[{LEASE}]\n--- page 1 ---\n")
+        assert "Notice: 60 days." in out
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        (b"A PDF begins with %PDF-1.4", "text/html"),
+        (b"A PDF begins with %PDF-1.4", "text/plain; charset=utf-8"),
+        (b"x" * 1020 + b"%PDF-1.4", "application/octet-stream"),
+    ],
+)
+def test_web_fetch_reads_a_page_about_pdfs_as_a_page(
+    ctx: ToolContext, body: bytes, content_type: str
+) -> None:
+    assert fetch(ctx, body, content_type) == f"[{LEASE}]\n{body.decode()}"
+
+
+@pytest.mark.skipif(
+    not (HAS_PYPDF or HAS_PDFTOTEXT), reason="no PDF reader is installed"
+)
+def test_web_fetch_shortens_a_long_pdf(ctx: ToolContext) -> None:
+    pages = [[f"Line {n} of page {page}" for n in range(40)] for page in range(20)]
+    out = fetch(ctx, make_pdf(pages))
+    assert "characters omitted" in out
+    assert ctx.output_limit < len(out) < ctx.output_limit + 100
+
+
+def test_web_fetch_says_that_a_pdf_could_not_be_saved(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "missing"))
+    with pytest.raises(ToolError) as failed:
+        fetch(ctx, b"%PDF-1.4 x")
+    assert str(failed.value) == (
+        f"{LEASE} is a PDF, and it could not be saved to be read: "
+        f"{os.strerror(errno.ENOENT)}. Tell the user so, and do not guess what the "
+        "PDF says."
     )
 
 
