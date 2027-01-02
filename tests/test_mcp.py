@@ -65,6 +65,7 @@ from hearth.mcp_tools import (
     Form,
     FormError,
     McpTool,
+    StartedError,
     bare_match,
     parse_form,
     prepare_schema,
@@ -4001,6 +4002,28 @@ def test_a_call_that_may_have_run_is_to_be_checked(
         tool.run({}, ToolContext(tmp_path, tmp_path))
     assert str(error.value) == said
     assert error.value.may_have_run is (said != LATE)
+
+
+def test_hearths_words_on_a_call_that_had_been_started_are_not_marked(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The error can be someone else's, and that the call may have run is not (#570).
+    host = Breaking(StartedError(EMAIL))
+    send = McpTool(host, "mail", "send_email", "", {}, from_others=True)
+    agent = Agent(
+        Model(making(READ), making(SEND), Completion("I do not know.")),
+        settings,
+        PermissionPolicy("auto", confirm=asking("y", [])),
+        tmp_path,
+        mcp=FakeBridge([mailbox(host)[0], send]),
+    )
+    agent.run("Tell Ben yes.")
+    marked = mark_outside(send.name, EMAIL, TAG)
+    assert results(agent) == [
+        # Reading twice does no harm.
+        f"Error:\n{mark_outside(OUTSIDE, EMAIL, TAG)}",
+        f"Error: {MAY_HAVE_RUN}. Its error:\n{marked}",
+    ]
 
 
 def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(

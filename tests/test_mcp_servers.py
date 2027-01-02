@@ -28,6 +28,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("keyring")
 
 from keyring.backend import KeyringBackend  # noqa: E402
+from mcp import ClientSession  # noqa: E402
 from mcp.client.auth import OAuthClientProvider, OAuthFlowError  # noqa: E402
 from mcp.client.auth._token_request import raise_if_retry_failed  # noqa: E402
 from mcp.client.auth.utils import validate_metadata_issuer  # noqa: E402
@@ -891,7 +892,7 @@ def test_doctor_says_a_wrong_client_secret_and_not_to_log_in(
     auth, _, opened = signed_in
     monkeypatch.setenv("MAIL_SECRET", WRONG)
     status, text = doctor(settings)
-    assert "MCP server mail: running, 15 tools offered" in text
+    assert "MCP server mail: running, 16 tools offered" in text
     assert text.count(f"  {WRONG_SECRET}\n") == 1 and "mcp login" not in text
     assert status == 0  # a warning, as for a server that is not signed in
     # With the right secret the saved sign-in works, with no new login.
@@ -2400,7 +2401,7 @@ def test_mcp_login_and_logout_commands(
         assert cli.main(["mcp", "login", "mail"]) == 0
     text = out.getvalue()
     assert "Sign in to mail in your browser" in text and "/authorize?" in text
-    assert "Signed in to mail: 15 tools. Tokens are kept in" in text
+    assert "Signed in to mail: 16 tools. Tokens are kept in" in text
     assert cli.main(["mcp", "logout", "mail"]) == 0
     assert "Signed out of mail" in out.getvalue()
     assert not (settings.home / "mcp-auth" / "mail.json").exists()
@@ -2471,7 +2472,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     assert cli.doctor_mcp(settings, ui) == 1
     text = ui.out.getvalue()  # type: ignore[attr-defined]
     assert "Extras: mcp installed" in text
-    assert "MCP server t: running, 15 tools offered, about" in text
+    assert "MCP server t: running, 16 tools offered, about" in text
     assert "t_add: read-only, ~" in text and "(server says readOnlyHint=True)" in text
     assert "t_unlock: always asks, ~" in text and "destructiveHint=True" in text
     assert "t_echo: always asks, unless text is bye or hi, from others, ~" in text
@@ -2482,7 +2483,7 @@ def test_doctor_lists_each_servers_tools_and_their_cost(settings: Settings) -> N
     found = settings.mcp_found
     assert found is not None and list(found.servers) == ["t"]
     tools = found.list_tools()
-    assert len(tools) == 15 and "t_echo" in tools
+    assert len(tools) == 16 and "t_echo" in tools
     assert read_schema_tokens(tools.values()) > 300
 
 
@@ -2496,7 +2497,7 @@ def test_the_whole_doctor_runs_with_a_server_set_up(
     ui = cli.TerminalUI(out=io.StringIO(), color=False)
     assert cli.doctor(settings, ui, fake_lemonade(npu=True)) == 0
     text = " ".join(ui.out.getvalue().split())  # type: ignore[attr-defined]
-    assert "MCP server t: running, 15 tools offered, about" in text
+    assert "MCP server t: running, 16 tools offered, about" in text
     assert "server reads only the last 4,096 tokens" in text
 
 
@@ -2774,8 +2775,11 @@ def test_a_call_whose_answer_did_not_come_may_have_run(
     may_have_run: bool,
 ) -> None:
     def answers(request: Any) -> Any:
-        if b"tools/call" not in request.content:
+        sent = request.content
+        if b"tools/call" not in sent:
             return None
+        if b'"working"' in sent and b"requestState" not in sent:
+            return None  # the server says so itself
         headers = {"content-type": kind, "location": "https://other"}
         return moved.httpx2.Response(status, headers=headers, text=answer)
 
@@ -2787,8 +2791,81 @@ def test_a_call_whose_answer_did_not_come_may_have_run(
             moved.answers = answers
             with pytest.raises(CallError) as failed:
                 bridge.call_tool("t", "echo", {"text": "hi"})
-    assert str(failed.value) == error
+            # None is certain once the server was working on the call (#570).
+            with pytest.raises(CallError) as later:
+                bridge.call_tool("t", "work", {"steps": ["working"]})
+    assert str(failed.value) == str(later.value) == error
     assert failed.value.may_have_run is may_have_run
+    assert later.value.may_have_run
+
+
+def test_a_call_refused_once_its_server_was_working_on_it_may_have_run(
+    home: Path, ctx: ToolContext
+) -> None:
+    # The tool had been started, and the same call started it again (#570).
+    def ends(*steps: str) -> tuple[str, bool]:
+        with pytest.raises(ToolError) as failed:
+            tool.run({"steps": steps}, ctx)
+        unsure = isinstance(failed.value, CallError) and failed.value.may_have_run
+        return str(failed.value), unsure
+
+    refused = "Invalid or expired requestState"
+    ask = answering({"approval_choice": "ALLOW_ONCE"}, [])
+    with http_server() as url:
+        web = parse_server("web", {"url": url}, {})
+        with bridge_for(stdio(), web, home=home, ask=ask) as bridge:
+            tools = bridge.list_tools()
+            for name in ("t", "web"):
+                tool = tools[f"{name}_work"]
+                done = tool.run({"steps": ["working", "ask", "done"]}, ctx)
+                assert done == "done"
+                unsure = (
+                    f"{name}_work may have run: check whether it did. Its error: "
+                    f"{refused}"
+                )
+                for steps in ("working", "working ask", "ask working"):
+                    end = ends(*steps.split(), "refuse")
+                    assert end == (unsure, True)
+                # It asks before it goes on.
+                end = ends("ask", "refuse")
+                assert end == (refused, False)
+                # Here the tool says itself how it ended.
+                end = ends("working", "fail")
+                assert end == ("fail", False)
+
+
+def test_a_question_not_answered_once_the_server_was_working_is_not_certain(
+    home: Path, ctx: ToolContext
+) -> None:
+    def broken(form: Form) -> FormAnswer:
+        raise ValueError("no terminal")
+
+    said = []
+    for ask in (None, broken):
+        with bridge_for(stdio(), home=home, ask=ask) as bridge:
+            work = bridge.list_tools()["t_work"]
+            with pytest.raises(CallError) as failed:
+                work.run({"steps": ["working", "ask"]}, ctx)
+        assert failed.value.may_have_run
+        said.append(str(failed.value))
+    nobody = (
+        "t asks the user a question while it runs work, and nobody can answer it here. "
+        "It can be answered in Hearth's own chat in the terminal"
+    )
+    check = "t_work may have run: check whether it did"
+    assert said == [
+        f"{nobody}. {check}",
+        f"{check}. Its error: ValueError: no terminal",
+    ]
+
+
+def test_calls_are_made_with_an_sdk_that_does_not_let_hearth_see_their_rounds(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    only_read = property(ClientSession.call_tool.__get__)
+    monkeypatch.setattr(ClientSession, "call_tool", only_read)
+    with bridge_for(stdio(), home=home) as bridge:
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
 
 
 def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(

@@ -41,7 +41,12 @@ from urllib.parse import quote
 
 import httpx2
 import mcp_types
-from mcp import Client, InputRequiredRoundsExceededError, StdioServerParameters
+from mcp import (
+    Client,
+    ClientSession,
+    InputRequiredRoundsExceededError,
+    StdioServerParameters,
+)
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import (
@@ -68,6 +73,7 @@ from .mcp_tools import (
     FormAnswer,
     FormError,
     McpTool,
+    StartedError,
     parse_form,
     prepare_schema,
     result_text,
@@ -122,6 +128,9 @@ class _Call:
     # Whether the SDK has it. On an older protocol the SDK still sends a call that
     # Hearth has given up on, once it has connected or signed in.
     handed_over: bool = False
+    # Whether the server said that it was still working on it, and has given no
+    # result since. So the tool was started, however the call ends (#570).
+    started: bool = False
 
     @property
     def not_run(self) -> bool:
@@ -380,6 +389,14 @@ class McpBridge:
                 f"{server} did not answer within {timeout:g} seconds",
                 call.handed_over,
             ) from None
+        except CallError as exc:
+            exc.may_have_run |= call.started
+            raise
+        except Exception as exc:
+            if not call.started:
+                raise
+            kind = "" if isinstance(exc, ToolError) else f"{type(exc).__name__}: "
+            raise StartedError(f"{kind}{exc}") from None
 
     def not_running(self, server: str) -> str | None:
         """Why the server is not running ("" if not known), or None if it is,
@@ -600,6 +617,9 @@ class McpBridge:
         _SERVER.set(state.config.name)  # a task of its own: it ends with it
         try:
             async with self._open(state) as client:
+                # A later SDK may lack the method, or not let it be replaced.
+                with contextlib.suppress(AttributeError):
+                    _note_rounds(client.session)
                 state.tools = await self._fetch_tools(client)
                 if state.tokens is not None:
                     # A login has worked now, and not before: the server took
@@ -883,10 +903,12 @@ class McpBridge:
                     may_have_run=True,
                 ) from None
             if self.ask is None and _wants_an_answer(exc):
+                # McpTool.run adds a sentence to the text of a started call.
+                when, end = ("while", "") if call.started else ("before", ".")
                 raise CallError(
-                    f"{state.config.name} asks the user a question before it "
+                    f"{state.config.name} asks the user a question {when} it "
                     f"runs {tool}, and nobody can answer it here. It can be "
-                    "answered in Hearth's own chat in the terminal."
+                    f"answered in Hearth's own chat in the terminal{end}"
                 ) from None
             if await self._died(client, call, exc):
                 # The server died: say so once, and drop its tools. Not before
@@ -1069,6 +1091,24 @@ async def _note_answer(state: ServerState, response: httpx2.Response) -> None:
         elif is_call:
             call.answers.append(response.status_code)
             call.may_have_run = not 300 <= response.status_code < 500
+
+
+def _note_rounds(session: ClientSession) -> None:
+    """Have a tool's call note when its server answers that it is still working. The
+    SDK asks again by itself then, and makes each request with this method, for a
+    program on this computer too. Not as the SDK's middleware, which can change in
+    any 2.x release: no server would start then."""
+    send = session.call_tool
+
+    async def call_tool(*args: Any, **kwargs: Any) -> Any:
+        result = await send(*args, **kwargs)
+        if (call := _CALL.get()) is not None:
+            unfinished = isinstance(result, mcp_types.InputRequiredResult)
+            # A question alone is not that: the server asks before it goes on.
+            call.started = unfinished and (call.started or not result.input_requests)
+        return result
+
+    session.call_tool = call_tool  # type: ignore[method-assign]
 
 
 def _schema_of(tool: str, state: ServerState) -> dict[str, Any] | None:

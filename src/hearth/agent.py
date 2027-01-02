@@ -2078,7 +2078,8 @@ class Agent:
             ):
                 self._hold_acts(tool, unsure)
             text = str(exc)
-            own, quoted = (text, "") if isinstance(exc, CallError) else ("", text)
+            quoted = exc.quoted if isinstance(exc, CallError) else text
+            own = text.removesuffix(quoted)
             failed = self._fail_run(call, "tool-error", tool, own, quoted, unsure)
             if isinstance(tool, McpTool):
                 # If its server stopped, why, in full: only the start of the
