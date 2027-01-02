@@ -1222,7 +1222,7 @@ class Agent:
         """How many tokens of conversation are sent to the model at most, by
         Hearth's estimate, the system prompt included: window_budget, or
         limit_budget where that is less. A request is measured for each on
-        its own (estimate_tokens, read_tokens)."""
+        its own (_window_tokens, read_tokens)."""
         budget = self.window_budget
         if (fits := self.limit_budget) is not None:
             budget = min(budget, fits)
@@ -2696,24 +2696,29 @@ class Agent:
         latest turn that is too big alone, the older tool output goes, and then
         the long text in the calls that it answered.
         """
-        budget = self.window_budget
-        if estimate_tokens(messages) <= budget:
+        over = sum(map(self._window_tokens, messages)) - self.window_budget
+        if over <= 0:
             return messages
 
         messages = [dict(m) for m in messages]
         turn_starts = [i for i, m in enumerate(messages) if is_turn_start(m)]
         last_turn = turn_starts[-1] if turn_starts else len(messages)
         for message in messages[1:last_turn]:
-            if drop_images(message) and estimate_tokens(messages) <= budget:
-                return messages
-        if self._blank_tool_output(messages, messages[1:last_turn], budget):
+            before = self._window_tokens(message)
+            if drop_images(message):
+                over -= before - self._window_tokens(message)
+                if over <= 0:
+                    return messages
+        over = self._blank_tool_output(messages[1:last_turn], over)
+        if over <= 0:
             return messages
 
         system, rest = messages[0], messages[1:]
-        while estimate_tokens([system, *rest]) > budget:
+        while over > 0:
             later_turns = [i for i, m in enumerate(rest) if is_turn_start(m) and i > 0]
             if not later_turns:
                 break
+            over -= sum(map(self._window_tokens, rest[: later_turns[0]]))
             rest = rest[later_turns[0] :]
         messages = [system, *rest]
 
@@ -2721,19 +2726,35 @@ class Agent:
         # turn's older tool output, keeping the newest results.
         current = [m for m in rest if m["role"] == "tool"]
         older = current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)]
-        if not self._blank_tool_output(messages, older, budget):
+        over = self._blank_tool_output(older, over)
+        if over > 0:
             # The calls hold text too: write_file a whole file, edit_file both
             # texts. A task that wrote twelve files sent 23,000 tokens with a
             # budget of 16,000 and a window of 20,096 (#86).
             answered = {m.get("tool_call_id") for m in older}
-            self._shorten_call_arguments(messages, answered, budget)
+            self._shorten_call_arguments(messages, answered, over)
         return messages
 
+    def _window_tokens(self, message: dict[str, Any]) -> int:
+        """About how many tokens of the context window a message takes:
+        estimate_tokens, or text_tokens where that is more. Numbers, logs, hashes
+        and Chinese take up to 3.5 times the estimate, and a request full of them
+        went far over the window (#497). Of 10,710 recorded requests, a budget of
+        16,000 trims 27 more than by the estimate, and all 27 were over it."""
+        calls = [call.get("function") or {} for call in message.get("tool_calls") or ()]
+        texts = [*image_notes(message), *map(call_text, calls)]
+        if isinstance(content := message.get("content"), str):
+            texts.append(content)
+        grouped = is_harmony_model(self.settings.model)
+        closer = sum(text_tokens(text, grouped) for text in texts)
+        closer += shown_tokens(message) + MESSAGE_TOKENS
+        return max(estimate_tokens([message]), closer)
+
     def _shorten_call_arguments(
-        self, messages: list[dict[str, Any]], ids: set[Any], budget: int
+        self, messages: list[dict[str, Any]], ids: set[Any], over: int
     ) -> None:
         """Take the long text out of the calls with these ids, oldest first,
-        until messages fit."""
+        until messages are not over the budget."""
         for message in messages:
             calls = message.get("tool_calls")
             if message["role"] != "assistant" or not calls:
@@ -2744,28 +2765,30 @@ class Agent:
                 for call in calls
             ]
             if any(new is not old for new, old in zip(shortened, calls, strict=True)):
+                before = self._window_tokens(message)
                 message["tool_calls"] = shortened
                 self._sent_note = True
-            if estimate_tokens(messages) <= budget:
+                over -= before - self._window_tokens(message)
+            if over <= 0:
                 return
 
-    @staticmethod
-    def _blank_tool_output(
-        messages: list[dict[str, Any]], candidates: list[dict[str, Any]], budget: int
-    ) -> bool:
-        """Blank tool results, oldest first, until messages fit; True if they do.
+    def _blank_tool_output(self, candidates: list[dict[str, Any]], over: int) -> int:
+        """Blank tool results, oldest first, until the request is not over the
+        budget; how many tokens it is over then.
 
         Long results go first. Short ones follow only if that was not enough,
         and never one that the note replacing it would not make shorter.
         """
         results = [m for m in candidates if m["role"] == "tool"]
-        for over in (COMPACT_OVER, len(DROPPED_OUTPUT)):
+        for length in (COMPACT_OVER, len(DROPPED_OUTPUT)):
             for message in results:
-                if len(message["content"]) > over and message["content"] not in STUBS:
+                if over <= 0:
+                    return over
+                if len(message["content"]) > length and message["content"] not in STUBS:
+                    before = self._window_tokens(message)
                     message["content"] = DROPPED_OUTPUT
-                    if estimate_tokens(messages) <= budget:
-                        return True
-        return estimate_tokens(messages) <= budget
+                    over -= before - self._window_tokens(message)
+        return over
 
 
 def _is_long(value: Any) -> bool:
@@ -3136,10 +3159,12 @@ def read_tokens(messages: list[dict[str, Any]]) -> int:
 def call_text(function: Mapping[str, Any]) -> str:
     """A tool call's name and arguments, with a letter such as an accented one
     as itself: Hearth keeps its code, \\u00e9, and the server reads the letter."""
-    arguments = function["arguments"]
-    with contextlib.suppress(json.JSONDecodeError):  # cut off, or malformed
+    arguments = function.get("arguments", "")
+    # Cut off or malformed, too deep, or with a number too long for Python. In a
+    # saved conversation it may be no text at all.
+    with contextlib.suppress(ValueError, RecursionError, TypeError):
         arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
-    return f"{function['name']} {arguments}"
+    return f"{function.get('name', '')} {arguments}"
 
 
 def fit_prompt_limit(

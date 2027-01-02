@@ -1,9 +1,9 @@
 """How many tokens a text takes, closely enough to keep a prompt under a server's
-limit (#380).
+limit (#380) and in the model's window (#497).
 
-Characters over agent.CHARS_PER_TOKEN is enough for a window with room to spare,
-but it is far off for text that is not prose: Qwen's tokenizer gives each digit a
-token of its own, and a CSV of numbers comes to 3.5 times that estimate.
+Characters over agent.CHARS_PER_TOKEN is close for prose and code, but far off for
+other text: Qwen's tokenizer gives each digit a token of its own, and a CSV of
+numbers comes to 3.5 times that estimate.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ _TOKEN = re.compile(
     rf"|[^\W\d_a-zA-Z{_CJK}]{{1,3}}"  # letters of other scripts
     r"|[^\x00-\x7f\w\s]"  # symbols and emoji
 )
+_DIGITS = re.compile(r"\d{1,3}")
 _SPACE = re.compile(r"\s+")
 _CJK_LETTER = re.compile(f"[{_CJK}]")
 # Where a text can stop without changing what it says: after a sentence ("e.g."
@@ -40,11 +41,15 @@ _STOP = re.compile(
 
 
 @lru_cache(maxsize=1024)
-def text_tokens(text: str) -> int:
+def text_tokens(text: str, grouped: bool = False) -> int:
     """About how many tokens the text takes. Qwen3.5-4B-NPU's tokenizer counted
     0.99 to 1.14 times as many for 90% of 459 texts: code, logs, tables,
     hashes, prose. Chinese, Japanese, Korean and Vietnamese come to somewhat
-    fewer: four of their letters make three tokens here, and often two there."""
+    fewer: four of their letters make three tokens here, and often two there.
+
+    grouped: for gpt-oss, which puts up to three digits in one token."""
+    if grouped:
+        text = _DIGITS.sub("0", text)
     letters = len(_CJK_LETTER.findall(text))
     return len(_TOKEN.findall(text)) - letters // 4
 

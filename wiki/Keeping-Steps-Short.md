@@ -549,6 +549,12 @@ Less text in the conversation means less to read on every step:
   much sooner: the server reads only the last 4,096 tokens of a prompt with
   `Qwen3.5-4B-NPU`, which leaves about 1,500 for the conversation (see
   [Notes on the NPU](Running-on-the-NPU), #380).
+  Hearth counts the tokens itself: one for every 3.5 characters, or, where that
+  comes to more, by words, digits and punctuation, much as Qwen's tokenizer does.
+  Numbers, logs and hashes take up to 3.5 times what their length says, and used
+  to go far over the window with nothing dropped (#497). Chinese is counted
+  somewhat too high, so less of it is sent. For gpt-oss, up to three digits count
+  as one token.
 - One long request can fill the budget alone, and most of what it sends is
   in its calls, not their results: `write_file` holds a whole file. Twelve
   files written in one request came to 23,000 tokens with a window of 20,096.
