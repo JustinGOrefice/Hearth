@@ -622,6 +622,30 @@ def test_a_schema_that_is_not_an_object_becomes_one() -> None:
     assert prepare_schema({"properties": {}})["type"] == "object"
 
 
+def test_an_argument_of_any_value_is_described_by_an_object() -> None:
+    how = {"$ref": "#/$defs/Any", "description": "How to search"}
+    nested = {"type": "object", "properties": {"deep": True}, "default": {"deep": 1}}
+    tags = {"type": "array", "items": True}
+    schema = {
+        "type": "object",
+        "properties": {"any": True, "none": False, "how": how, "in": nested,
+                       "tags": tags, "odd": None},
+        "required": ["any"],
+        "additionalProperties": False,
+        "$defs": {"Any": True},
+    }  # fmt: skip
+    # Only the arguments' own schemas change, and the order of the keys does not.
+    assert json.dumps(prepare_schema(schema)) == json.dumps(
+        {
+            "type": "object",
+            "properties": {"any": {}, "how": {"description": "How to search"},
+                           "in": nested, "tags": tags, "odd": {}},
+            "required": ["any"],
+            "additionalProperties": False,
+        }
+    )  # fmt: skip
+
+
 def test_results_are_joined_text() -> None:
     blocks = [
         {"type": "text", "text": "one"},
@@ -1764,6 +1788,38 @@ def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
     result = agent.messages[2]["content"]
     assert result.endswith("The lamp is on.")
     assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("schema", "args"),
+    [
+        ({"properties": {"how": True}, "required": ["how"]}, {"how": "true"}),
+        ({"properties": {"how": False}}, {"how": "verbose"}),
+        (
+            {
+                "properties": {"how": {"$ref": "#/$defs/Any", "description": "How"}},
+                "$defs": {"Any": True},
+            },
+            {"how": "5"},
+        ),
+        # A server written in Go can send null for what it has none of.
+        ({"properties": None}, {}),
+        ({"properties": {"how": {"type": "string"}}, "required": None}, {"how": "x"}),
+    ],
+)
+def test_a_call_reaches_the_server_whatever_its_schema_has_for_an_argument(
+    settings: Settings, tmp_path: Path, schema: dict[str, Any], args: dict[str, Any]
+) -> None:
+    # Each of these ended the turn, or Hearth as it started (#519).
+    host = Host()
+    tool = McpTool(host, "home", "search", "", {"type": "object", **schema})
+    model = Model(calling("home_search", args), Completion("Done."))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, mcp=FakeBridge([tool])
+    )
+    reply = agent.run("search")
+    assert reply == "Done."
+    assert host.calls == [("home", "search", args)]
 
 
 @pytest.mark.parametrize("group", ["intent", "ambient"])
