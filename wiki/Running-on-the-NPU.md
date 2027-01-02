@@ -9,7 +9,9 @@ deals with that. Lemonade's NPU backend also has some quirks the client
 handles:
 
 - It streams tool calls as `<tool_call>` text before the structured call, so
-  that text is hidden.
+  that text is hidden. Thinking that names `<tool_call>` is shown once its
+  `</think>` comes: it used to hide the rest of the thinking, and the answer
+  after it (#508).
 - It sends the structured call after `finish_reason`, so streams are read
   through to `[DONE]`.
 - It repeats the last token in the final chunk, which the client removes.

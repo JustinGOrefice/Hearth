@@ -1397,11 +1397,14 @@ class ThinkingFilter:
     ``</think>``. With ``opened`` the reply is thinking from its first
     character, as it is when the chat template has already written the opening
     tag. Text that might be part of a tag is held back until it can be decided.
+    So is thinking from a ``<tool_call>`` on, until a ``</think>`` shows that it
+    was only thinking: in thinking that never closes it is a call, and hidden.
     """
 
     def __init__(self, opened: bool = False) -> None:
         self.opened = opened
         self._held = ""
+        self._searched = 0  # how much of _held is known to hold no </think>
         self._thinking: bool | None = None  # None until the start is decided
 
     def feed(self, text: str) -> tuple[str, str]:
@@ -1420,20 +1423,24 @@ class ThinkingFilter:
             else:
                 self._thinking, answer, self._held = False, self._held, ""
                 return "", answer
-        thinking, tag, answer = self._held.partition(THINK_CLOSE)
-        if tag:
+        end = self._held.find(THINK_CLOSE, self._searched)
+        if end != -1:
+            thinking, answer = self._held[:end], self._held[end + len(THINK_CLOSE) :]
             self._thinking, self._held = False, ""
             return thinking, answer
-        keep = _partial_suffix(self._held, THINK_CLOSE)
-        thinking = self._held[: len(self._held) - keep]
-        self._held = self._held[len(self._held) - keep :]
+        end = self._held.find(TOOL_CALL_OPEN)
+        if end == -1:
+            tags = (THINK_CLOSE, TOOL_CALL_OPEN)
+            end = len(self._held) - max(_partial_suffix(self._held, t) for t in tags)
+        thinking, self._held = self._held[:end], self._held[end:]
+        self._searched = max(len(self._held) - len(THINK_CLOSE), 0)
         return thinking, ""
 
     def flush(self) -> tuple[str, str]:
         """The (thinking, answer) text still held back when the stream ends."""
         held, self._held = self._held, ""
         thinking = self.opened if self._thinking is None else self._thinking
-        return (held, "") if thinking else ("", held)
+        return (strip_tool_call_text(held), "") if thinking else ("", held)
 
 
 class HarmonyTextFilter:
@@ -2719,9 +2726,14 @@ def _collect_stream(
         if answer and on_text:
             on_text(answer)
 
-    def feed(visible: str) -> None:
-        """Show text the first filter let through: as thinking, or as answer."""
-        show(*(thinking_filter.feed(visible) if thinking_filter else ("", visible)))
+    def feed(text: str) -> None:
+        """Show what can be shown now: the thinking, and the answer without its
+        tool calls. Split first, as thinking can name ``<tool_call>`` (#508)."""
+        if text_filter:
+            thinking, answer = (
+                thinking_filter.feed(text) if thinking_filter else ("", text)
+            )
+            show(thinking, text_filter.feed(answer))
 
     def cut_loop(parts: list[str], name: str) -> bool:
         """Trim a looping tail from parts; True when there was one."""
@@ -2772,8 +2784,7 @@ def _collect_stream(
                         thinking_filter = ThinkingFilter(
                             opened=thinks_first and not reasoning
                         )
-                if text_filter:
-                    feed(text_filter.feed(text))
+                feed(text)
             if cut_loop(content, "content") or cut_loop(reasoning, "reasoning"):
                 finish_reason = REPETITION
                 break
@@ -2798,10 +2809,9 @@ def _collect_stream(
     if text_filter is None:  # it ended before its format could be told: not Harmony
         text_filter = ToolCallTextFilter()
         thinking_filter = ThinkingFilter(opened=thinks_first and not reasoning)
-        feed(text_filter.feed("".join(content)))
-    feed(text_filter.flush())
-    if thinking_filter:
-        show(*thinking_filter.flush())
+        feed("".join(content))
+    thinking, answer = thinking_filter.flush() if thinking_filter else ("", "")
+    show(thinking, text_filter.feed(answer) + text_filter.flush())
 
     opened = thinking_filter is not None and thinking_filter.opened
     thinking, text = split_thinking("".join(content), opened)
