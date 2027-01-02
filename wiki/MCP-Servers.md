@@ -132,10 +132,14 @@ on the other server instead.
   server stops](#when-a-server-stops).
 - Hearth stops waiting for a call that takes longer than its `timeout`. The
   server may still finish it, so the model is told that the tool may have run, and
-  to check before it calls it again. It is not told so of a tool in `read_only`,
-  which it can call twice without harm. If the request then ends with a note that
-  tells you to ask again, the note names the tool, for you to check first.
-  Ctrl-C cancels a call.
+  to check whether it did. If it makes the exact same call again, Hearth does not
+  run it, or ask you about it, until your next message, in every permission mode
+  (#564). So the same message is not sent twice. But a harmless call, such as
+  turning on a light, is not tried again either until you ask once more. A call with
+  other arguments does run. None of this goes for a tool in `read_only`, which the
+  model can call twice without harm. If the request then ends with a note that
+  tells you to ask again, the note says how many calls to which tool may have run,
+  for you to check first. Ctrl-C cancels a call.
 - A result that does not fit the `outputSchema` the server gives for the tool is
   a result like any other: the model can still read it.
 - Text in a result is passed on, with a short name in place of each very long
@@ -172,13 +176,14 @@ A server that restarts between two calls has often lost the session it had with
 Hearth. Hearth then opens a new one and makes the call again, without a notice.
 It does this only when the server refused the call without running it, so a
 message is not sent twice. If the tool may have run, the model is told to check
-first. If the restarted server no longer has the tool, or it takes other
+whether it did. If the restarted server no longer has the tool, or it takes other
 arguments now, no call is made to it until your next message.
 
 A server that stops during a call may have run the tool before it did, and so may
 one whose answer gets lost, as when a proxy gives up on it first. Hearth does not
-make such a call again, and the model is told to check first. It is not told so
-when the server refused the connection, or the call.
+make such a call again, [not even when the model does](#using-them), and the model
+is told to check whether it ran. It is not told so when the server refused the
+connection, or the call.
 
 | What went wrong | What Hearth does |
 |---|---|

@@ -538,7 +538,7 @@ def test_a_call_that_may_have_run_is_not_made_again_when_the_session_is_lost(
             why = told(bridge, "home_note", text="a")
         assert why == (
             "the MCP server home lost its session after it was asked to run note. "
-            "home_note may have run: check before calling it again"
+            "home_note may have run: check whether it did"
         )
         assert server.ran == [] and server.opened == opened
         assert note(bridge, "b") == "noted b"
@@ -568,7 +568,7 @@ def test_a_call_that_a_server_stopped_in_is_not_made_again(
         server.lose = "server"
         why = told(bridge, "home_note", text="a")
         assert "stopped during the call" in why
-        assert why.endswith(". home_note may have run: check before calling it again")
+        assert why.endswith(". home_note may have run: check whether it did")
         [notice] = bridge.take_notices()
         assert notice.endswith(". Its tools are left out until it is back.")
         assert bridge.list_tools() == {}
@@ -620,7 +620,7 @@ def test_a_call_that_ran_out_of_time_may_have_run(
             why = told(bridge, "home_wait")
         assert why == (
             "home did not answer within 120 seconds. home_wait may have run: check "
-            "before calling it again"
+            "whether it did"
         )
 
 
@@ -667,7 +667,7 @@ def test_a_call_that_ran_out_of_time_as_it_connected_may_still_run(
             why = told(bridge, "home_note", text="a")
         assert why == (
             "home did not answer within 120 seconds. home_note may have run: check "
-            "before calling it again"
+            "whether it did"
         )
         assert soon(lambda: server.ran == ["a"])
 
@@ -729,7 +729,7 @@ def test_of_two_calls_the_one_that_could_not_connect_did_not_run(
         first.join(30)
     gone = f"the MCP server home stopped during the call: {REFUSED}"
     assert why == gone
-    assert said == [f"{gone}. home_wait may have run: check before calling it again"]
+    assert said == [f"{gone}. home_wait may have run: check whether it did"]
 
 
 @pytest.mark.parametrize("code", [-32000, types.INVALID_REQUEST, 0])
