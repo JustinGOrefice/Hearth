@@ -3102,6 +3102,35 @@ def test_an_answer_left_in_the_thinking_shows_in_the_terminal_and_the_chat(
     assert "".join(out) == answer  # once, though `run` returns it too
 
 
+def test_an_answer_after_thinking_that_names_a_tool_call_shows_once(
+    serve, tmp_path: Path
+) -> None:
+    # The terminal never showed the answer (#508).
+    stream = sse(
+        delta(content="No `<tool"),
+        delta(content="_call>` for a sum.\n</think>\n\n2 + 2"),
+        delta(content=" = 4.", finish_reason="stop"),
+        "[DONE]",
+    )
+    thinking = "No `<tool_call>` for a sum.\n"
+    settings = Settings(home=tmp_path / "home", model="Qwen3.5-4B-NPU")
+    client = LemonadeClient(
+        "http://lemonade.test/v1", transport=httpx.MockTransport(lemonade(stream))
+    )
+    screen = io.StringIO()
+    ui = cli.TerminalUI(out=screen, color=False)
+    agent = Agent(client, settings, PermissionPolicy("auto"), tmp_path, ui=ui)
+    reply = agent.run("What is 2 + 2?")
+    assert reply == "2 + 2 = 4."
+    assert screen.getvalue() == f"{thinking}\n2 + 2 = 4.\n"
+
+    editor = serve(lemonade(stream), settings=settings, cwd=tmp_path)
+    for model in (settings.model, "hearth-agent"):
+        chunks = events(ask(editor, model=model, stream=True))
+        assert "".join(deltas(chunks, "reasoning_content")) == thinking
+        assert deltas(chunks, "content") == ["2 + 2", " = 4."]
+
+
 def test_an_answer_cut_off_at_the_limit_says_so_in_the_terminal_and_the_chat(
     tmp_path: Path,
 ) -> None:
