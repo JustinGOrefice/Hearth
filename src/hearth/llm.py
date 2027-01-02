@@ -1404,7 +1404,6 @@ class ThinkingFilter:
     def __init__(self, opened: bool = False) -> None:
         self.opened = opened
         self._held = ""
-        self._searched = 0  # how much of _held is known to hold no </think>
         self._thinking: bool | None = None  # None until the start is decided
 
     def feed(self, text: str) -> tuple[str, str]:
@@ -1423,7 +1422,8 @@ class ThinkingFilter:
             else:
                 self._thinking, answer, self._held = False, self._held, ""
                 return "", answer
-        end = self._held.find(THINK_CLOSE, self._searched)
+        new = len(self._held) - len(text)  # up to here it was searched before
+        end = self._held.find(THINK_CLOSE, max(new - len(THINK_CLOSE), 0))
         if end != -1:
             thinking, answer = self._held[:end], self._held[end + len(THINK_CLOSE) :]
             self._thinking, self._held = False, ""
@@ -1433,7 +1433,6 @@ class ThinkingFilter:
             tags = (THINK_CLOSE, TOOL_CALL_OPEN)
             end = len(self._held) - max(_partial_suffix(self._held, t) for t in tags)
         thinking, self._held = self._held[:end], self._held[end:]
-        self._searched = max(len(self._held) - len(THINK_CLOSE), 0)
         return thinking, ""
 
     def flush(self) -> tuple[str, str]:
