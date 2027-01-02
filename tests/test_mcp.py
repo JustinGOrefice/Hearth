@@ -3995,11 +3995,10 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
 def test_a_call_that_may_have_run_once_is_not_said_to_have_failed(
     settings: Settings, tmp_path: Path
 ) -> None:
-    host = Unsure(
-        ToolError("no such address"), CallError(LATE, True), ToolError("sent already")
-    )
+    already = ToolError("sent already")
+    host = Unsure(ToolError("no such address"), CallError(LATE, True), *[already] * 4)
     agent = Agent(
-        Model(*[making(SEND)] * 3, Completion("It was sent.")),
+        Model(*[making(SEND)] * 6, Completion("It was sent.")),
         settings,
         PermissionPolicy("auto"),
         tmp_path,
@@ -4009,11 +4008,14 @@ def test_a_call_that_may_have_run_once_is_not_said_to_have_failed(
     assert results(agent) == [
         "Error: no such address",
         f"Error: {LATE}. {MAY_HAVE_RUN}\n{REPEATED_UNSURE}",
-        f"Error: sent already\n{REPEATED_UNSURE}",
+        *[f"Error: sent already\n{REPEATED_UNSURE}"] * 4,
     ]
+    # Nor in the word after each three of them (#563).
+    marks = [re.findall(r" \((.+)\)\n", word) for word in said(agent)[1:]]
+    assert marks == [["failed", *["may have run"] * 2], ["may have run"] * 3]
 
 
-CHECK_FIRST = "mail_send_email may have run: check before you ask"
+CHECK_FIRST = "mail_send_email may have run: check first."
 
 
 @pytest.mark.parametrize(
@@ -4021,12 +4023,13 @@ CHECK_FIRST = "mail_send_email may have run: check before you ask"
     [
         (
             lambda n: Completion(""),
-            f"(The model gave an empty reply. {CHECK_FIRST} again in other words.)",
+            f"(The model gave an empty reply. {CHECK_FIRST} Try asking again in other "
+            "words.)",
         ),
         (
             lambda n: Completion("", finish_reason="length"),
             "(The model's replies kept reaching the length limit before a tool call "
-            f"or an answer was complete. {CHECK_FIRST} for less at once, or raise "
+            f"or an answer was complete. {CHECK_FIRST} Ask for less at once, or raise "
             "HEARTH_MAX_TOKENS.)",
         ),
         (
@@ -4034,29 +4037,29 @@ CHECK_FIRST = "mail_send_email may have run: check before you ask"
                 "", tool_calls=[ToolCall(f"c{n}", "bash", {}, "cut off", cut_off=True)]
             ),
             "(The model's replies kept reaching the length limit before a tool call "
-            f"or an answer was complete. {CHECK_FIRST} for less at once, or raise "
+            f"or an answer was complete. {CHECK_FIRST} Ask for less at once, or raise "
             "HEARTH_MAX_TOKENS.)",
         ),
         (
             lambda n: making(LIST),
             "(Stopped: the model kept making the same call and getting the same "
-            f"result. {CHECK_FIRST} again in other words.)",
+            f"result. {CHECK_FIRST} Try asking again in other words.)",
         ),
         (
             lambda n: calling("forget", {"fact": "tea"}),
             "(Stopped: the model kept making the same forget call, and it failed "
-            f"each time. {CHECK_FIRST} again in other words. The last error: nothing "
-            "is remembered, so there is nothing to forget)",
+            f"each time. {CHECK_FIRST} Try asking again in other words. The last "
+            "error: nothing is remembered, so there is nothing to forget)",
         ),
         (
             lambda n: calling("grep", {"pattern": f"stripe{n}"}),
             "(Stopped: the model kept searching and finding nothing. "
-            f"{CHECK_FIRST} again in other words.)",
+            f"{CHECK_FIRST} Try asking again in other words.)",
         ),
         (
             lambda n: making(("mail_send_email", {"body": f"Yes {n}."})),
-            "(Stopped: the model kept making calls that gave no result. "
-            f"{CHECK_FIRST} again in other words.)",
+            "(Stopped: the model kept making calls that failed or gave no result. "
+            f"{CHECK_FIRST} Try asking again in other words.)",
         ),
     ],
 )
@@ -4066,13 +4069,15 @@ def test_a_note_that_ends_the_request_says_to_check_what_may_have_run(
     # "Try asking again" had the message sent once more (#563).
     settings.max_steps = 25
     ui = Notes()
+    host = Unsure(*[CallError(LATE, may_have_run=True)] * 9)
+    tools = [McpTool(host, "mail", n, "", {}) for n in ("send_email", "list_emails")]
     agent = Agent(
         Model(making(SEND), *map(replies, range(24))),
         settings,
         PermissionPolicy("auto"),
         tmp_path,
         ui=ui,
-        mcp=FakeBridge(mailbox(Unsure(*[CallError(LATE, may_have_run=True)] * 9))),
+        mcp=FakeBridge(tools),
     )
     assert agent.run("Tell Ben yes.") == note
     assert ui.notices == [note]
@@ -4098,7 +4103,7 @@ def test_the_note_names_each_tool_that_may_have_run_also_when_it_worked_since(
     agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     assert agent.run("Tell Ben yes.") == (
         "(The model gave an empty reply. mail_send_email and mail_create_draft may "
-        "have run: check before you ask again in other words.)"
+        "have run: check first. Try asking again in other words.)"
     )
     assert results(agent)[3] == "ok"
 
@@ -4133,14 +4138,17 @@ def test_the_word_after_calls_that_may_have_run_does_not_say_that_they_failed(
 
     # With calls that did fail among them. Only the mail can show whether it was sent.
     host.down = ToolError("Invalid arguments for tool HassTurnOn")
-    lists = McpTool(host, "mail", "list_emails", "", {}, read_only=True)
+    reads = [
+        McpTool(host, "mail", name, "", {}, read_only=True)
+        for name in ("list_emails", "list_sent", "read_email", "search")
+    ]
     agent = Agent(
         Model(turn_on(1, "door"), turn_on(2, "lamp"), making(sends[0]),
               Completion("I do not know whether it was sent.")),
         settings,
         PermissionPolicy("auto"),
         tmp_path,
-        mcp=FakeBridge([*house_tools(host, read_only=True), send, lists]),
+        mcp=FakeBridge([*house_tools(host, read_only=True), send, *reads]),
     )  # fmt: skip
     agent.run("Turn on the lamp and tell Ben yes.")
     assert said(agent)[1] == (
@@ -4149,7 +4157,8 @@ def test_the_word_after_calls_that_may_have_run_does_not_say_that_they_failed(
         '- home_HassTurnOn {"name": "lamp"} (failed)\n'
         '- mail_send_email {"body": "Yes 0."} (may have run)\n'
         "Do not repeat a call that may have run, even with other arguments. Check "
-        "with mail_list_emails, or tell the user that you do not know whether it ran."
+        "with mail_list_emails or mail_list_sent or mail_read_email, or tell the user "
+        "that you do not know whether it ran."
     )
 
 

@@ -402,11 +402,9 @@ FAILING_NOTE = (
 )
 # In its place when a call of the turn may have run (#563).
 NO_RESULT_NOTE = (
-    "(Stopped: the model kept making calls that gave no result. Try asking again in "
-    "other words.)"
+    "(Stopped: the model kept making calls that failed or gave no result. Try asking "
+    "again in other words.)"
 )
-# Where a note tells the user to ask again (Agent._closing_note).
-_ASK = re.compile(r"Try asking |Ask ")
 # Once a server has refused a call that acts, its tools that act wait until
 # one of its tools that only read has worked. After a call that acts was
 # refused for matching no device, ornith-1.5:9b went on guessing with tools
@@ -1130,9 +1128,9 @@ class Agent:
     _cut_short: bool = field(default=False, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
     # with its tool, whether the server refused it for how it was written
-    # (_MISBUILT), and whether it may have run. A call that works, to any tool,
-    # starts the count again; a failed call to one of Hearth's own tools neither
-    # ends it nor counts.
+    # (_MISBUILT), and whether it may have run, then or when it was made before.
+    # A call that works, to any tool, starts the count again; a failed call to
+    # one of Hearth's own tools neither ends it nor counts.
     _failing: list[tuple[McpTool, str, bool, bool]] = field(
         default_factory=list, init=False, repr=False
     )
@@ -1750,21 +1748,21 @@ class Agent:
         return TOO_SLOW_NOTE.format(seconds=self.settings.request_timeout)
 
     def _closing_note(self, note: str) -> str:
-        """A note that ends the turn. If a call of the turn may have run, it names
-        the tool and says to check before asking again: also when the same call has
-        worked since, as both may have run, or the model has looked, as Hearth does
-        not know what it saw."""
-        unsure = [
+        """A note that ends the turn and says to ask again. If a call of the turn may
+        have run, its second sentence names the tool and says to check first: also
+        when the same call has worked since, as both may have run, or the model has
+        looked, as Hearth does not know what it saw."""
+        unsure = dict.fromkeys(
             call.split()[0]
             for call, said in self._failed_calls.items()
             if said == REPEATED_UNSURE
-        ]
+        )
         if not unsure:
             return note
         if note == FAILING_NOTE:
             note = NO_RESULT_NOTE
-        tools = " and ".join(dict.fromkeys(unsure))
-        return _ASK.sub(f"{tools} may have run: check before you ask ", note, count=1)
+        check = f"{' and '.join(unsure)} may have run: check first."
+        return note.replace(". ", f". {check} ", 1)
 
     def _dropped_call(self, completion: Completion) -> bool:
         """Whether the server left a tool call out of the reply because the
@@ -2529,7 +2527,8 @@ class Agent:
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
             misbuilt = bool(_MISBUILT.search(result))
-            self._failing.append((tool, text, misbuilt, unsure))
+            may_have_run = self._failed_calls[key] == REPEATED_UNSURE
+            self._failing.append((tool, text, misbuilt, may_have_run))
         # Is it the last call again, failing in the same way? That is told by
         # the kind of failure, not the error's words: the error for a reminder
         # there is none of lists the others with the minutes left, so it changes
