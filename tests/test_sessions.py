@@ -16,15 +16,17 @@ import pytest
 from hearth import cli, reminders, sessions
 from hearth.agent import (
     DROPPED_OUTPUT,
+    NOT_RUN,
     OUTSIDE_HEAD,
     Agent,
     mark_outside,
     outside_source,
 )
 from hearth.config import Settings
-from hearth.llm import LemonadeClient
+from hearth.llm import Completion, LemonadeClient, ToolCall
 from hearth.mcp_tools import McpTool
 from hearth.permissions import PermissionPolicy
+from tests.test_assistant_agent import FakeModel, call
 from tests.test_assistant_cli import fake_lemonade, make_agent, output
 from tests.test_mcp import FakeBridge, Host
 
@@ -187,6 +189,101 @@ def test_a_broken_session_file_is_named(
     with pytest.raises(sessions.BrokenSession) as caught:
         sessions.load(path)
     assert str(path) in str(caught.value) and reason in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"role": "tool", "tool_call_id": "c1"},
+        {"role": "tool", "tool_call_id": "c1", "content": None},
+        {"role": "tool", "tool_call_id": "c1", "content": 5},
+        {"role": "assistant", "content": "", "tool_calls": 5},
+        {"role": "assistant", "content": "", "tool_calls": {"id": "c1"}},
+        {"role": "assistant", "content": "", "tool_calls": ["glob"]},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": "glob"}]},
+        {"role": "user", "content": "What is it?", "attached": 5},
+        {"role": "user", "content": "What is it?", "attached": {"name": "a.png"}},
+        {"role": "user", "content": "What is it?", "attached": ["a.png"]},
+    ],
+)
+def test_a_message_that_every_turn_would_fail_on_makes_the_file_broken(
+    tmp_path: Path, broken: dict[str, Any]
+) -> None:
+    # It loaded, and then no turn could run until /reset (#516).
+    session, path = open_conversation(tmp_path)
+    data = session.to_json()
+    data["messages"].append(broken)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(sessions.BrokenSession, match="messages is not a list of"):
+        sessions.load(path)
+
+
+def test_messages_as_other_programs_write_them_load(tmp_path: Path) -> None:
+    function = {"name": "read_file", "arguments": {"path": "a.py"}}
+    calls = [{"function": function}, {"id": "c2", "function": None}]
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "Read a.py", "attached": None},
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        {"role": "tool", "content": [{"type": "text", "text": "x = 1"}]},
+        {"role": "tool", "tool_call_id": "c2", "content": {"lines": 1}},
+        {"role": "assistant", "content": "Done.", "tool_calls": None},
+    ]
+    session = sessions.Session(cwd=tmp_path, messages=messages)
+    path = sessions.save(session, tmp_path / "s")
+    assert sessions.load(path).messages == messages
+
+
+def test_every_kind_of_message_hearth_writes_can_be_gone_on_with(
+    settings: Settings,
+    project: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Refused by mistake, a real conversation would be out of reach (#516).
+    (project / "long.txt").write_text("a line\n" * 200)
+    cut_off = ToolCall("c4", "write_file", {}, '{"path": "a', "cut off", cut_off=True)
+    model = FakeModel(
+        Completion("A bar chart."),  # the image, read on its own
+        Completion("", tool_calls=[call("read_file", "c1", path="long.txt")]),
+        Completion("Sales, by month."),
+        Completion(
+            "",
+            tool_calls=[
+                call("bash", "c2", command="rm a.txt"),
+                call("bash", "c3", command="rm b.txt"),
+            ],
+        ),
+        Completion("I write it.", tool_calls=[cut_off]),
+        Completion("It was too long."),
+        Completion("", tool_calls=[call("glob", "c5", pattern="*")]),
+    )
+    policy = PermissionPolicy("ask", confirm=lambda *asked: "n")
+    agent = Agent(model, settings, policy, project, ui=ui)
+
+    def stopped(*given: Any) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent.tools["glob"], "run", stopped)
+    recorder = cli.Recorder(agent, ui)
+    image = {"path": "/a.png", "name": "a.png", "type": "image/png", "data": "QUJD"}
+    for text in ("What is this?", "Delete both", "Write it", "What is here?"):
+        cli.run_turn(agent, text, ui, images=[image] if "this" in text else None)
+        recorder.save()
+    assert model.replies == []
+
+    [path] = saved(settings)
+    session = sessions.load(path)
+    assert session.messages[1:] == agent.messages[1:]
+    assert session.messages[0]["attached"][0]["read"] == "A bar chart."
+    results = [m["content"] for m in session.messages if m["role"] == "tool"]
+    assert results[:3] == [DROPPED_OUTPUT, "The user declined this action.", NOT_RUN]
+    assert "cut off" in results[3] and results[4] == "Interrupted by the user."
+    later, _ = make_agent(settings, project, ui)
+    resumed = cli.resume(later, session, cli.Recorder(later, ui), ui)
+    assert resumed
+    for text in ("And now?", "And then?"):
+        reply = cli.run_turn(later, text, ui)
+        assert reply == "Hello from the NPU"
 
 
 def test_hearth_save_sessions_reads_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -491,13 +588,47 @@ def test_sessions_and_resume_commands(
     assert "[x] step 0" in output(ui)
     assert "It was with Phi-4-NPU; it goes on with Qwen3.5-4B-NPU." in output(ui)
 
-    assert run("/resume 7") and "1 to 2" in output(ui)
+    for count, wrong in enumerate(["7", "²", "9" * 5000], 1):
+        run(f"/resume {wrong}")
+        assert output(ui).count("1 to 2") == count
     assert run("/resume 1") and agent.messages[0]["content"] == "second"
 
     # /reset saves to a new file from then on; the old one stays.
     old = recorder.session.path
     assert run("/reset") and agent.messages == [] and agent.ctx.todos == []
     assert recorder.session.path is None and old is not None and old.exists()
+
+
+@pytest.mark.parametrize("broken", ["outside_source", "_when"])
+def test_a_conversation_that_fails_to_resume_leaves_the_one_there_is(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+) -> None:
+    # The chat goes on after it (#526). With half the other conversation in it,
+    # the next turn would save that in place of its own.
+    def breaks(*args: Any) -> Any:
+        raise TypeError("bug")
+
+    monkeypatch.setattr(cli, broken, breaks)
+    path = older_file(settings.sessions_path)
+    data = json.loads(path.read_text(encoding="utf-8")) | {"cwd": str(project)}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    os.utime(path, (1, 1))
+    agent, client = make_agent(settings, tmp_path, ui)
+    lines = iter(["mine", "/resume 2", "mine too", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    recorder = cli.Recorder(agent, ui)
+    code = cli.repl(agent, client, ui, recorder)
+    assert code == 0 and "(the conversation is kept)" in output(ui)
+    assert "Hearth works there now" not in " ".join(output(ui).split())
+    assert agent.ctx.cwd == tmp_path.resolve()
+    own = recorder.session.path
+    assert own is not None and own != path
+    assert user_texts(sessions.load(own).messages) == ["mine", "mine too"]
 
 
 def test_a_broken_file_is_named_and_the_rest_are_listed(
@@ -514,6 +645,31 @@ def test_a_broken_file_is_named_and_the_rest_are_listed(
     text = " ".join(output(ui).split())
     assert f"Could not read the saved conversation {broken}" in text
     assert "1. " in text and " ok (1 turn)" in text
+
+
+def test_continue_leaves_a_broken_conversation_out_and_as_it_is(
+    settings: Settings,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    messages = [{"role": "user", "content": "older"}]
+    session = sessions.Session(cwd=project, messages=messages)
+    older = sessions.save(session, settings.sessions_path)
+    os.utime(older, (1, 1))
+    data = session.to_json()
+    data["messages"].append({"role": "tool", "tool_call_id": "c1", "content": None})
+    newer = older.with_name("20261210-100000-bad.json")
+    newer.write_text(json.dumps(data), encoding="utf-8")
+    before = newer.read_bytes()
+    sent: list[list[dict[str, Any]]] = []
+    connect_to(monkeypatch, sent)
+    code = cli.main(["-c", "-p", "go on", "--cwd", str(project)])
+    assert code == 0
+    assert user_texts(sent[-1][1:]) == ["older", "go on"]
+    said = " ".join(capsys.readouterr().out.split())
+    assert f"Could not read the saved conversation {newer}" in said
+    assert newer.read_bytes() == before and set(saved(settings)) == {older, newer}
 
 
 def test_resume_flag_asks_which(
