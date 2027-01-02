@@ -331,7 +331,7 @@ REPEATS_BEFORE_NUDGE = 2
 # were refused. 24 were the same call, answered with REPEATED_FAILURE from its
 # second time on. No model has been run with these words yet.
 FAILED_REPEAT_NUDGE = (
-    "You have made the same call three times and it failed each time. "
+    "You have made the same {tool} call three times and it failed each time. "
     "Do not make it again: it will not work. Read what the error says is wrong. "
     "If another call can do what was asked, make that one. If not, say what you "
     "tried and what the error said."
@@ -339,6 +339,19 @@ FAILED_REPEAT_NUDGE = (
 FAILED_REPEAT_NOTE = (
     "(Stopped: the model kept making the same {tool} call, and it failed each "
     "time. Try asking again in other words. The last error: {error})"
+)
+# Sent in its place when Hearth did not run the call those times, as it may have run
+# (#564): it may not have failed. No model has been run with these words either.
+UNSURE_REPEAT_NUDGE = (
+    "You keep making the same {tool} call. It is not run again, because it may have "
+    "run already. Do not make it again, even with other arguments. Check with another "
+    "tool whether it did, or tell the user that you do not know."
+)
+# Either one, and the first as it was before it named the tool.
+_FAILED_REPEAT_NUDGE = re.compile(
+    r"^You (?:have made the same (?:.+ )?call three times and it failed each time"
+    r"|keep making the same .+ call\. It is not run again)",
+    re.DOTALL,  # the model can write a name with a line break
 )
 # The most characters of the error that FAILED_REPEAT_NOTE quotes: enough for all
 # of remind's longest, which ends with what cannot be repeated.
@@ -593,8 +606,8 @@ _MENTIONS_JSON = re.compile(
 )
 NUDGES = (
     NUDGE, LOOP_NUDGE, EMPTY_NUDGE, CUT_OFF_NUDGE, REPEAT_NUDGE, EDIT_AS_TEXT_NUDGE,
-    UNREAD_CALL_NUDGE, THINKING_NUDGE, FAILED_REPEAT_NUDGE, ABORTED_LOOP_NUDGE,
-    STOPPED_CALL_NUDGE, REPEAT_NUDGE_CUT_SHORT,
+    UNREAD_CALL_NUDGE, THINKING_NUDGE, ABORTED_LOOP_NUDGE, STOPPED_CALL_NUDGE,
+    REPEAT_NUDGE_CUT_SHORT,
 )  # fmt: skip
 # Told to make the call, Qwen3.5-4B often wrote it as text instead: a reply of
 # only `sed -i 's/X = 10/X = 5/' inventory.py`, bare or in a ```bash block.
@@ -1100,11 +1113,12 @@ class Agent:
     # Failed calls this turn, as name and arguments, to point out repeats: each
     # with what to say of one. One with REPEATED_UNSURE is not run again.
     _failed_calls: dict[str, str] = field(default_factory=dict, init=False, repr=False)
-    # Per call counted in _in_a_row when it fails: the kind of its last failure,
-    # and how many times this turn it has failed so since it last worked. Two
-    # calls that fail in turn, or a failing one with another call in between,
-    # are stopped as one that fails in a row is (#404).
-    _failed_times: dict[str, tuple[str, int]] = field(
+    # Per call counted in _in_a_row when it fails: what _last_call was then, how
+    # many times this turn it has failed so since it last worked, what _last_error
+    # was, and the step. Two calls that fail in turn, or a failing one with another
+    # call in between (#404) or after it in its reply (#514), are stopped as one that
+    # fails in a row is.
+    _failed_times: dict[str, tuple[str, int, tuple[str, str], int]] = field(
         default_factory=dict, init=False, repr=False
     )
     # Per call (tool and arguments): the tool messages holding its newest
@@ -1140,7 +1154,8 @@ class Agent:
     # with its tool, whether the server refused it for how it was written
     # (_MISBUILT), and if it may have run, what the message says of it.
     # A call that works, to any tool, starts the count again; a failed call to
-    # one of Hearth's own tools neither ends it nor counts.
+    # one of Hearth's own tools, or one not run again (REPEATED_UNSURE), neither
+    # ends it nor counts.
     _failing: list[tuple[McpTool, str, bool, str]] = field(
         default_factory=list, init=False, repr=False
     )
@@ -1427,7 +1442,7 @@ class Agent:
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
-        told: str | None = None  # _last_call when the model was last told so
+        told: str | None = None  # the call the model was last told of
         try:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
@@ -1612,7 +1627,18 @@ class Agent:
                     self.messages.append({"role": "assistant", "content": note})
                     self.ui.notice(note)
                     return note
-                stuck = self._in_a_row >= REPEATS_BEFORE_NUDGE
+                last_call, in_a_row = self._last_call, self._in_a_row
+                error = self._last_error
+                # A call of this reply that keeps failing, though others came after
+                # it: the one the model was told of, if that is among them.
+                for failed, times, said, at_step in self._failed_times.values():
+                    if (
+                        at_step == stats.steps
+                        and times > REPEATS_BEFORE_NUDGE
+                        and (in_a_row < REPEATS_BEFORE_NUDGE or failed == told)
+                    ):
+                        last_call, in_a_row, error = failed, times - 1, said
+                stuck = in_a_row >= REPEATS_BEFORE_NUDGE
                 lost = len(self._unfound) >= SEARCHES_BEFORE_NUDGE
                 failing = len(self._failing) >= FAILURES_BEFORE_NUDGE
                 if stuck or lost or failing:
@@ -1620,11 +1646,11 @@ class Agent:
                     # again all the same, more steps would only repeat it.
                     # One reply can hold the call four times: then it is told
                     # first all the same.
-                    again = self._in_a_row > REPEATS_BEFORE_NUDGE
-                    if (again and told == self._last_call) or circles >= MAX_NUDGES:
+                    again = in_a_row > REPEATS_BEFORE_NUDGE
+                    if (again and told == last_call) or circles >= MAX_NUDGES:
                         note = self._closing_note(
-                            failed_repeat_note(*self._last_error)
-                            if stuck and self._last_error
+                            failed_repeat_note(*error)
+                            if stuck and error
                             else REPEAT_NOTE_CUT_SHORT
                             if stuck and self._last_cut_short
                             else REPEAT_NOTE
@@ -1638,11 +1664,13 @@ class Agent:
                         return note
                     circles += 1
                     stats.nudges += 1
-                    told = self._last_call
-                    if stuck and self._last_error:
+                    told = last_call if stuck else told
+                    if stuck and error:
                         # Says nothing of the searches and the calls to servers
                         # counted so far, which such a call does not end.
-                        nudge = FAILED_REPEAT_NUDGE
+                        unsure = error[1] == REPEATED_UNSURE
+                        nudge = UNSURE_REPEAT_NUDGE if unsure else FAILED_REPEAT_NUDGE
+                        nudge = nudge.format(tool=error[0])
                     else:
                         nudge = (
                             REPEAT_NUDGE_CUT_SHORT
@@ -2546,12 +2574,10 @@ class Agent:
         # The result of a call that may have run says so itself.
         if again and self._failed_calls[key] == REPEATED_FAILURE:
             result += f"\n{REPEATED_FAILURE}"
-        if isinstance(tool, McpTool):
+        if isinstance(tool, McpTool) and kind != "repeated":
             text = f"{tool.name} {tool.summary(call.arguments)}"
             misbuilt = bool(_MISBUILT.search(result))
             maybe = "may have run" if unsure else ""
-            if kind == "repeated":
-                maybe = "may have run, not run again"
             self._failing.append((tool, text, misbuilt, maybe))
         # Is it the last call again, failing in the same way? That is told by
         # the kind of failure, not the error's words: the error for a reminder
@@ -2559,11 +2585,12 @@ class Agent:
         # by itself. Left out, and not one in a row with any other, are the
         # calls another count stops (_failing, and CUT_OFF_CALLS_BEFORE_STOP,
         # which passes over a call cut in a loop), and those that came with no
-        # arguments to tell one from the next by.
+        # arguments to tell one from the next by. One to a server that Hearth does
+        # not run again (REPEATED_UNSURE) counts here: it cannot work later.
         failed = f"{kind} {key}"
         unread = call.parse_error and not call.arguments
         if (
-            isinstance(tool, McpTool)
+            (isinstance(tool, McpTool) and kind != "repeated")
             or (call.cut_off and call.parse_error != LOOPED_CALL)
             or (unread and call.raw_arguments in ("", "{}"))
         ):
@@ -2573,11 +2600,12 @@ class Agent:
             # a model that goes back to it after another call is stopped too
             # (#404). In a row, the count is the same as before.
             last = self._failed_times.get(key)
-            times = last[1] + 1 if last and last[0] == kind else 1
-            self._failed_times[key] = (kind, times)
+            times = last[1] + 1 if last and last[0] == failed else 1
             self._in_a_row = times - 1
             self._last_call = failed
             self._last_error = (tool.name if tool else call.name, error)
+            step = self.last_stats.steps
+            self._failed_times[key] = (failed, times, self._last_error, step)
         self.ui.tool_end(call.name, result, ok=False)
         self.ui.tool_failed(call, kind, result)
         return result
@@ -2877,6 +2905,8 @@ def unsure_nudge(calls: list[str], servers: list[str], readers: list[str]) -> st
 def failed_repeat_note(tool: str, error: str) -> str:
     """The note that ends a request whose same call kept failing: which tool's,
     and the start of what the last error said, without a command's output."""
+    if error == REPEATED_UNSURE:  # _closing_note names the tool
+        return FAILING_NOTE
     error = error.partition(f"\n{PRINTED_UNTIL_THEN}\n")[0]
     said = " ".join(error.removeprefix("Error: ").split())
     if len(said) > ERROR_QUOTED:
@@ -2913,6 +2943,7 @@ def is_turn_start(message: dict[str, Any]) -> bool:
             isinstance(content, str)
             and (
                 _UNFOUND_NUDGE.match(content)
+                or _FAILED_REPEAT_NUDGE.match(content)
                 or _FAILING_NUDGE.match(content)
                 or content.startswith(TEST_NUDGE_START)
             )

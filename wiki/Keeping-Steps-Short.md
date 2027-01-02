@@ -274,25 +274,28 @@ Small models waste steps in a few regular ways, and the agent handles each:
   about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
   25 were one call, though from its second time on the result said that this
   exact call had failed and not to repeat it. Now, when the same call has
-  failed three times in a request, the model gets a message like one from you: to
-  read what the error says is wrong, and to make another call or say what it
-  tried. If the same call comes yet again, the request ends with a note that
-  names the tool and quotes the last error. No model has been run with that
-  message yet. "The same call" is told as above, and it has to fail in the
+  failed three times in a request, the model gets a message like one from you that
+  names the tool: to read what the error says is wrong, and to make another call
+  or say what it tried. If the same call comes yet again, the request ends with a
+  note that names the tool and quotes the last error. No model has been run with
+  that message yet. "The same call" is told as above, and it has to fail in the
   same way (refused, say, or an error from the tool). The error's words may
   change, since some hold the time left until a reminder.
   Failed calls that differ are not counted, so a model can correct an edit
   step by step. Other calls in between do not start the count again: two
   calls that fail in turn, or a failing edit with a read that works between
-  each try, are stopped the same way (#404). Only the same call working, or
-  failing in another way, starts its count again. A
+  each try, are stopped the same way (#404). So is a failing call that comes with
+  others in one reply, whatever its place there (#514). Only the same call
+  working, or failing in another way, starts its count again. A
   command that ends with an exit code other than 0 is a result, not a failed
   call: with the same output each time, and nothing in between, it is a
   repeated call. Calls to MCP servers' tools and calls cut off by the token
   limit have counts of their own. A call to a server's tool that was not
-  valid JSON never reached the tool, so it counts here. A call that Hearth
-  could not read, and of whose arguments nothing came, is not counted, since
-  it may not be the same.
+  valid JSON never reached the tool, so it counts here. So does one that Hearth
+  does not run again, because it [may have run](MCP-Servers#using-them) (#564):
+  the message and the note then say to check whether it did (#514). A call that
+  Hearth could not read, and of whose arguments nothing came, is not counted,
+  since it may not be the same.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
   (`stripe|Stripe`, then `stripe` with `ignore_case`), which the check above
@@ -314,8 +317,9 @@ Small models waste steps in a few regular ways, and the agent handles each:
   one from you that lists them and says that guessing again will not work.
   Refused by the server, by the permission mode, or for a missing argument all
   count; a call that works, to any tool, starts the count again. The same call
-  over and over has this count too, not the one for a call that keeps failing,
-  also when Hearth does not run it again because it may have run (#564).
+  over and over has this count too, not the one for a call that keeps failing: a
+  busy server may accept it later. One that Hearth does not run again, because it
+  may have run, has that other count instead.
   If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a

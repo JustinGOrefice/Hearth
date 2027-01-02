@@ -34,6 +34,7 @@ from hearth.agent import (
     REPEATED_UNSURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
+    UNSURE_REPEAT_NUDGE,
     WRITTEN_CALL_NOTE,
     Agent,
     AgentUI,
@@ -620,6 +621,35 @@ def test_schemas_are_inlined_and_lose_their_titles() -> None:
 def test_a_schema_that_is_not_an_object_becomes_one() -> None:
     assert prepare_schema(None) == {"type": "object", "properties": {}}
     assert prepare_schema({"properties": {}})["type"] == "object"
+    never = {"$ref": "#/$defs/Never", "$defs": {"Never": False}}
+    assert prepare_schema(never) == {"type": "object", "properties": {}}
+
+
+def test_an_argument_of_any_value_is_described_by_an_object() -> None:
+    how = {"$ref": "#/$defs/Any", "description": "How to search"}
+    nested = {"type": "object", "properties": {"deep": True}, "default": {"deep": 1}}
+    tags = {"type": "array", "items": True}
+    never = {"$ref": "#/$defs/Never", "description": "Not used"}
+    schema = {
+        "type": "object",
+        "properties": {"any": True, "none": False, "how": how, "in": nested,
+                       "tags": tags, "odd": None, "never": never,
+                       "map": {"type": "object", "additionalProperties": never}},
+        "required": ["any"],
+        "additionalProperties": False,
+        "$defs": {"Any": True, "Never": False},
+    }  # fmt: skip
+    # Only the arguments' own schemas change, and the order of the keys does not.
+    assert json.dumps(prepare_schema(schema)) == json.dumps(
+        {
+            "type": "object",
+            "properties": {"any": {}, "how": {"description": "How to search"},
+                           "in": nested, "tags": tags, "odd": {},
+                           "map": {"type": "object", "additionalProperties": False}},
+            "required": ["any"],
+            "additionalProperties": False,
+        }
+    )  # fmt: skip
 
 
 def test_results_are_joined_text() -> None:
@@ -1766,6 +1796,40 @@ def test_the_model_gets_the_tools_and_calls_one_by_its_bare_name(
     assert "Connected through MCP: home" in model.requests[0]["messages"][0]["content"]
 
 
+@pytest.mark.parametrize(
+    ("schema", "args"),
+    [
+        ({"properties": {"how": True}, "required": ["how"]}, {"how": "true"}),
+        ({"properties": {"how": False}}, {"how": "verbose"}),
+        (
+            {
+                "properties": {"how": {"$ref": "#/$defs/Any", "description": "How"}},
+                "$defs": {"Any": True},
+            },
+            {"how": "5"},
+        ),
+        # A server written in Go can send null for what it has none of.
+        ({"properties": None}, {}),
+        ({"properties": {"how": {"type": "string"}}, "required": None}, {"how": "x"}),
+        ({"properties": True}, {}),
+        ({"properties": {"how": {"type": "string"}}, "required": True}, {"how": "x"}),
+    ],
+)
+def test_a_call_reaches_the_server_whatever_its_schema_has_for_an_argument(
+    settings: Settings, tmp_path: Path, schema: dict[str, Any], args: dict[str, Any]
+) -> None:
+    # Each of these ended the turn, or Hearth as it started (#519).
+    host = Host()
+    tool = McpTool(host, "home", "search", "", {"type": "object", **schema})
+    model = Model(calling("home_search", args), Completion("Done."))
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, mcp=FakeBridge([tool])
+    )
+    reply = agent.run("search")
+    assert reply == "Done."
+    assert host.calls == [("home", "search", args)]
+
+
 @pytest.mark.parametrize("group", ["intent", "ambient"])
 def test_wrong_mcp_group_suggests_the_same_server_action_without_running_it(
     settings: Settings, tmp_path: Path, group: str
@@ -2187,7 +2251,7 @@ def test_a_call_to_a_server_that_is_not_json_is_stopped_as_one_to_hearths_own(
     agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
     note = agent.run("Is the front door locked?")
     assert "making the same home_HassTurnOn call" in note
-    assert said(agent)[1:] == [FAILED_REPEAT_NUDGE]
+    assert said(agent)[1:] == [FAILED_REPEAT_NUDGE.format(tool="home_HassTurnOn")]
     assert agent.last_stats.steps == 4
 
 
@@ -4033,7 +4097,8 @@ def test_a_call_that_may_have_run_is_not_run_again_until_the_next_message(
         f"{CHECK_FIRST} Try asking again in other words.)"
     )
     repeats = [shown for shown in ui.results[1:] if shown != "ok"]
-    assert len(repeats) >= 8
+    assert len(repeats) >= 4
+    assert said(agent)[1:] == [UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")]
     assert all(shown.lstrip("(").startswith("Not run: ") for shown in repeats)
     agent.run("Send it again.")
     assert host.errors == []
@@ -4052,10 +4117,9 @@ def test_a_call_that_may_have_run_is_known_however_it_is_written(
             making((send.name, args)),
             making(("send_email", args)),
             making((send.name, dict(reversed(args.items())))),
+            making((send.name, {**args, "to": "Ann"})),  # another call
             making((send.name, {**args, "urgent": "true"})),
             making((send.name, {"to": "Ben", "urgent": True, "text": "Yes."})),
-            making((send.name, {**args, "to": "Ann"})),  # another call
-            Completion("I do not know whether they were sent."),
         ),
         settings,
         PermissionPolicy("auto"),
@@ -4064,7 +4128,8 @@ def test_a_call_that_may_have_run_is_known_however_it_is_written(
     )
     agent.run("Tell Ben and Ann yes.")
     told = f"Error: {LATE}. {MAY_HAVE_RUN}"
-    assert results(agent) == [told, *[REPEATED_UNSURE] * 4, told]
+    again = [REPEATED_UNSURE] * 2
+    assert results(agent) == [told, *again, told, *again]
 
 
 def test_a_call_not_run_again_holds_nothing_back(
@@ -4104,12 +4169,59 @@ def test_a_call_that_failed_for_certain_runs_again_until_it_may_have_run(
         f"Error: {LATE}. {MAY_HAVE_RUN}",
         *[REPEATED_UNSURE] * 3,
     ]
-    # The word after each three of them says so of each (#563).
-    marks = [re.findall(r" \((.+)\)\n", word) for word in said(agent)[1:]]
-    assert marks == [
-        ["failed", "failed", "may have run"],
-        ["may have run, not run again"] * 3,
-    ]
+    # The word after the first three of them says so of each (#563).
+    first, second = said(agent)[1:]
+    marks = ["failed", "failed", "may have run"]
+    assert re.findall(r" \((.+)\)\n", first) == marks
+    assert second == UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")
+    assert not is_turn_start({"role": "user", "content": second})
+
+
+def test_a_call_not_run_again_is_stopped_beside_one_that_works(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # The call that works started the count of failed calls again each time, so
+    # the two were made until the step limit (#514).
+    settings.max_steps = 25
+    model = Model(*[making(SEND, LIST)] * 25)
+    bridge = FakeBridge(mailbox(Unsure(CallError(LATE, may_have_run=True))))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    note = agent.run("Tell Ben yes.")
+    assert note == (
+        "(Stopped: the model kept making calls that failed or gave no result. "
+        f"{CHECK_FIRST} Try asking again in other words.)"
+    )
+    assert agent.last_stats.steps == 5
+    assert said(agent)[1:] == [UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")]
+
+    # A call that failed for certain may work later, as when the server was busy.
+    model = Model(*[making(SEND, LIST)] * 6, Completion("It is not sent."))
+    bridge = FakeBridge(mailbox(Unsure(*[ToolError("busy")] * 6)))
+    agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
+    answer = agent.run("Tell Ben yes.")
+    assert answer == "It is not sent."
+    assert agent.last_stats.nudges == 0
+
+
+def test_a_model_that_heeds_the_word_about_a_call_not_run_again_goes_on(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # That call alone must not use up both messages of the request.
+    searches = [("grep", {"pattern": f"sent {n}"}) for n in range(3)]
+    replies = [making(made) for made in [*[SEND] * 4, *searches]]
+    host = Unsure(CallError(LATE, may_have_run=True))
+    agent = Agent(
+        Model(*replies, Completion("I do not know whether it was sent.")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([McpTool(host, "mail", "send_email", "", {})]),
+    )
+    answer = agent.run("Tell Ben yes.")
+    assert answer == "I do not know whether it was sent."
+    first, second = said(agent)[1:]
+    assert first == UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")
+    assert second.startswith("Your last 3 searches found nothing:\n")
 
 
 CHECK_FIRST = "1 call to mail_send_email may have run: check first."

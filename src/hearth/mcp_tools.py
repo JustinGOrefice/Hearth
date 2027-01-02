@@ -502,17 +502,33 @@ def prepare_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
     model server's tool parsing follows a $ref, and a small model reads a
     schema written out more surely, so local references are put in place.
     A reference into itself is followed three levels, then left as an object.
+
+    An argument's schema can be true (any value) or false (none). true goes as
+    {}, which says the same and is what Python servers send; one that is false
+    is left out. So `properties` holds only objects, and `required` is a list
+    or is not there, whatever the server sent (#519).
     """
     schema = copy.deepcopy(schema) if isinstance(schema, dict) else {}
     defs: dict[str, Any] = {}
     for key in _DEFS:
         if isinstance(found := schema.pop(key, None), dict):
-            defs.update({f"#/{key}/{name}": value for name, value in found.items()})
+            for name, value in found.items():
+                usable = isinstance(value, dict) or value is False
+                defs[f"#/{key}/{name}"] = value if usable else {}
     schema.pop("$schema", None)
-    schema = _drop_titles(_inline(schema, defs, ()))
+    # The whole schema can be a reference too, and to false.
+    schema = _drop_titles(_inline(schema, defs, ())) or {}
     if schema.get("type") != "object":
         schema = {"type": "object", **schema}
-    schema.setdefault("properties", {})
+    takes = schema.get("properties")
+    schema["properties"] = {
+        name: spec if isinstance(spec, dict) else {}
+        for name, spec in (takes.items() if isinstance(takes, dict) else ())
+        if spec is not False
+    }
+    # Go writes a list that was never filled as null.
+    if not isinstance(schema.get("required", []), list):
+        del schema["required"]
     return schema
 
 
@@ -549,7 +565,9 @@ def _inline(node: Any, defs: dict[str, Any], seen: tuple[str, ...]) -> Any:
         if seen.count(ref) >= _REF_DEPTH:
             return {"type": "object", **rest}
         target = _inline(copy.deepcopy(defs[ref]), defs, (*seen, ref))
-        return {**target, **_inline(rest, defs, seen)} if rest else target
+        if target is False or not rest:
+            return target
+        return {**target, **_inline(rest, defs, seen)}
     return {
         key: _inline(value, defs, seen)
         for key, value in node.items()
