@@ -624,6 +624,29 @@ def test_a_call_that_ran_out_of_time_may_have_run(
         )
 
 
+def test_a_call_that_a_server_does_not_finish_may_have_run(tmp_path: Path) -> None:
+    # The SDK's error for it counted as certain, and the call was made again (#567).
+    def work() -> types.InputRequiredResult:
+        return types.InputRequiredResult(request_state="still at it")
+
+    server = RestartingServer()
+    server.tools["work"] = work
+    with server, running(tmp_path, web(server)) as bridge:
+        assert told(bridge, "home_work") == (
+            "home gave no result: it had still not finished when Hearth stopped "
+            "asking. home_work may have run: check whether it did"
+        )
+
+
+def test_a_call_answered_with_half_an_emoji_may_have_run(tmp_path: Path) -> None:
+    # As from a server that cuts a long text (#567).
+    with running(tmp_path, program(tmp_path, "half an emoji")) as bridge:
+        assert told(bridge, "home_note") == (
+            "home gave no result: the answer has text that cannot be read. home_note "
+            "may have run: check whether it did"
+        )
+
+
 def test_a_call_that_ran_out_of_time_before_a_new_session_did_not_run(
     tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
