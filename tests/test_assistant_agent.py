@@ -3115,6 +3115,24 @@ def test_a_long_message_does_not_push_out_the_words_before_it(
     assert 0.9 * LEAST_BEFORE < kept <= LEAST_BEFORE and trimmed[-1] == paste
 
 
+def test_files_of_numbers_do_not_push_out_the_words_before_them(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Three of them are over the window by a close count. Trimmed for that first,
+    # the request had nothing left that says what "that" is (#497).
+    agent = limited_agent(settings, tmp_path)
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Do a.csv, b.csv and c.csv add up?"},
+        {"role": "assistant", "content": "I can add them up. Shall I?"},
+        {"role": "user", "content": "Yes, do that"},
+        *(step("12.34,5\n" * 700) * 3),
+    ]
+    assert read_tokens(history) > agent.window_budget
+    trimmed = agent._fit_context(history)
+    assert trimmed[:4] == history[:4]
+
+
 def test_old_results_and_images_go_before_anything_that_was_said(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -3880,7 +3898,7 @@ def test_trimming_takes_long_results_first_and_spares_the_shortest(
     kept = [m["content"] for m in agent._fit_context(history())[2:5]]
     assert kept == ["No files matched.", medium, DROPPED_OUTPUT]
 
-    agent.context_tokens = 2048 + 100 + 90  # and then the medium one
+    agent.context_tokens = 2048 + 100 + 100  # and then the medium one
     kept = [m["content"] for m in agent._fit_context(history())[2:5]]
     assert kept == ["No files matched.", DROPPED_OUTPUT, DROPPED_OUTPUT]
 
@@ -3959,7 +3977,7 @@ def test_trimming_shortens_the_calls_of_one_long_turn(
     # in its calls: twelve files written in one request went past the budget
     # and past the window asked for (#86).
     agent = make_agent(FakeModel(), settings, tmp_path)
-    text = "x = 1\n" * 980  # 5,880 characters
+    text = "return total\n" * 452  # 5,876 characters
     messages = writes(12, text)
     assert estimate_tokens(messages) > context_window(settings)
 
@@ -3978,6 +3996,167 @@ def test_trimming_shortens_the_calls_of_one_long_turn(
     ]
     # The stored history is not changed.
     assert sent_arguments(messages[2])["content"] == text
+
+
+def eight_times(where: str, line: str) -> list[dict[str, Any]]:
+    """5,800 characters of a line, eight times: in one turn's results, in its
+    calls, or pasted by the user in as many turns."""
+    text = (line * 5800)[:5800]
+    if where == "calls":
+        return writes(8, text)
+    if where == "results":
+        messages = writes(8, "")
+        return [m | {"content": text} if m["role"] == "tool" else m for m in messages]
+    pasted = [
+        {"role": "user", "content": text},
+        {"role": "assistant", "content": "Noted."},
+    ]
+    return [{"role": "system", "content": "sys"}, *(pasted * 8)[:-1]]
+
+
+def least_tokens_of(messages: list[dict[str, Any]]) -> float:
+    """No more than Qwen's tokenizer makes of them: a token for each digit, and
+    for two Chinese letters."""
+    texts = [m["content"] for m in messages]
+    texts += [
+        sent_arguments(m).get("content", "") for m in messages if "tool_calls" in m
+    ]
+    letters = "".join(texts)
+    return sum(c.isdigit() for c in letters) + sum(c > "\u3000" for c in letters) / 2
+
+
+@pytest.mark.parametrize(
+    ("where", "line"),
+    [
+        ("results", "2026-12-31 23:59:59,48213,1532,0.0417\n"),
+        ("calls", "2026-12-31 23:59:59,48213,1532,0.0417\n"),
+        ("pasted", "2026-12-31 23:59:59,48213,1532,0.0417\n"),
+        ("results", "这个季度的计划需要在星期五之前完成。\n"),
+        ("pasted", "这个季度的计划需要在星期五之前完成。\n"),
+    ],
+)
+def test_numbers_and_chinese_are_trimmed_to_the_window(
+    settings: Settings, tmp_path: Path, where: str, line: str
+) -> None:
+    # Counted by their characters, they went over the window untrimmed (#497).
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    messages = eight_times(where, line)
+    assert least_tokens_of(messages) > context_window(settings)
+
+    trimmed = agent._fit_context(messages)
+
+    assert least_tokens_of(trimmed) <= agent.budget == 16000
+    assert trimmed[-1] == messages[-1]
+    # As many characters of prose fit, and go out as they are.
+    prose = eight_times(where, "The report says which orders were late, and why.\n")
+    sent = agent._fit_context(prose)
+    assert sent is prose
+
+
+def test_gpt_oss_has_its_digits_counted_by_three(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.model = "gpt-oss:20b"
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    # Eight take 29,300 tokens by its own tokenizer, and four 14,700.
+    messages = eight_times("pasted", "2026-12-31 23:59:59,48213,1532,0.0417\n")
+    four = [messages[0], *messages[-7:]]
+    calls = writes(4, messages[1]["content"])
+
+    trimmed = agent._fit_context(messages)
+    untrimmed = [agent._fit_context(four), agent._fit_context(calls)]
+
+    assert trimmed == four
+    assert untrimmed[0] is four and untrimmed[1] is calls
+
+
+def test_a_call_that_writes_chinese_is_not_counted_by_its_codes(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Each letter is \uXXXX in the JSON, which makes 32,000 of these 2,700 tokens.
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    messages = writes(1, "这个季度的计划需要在星期五之前完成。\n" * 300)
+    sent = agent._fit_context(messages)
+    assert sent is messages
+
+
+def test_trimming_counts_an_image_beside_numbers_and_takes_one_old_image(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    image = {"name": "a.png", "type": "image/png", "tokens": 900, "data": "aGk="}
+    old = {"role": "user", "content": "what is this?", "attached": [image]}
+    numbers = "12.34,5\n" * 1700  # 13,600 tokens
+    messages = [
+        {"role": "system", "content": "sys"},
+        *[old, {"role": "assistant", "content": "A chart."}] * 2,
+        {"role": "user", "content": numbers, "attached": [image]},
+    ]
+    trimmed = agent._fit_context(messages)
+    shown = ["data" in m["attached"][0] for m in trimmed if "attached" in m]
+    assert shown == [False, True, True]
+
+
+def test_trimming_takes_no_output_once_dropping_old_turns_was_enough(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    system, *task = writes(5, "")
+    for message in task:
+        if message["role"] == "tool":
+            message["content"] = "z" * 7000
+    old = {"role": "user", "content": "y" * 30_000}
+
+    trimmed = agent._fit_context([system, old, *task])
+
+    assert trimmed == [system, *task]
+
+
+def test_trimming_counts_a_message_a_few_times_and_not_for_each_one_cut(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A conversation of 1,000 messages took over half a second a step.
+    counted = 0
+
+    def count(messages: list[dict[str, Any]]) -> int:
+        nonlocal counted
+        counted += len(messages)
+        return estimate_tokens(messages)
+
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    turn = [
+        {"role": "user", "content": "go on"},
+        {"role": "tool", "tool_call_id": "1", "content": "z" * 700},
+        {"role": "assistant", "content": "done"},
+    ]
+    monkeypatch.setattr(agent_module, "estimate_tokens", count)
+
+    trimmed = agent._fit_context([{"role": "system", "content": "sys"}, *turn * 1000])
+
+    assert 1 < len(trimmed) < 3001
+    assert counted < 5 * 3001
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        None,
+        {"name": "read_file"},
+        {"name": "read_file", "arguments": {"path": "a.py"}},
+        {"name": "read_file", "arguments": '{"limit": ' + "1" * 5000 + "}"},
+        {"name": "read_file", "arguments": "[" * 200_000},
+    ],
+)
+def test_an_odd_call_in_a_saved_conversation_is_counted(
+    settings: Settings, tmp_path: Path, function: Any
+) -> None:
+    agent = make_agent(FakeModel(Completion("Hello.")), settings, tmp_path)
+    agent.messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": function}]},
+    ]
+    answer = agent.run("and now?")
+    assert answer == "Hello."
 
 
 def test_trimming_takes_tool_output_before_it_shortens_a_call(

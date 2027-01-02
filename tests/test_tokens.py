@@ -52,6 +52,14 @@ def test_text_tokens_is_close_to_the_tokenizers_count(kind: str) -> None:
     assert text_tokens(text) == pytest.approx(count, rel=0.05)
 
 
+@pytest.mark.parametrize(
+    ("kind", "count"), [("numbers", 39), ("hash", 46), ("log", 47), ("columns", 33)]
+)
+def test_grouped_is_close_to_gpt_osss_tokenizers_count(kind: str, count: int) -> None:
+    text, _ = COUNTED[kind]
+    assert text_tokens(text, grouped=True) == pytest.approx(count, rel=0.05)
+
+
 def test_the_length_alone_is_far_off_for_numbers() -> None:
     text, count = COUNTED["numbers"]
     assert count > 3 * len(text) / CHARS_PER_TOKEN
