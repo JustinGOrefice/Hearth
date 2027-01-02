@@ -1076,9 +1076,10 @@ def test_a_token_refused_before_its_time_and_not_renewed_says_why(
             auth.renewal_answer = (401, b'{"error": "invalid_client"}')
         auth.expire_all()  # to Hearth, a token it has just renewed is still good
         assert bridge.not_renewed() == [] and bridge.take_notices() == []
-        with pytest.raises(ToolError) as failed:
+        with pytest.raises(CallError) as failed:
             bridge.call_tool("mail", "echo", {"text": "hi"})
         assert why in str(failed.value)
+        assert not failed.value.may_have_run  # the renewal went out, and not the call
         assert bridge.take_notices() == [
             f"MCP server mail is not running: {why}. Its tools are left out."
         ]
@@ -2741,13 +2742,14 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
 @pytest.mark.parametrize(
     ("status", "kind", "answer", "error", "may_have_run"),
     [
-        # A proxy gave up on the server before Hearth did.
-        (504, "text/html", "", "Server returned an error response", True),
+        # As from a proxy that gave up on the server before Hearth did.
+        (500, "text/html", "", "Server returned an error response", True),
         (200, "text/event-stream", ": \n\n",
          "SSE stream ended without a response", True),
         (200, "application/json", "{}",
          "t gave no result: the answer was not an MCP message", True),
         (403, "text/html", "", "Server returned an error response", False),
+        (307, "text/html", "", f"t gave no result: {ANOTHER_ADDRESS}", False),
     ],
 )  # fmt: skip
 def test_a_call_whose_answer_did_not_come_may_have_run(
@@ -2762,13 +2764,14 @@ def test_a_call_whose_answer_did_not_come_may_have_run(
     def answers(request: Any) -> Any:
         if b"tools/call" not in request.content:
             return None
-        headers = {"content-type": kind}
+        headers = {"content-type": kind, "location": "https://other"}
         return moved.httpx2.Response(status, headers=headers, text=answer)
 
     with http_server() as url:
         moved = Moved(url)
         moved.patch(monkeypatch)
-        with bridge_for(parse_server("t", {"url": url}, {}), home=home) as bridge:
+        server = parse_server("t", {"url": "${URL}"}, {"URL": url})
+        with bridge_for(server, home=home) as bridge:
             moved.answers = answers
             with pytest.raises(CallError) as failed:
                 bridge.call_tool("t", "echo", {"text": "hi"})

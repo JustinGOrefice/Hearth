@@ -3934,6 +3934,7 @@ def test_a_call_that_may_have_run_is_to_be_checked_before_it_is_made_again(
     with pytest.raises(CallError) as error:
         tool.run({}, ToolContext(tmp_path, tmp_path))
     assert str(error.value) == said
+    assert error.value.may_have_run is (said != LATE)
 
 
 def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(

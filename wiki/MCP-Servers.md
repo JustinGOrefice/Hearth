@@ -174,9 +174,9 @@ first. If the restarted server no longer has the tool, or it takes other
 arguments now, no call is made to it until your next message.
 
 A server that stops during a call may have run the tool before it did, and so may
-one whose answer does not reach Hearth, as when a proxy gives up on it first. Hearth
-does not make such a call again, and the model is told to check first. It is not
-told so if the call never went out, as when the server refused the connection.
+one whose answer gets lost, as when a proxy gives up on it first. Hearth does not
+make such a call again, and the model is told to check first. It is not told so
+when the server refused the connection, or the call.
 
 | What went wrong | What Hearth does |
 |---|---|

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import io
+import itertools
 import socket
 import sys
 import threading
@@ -450,7 +451,8 @@ def test_a_request_that_cannot_be_read_ends_nothing_and_proves_nothing() -> None
         call = _Call("note")
         mcp_client._CALL.set(call)
         await _note_sending(request)
-        await request.extensions["trace"]("http11.send_request_headers.started", {})
+        sent = {"request": SimpleNamespace(method=b"POST")}
+        await request.extensions["trace"]("http11.send_request_body.started", sent)
         state = ServerState(parse_server("home", {"url": "http://x/mcp"}, {}))
         for status in (200, 404):
             await _note_answer(state, httpx2.Response(status, request=request))
@@ -579,13 +581,18 @@ def test_a_call_that_a_server_stopped_in_is_not_made_again(
         assert server.ran == ["a", "b"]
 
 
-def no_time_once(monkeypatch: pytest.MonkeyPatch, began: threading.Event) -> None:
+@contextlib.contextmanager
+def no_time_once(began: threading.Event) -> Iterator[None]:
     """Let the time of a call run out as soon as something began, and not before."""
+    readings = itertools.count(1)
 
     def monotonic() -> float:
-        return time.monotonic() + 1e6 * began.is_set()
+        # Later at each reading: the limit itself can be worked out after it began.
+        return time.monotonic() + (1e6 * next(readings) if began.is_set() else 0)
 
-    monkeypatch.setattr(mcp_client, "time", SimpleNamespace(monotonic=monotonic))
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(mcp_client, "time", SimpleNamespace(monotonic=monotonic))
+        yield
 
 
 def waiting_server(began: threading.Event) -> RestartingServer:
@@ -609,15 +616,15 @@ def test_a_call_that_ran_out_of_time_may_have_run(
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", mode)
     began = threading.Event()
     with waiting_server(began) as server, running(tmp_path, web(server)) as bridge:
-        no_time_once(monkeypatch, began)
-        why = told(bridge, "home_wait")
+        with no_time_once(began):
+            why = told(bridge, "home_wait")
         assert why == (
             "home did not answer within 120 seconds. home_wait may have run: check "
             "before calling it again"
         )
 
 
-def test_a_call_that_ran_out_of_time_before_it_was_sent_did_not_run(
+def test_a_call_that_ran_out_of_time_before_a_new_session_did_not_run(
     tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
@@ -630,9 +637,72 @@ def test_a_call_that_ran_out_of_time_before_it_was_sent_did_not_run(
 
         monkeypatch.setattr(bridge, "_start", start)
         server.forget()
-        no_time_once(monkeypatch, began)
-        why = told(bridge, "home_note", text="a")
+        with no_time_once(began):
+            why = told(bridge, "home_note", text="a")
         assert why == "home did not answer within 120 seconds"
+
+
+def test_a_call_that_ran_out_of_time_as_it_connected_may_still_run(
+    tmp_path: Path, server: RestartingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SDK goes on connecting for it, or signing in, and then sends it.
+    monkeypatch.setattr(mcp_client, "_CONNECT_MODE", "legacy")
+    began, cancelled = threading.Event(), threading.Event()
+    transport = httpx2.AsyncHTTPTransport
+    send = transport.handle_async_request
+
+    async def late(self: Any, request: httpx2.Request) -> httpx2.Response:
+        if b"tools/call" in request.content:
+            began.set()
+            while not cancelled.is_set():
+                await anyio.sleep(0.01)
+        response = await send(self, request)
+        if b"notifications/cancelled" in request.content:
+            cancelled.set()  # of no use, as the server has no such call yet
+        return response
+
+    monkeypatch.setattr(transport, "handle_async_request", late)
+    with running(tmp_path, web(server)) as bridge:
+        with no_time_once(began):
+            why = told(bridge, "home_note", text="a")
+        assert why == (
+            "home did not answer within 120 seconds. home_note may have run: check "
+            "before calling it again"
+        )
+        assert soon(lambda: server.ran == ["a"])
+
+
+@pytest.mark.parametrize(
+    ("scheme", "token", "error"),
+    [
+        ("https", "ok", httpx2.ProxyError),  # the proxy does not connect to it
+        ("http", "a\nb", httpx2.LocalProtocolError),  # as a renewal can bring
+    ],
+)
+def test_a_call_that_did_not_go_out_did_not_run(
+    scheme: str, token: str, error: type[Exception]
+) -> None:
+    async def refuse(reader: Any, writer: Any) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 503 Busy\r\n\r\n")
+        writer.close()
+
+    async def send() -> _Call:
+        call = _Call("note")
+        mcp_client._CALL.set(call)
+        async with await asyncio.start_server(refuse, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with httpx2.AsyncClient(
+                proxy=f"http://127.0.0.1:{port}",
+                headers={"authorization": token},
+                event_hooks={"request": [_note_sending]},
+            ) as client:
+                with pytest.raises(error):
+                    await client.post(f"{scheme}://x", json={"method": "tools/call"})
+        return call
+
+    call = asyncio.run(send())
+    assert not call.may_have_run
 
 
 def test_of_two_calls_the_one_that_could_not_connect_did_not_run(

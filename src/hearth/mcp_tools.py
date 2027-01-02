@@ -31,7 +31,8 @@ class CallError(ToolError):
     """A failed call to a server's tool, told in Hearth's own words. Any other
     ToolError of a call can hold the server's.
 
-    may_have_run: the call was sent, and what came of it is not known."""
+    may_have_run: the server got the call, or may still get it, and what came of
+    it is not known."""
 
     def __init__(self, text: str, may_have_run: bool = False) -> None:
         super().__init__(text)

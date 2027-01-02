@@ -119,6 +119,9 @@ class _Call:
     last: int = 0
     # Whether it was sent, and has not been refused with an HTTP 3xx or 4xx.
     may_have_run: bool = False
+    # Whether the SDK has it. On an older protocol the SDK still sends a call that
+    # Hearth has given up on, once it has connected or signed in.
+    handed_over: bool = False
 
     @property
     def not_run(self) -> bool:
@@ -375,7 +378,7 @@ class McpBridge:
         except _Deadline:
             raise CallError(
                 f"{server} did not answer within {timeout:g} seconds",
-                call.may_have_run,
+                call.handed_over,
             ) from None
 
     def not_running(self, server: str) -> str | None:
@@ -803,6 +806,7 @@ class McpBridge:
         try:
             return await self._call_once(state, call, args)
         except _SessionLost:
+            call.handed_over = False
             state = await self._new_session(state, call.tool)
             listed.check(call.tool, state)
             return await self._call_once(state, call, args)
@@ -859,6 +863,7 @@ class McpBridge:
         state.calls.append(call)
         # A program gets it at once. For a server on the web, see _note_sending.
         call.may_have_run = bool(state.config.command)
+        call.handed_over = True
         try:
             result = await client.call_tool(tool, args)
             state.tries, state.next_try = 0, 0.0  # it works
@@ -897,12 +902,10 @@ class McpBridge:
                     state.again = state.again and not state.needs_login
                     with self._lock:
                         self.version += 1
-                if state.error == str(LoginNeeded(name)):
-                    raise CallError(
-                        f"the MCP server {name} {state.error}", call.may_have_run
-                    ) from None
                 said = f"the MCP server {name} stopped during the call"
-                if state.error != "it stopped":
+                if state.error == str(LoginNeeded(name)):
+                    said = f"the MCP server {name} {state.error}"
+                elif state.error != "it stopped":
                     said += f": {state.error_for_model}"
                 raise CallError(said, call.may_have_run) from None
             if isinstance(exc, ConnectionClosedError) or str(exc) == _ERROR_PAGE:
@@ -1020,7 +1023,7 @@ async def _is_call(request: httpx2.Request) -> bool | None:
     try:
         # Read, as the request that follows a redirect is made from a stream.
         message = json.loads(await request.aread())
-    except ValueError:  # a renewal of the sign-in, which is a form
+    except ValueError:  # a GET, or a renewal of the sign-in, which is a form
         return False
     except Exception:  # noqa: BLE001 - an error here would end the connection
         return None
@@ -1031,11 +1034,12 @@ async def _note_sending(request: httpx2.Request) -> None:
     """Have a tool's call note when it goes out: not before Hearth is signed in and
     connected."""
     call = _CALL.get()
-    if call is None or request.method != "POST" or await _is_call(request) is False:
+    if call is None or await _is_call(request) is False:
         return
 
-    async def note(event: str, _: object) -> None:
-        if event.endswith("send_request_headers.started"):
+    async def note(event: str, info: dict[str, Any]) -> None:
+        sent = event.endswith("send_request_body.started")
+        if sent and info["request"].method == b"POST":  # not a CONNECT to a proxy
             call.may_have_run = True
 
     request.extensions["trace"] = note
