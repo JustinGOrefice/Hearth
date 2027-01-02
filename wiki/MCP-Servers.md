@@ -130,8 +130,10 @@ on the other server instead.
   One that fails to start, or stops later, gets a notice, and its tools are
   taken away; the session goes on. Hearth tries it again by itself: see [When a
   server stops](#when-a-server-stops).
-- A call that takes longer than its `timeout` ends as an error the model
-  hears. Ctrl-C cancels a call.
+- Hearth stops waiting for a call that takes longer than its `timeout`. The
+  server may still finish it, so the model is told that the tool may have run, and
+  to check before it calls it again. It is not told so of a tool in `read_only`,
+  which it can call twice without harm. Ctrl-C cancels a call.
 - A result that does not fit the `outputSchema` the server gives for the tool is
   a result like any other: the model can still read it.
 - Text in a result is passed on, with a short name in place of each very long
@@ -170,6 +172,11 @@ It does this only when the server refused the call without running it, so a
 message is not sent twice. If the tool may have run, the model is told to check
 first. If the restarted server no longer has the tool, or it takes other
 arguments now, no call is made to it until your next message.
+
+A server that stops during a call may have run the tool before it did, and so may
+one whose answer gets lost, as when a proxy gives up on it first. Hearth does not
+make such a call again, and the model is told to check first. It is not told so
+when the server refused the connection, or the call.
 
 | What went wrong | What Hearth does |
 |---|---|

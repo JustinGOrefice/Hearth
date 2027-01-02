@@ -30,6 +30,7 @@ from hearth.agent import (
     NOTE_COPIED,
     OUTSIDE_TAIL,
     REPEATED_FAILURE,
+    REPEATED_UNSURE,
     SAME_AS_ABOVE,
     SAME_RESULT,
     WRITTEN_CALL_NOTE,
@@ -3894,6 +3895,121 @@ def test_what_hearth_says_of_a_failed_call_is_not_marked(
     agent.run("What does Dana's email say?")
     assert results(agent)[0].startswith("Error: ")
     assert "text below" not in results(agent)[0]
+
+
+LATE = "mail did not answer within 120 seconds"
+MAY_HAVE_RUN = "mail_send_email may have run: check before calling it again"
+
+
+class Unsure(Host):
+    """A mailbox that raises each of `errors` in turn for a call to send, and for
+    the others `down`, if there is one."""
+
+    def __init__(self, *errors: ToolError) -> None:
+        super().__init__()
+        self.errors = list(errors)
+        self.down: ToolError | None = None
+
+    def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+        if tool == "send_email":
+            raise self.errors.pop(0)
+        if self.down:
+            raise self.down
+        return super().call_tool(server, tool, args)
+
+
+@pytest.mark.parametrize(
+    ("read_only", "may_have_run", "said"),
+    [
+        (False, True, f"{LATE}. {MAY_HAVE_RUN}"),
+        (False, False, LATE),  # the server never got it
+        (True, True, LATE),  # reading twice does no harm
+    ],
+)
+def test_a_call_that_may_have_run_is_to_be_checked_before_it_is_made_again(
+    tmp_path: Path, read_only: bool, may_have_run: bool, said: str
+) -> None:
+    host = Unsure(CallError(LATE, may_have_run))
+    tool = McpTool(host, "mail", "send_email", "", {}, read_only=read_only)
+    with pytest.raises(CallError) as error:
+        tool.run({}, ToolContext(tmp_path, tmp_path))
+    assert str(error.value) == said
+    assert error.value.may_have_run is (said != LATE)
+
+
+def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It went on to say that the server had refused the call, and to change the
+    # arguments, which would send a second message (#517).
+    late = CallError(LATE, may_have_run=True)
+    host = Unsure(late, late)
+
+    class Down(Model):
+        def chat(self, messages: Any, **kwargs: Any) -> Completion:
+            if len(self.replies) == 2:
+                host.down = CallError("the MCP server mail is not running")
+            return super().chat(messages, **kwargs)
+
+    agent = Agent(
+        Down(
+            making(SEND),
+            making(SEND, SEND),  # held back: a look for one, and the other waits
+            making(SEND),  # runs again after the look
+            making(SEND),  # held back, and no look works
+            Completion("I do not know whether it was sent."),
+        ),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge(
+            [
+                McpTool(host, "mail", "send_email", "", {}),
+                McpTool(host, "mail", "list_emails", "", {}, read_only=True),
+            ]
+        ),
+    )
+    agent.run("Tell Ben yes.")
+    told = f"Error: {LATE}. {MAY_HAVE_RUN}"
+    held = "Not run: mail gave no result for a call that changes things, "
+    looked = (
+        f"({held}so this one waits until you have looked. Here is what "
+        "mail_list_emails shows, called with nothing. Act on what it shows.)\nok"
+    )
+    waits = (
+        f"{held}and this one was written before the look at mail above. Act on what "
+        "the look shows."
+    )
+    no_look = (
+        f"{held}so its tools that change things wait until you have looked. Call "
+        "mail_list_emails to see what is there and what state it is in, then act on "
+        "what it shows."
+    )
+    again = f"{told}\n{REPEATED_UNSURE}"
+    assert results(agent) == [
+        told, looked, waits, again, f"{no_look}\n{REPEATED_UNSURE}"
+    ]  # fmt: skip
+
+
+def test_a_call_that_may_have_run_once_is_not_said_to_have_failed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Unsure(
+        ToolError("no such address"), CallError(LATE, True), ToolError("sent already")
+    )
+    agent = Agent(
+        Model(*[making(SEND)] * 3, Completion("It was sent.")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([McpTool(host, "mail", "send_email", "", {})]),
+    )
+    agent.run("Tell Ben yes.")
+    assert results(agent) == [
+        "Error: no such address",
+        f"Error: {LATE}. {MAY_HAVE_RUN}\n{REPEATED_UNSURE}",
+        f"Error: sent already\n{REPEATED_UNSURE}",
+    ]
 
 
 def test_what_a_look_that_fails_brings_back_does_not_reach_the_model(
