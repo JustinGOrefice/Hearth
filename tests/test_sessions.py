@@ -491,13 +491,47 @@ def test_sessions_and_resume_commands(
     assert "[x] step 0" in output(ui)
     assert "It was with Phi-4-NPU; it goes on with Qwen3.5-4B-NPU." in output(ui)
 
-    assert run("/resume 7") and "1 to 2" in output(ui)
+    for count, wrong in enumerate(["7", "²", "9" * 5000], 1):
+        run(f"/resume {wrong}")
+        assert output(ui).count("1 to 2") == count
     assert run("/resume 1") and agent.messages[0]["content"] == "second"
 
     # /reset saves to a new file from then on; the old one stays.
     old = recorder.session.path
     assert run("/reset") and agent.messages == [] and agent.ctx.todos == []
     assert recorder.session.path is None and old is not None and old.exists()
+
+
+@pytest.mark.parametrize("broken", ["outside_source", "_when"])
+def test_a_conversation_that_fails_to_resume_leaves_the_one_there_is(
+    settings: Settings,
+    tmp_path: Path,
+    project: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+) -> None:
+    # The chat goes on after it (#526). With half the other conversation in it,
+    # the next turn would save that in place of its own.
+    def breaks(*args: Any) -> Any:
+        raise TypeError("bug")
+
+    monkeypatch.setattr(cli, broken, breaks)
+    path = older_file(settings.sessions_path)
+    data = json.loads(path.read_text(encoding="utf-8")) | {"cwd": str(project)}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    os.utime(path, (1, 1))
+    agent, client = make_agent(settings, tmp_path, ui)
+    lines = iter(["mine", "/resume 2", "mine too", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    recorder = cli.Recorder(agent, ui)
+    code = cli.repl(agent, client, ui, recorder)
+    assert code == 0 and "(the conversation is kept)" in output(ui)
+    assert "Hearth works there now" not in " ".join(output(ui).split())
+    assert agent.ctx.cwd == tmp_path.resolve()
+    own = recorder.session.path
+    assert own is not None and own != path
+    assert user_texts(sessions.load(own).messages) == ["mine", "mine too"]
 
 
 def test_a_broken_file_is_named_and_the_rest_are_listed(

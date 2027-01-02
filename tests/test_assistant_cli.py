@@ -118,6 +118,11 @@ def output(ui: cli.TerminalUI) -> str:
     return ui.out.getvalue()
 
 
+# What int() refuses (#526): two characters that str.isdigit() takes, and more
+# than the 4,300 digits Python reads.
+NOT_NUMBERS = ["²", "①", "9" * 5000]
+
+
 # What a terminal acts on instead of showing: every control character but a
 # newline and a tab.
 CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -422,8 +427,8 @@ def test_memory_command_numbers_the_facts_and_forget_removes_one(
     # The numbers are /memory's own, so they move up.
     assert "  2. Likes tea (2026-03-05)\n" in run("/memory")
 
-    for wrong in ("/forget", "/forget 3", "/forget 0", "/forget tea", "/forget -1"):
-        assert run(wrong) == (
+    for wrong in ["", "3", "0", "tea", "-1", *NOT_NUMBERS]:
+        assert run(f"/forget {wrong}") == (
             "Give the number of a fact, 1 to 2, as /memory lists them: /forget 1\n"
         )
     assert path.read_text(encoding="utf-8").splitlines() == [FACTS[0], FACTS[2]]
@@ -879,6 +884,24 @@ def test_model_switches_to_a_model_that_is_there_though_its_load_failed(
     assert "will choose the window" in " ".join(output(ui).split())
 
 
+def test_a_switch_that_fails_half_way_keeps_the_old_model(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, client = make_agent(settings, tmp_path, ui)
+    old = settings.model
+
+    def breaks(*args: Any) -> int:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(cli, "load_or_warn", breaks)
+    with pytest.raises(RuntimeError):
+        cli.handle_command("/model Phi-4-NPU", agent, client, ui)
+    assert agent.settings.model == old
+
+
 def test_ctrl_c_while_a_switch_loads_keeps_the_old_model(
     settings: Settings, tmp_path: Path, ui: cli.TerminalUI
 ) -> None:
@@ -1175,6 +1198,42 @@ def test_the_session_goes_on_after_an_unexpected_error(
     asked = [m["content"] for m in agent.messages if m["role"] == "user"]
     assert asked[:2] == ["first", "second"]
     assert agent.messages[-1]["role"] == "assistant"
+
+
+@pytest.mark.parametrize(
+    ("line", "broken", "asked"),
+    [
+        ("/memory", "show_memory", ["hi"]),
+        ("/voice", "start_voice", ["hi"]),
+        ("/image a.png what is it?", "attach_image", ["hi"]),
+        # A message goes without the image, as when it can't be attached.
+        ("look at a.png", "image_paths", ["look at a.png", "hi"]),
+    ],
+)
+def test_the_session_goes_on_after_a_command_that_fails(
+    settings: Settings,
+    tmp_path: Path,
+    ui: cli.TerminalUI,
+    monkeypatch: pytest.MonkeyPatch,
+    line: str,
+    broken: str,
+    asked: list[str],
+) -> None:
+    # Only a turn's errors were caught, so one in a command ended the chat (#526).
+    def breaks(*args: Any, **kwargs: Any) -> Any:
+        raise TypeError("bug")
+
+    monkeypatch.setattr(cli, broken, breaks)
+    settings.debug_log = log = tmp_path / "debug.log"
+    agent, client = make_agent(settings, tmp_path, ui)
+    lines = iter([line, "hi", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    code = cli.repl(agent, client, ui)
+    assert code == 0
+    assert "TypeError: bug (the conversation is kept)" in output(ui)
+    assert f"Where it happened is in {log}." in output(ui)
+    assert "in breaks" in log.read_text(encoding="utf-8")
+    assert [m["content"] for m in agent.messages if m["role"] == "user"] == asked
 
 
 def test_terminal_ui_rendering(ui: cli.TerminalUI) -> None:
@@ -2405,7 +2464,10 @@ def test_reminders_command(
     assert "/reminders cancel N" in listed
     assert "There is no reminder 7" in run("/reminders cancel 7")
     assert run("/reminders cancel 1") == "Cancelled reminder 1: stretch\n"
-    assert "/reminders cancel N" in run("/reminders delete")
+    wrong = run("/reminders delete")
+    assert "/reminders cancel N" in wrong
+    for number in NOT_NUMBERS:
+        assert run(f"/reminders cancel {number}") == wrong
     assert "/reminders" in cli.HELP
 
 

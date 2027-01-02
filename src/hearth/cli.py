@@ -1985,6 +1985,14 @@ def list_sessions(
     return shown
 
 
+def typed_number(text: str) -> int | None:
+    """The number typed after a command, or None when it is not one."""
+    try:
+        return int(text) if text.isdecimal() else None
+    except ValueError:  # past the 4300 digits that Python reads
+        return None
+
+
 def choose_session(
     settings: Settings, ui: TerminalUI, arg: str = ""
 ) -> sessions.Session | None:
@@ -2006,13 +2014,14 @@ def choose_session(
             return None
         if not arg:
             return None
-    if not arg.isdecimal() or not 1 <= int(arg) <= len(shown):
+    number = typed_number(arg)
+    if number is None or not 1 <= number <= len(shown):
         ui.error(
             f"Give the number of a conversation, 1 to {len(shown)}, as /sessions "
             "lists them: /resume 1"
         )
         return None
-    return shown[int(arg) - 1]
+    return shown[number - 1]
 
 
 def newest_here(
@@ -2045,6 +2054,15 @@ def resume(
         )
         return False
     folder = folder.resolve()
+    # The servers have started, so a file saved before #339 can be read for
+    # calls to their tools that read someone else's text. A damaged file can
+    # fail here, so the chat still has the conversation it had (#526).
+    _sync_in_a_command(agent)
+    outside_from = session.outside(
+        lambda messages: outside_source(messages, agent.tools)
+    )
+    title = _visible(session.title) or "(no title)"
+    resumed = f"Resumed “{title}”: {_turns(session)}, saved {_when(session)}."
     if not sessions.same_folder(folder, agent.ctx.cwd):
         ui.notice(
             f"That conversation was in {_visible(str(folder))}, so Hearth works "
@@ -2052,20 +2070,14 @@ def resume(
         )
     agent.reset()
     agent.messages.extend(session.messages)
-    # The servers have started, so a file saved before #339 can be read for
-    # calls to their tools that read someone else's text.
-    _sync_in_a_command(agent)
-    agent.outside_from = session.outside(
-        lambda messages: outside_source(messages, agent.tools)
-    )
+    agent.outside_from = outside_from
     agent.ctx.todos = list(session.todos)
     agent.ctx.short_ids.load(session.short_ids)
     # The project's instructions are read from agent.cwd: not from the folder
     # a cd had led to (#496), also when the one it started in is gone.
     agent.cwd, agent.ctx.cwd = session.cwd, folder
     recorder.session = session
-    title = _visible(session.title) or "(no title)"
-    ui.info(f"Resumed “{title}”: {_turns(session)}, saved {_when(session)}.")
+    ui.info(resumed)
     if session.model and session.model != agent.settings.model:
         ui.info(f"It was with {session.model}; it goes on with {agent.settings.model}.")
     if session.todos:
@@ -2230,6 +2242,9 @@ def handle_command(
                 agent.settings.model = old
                 ui.info(stopped_note(old))
                 return True
+            except Exception:
+                agent.settings.model = old
+                raise
             if window is None:
                 agent.settings.model = old
                 ui.info(f"Still on {old}.")
@@ -2283,18 +2298,19 @@ def toggle_combat(arg: str, agent: Agent, ui: TerminalUI) -> None:
 
 def reminders_command(arg: str, path: Path, ui: TerminalUI) -> None:
     """/reminders lists them; /reminders cancel N removes reminder N."""
-    word, _, number = arg.partition(" ")
+    word, _, typed = arg.partition(" ")
+    number = typed_number(typed.strip().lstrip("#"))
     try:
         if not arg:
             found = reminders.pending(path)
             ui.info(list_reminders(found, reminders.now()))
             if found:
                 ui.info("/reminders cancel N removes reminder N.")
-        elif word == "cancel" and number.strip().lstrip("#").isdigit():
-            gone = reminders.cancel(path, int(number.strip().lstrip("#")))
+        elif word == "cancel" and number is not None:
+            gone = reminders.cancel(path, number)
             if gone is None:
                 ui.error(
-                    f"There is no reminder {number.strip()}. /reminders lists them."
+                    f"There is no reminder {typed.strip()}. /reminders lists them."
                 )
             else:
                 ui.info(f"Cancelled reminder {gone.id}{repeats(gone)}: {gone.text}")
@@ -2452,14 +2468,15 @@ def forget_fact(arg: str, path: Path, ui: TerminalUI) -> None:
     if not facts:
         ui.info(f"Nothing remembered yet ({path}).")
         return
-    if not arg.isdecimal() or not 1 <= int(arg) <= len(facts):
+    number = typed_number(arg)
+    if number is None or not 1 <= number <= len(facts):
         ui.error(
             f"Give the number of a fact, 1 to {len(facts)}, as /memory lists "
             "them: /forget 1"
         )
         return
     try:
-        [gone] = memory.remove(path, [int(arg) - 1])
+        [gone] = memory.remove(path, [number - 1])
     except memory.NotUtf8 as exc:
         ui.error(str(exc))
     except OSError as exc:
@@ -2883,6 +2900,29 @@ def with_piped_input(prompt: str, piped: str) -> str:
     return f"Input piped in with the request:\n{fence}\n{piped}\n{fence}\n\n{prompt}"
 
 
+def report_bug(
+    exc: Exception, settings: Settings, ui: TerminalUI, goes_on: bool = True
+) -> None:
+    """Show an error that nothing expected, and add where it happened to the
+    debug log. For an except clause: a bug must not end the session (#89)."""
+    ui.end_message()
+    message = f"{type(exc).__name__}: {exc}"
+    if goes_on:
+        message += " (the conversation is kept)"
+    if log := settings.debug_log:
+        # The log itself can be what failed, such as a folder that's gone.
+        try:
+            with log.open("a", encoding="utf-8", errors="backslashreplace") as handle:
+                handle.write(f"!!! ERROR\n{traceback.format_exc()}")
+        except OSError as error:
+            message += f"\nCould not write to {log}: {error}"
+        else:
+            message += f"\nWhere it happened is in {log}."
+    else:
+        message += "\nSet HEARTH_DEBUG_LOG to a file to record where it happened."
+    ui.error(message)
+
+
 def run_turn(
     agent: Agent,
     text: str,
@@ -2903,24 +2943,7 @@ def run_turn(
     except Exception as exc:  # noqa: BLE001 - a bug must not end the session (#89)
         # Agent.run has already given every unanswered tool call a result,
         # so the conversation can go on.
-        ui.end_message()
-        message = f"{type(exc).__name__}: {exc}"
-        if goes_on:
-            message += " (the conversation is kept)"
-        if log := agent.settings.debug_log:
-            # The log itself can be what failed, such as a folder that's gone.
-            try:
-                with log.open(
-                    "a", encoding="utf-8", errors="backslashreplace"
-                ) as handle:
-                    handle.write(f"!!! ERROR\n{traceback.format_exc()}")
-            except OSError as error:
-                message += f"\nCould not write to {log}: {error}"
-            else:
-                message += f"\nWhere it happened is in {log}."
-        else:
-            message += "\nSet HEARTH_DEBUG_LOG to a file to record where it happened."
-        ui.error(message)
+        report_bug(exc, agent.settings, ui, goes_on)
     return None
 
 
@@ -3110,27 +3133,34 @@ def repl(
             # A command is one line on its own: a block or a paste that begins
             # with a slash, such as a path, is a message. So is a line that
             # begins with a file's path, as a file dropped on the prompt does.
-            if (
+            is_command = (
                 as_typed
                 and line.startswith("/")
                 and not starts_with_a_file(line, agent.ctx.cwd, wsl=is_wsl())
-            ):
-                command, _, arg = line[1:].partition(" ")
-                if command == "voice":
-                    talk = toggle_voice(arg.strip(), talk, agent, ui)
+            )
+            try:
+                if is_command:
+                    command, _, arg = line[1:].partition(" ")
+                    if command == "voice":
+                        talk = toggle_voice(arg.strip(), talk, agent, ui)
+                        continue
+                    if command != "image":
+                        if not handle_command(line, agent, client, ui, recorder):
+                            return 0
+                        if command in {"reset", "resume"}:
+                            pending.clear()
+                        continue
+                    question = image_command(arg.strip(), agent, client, ui, pending)
+                    if question is None:
+                        continue
+                    line = question
+                else:
+                    attach_named(line, agent, client, ui, pending)
+            except Exception as exc:  # noqa: BLE001 - as in run_turn (#526)
+                report_bug(exc, agent.settings, ui)
+                if is_command:
                     continue
-                if command != "image":
-                    if not handle_command(line, agent, client, ui, recorder):
-                        return 0
-                    if command in {"reset", "resume"}:
-                        pending.clear()
-                    continue
-                question = image_command(arg.strip(), agent, client, ui, pending)
-                if question is None:
-                    continue
-                line = question
-            else:
-                attach_named(line, agent, client, ui, pending)
+                # A message is sent without the image that could not be attached.
             images, pending = pending, []
             reply = run_turn(agent, line, ui, images=images)
             show_due(agent.settings.reminders_path, ui)
