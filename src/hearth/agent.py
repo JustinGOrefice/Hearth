@@ -69,6 +69,7 @@ from .prompt import TRUNCATED, build_system_prompt, read_project_instructions
 from .tokens import last_tokens, text_tokens
 from .tools import (
     CUT_SHORT,
+    FILES_LEFT,
     PRINTED_UNTIL_THEN,
     OtherComputerError,
     Tool,
@@ -379,6 +380,12 @@ UNFOUND_NUDGE_END_CUT_SHORT = (
     "One search was stopped before every folder was searched, so it may still be "
     "somewhere. If one folder is likely to have it, search that one. If not, say "
     "which folders you searched, and that it may be in another."
+)
+# Or this, when it was the pattern that took too long (#523).
+UNFOUND_NUDGE_END_TOO_SLOW = (
+    "One search was stopped because its pattern was too slow, so it may still be "
+    "there. Search for it with a simpler pattern, such as one word. If you have, "
+    "say what you searched and that you did not find it."
 )
 UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
@@ -1141,15 +1148,17 @@ class Agent:
     # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
-    # Whether that call was a search that ran out of time, if it worked.
+    # Whether that call was a search that ran out of time with files left, if it
+    # worked.
     _last_cut_short: bool = field(default=False, init=False, repr=False)
     # That call's tool and error, if it failed.
     _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
-    # Whether a search this turn was stopped before it had looked everywhere.
-    _cut_short: bool = field(default=False, init=False, repr=False)
+    # What the message about them ends with: another text once a search this turn was
+    # stopped before it had looked everywhere.
+    _unfound_end: str = field(default=UNFOUND_NUDGE_END, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
     # with its tool, whether the server refused it for how it was written
     # (_MISBUILT), and if it may have run, what the message says of it.
@@ -1222,7 +1231,7 @@ class Agent:
         """How many tokens of conversation are sent to the model at most, by
         Hearth's estimate, the system prompt included: window_budget, or
         limit_budget where that is less. A request is measured for each on
-        its own (estimate_tokens, read_tokens)."""
+        its own (_window_tokens, read_tokens)."""
         budget = self.window_budget
         if (fits := self.limit_budget) is not None:
             budget = min(budget, fits)
@@ -1424,7 +1433,7 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
-        self._cut_short = False
+        self._unfound_end = UNFOUND_NUDGE_END
         self._failing.clear()
         self._look_first.clear()
         self._looked.clear()
@@ -1677,7 +1686,7 @@ class Agent:
                             if stuck and self._last_cut_short
                             else REPEAT_NUDGE
                             if stuck
-                            else unfound_nudge(self._unfound, self._cut_short)
+                            else unfound_nudge(self._unfound, self._unfound_end)
                             if lost
                             else self._failing_nudge()
                         )
@@ -2112,7 +2121,10 @@ class Agent:
                 self._untested.clear()
                 if self._test_nudged and not self._tests_asked:
                     self._guard_failing(result)
-        self._cut_short |= was_cut_short(tool, result)
+        if was_cut_short(tool, result, FILES_LEFT):
+            self._unfound_end = UNFOUND_NUDGE_END_CUT_SHORT
+        elif was_cut_short(tool, result):
+            self._unfound_end = UNFOUND_NUDGE_END_TOO_SLOW
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -2370,7 +2382,8 @@ class Agent:
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
         # A call that works now and then is not one that keeps failing.
         self._failed_times.pop(key, None)
-        self._last_cut_short, self._last_error = cut_short, None
+        self._last_cut_short = was_cut_short(tool, result, FILES_LEFT)
+        self._last_error = None
         if earlier is not None and same and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
@@ -2696,44 +2709,67 @@ class Agent:
         latest turn that is too big alone, the older tool output goes, and then
         the long text in the calls that it answered.
         """
-        budget = self.window_budget
-        if estimate_tokens(messages) <= budget:
+        over = sum(map(self._window_tokens, messages)) - self.window_budget
+        if over <= 0:
             return messages
 
         messages = [dict(m) for m in messages]
         turn_starts = [i for i, m in enumerate(messages) if is_turn_start(m)]
         last_turn = turn_starts[-1] if turn_starts else len(messages)
         for message in messages[1:last_turn]:
-            if drop_images(message) and estimate_tokens(messages) <= budget:
-                return messages
-        if self._blank_tool_output(messages, messages[1:last_turn], budget):
-            return messages
+            before = self._window_tokens(message)
+            if drop_images(message):
+                over -= before - self._window_tokens(message)
+                if over <= 0:
+                    return messages
+        over = self._blank_tool_output(messages[1:last_turn], over)
 
         system, rest = messages[0], messages[1:]
-        while estimate_tokens([system, *rest]) > budget:
+        while over > 0:
             later_turns = [i for i, m in enumerate(rest) if is_turn_start(m) and i > 0]
             if not later_turns:
                 break
+            over -= sum(map(self._window_tokens, rest[: later_turns[0]]))
             rest = rest[later_turns[0] :]
         messages = [system, *rest]
 
-        # Still too big: one long task filled the window. Blank the current
+        # Still too big? Then one long task filled the window. Blank the current
         # turn's older tool output, keeping the newest results.
         current = [m for m in rest if m["role"] == "tool"]
         older = current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)]
-        if not self._blank_tool_output(messages, older, budget):
+        over = self._blank_tool_output(older, over)
+        if over > 0:
             # The calls hold text too: write_file a whole file, edit_file both
             # texts. A task that wrote twelve files sent 23,000 tokens with a
             # budget of 16,000 and a window of 20,096 (#86).
             answered = {m.get("tool_call_id") for m in older}
-            self._shorten_call_arguments(messages, answered, budget)
+            self._shorten_call_arguments(messages, answered, over)
         return messages
 
+    def _window_tokens(self, message: dict[str, Any]) -> int:
+        """About how many tokens of the context window a message takes:
+        estimate_tokens, or text_tokens where that is more. Numbers, logs, hashes
+        and Chinese take up to 3.5 times the estimate, and a request full of them
+        went far over the window (#497). Of 10,710 recorded requests, a budget of
+        16,000 trims 27 more than by the estimate, and all 27 were over it.
+
+        With a prompt limit, only the estimate: fit_prompt_limit counts closely
+        itself, and keeps the end of what was said before a long turn. Trimmed for
+        the window first, nothing of it was left."""
+        estimate = estimate_tokens([message])
+        if self.prompt_limit:
+            return estimate
+        grouped = is_harmony_model(self.settings.model)
+        closer = read_tokens([message], grouped)
+        for call in message.get("tool_calls") or ():
+            closer += text_tokens(call_text(call.get("function") or {}), grouped)
+        return max(estimate, closer)
+
     def _shorten_call_arguments(
-        self, messages: list[dict[str, Any]], ids: set[Any], budget: int
+        self, messages: list[dict[str, Any]], ids: set[Any], over: int
     ) -> None:
         """Take the long text out of the calls with these ids, oldest first,
-        until messages fit."""
+        until messages are not over the budget."""
         for message in messages:
             calls = message.get("tool_calls")
             if message["role"] != "assistant" or not calls:
@@ -2744,28 +2780,30 @@ class Agent:
                 for call in calls
             ]
             if any(new is not old for new, old in zip(shortened, calls, strict=True)):
+                before = self._window_tokens(message)
                 message["tool_calls"] = shortened
                 self._sent_note = True
-            if estimate_tokens(messages) <= budget:
+                over -= before - self._window_tokens(message)
+            if over <= 0:
                 return
 
-    @staticmethod
-    def _blank_tool_output(
-        messages: list[dict[str, Any]], candidates: list[dict[str, Any]], budget: int
-    ) -> bool:
-        """Blank tool results, oldest first, until messages fit; True if they do.
+    def _blank_tool_output(self, candidates: list[dict[str, Any]], over: int) -> int:
+        """Blank tool results, oldest first, until the request is not over the
+        budget; how many tokens it is over then.
 
         Long results go first. Short ones follow only if that was not enough,
         and never one that the note replacing it would not make shorter.
         """
         results = [m for m in candidates if m["role"] == "tool"]
-        for over in (COMPACT_OVER, len(DROPPED_OUTPUT)):
+        for length in (COMPACT_OVER, len(DROPPED_OUTPUT)):
             for message in results:
-                if len(message["content"]) > over and message["content"] not in STUBS:
+                if over <= 0:
+                    return over
+                if len(message["content"]) > length and message["content"] not in STUBS:
+                    before = self._window_tokens(message)
                     message["content"] = DROPPED_OUTPUT
-                    if estimate_tokens(messages) <= budget:
-                        return True
-        return estimate_tokens(messages) <= budget
+                    over -= before - self._window_tokens(message)
+        return over
 
 
 def _is_long(value: Any) -> bool:
@@ -2851,16 +2889,15 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
-def was_cut_short(tool: Tool, result: str) -> bool:
+def was_cut_short(tool: Tool, result: str, note: str = CUT_SHORT) -> bool:
     """Whether a glob or grep ran out of time, as the last line of its result says."""
     last_line = result.rpartition("\n")[2]
-    return tool.name in ("glob", "grep") and last_line.startswith(CUT_SHORT)
+    return tool.name in ("glob", "grep") and last_line.startswith(note)
 
 
-def unfound_nudge(searches: list[str], cut_short: bool = False) -> str:
+def unfound_nudge(searches: list[str], end: str = UNFOUND_NUDGE_END) -> str:
     """The message sent when searches in a row have found nothing."""
     listing = "\n".join(f"- {search}" for search in searches)
-    end = UNFOUND_NUDGE_END_CUT_SHORT if cut_short else UNFOUND_NUDGE_END
     return f"Your last {len(searches)} searches found nothing:\n{listing}\n{end}"
 
 
@@ -3116,11 +3153,13 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return int(chars / CHARS_PER_TOKEN) + images
 
 
-def read_tokens(messages: list[dict[str, Any]]) -> int:
+def read_tokens(messages: list[dict[str, Any]], grouped: bool = False) -> int:
     """How many tokens of a prompt the messages take, for a prompt limit: closer
     than estimate_tokens (tokens.text_tokens), and without the calls of earlier
     replies, which Qwen3.5-4B-NPU's server leaves out of the prompt. Counted,
-    one written file took the place of the conversation before it (#380)."""
+    one written file took the place of the conversation before it (#380).
+
+    grouped: as for text_tokens."""
     total = 0
     for message in messages:
         content = message.get("content")
@@ -3128,18 +3167,21 @@ def read_tokens(messages: list[dict[str, Any]]) -> int:
             chars, shown = part_tokens(content)
             total += int(chars / CHARS_PER_TOKEN) + shown
         else:
-            total += text_tokens(str(content or ""))
-        total += sum(map(text_tokens, image_notes(message))) + shown_tokens(message)
+            total += text_tokens(str(content or ""), grouped)
+        total += sum(text_tokens(note, grouped) for note in image_notes(message))
+        total += shown_tokens(message)
     return total + MESSAGE_TOKENS * len(messages)
 
 
 def call_text(function: Mapping[str, Any]) -> str:
     """A tool call's name and arguments, with a letter such as an accented one
     as itself: Hearth keeps its code, \\u00e9, and the server reads the letter."""
-    arguments = function["arguments"]
-    with contextlib.suppress(json.JSONDecodeError):  # cut off, or malformed
+    arguments = function.get("arguments", "")
+    # Cut off or malformed, too deep, or with a number too long for Python. In a
+    # saved conversation it may be no text at all.
+    with contextlib.suppress(ValueError, RecursionError, TypeError):
         arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
-    return f"{function['name']} {arguments}"
+    return f"{function.get('name', '')} {arguments}"
 
 
 def fit_prompt_limit(

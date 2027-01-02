@@ -1285,13 +1285,20 @@ def test_tool_end_shows_each_fact_taken_out_of_memory(ui: cli.TerminalUI) -> Non
     )
 
 
-@pytest.mark.parametrize("tool", ["glob", "grep"])
+@pytest.mark.parametrize(
+    ("tool", "where"),
+    [
+        ("glob", "before every file was looked at"),
+        ("grep", "before every file was looked at"),
+        ("grep", "in app.js, where this pattern is too slow"),
+    ],
+)
 def test_tool_end_shows_that_a_search_was_cut_short(
-    ui: cli.TerminalUI, tool: str
+    ui: cli.TerminalUI, tool: str, where: str
 ) -> None:
     # "No files matched. (+1 lines)" looked as if every folder had been searched
     # (#466). A line about a call made again can follow the note.
-    note = "Not complete: stopped after 20 seconds, before every file was looked at."
+    note = f"Not complete: stopped after 20 seconds, {where}."
     for_the_model = "What is not shown here may still exist."
     ui.tool_end(tool, f"No files matched.\n{note} {for_the_model}", ok=True)
     ui.tool_end(tool, f"a.pdf\nb.pdf\n{note} {for_the_model}\n(The same.)", ok=True)

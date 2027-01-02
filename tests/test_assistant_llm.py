@@ -1704,6 +1704,36 @@ def test_thinking_that_never_closes_is_the_reply() -> None:
     assert result.reasoning == ""
 
 
+@pytest.mark.parametrize("size", [1, 5, 1000])
+@pytest.mark.parametrize(("start", "model"), [("", "Qwen3.5-4B-NPU"), ("<think>", "m")])
+def test_an_answer_after_thinking_that_names_a_tool_call_is_shown(
+    start: str, model: str, size: int
+) -> None:
+    # All from the tag on was hidden, </think> and the answer too (#508).
+    thinking = "A sum: no `<tool_call>` is needed."
+    call = json_call("write_file", content="a <think>b</think> c")
+    text = f"{start}{thinking}</think>2 + 2 = 4.{call}"
+    reply, shown, thought = read_in_pieces(text, size, model)
+    assert (thought, shown) == (thinking, "2 + 2 = 4.")
+    assert (reply.reasoning, reply.content) == (thinking, "2 + 2 = 4.")
+    assert [c.arguments for c in reply.tool_calls] == [
+        {"content": "a <think>b</think> c"}
+    ]
+
+
+@pytest.mark.parametrize("size", [1, 5, 1000])
+def test_a_call_in_thinking_is_shown_only_if_the_thinking_ends(size: int) -> None:
+    text = f"Let me build.\n{EXAMPLE}\nThen I will look."
+    reply, shown, thought = read_in_pieces(
+        f"{text}</think>Done.", size, "Qwen3.5-4B-NPU"
+    )
+    assert (thought, shown, reply.tool_calls) == (text, "Done.", [])
+    # Without </think> it is a real call, and is run.
+    reply, shown, thought = read_in_pieces(text, size, "Qwen3.5-4B-NPU")
+    assert [c.name for c in reply.tool_calls] == ["bash"]
+    assert (thought, shown) == ("Let me build.\nThen I will look.", "")
+
+
 @pytest.mark.parametrize(
     ("first", "options"),
     [
