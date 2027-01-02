@@ -513,9 +513,11 @@ def prepare_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
     for key in _DEFS:
         if isinstance(found := schema.pop(key, None), dict):
             for name, value in found.items():
-                defs[f"#/{key}/{name}"] = value if isinstance(value, dict) else {}
+                usable = isinstance(value, dict) or value is False
+                defs[f"#/{key}/{name}"] = value if usable else {}
     schema.pop("$schema", None)
-    schema = _drop_titles(_inline(schema, defs, ()))
+    # The whole schema can be a reference too, and to false.
+    schema = _drop_titles(_inline(schema, defs, ())) or {}
     if schema.get("type") != "object":
         schema = {"type": "object", **schema}
     takes = schema.get("properties")
@@ -563,7 +565,9 @@ def _inline(node: Any, defs: dict[str, Any], seen: tuple[str, ...]) -> Any:
         if seen.count(ref) >= _REF_DEPTH:
             return {"type": "object", **rest}
         target = _inline(copy.deepcopy(defs[ref]), defs, (*seen, ref))
-        return {**target, **_inline(rest, defs, seen)} if rest else target
+        if target is False or not rest:
+            return target
+        return {**target, **_inline(rest, defs, seen)}
     return {
         key: _inline(value, defs, seen)
         for key, value in node.items()
