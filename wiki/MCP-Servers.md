@@ -180,10 +180,11 @@ whether it did. If the restarted server no longer has the tool, or it takes othe
 arguments now, no call is made to it until your next message.
 
 A server that stops during a call may have run the tool before it did, and so may
-one whose answer gets lost, as when a proxy gives up on it first. Hearth does not
-make such a call again, [not even when the model does](#using-them), and the model
-is told to check whether it ran. It is not told so when the server refused the
-connection, or the call.
+one whose answer gets lost, as when a proxy gives up on it first. An answer that
+Hearth cannot use counts as lost too, such as a web page, or one that is too large
+(#567). Hearth does not make such a call again, [not even when the model
+does](#using-them), and the model is told to check whether it ran. It is not told so
+when the server refused the connection, or the call.
 
 | What went wrong | What Hearth does |
 |---|---|

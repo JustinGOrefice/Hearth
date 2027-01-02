@@ -609,8 +609,8 @@ class RestartingServer:
 
 # A server over stdio without the SDK, which takes 2 seconds to import. It adds
 # a line to the file it is given as it starts, and then, as the second argument
-# says, ends at once, ends at a call, says nothing at all, or runs as it should.
-# One that says nothing goes on adding lines.
+# says, ends at once, ends at a call, says nothing at all, answers a call with half
+# an emoji, or runs as it should. One that says nothing goes on adding lines.
 PROGRAM = """
 import json, sys, time
 def line():
@@ -629,6 +629,7 @@ for text in sys.stdin:
     if asked["method"] == "tools/call" and sys.argv[2] == "ends at a call":
         sys.exit(3)
     tool = {"name": "note", "inputSchema": {"type": "object"}}
+    said = "\\ud83d" if sys.argv[2] == "half an emoji" else "noted"
     result = {
         "initialize": {
             "protocolVersion": "2025-11-25",
@@ -636,7 +637,7 @@ for text in sys.stdin:
             "serverInfo": {"name": "program", "version": "1"},
         },
         "tools/list": {"tools": [tool]},
-        "tools/call": {"content": [{"type": "text", "text": "noted"}]},
+        "tools/call": {"content": [{"type": "text", "text": said}]},
     }.get(asked["method"])
     answer = {"jsonrpc": "2.0", "id": asked["id"]}
     if result is None:

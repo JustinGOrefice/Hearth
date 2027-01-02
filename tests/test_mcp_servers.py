@@ -2748,6 +2748,18 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
          "SSE stream ended without a response", True),
         (200, "application/json", "{}",
          "t gave no result: the answer was not an MCP message", True),
+        # Each of these counted as certain, and the call was made again (#567).
+        (202, "application/json", "",
+         "t gave no result: it sent no answer (HTTP 202)", True),
+        (200, "text/html; charset=utf-8", "<p>Please sign in",
+         "t gave no result: the answer was a web page, as from a proxy or a sign-in",
+         True),
+        (200, "text/send-it-again", "",
+         "t gave no result: the answer was not of a type that MCP uses", True),
+        (200, "text/event-stream", "data: " + "x" * 2**20,
+         "t gave no result: the answer was too large", True),
+        (200, "text/event-stream-send-it-again", "",
+         "t gave no result: the answer was not a proper event stream", True),
         (403, "text/html", "", "Server returned an error response", False),
         (307, "text/html", "", f"t gave no result: {ANOTHER_ADDRESS}", False),
     ],
@@ -2825,6 +2837,13 @@ def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(
             assert read(content=[{"type": "text", "text": "No mail."}]) == "No mail."
 
 
+def went_out() -> None:
+    """Have the call in flight be one that the server got."""
+    call = mcp_client._CALL.get()
+    assert call is not None
+    call.may_have_run = True
+
+
 def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
     # A tool in from_others has those marked, and not what Hearth says (#495).
     server = parse_server("t", {"url": "http://h/mcp"}, {})
@@ -2832,6 +2851,7 @@ def test_only_a_servers_own_words_may_be_someone_elses(home: Path) -> None:
 
     class Fails:
         async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            went_out()
             raise error
 
     def fails() -> Exception:
@@ -2972,20 +2992,25 @@ JSON = "application/json"
 
 
 @pytest.mark.parametrize(
-    ("kind", "answer", "error"),
+    ("status", "kind", "answer", "error"),
     [
         (
+            200,
             JSON,
             '{"error": "no", "path": "/KEY"}',
             "t gave no result: the answer was ",
         ),
         (
+            200,
             "text/event-stream",
             'data: {"path": "/KEY"}\n\n',
             "t gave no result: the answer was ",
         ),
-        ("text/html; path=/KEY", "", "Unexpected content type: text/html"),
+        (200, "text/html; path=/KEY", "", "t gave no result: the answer was "),
+        # A 3xx says that the server did not take the call.
+        (300, "text/html; path=/KEY", "", "Unexpected content type: text/html"),
         (
+            200,
             JSON,
             '{"jsonrpc": "2.0", "id": ID, "result": {"no": "/KEY"}}',
             "t gave no result: the answer was ",
@@ -2996,6 +3021,7 @@ def test_an_answer_that_is_not_mcp_is_not_quoted(
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    status: int,
     kind: str,
     answer: str,
     error: str,
@@ -3013,7 +3039,7 @@ def test_an_answer_that_is_not_mcp_is_not_quoted(
             server = parse_server("t", entry, {"API_KEY": key})
             with bridge_for(server, home=home, debug_log=log) as bridge:
                 moved.answers = lambda request: moved.httpx2.Response(
-                    200,
+                    status,
                     headers={"content-type": kind.replace("KEY", key)},
                     text=answer.replace("KEY", key).replace(
                         "ID", str(json.loads(request.content)["id"])
@@ -3042,6 +3068,7 @@ def test_a_servers_own_error_is_passed_on_as_it_is(home: Path) -> None:
 
     class Refuses:
         async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            went_out()
             raise mcp_client.MCPError(code=-32603, message=args["say"])
 
     with McpBridge(McpConfig([server]), home) as bridge:
@@ -3059,6 +3086,39 @@ def test_a_servers_own_error_is_passed_on_as_it_is(home: Path) -> None:
                 bridge.call_tool("t", "echo", {"say": say})
             assert str(failed.value) == say
         state.client = None
+
+
+@pytest.mark.parametrize(
+    ("entry", "code", "text"),
+    [
+        ({"url": "http://h/mcp"}, -32000, "Unexpected content type: text/csv"),
+        ({"url": "http://h/mcp"}, -32600, "No: Unexpected content type: text/csv"),
+        ({"url": "http://h/mcp"}, -32700, "Server response contains undecodable text"),
+        ({"command": "x"}, -32600, "Unexpected content type: text/csv"),
+    ],
+)
+def test_a_servers_own_error_is_not_taken_for_one_of_the_sdks(
+    home: Path, entry: dict[str, Any], code: int, text: str
+) -> None:
+    # The SDK has each of its own with one code, and for one kind of server (#567).
+    class Refuses:
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            went_out()
+            raise mcp_client.MCPError(code=code, message=text)
+
+        async def list_tools(self, cache_mode: str) -> None:
+            """It is still running."""
+
+    server = parse_server("t", entry, {})
+    state = mcp_client.ServerState(server)
+    with McpBridge(McpConfig([server]), home) as bridge:
+        state.client, state.status = Refuses(), "running"  # type: ignore[assignment]
+        bridge.servers["t"] = state
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("t", "echo", {})
+        state.client = None
+    assert type(failed.value) is ToolError
+    assert str(failed.value) == text
 
 
 def logged(home: Path, servers: dict[str, Any], env: dict[str, str], *said: str) -> str:
