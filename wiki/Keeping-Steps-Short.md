@@ -314,7 +314,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   one from you that lists them and says that guessing again will not work.
   Refused by the server, by the permission mode, or for a missing argument all
   count; a call that works, to any tool, starts the count again. The same call
-  over and over has this count too, not the one for a call that keeps failing.
+  over and over has this count too, not the one for a call that keeps failing,
+  also when Hearth does not run it again because it may have run (#564).
   If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
@@ -349,7 +350,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   shows, and is told that its own call did not run. On screen the look is
   a step of its own, after the call that did not run (#339).
   Calls that act run again from the model's next reply, the first to see
-  the look. One written in the same reply as a look, Hearth's or the
+  the look, but not the same call as one that
+  [may have run](MCP-Servers#using-them): with the look, the model is told to
+  check whether it did (#564).
+  One written in the same reply as a look, Hearth's or the
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
   a run of failed calls, and a server with no `read_only` tool gets none.

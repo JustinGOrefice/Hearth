@@ -14,6 +14,7 @@ from hearth import cli, sessions
 from hearth.agent import (
     DROPPED_OUTPUT,
     LOOKED_INSTEAD,
+    LOOKED_UNSURE,
     OUTSIDE_HEAD,
     REPEAT_NUDGE,
     SAME_AS_ABOVE,
@@ -32,7 +33,7 @@ from hearth.bench.tasks import TASKS
 from hearth.config import Settings
 from hearth.llm import Completion, ServerError
 from hearth.mcp_config import McpConfig, parse_server
-from hearth.mcp_tools import McpTool, result_text
+from hearth.mcp_tools import CallError, McpTool, result_text
 from hearth.permissions import PermissionPolicy
 from hearth.short_ids import PREFIX, ShortIds, is_long_id
 from hearth.tools import ToolContext, ToolError
@@ -601,6 +602,29 @@ def test_the_look_hearth_makes_shows_short_names(
     look = results(agent)[1]
     assert look.startswith(LOOKED_INSTEAD.partition("{server}")[0]) and ONE not in look
     assert host.calls[-1][2]["eventId"] == ONE
+
+
+def test_a_call_that_may_have_run_is_the_same_with_the_name_or_the_id(
+    settings: Settings, tmp_path: Path
+) -> None:
+    class Late(Host):
+        def call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
+            result = super().call_tool(server, tool, args)
+            if tool == "update-calendar-event":
+                raise CallError("outlook did not answer", may_have_run=True)
+            return result
+
+    host = Late({"get-calendar-event": event(ONE)})
+    model = Follows(
+        READ, named(changing), changing(ONE), named(changing), Completion("Done.")
+    )
+    agent = Agent(
+        model, settings, PermissionPolicy("auto"), tmp_path, mcp=outlook(host)
+    )
+    agent.run("Rename the call.")
+    assert [tool for _, tool, _ in host.calls].count("update-calendar-event") == 1
+    look = results(agent)[2]
+    assert look.startswith(LOOKED_UNSURE.partition("{reader}")[0])
 
 
 def test_a_name_outlives_the_result_it_was_in(

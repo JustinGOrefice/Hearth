@@ -47,6 +47,7 @@ from hearth.agent import (
     schema_tokens,
     tool_tokens,
 )
+from hearth.bench.run import BenchUI
 from hearth.config import CONTEXT_MARGIN, Settings
 from hearth.llm import Completion, ToolCall
 from hearth.mcp_config import (
@@ -3899,7 +3900,7 @@ def test_what_hearth_says_of_a_failed_call_is_not_marked(
 
 
 LATE = "mail did not answer within 120 seconds"
-MAY_HAVE_RUN = "mail_send_email may have run: check before calling it again"
+MAY_HAVE_RUN = "mail_send_email may have run: check whether it did"
 
 
 class Unsure(Host):
@@ -3927,7 +3928,7 @@ class Unsure(Host):
         (True, True, LATE),  # reading twice does no harm
     ],
 )
-def test_a_call_that_may_have_run_is_to_be_checked_before_it_is_made_again(
+def test_a_call_that_may_have_run_is_to_be_checked(
     tmp_path: Path, read_only: bool, may_have_run: bool, said: str
 ) -> None:
     host = Unsure(CallError(LATE, may_have_run))
@@ -3942,9 +3943,10 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
     settings: Settings, tmp_path: Path
 ) -> None:
     # It went on to say that the server had refused the call, and to change the
-    # arguments, which would send a second message (#517).
-    late = CallError(LATE, may_have_run=True)
-    host = Unsure(late, late)
+    # arguments, which would send a second message (#517). Nor will the same call
+    # run after a look (#564).
+    host = Unsure(*[CallError(LATE, may_have_run=True)] * 3)
+    others = [("mail_send_email", {"body": f"Yes {n}."}) for n in range(3)]
 
     class Down(Model):
         def chat(self, messages: Any, **kwargs: Any) -> Completion:
@@ -3955,9 +3957,12 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
     agent = Agent(
         Down(
             making(SEND),
-            making(SEND, SEND),  # held back: a look for one, and the other waits
-            making(SEND),  # runs again after the look
-            making(SEND),  # held back, and no look works
+            making(others[0], others[0], SEND),  # held back: a look, and two wait
+            making(others[0]),  # runs after the look
+            making(SEND),  # held back: a look
+            making(SEND),  # does not run after the look
+            making(others[1]),
+            making(others[2], SEND),  # held back, and no look works
             Completion("I do not know whether it was sent."),
         ),
         settings,
@@ -3986,17 +3991,101 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
         "mail_list_emails to see what is there and what state it is in, then act on "
         "what it shows."
     )
-    again = f"{told}\n{REPEATED_UNSURE}"
+    same = (
+        "(Not run: you already made this exact call and it may have run. Do not "
+        "repeat it: check whether it did. Here is what mail_list_emails shows, "
+        "called with nothing.)\nok"
+    )
     assert results(agent) == [
-        told, looked, waits, again, f"{no_look}\n{REPEATED_UNSURE}"
+        told, looked, waits, REPEATED_UNSURE, told, same, REPEATED_UNSURE, told,
+        no_look, REPEATED_UNSURE,
     ]  # fmt: skip
 
 
-def test_a_call_that_may_have_run_once_is_not_said_to_have_failed(
+@pytest.mark.parametrize("reads", [True, False])
+@pytest.mark.parametrize(("mode", "answer"), [("auto", ""), ("ask", "y"), ("ask", "a")])
+def test_a_call_that_may_have_run_is_not_run_again_until_the_next_message(
+    settings: Settings, tmp_path: Path, mode: str, answer: str, reads: bool
+) -> None:
+    # The same message went out up to nine times in one request (#564).
+    settings.max_steps = 25
+    late = CallError(LATE, may_have_run=True)
+    host, ui = Unsure(late, late), Shown()
+    asked: list[str] = []
+    tools = [McpTool(host, "mail", "send_email", "", {})]
+    if reads:
+        tools.append(McpTool(host, "mail", "list_emails", "", {}, read_only=True))
+    agent = Agent(
+        Model(*[making(SEND)] * 25),
+        settings,
+        PermissionPolicy(mode, confirm=answering(answer, asked)),
+        tmp_path,
+        ui=ui,
+        mcp=FakeBridge(tools),
+    )
+    note = agent.run("Tell Ben yes.")
+    assert host.errors == [late] and len(asked) == (mode == "ask")
+    assert note == (
+        "(Stopped: the model kept making calls that failed or gave no result. "
+        f"{CHECK_FIRST} Try asking again in other words.)"
+    )
+    repeats = [shown for shown in ui.results[1:] if shown != "ok"]
+    assert len(repeats) >= 8
+    assert all(shown.lstrip("(").startswith("Not run: ") for shown in repeats)
+    agent.run("Send it again.")
+    assert host.errors == []
+
+
+def test_a_call_that_may_have_run_is_known_however_it_is_written(
     settings: Settings, tmp_path: Path
 ) -> None:
-    already = ToolError("sent already")
-    host = Unsure(ToolError("no such address"), CallError(LATE, True), *[already] * 4)
+    host = Unsure(*[CallError(LATE, may_have_run=True)] * 6)
+    message = {"type": "object", "properties": {"text": {}}}
+    fields = {"to": {}, "urgent": {"type": "boolean"}, "message": message}
+    send = McpTool(host, "mail", "send_email", "", {"properties": fields})
+    args = {"to": "Ben", "urgent": True, "message": {"text": "Yes."}}
+    agent = Agent(
+        Model(
+            making((send.name, args)),
+            making(("send_email", args)),
+            making((send.name, dict(reversed(args.items())))),
+            making((send.name, {**args, "urgent": "true"})),
+            making((send.name, {"to": "Ben", "urgent": True, "text": "Yes."})),
+            making((send.name, {**args, "to": "Ann"})),  # another call
+            Completion("I do not know whether they were sent."),
+        ),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([send]),
+    )
+    agent.run("Tell Ben and Ann yes.")
+    told = f"Error: {LATE}. {MAY_HAVE_RUN}"
+    assert results(agent) == [told, *[REPEATED_UNSURE] * 4, told]
+
+
+def test_a_call_not_run_again_holds_nothing_back(
+    settings: Settings, tmp_path: Path
+) -> None:
+    late = CallError(LATE, may_have_run=True)
+    host, ui = Unsure(late, late), BenchUI()
+    agent = Agent(
+        Model(*map(making, (SEND, LIST, SEND, DRAFT)), Completion("It is a draft.")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        ui=ui,
+        mcp=FakeBridge(mailbox(host)),
+    )
+    agent.run("Tell Ben yes.")
+    assert results(agent)[1:] == ["ok", REPEATED_UNSURE, "ok"]
+    assert [failed["kind"] for failed in ui.failures] == ["tool-error", "repeated"]
+
+
+def test_a_call_that_failed_for_certain_runs_again_until_it_may_have_run(
+    settings: Settings, tmp_path: Path
+) -> None:
+    host = Unsure(ToolError("no such address"), CallError(LATE, True))
     agent = Agent(
         Model(*[making(SEND)] * 6, Completion("It was sent.")),
         settings,
@@ -4007,15 +4096,15 @@ def test_a_call_that_may_have_run_once_is_not_said_to_have_failed(
     agent.run("Tell Ben yes.")
     assert results(agent) == [
         "Error: no such address",
-        f"Error: {LATE}. {MAY_HAVE_RUN}\n{REPEATED_UNSURE}",
-        *[f"Error: sent already\n{REPEATED_UNSURE}"] * 4,
+        f"Error: {LATE}. {MAY_HAVE_RUN}",
+        *[REPEATED_UNSURE] * 4,
     ]
-    # Nor in the word after each three of them (#563).
+    # The word after each three of them lists it once as one that may have run (#563).
     marks = [re.findall(r" \((.+)\)\n", word) for word in said(agent)[1:]]
-    assert marks == [["failed", *["may have run"] * 2], ["may have run"] * 3]
+    assert marks == [["failed", "may have run"], ["may have run"]]
 
 
-CHECK_FIRST = "mail_send_email may have run: check first."
+CHECK_FIRST = "1 call to mail_send_email may have run: check first."
 
 
 @pytest.mark.parametrize(
@@ -4058,8 +4147,9 @@ CHECK_FIRST = "mail_send_email may have run: check first."
         ),
         (
             lambda n: making(("mail_send_email", {"body": f"Yes {n}."})),
-            "(Stopped: the model kept making calls that failed or gave no result. "
-            f"{CHECK_FIRST} Try asking again in other words.)",
+            "(Stopped: the model kept making calls that failed or gave no result. 9 "
+            "calls to mail_send_email may have run: check first. Try asking again in "
+            "other words.)",
         ),
     ],
 )
@@ -4084,7 +4174,7 @@ def test_a_note_that_ends_the_request_says_to_check_what_may_have_run(
     assert voice.speakable(note) == voice.ALL_ON_SCREEN
 
 
-def test_the_note_names_each_tool_that_may_have_run_also_when_it_worked_since(
+def test_the_note_counts_each_tools_calls_that_may_have_run(
     settings: Settings, tmp_path: Path
 ) -> None:
     class Late(Host):
@@ -4095,15 +4185,18 @@ def test_the_note_names_each_tool_that_may_have_run_also_when_it_worked_since(
             return result
 
     host = Late()
+    others = [("mail_send_email", {"body": f"Yes {n}."}) for n in range(2)]
     model = Model(
-        *map(making, (SEND, DRAFT, SEND, SEND)), *[Completion("")] * (MAX_NUDGES + 1)
+        *map(making, (SEND, DRAFT, *others)), *[Completion("")] * (MAX_NUDGES + 1)
     )
     acts = ("send_email", "create_draft")
     bridge = FakeBridge([McpTool(host, "mail", name, "", {}) for name in acts])
     agent = Agent(model, settings, PermissionPolicy("auto"), tmp_path, mcp=bridge)
-    assert agent.run("Tell Ben yes.") == (
-        "(The model gave an empty reply. mail_send_email and mail_create_draft may "
-        "have run: check first. Try asking again in other words.)"
+    note = agent.run("Tell Ben yes.")
+    assert note == (
+        "(The model gave an empty reply. 2 calls to mail_send_email and 1 call to "
+        "mail_create_draft may have run: check first. Try asking again in other "
+        "words.)"
     )
     assert results(agent)[3] == "ok"
 

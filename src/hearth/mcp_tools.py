@@ -271,7 +271,7 @@ class McpTool(Tool):
             # Nothing is lost by reading twice.
             unsure = exc.may_have_run and not self.read_only
             if unsure:
-                said += f". {self.name} may have run: check before calling it again"
+                said += f". {self.name} may have run: check whether it did"
             raise CallError(said, unsure) from exc
 
 

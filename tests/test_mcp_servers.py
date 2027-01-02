@@ -277,7 +277,7 @@ def test_a_server_that_dies_is_reported_once_and_its_tools_removed(
             bridge.list_tools()["t_die"].run({}, ctx)
         assert str(failed.value) == (
             "the MCP server t stopped during the call. t_die may have run: check "
-            "before calling it again"
+            "whether it did"
         )
         assert bridge.version > version
         assert bridge.list_tools() == {}
@@ -440,8 +440,8 @@ def test_a_call_that_hangs_ends_at_the_time_limit(home: Path, ctx: ToolContext) 
         with pytest.raises(CallError) as failed:
             slow.run({"seconds": 30}, ctx)
         assert str(failed.value) == (
-            "t did not answer within 1 seconds. t_slow may have run: check before "
-            "calling it again"
+            "t did not answer within 1 seconds. t_slow may have run: check whether "
+            "it did"
         )
         # The server goes on answering, within the usual limit: on a busy
         # laptop one answer can take more than the 1 s the slow call had.

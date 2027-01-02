@@ -6,6 +6,7 @@ import contextlib
 import json
 import re
 import secrets
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -457,6 +458,12 @@ LOOKED_INSTEAD = (
     "until you have looked. Here is what {reader} shows, called with {given}. "
     "Act on what it shows.)"
 )
+# In its place for a call that may have run already: it is not run after the look
+# either (#564). No model has been run with these words.
+LOOKED_UNSURE = (
+    "(Not run: you already made this exact call and it may have run. Do not repeat "
+    "it: check whether it did. Here is what {reader} shows, called with {given}.)"
+)
 LOOK_ABOVE = (
     "Not run: {server} refused a call that changes things, and this one was "
     "written before the look at {server} above. Act on what the look shows."
@@ -818,11 +825,13 @@ REPEATED_FAILURE = (
     "You already made this exact call and it failed. Do not repeat it: change "
     "the arguments, use another tool, or tell the user what is blocking you."
 )
-# In its place for a call whose server gave no result: with other arguments, it may
-# send a second message (#517). No model has been run with these words.
+# The answer when a call that may have run, as its server gave no result, is made
+# again in the same turn: it is not run (#564). Nothing of other arguments, which
+# may send a second message (#517). No model has been run with these words.
 REPEATED_UNSURE = (
-    "You already made this exact call and it may have run. Do not repeat it: check "
-    "with another tool, or tell the user that you do not know whether it did."
+    "Not run: you already made this exact call and it may have run. Do not repeat "
+    "it: check with another tool, or tell the user that you do not know whether it "
+    "did."
 )
 # Added to a result when the call is made for the third time in a turn with
 # nothing changed. Reading a file once more before editing it is ordinary and
@@ -941,10 +950,11 @@ def outside_source(
 # Why a tool call failed: no such tool, arguments that are not valid JSON,
 # a call the reply's token limit cut short, missing arguments, an edit to a
 # test held back (TEST_EDIT_REFUSED), a call that acts held back until the
-# model looks (LOOK_FIRST), refused by the permission policy, the tool
-# reported an error, or the tool crashed.
+# model looks (LOOK_FIRST), one that may have run made again (REPEATED_UNSURE),
+# refused by the permission policy, the tool reported an error, or the tool
+# crashed.
 FAILURE_KINDS = ("unknown-tool", "bad-json", "cut-off", "bad-args", "test-edit",
-                 "look-first", "denied", "tool-error", "crash")  # fmt: skip
+                 "look-first", "repeated", "denied", "tool-error", "crash")  # fmt: skip
 # A file larger than this is not searched for the note (see _holds_note).
 NOTE_SEARCH_BYTES = 5 * 1024 * 1024
 # The answer to a call that sends ARGUMENT_REMOVED as an argument.
@@ -1088,7 +1098,7 @@ class Agent:
     # window has no room for them.
     _room_told: int = field(default=0, init=False, repr=False)
     # Failed calls this turn, as name and arguments, to point out repeats: each
-    # with what to say of one.
+    # with what to say of one. One with REPEATED_UNSURE is not run again.
     _failed_calls: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     # Per call counted in _in_a_row when it fails: the kind of its last failure,
     # and how many times this turn it has failed so since it last worked. Two
@@ -1748,11 +1758,11 @@ class Agent:
         return TOO_SLOW_NOTE.format(seconds=self.settings.request_timeout)
 
     def _closing_note(self, note: str) -> str:
-        """A note that ends the turn and says to ask again. If a call of the turn may
-        have run, its second sentence names the tool and says to check first: also
-        when the same call has worked since, as both may have run, or the model has
-        looked, as Hearth does not know what it saw."""
-        unsure = dict.fromkeys(
+        """A note that ends the turn and says to ask again. If calls of the turn may
+        have run, its second sentence says how many, to which tools, and to check
+        first: also when the model has looked, as Hearth does not know what it saw.
+        None of them was made twice."""
+        unsure = Counter(
             call.split()[0]
             for call, said in self._failed_calls.items()
             if said == REPEATED_UNSURE
@@ -1761,8 +1771,11 @@ class Agent:
             return note
         if note == FAILING_NOTE:
             note = NO_RESULT_NOTE
-        check = f"{' and '.join(unsure)} may have run: check first."
-        return note.replace(". ", f". {check} ", 1)
+        calls = " and ".join(
+            f"{count} call{'s' if count > 1 else ''} to {tool}"
+            for tool, count in unsure.items()
+        )
+        return note.replace(". ", f". {calls} may have run: check first. ", 1)
 
     def _dropped_call(self, completion: Completion) -> bool:
         """Whether the server left a tool call out of the reply because the
@@ -2000,14 +2013,15 @@ class Agent:
             return self._fail(
                 call, "test-edit", TEST_EDIT_REFUSED.format(name=test.name)
             )
-        if (
-            isinstance(tool, McpTool)
-            and not tool.read_only
-            and tool.server in self._look_first
-        ):
-            if tool.server in self._looked:
-                return self._wait_for_look(tool)
-            return self._look_instead(call, tool, args)
+        if isinstance(tool, McpTool) and not tool.read_only:
+            key = self._call_key(tool, args)
+            unsure = self._failed_calls.get(key) == REPEATED_UNSURE
+            if tool.server in self._look_first:
+                if tool.server in self._looked:
+                    return self._wait_for_look(tool, unsure)
+                return self._look_instead(call, tool, args, unsure)
+            if unsure:
+                return self._fail(call, "repeated", REPEATED_UNSURE, tool)
         try:
             # The calls of one reply run in turn, so a call after a read of
             # an email in the same reply is checked with the email in.
@@ -2345,8 +2359,11 @@ class Agent:
 
         The model spells one path several ways (api.py, ./api.py, the full
         path, or no path at all for the working directory), and went round
-        the same search under each in turn, so the path is made absolute.
+        the same search under each in turn, so the path is made absolute. And it
+        gives an MCP server's long id whole or by its short name.
         """
+        if isinstance(tool, McpTool):
+            args, _ = tool.repair(args, self.ctx)
         if tool.path_kind is not None:
             try:
                 path = self.ctx.from_bash(str(args.get("path") or "."))
@@ -2415,13 +2432,16 @@ class Agent:
             text = text.replace("refused", "gave no result for")
         return text.format(server=server, **given)
 
-    def _look_instead(self, call: ToolCall, tool: McpTool, args: dict[str, Any]) -> str:
+    def _look_instead(
+        self, call: ToolCall, tool: McpTool, args: dict[str, Any], unsure: bool
+    ) -> str:
         """Answer a call held back until the model has looked with a look:
         of the server's tools that only read and fit the refused call, the one
         that takes the most of this call's arguments it may be given
         (LOOKED_IN), given those, or nothing if a look with them is refused.
         One that requires more than that is not called. LOOK_FIRST, as a
-        failed call, if no look works.
+        failed call, if no look works. unsure: this same call may have run, so it
+        is not run after the look either (LOOKED_UNSURE, REPEATED_UNSURE).
 
         The look runs without asking, as a tool listed as read_only does."""
         fit, _ = self._look_first[tool.server]
@@ -2460,7 +2480,7 @@ class Agent:
             # after it is still stopped.
             self._last_call, self._in_a_row = None, 0
             note = self._held(
-                LOOKED_INSTEAD,
+                LOOKED_UNSURE if unsure else LOOKED_INSTEAD,
                 tool.server,
                 reader=reader.name,
                 given=json.dumps(given, ensure_ascii=False) if given else "nothing",
@@ -2476,6 +2496,8 @@ class Agent:
             if reader.outside_text:
                 return f"{note}\n{mark_outside(reader.name, result, note_tag())}"
             return text
+        if unsure:
+            return self._fail(call, "repeated", REPEATED_UNSURE, tool)
         look = self._held(
             LOOK_FIRST,
             tool.server,
@@ -2488,14 +2510,15 @@ class Agent:
         )
         return self._fail(call, "look-first", look, tool)
 
-    def _wait_for_look(self, tool: McpTool) -> str:
+    def _wait_for_look(self, tool: McpTool, unsure: bool) -> str:
         """Answer a call held back that was written in the same reply as a
-        look at its server, before the model saw it (LOOK_ABOVE).
+        look at its server, before the model saw it (LOOK_ABOVE). unsure: as for
+        _look_instead.
 
         Not a failed call, as a call answered with a look is not: the model
         could not have known better when it wrote it."""
         self._last_call, self._in_a_row = None, 0
-        text = self._held(LOOK_ABOVE, tool.server)
+        text = REPEATED_UNSURE if unsure else self._held(LOOK_ABOVE, tool.server)
         self.ui.tool_end(tool.name, text, ok=False)
         return text
 
@@ -2522,8 +2545,9 @@ class Agent:
         again = key in self._failed_calls and not unseen
         if unsure or key not in self._failed_calls:
             self._failed_calls[key] = REPEATED_UNSURE if unsure else REPEATED_FAILURE
-        if again:
-            result += f"\n{self._failed_calls[key]}"
+        # The result of a call that may have run says so itself.
+        if again and self._failed_calls[key] == REPEATED_FAILURE:
+            result += f"\n{REPEATED_FAILURE}"
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
             misbuilt = bool(_MISBUILT.search(result))
@@ -2837,9 +2861,10 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
 
 def unsure_nudge(calls: list[str], servers: list[str], readers: list[str]) -> str:
     """The message sent instead when some of those calls may have run: made again, or
-    with other arguments, one may send a second message (#563). No model has been
-    run with these words."""
-    listing = "\n".join(f"- {call}" for call in calls)
+    with other arguments, one may send a second message (#563). A call made again is
+    listed once, as it did not run again (#564). No model has been run with these
+    words."""
+    listing = "\n".join(f"- {call}" for call in dict.fromkeys(calls))
     look = " or ".join(readers[:READERS_NAMED])
     look = look or "a tool that only reads, if there is one"
     return (
