@@ -318,7 +318,10 @@ Small models waste steps in a few regular ways, and the agent handles each:
   If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
-  third run of failed calls ends the request with a note. The message was
+  third run of failed calls ends the request with a note. If one of the calls
+  [may have run](MCP-Servers#using-them), another message says which, and tells
+  the model to check and not to repeat it (#563). No model has been run with that
+  one yet. The first message was
   written from the recorded runs. Run on the GPU since, it took
   `ornith-1.5:9b` from 1 pass in 10 runs of the two questions about the
   house to 7: in each of the 7 its next call read the house (#212).

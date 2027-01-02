@@ -388,7 +388,9 @@ UNFOUND_NOTE = (
 FAILURES_BEFORE_NUDGE = 3
 # With ^, though it is only used with match: without it, CodeQL takes it for a
 # search that is slow on a long message (#271).
-_FAILING_NUDGE = re.compile(r"^Your last \d+ calls to .+ tools failed:\n")
+_FAILING_NUDGE = re.compile(
+    r"^Your last \d+ calls to .+ tools (?:failed|gave no result):\n"
+)
 FAILING_NUDGE_GUESS = "Guessing the arguments again will not work. "
 FAILING_NUDGE_END = (
     "Read what the answers say is wrong: if they show how to do what was "
@@ -398,6 +400,13 @@ FAILING_NOTE = (
     "(Stopped: the model kept making calls that failed. Try asking again in "
     "other words.)"
 )
+# In its place when a call of the turn may have run (#563).
+NO_RESULT_NOTE = (
+    "(Stopped: the model kept making calls that gave no result. Try asking again in "
+    "other words.)"
+)
+# Where a note tells the user to ask again (Agent._closing_note).
+_ASK = re.compile(r"Try asking |Ask ")
 # Once a server has refused a call that acts, its tools that act wait until
 # one of its tools that only read has worked. After a call that acts was
 # refused for matching no device, ornith-1.5:9b went on guessing with tools
@@ -1120,10 +1129,11 @@ class Agent:
     # Whether a search this turn was stopped before it had looked everywhere.
     _cut_short: bool = field(default=False, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
-    # with its tool, and whether the server refused it for how it was written
-    # (_MISBUILT). A call that works, to any tool, starts the count again; a
-    # failed call to one of Hearth's own tools neither ends it nor counts.
-    _failing: list[tuple[McpTool, str, bool]] = field(
+    # with its tool, whether the server refused it for how it was written
+    # (_MISBUILT), and whether it may have run. A call that works, to any tool,
+    # starts the count again; a failed call to one of Hearth's own tools neither
+    # ends it nor counts.
+    _failing: list[tuple[McpTool, str, bool, bool]] = field(
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
@@ -1525,7 +1535,7 @@ class Agent:
                         self.messages[-1]["content"] = reply
                         return reply
                     if empty or cut_off:
-                        note = (
+                        note = self._closing_note(
                             STOPPED_CALL_NOTE
                             if completion.aborted
                             else self._cut_off_note()
@@ -1590,7 +1600,7 @@ class Agent:
                     self.ui.notice(note)
                     return note
                 if cut_offs >= CUT_OFF_CALLS_BEFORE_STOP:
-                    note = self._cut_off_note()
+                    note = self._closing_note(self._cut_off_note())
                     self.messages.append({"role": "assistant", "content": note})
                     self.ui.notice(note)
                     return note
@@ -1604,7 +1614,7 @@ class Agent:
                     # first all the same.
                     again = self._in_a_row > REPEATS_BEFORE_NUDGE
                     if (again and told == self._last_call) or circles >= MAX_NUDGES:
-                        note = (
+                        note = self._closing_note(
                             failed_repeat_note(*self._last_error)
                             if stuck and self._last_error
                             else REPEAT_NOTE_CUT_SHORT
@@ -1738,6 +1748,23 @@ class Agent:
         if not self._too_slow:
             return CUT_OFF_NOTE
         return TOO_SLOW_NOTE.format(seconds=self.settings.request_timeout)
+
+    def _closing_note(self, note: str) -> str:
+        """A note that ends the turn. If a call of the turn may have run, it names
+        the tool and says to check before asking again: also when the same call has
+        worked since, as both may have run, or the model has looked, as Hearth does
+        not know what it saw."""
+        unsure = [
+            call.split()[0]
+            for call, said in self._failed_calls.items()
+            if said == REPEATED_UNSURE
+        ]
+        if not unsure:
+            return note
+        if note == FAILING_NOTE:
+            note = NO_RESULT_NOTE
+        tools = " and ".join(dict.fromkeys(unsure))
+        return _ASK.sub(f"{tools} may have run: check before you ask ", note, count=1)
 
     def _dropped_call(self, completion: Completion) -> bool:
         """Whether the server left a tool call out of the reply because the
@@ -2335,20 +2362,29 @@ class Agent:
     def _failing_nudge(self) -> str:
         """The message for the failed calls in `_failing`, with the tools of
         their servers that only read, other than the ones that failed. None,
-        if every call was refused for how it was written (_MISBUILT)."""
-        failed = [tool for tool, _, _ in self._failing]
+        if every call was refused for how it was written (_MISBUILT). If some
+        may have run, only the tools of those calls' servers."""
+        failed = [tool for tool, *_ in self._failing]
         servers = list(dict.fromkeys(tool.server for tool in failed))
-        look = not all(misbuilt for _, _, misbuilt in self._failing)
+        unsure = {tool.server for tool, _, _, maybe in self._failing if maybe}
+        look = not all(misbuilt for _, _, misbuilt, _ in self._failing)
         readers = [
             tool.name
             for tool in self.tools.values()
             if isinstance(tool, McpTool)
             and tool.read_only
-            and tool.server in servers
+            and tool.server in (unsure or servers)
             and tool not in failed
             and look
         ]
-        return failing_nudge([text for _, text, _ in self._failing], servers, readers)
+        if unsure:
+            calls = [
+                f"{text} ({'may have run' if maybe else 'failed'})"
+                for _, text, _, maybe in self._failing
+            ]
+            return unsure_nudge(calls, servers, readers)
+        calls = [text for _, text, _, _ in self._failing]
+        return failing_nudge(calls, servers, readers)
 
     def _readers(self, server: str) -> list[McpTool]:
         """The server's tools that its entry in mcp.json lists as read_only."""
@@ -2492,7 +2528,8 @@ class Agent:
             result += f"\n{self._failed_calls[key]}"
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
-            self._failing.append((tool, text, bool(_MISBUILT.search(result))))
+            misbuilt = bool(_MISBUILT.search(result))
+            self._failing.append((tool, text, misbuilt, unsure))
         # Is it the last call again, failing in the same way? That is told by
         # the kind of failure, not the error's words: the error for a reminder
         # there is none of lists the others with the minutes left, so it changes
@@ -2796,6 +2833,21 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
     return (
         f"Your last {len(calls)} calls to {' and '.join(servers)} tools failed:\n"
         f"{listing}\n{FAILING_NUDGE_GUESS}{look}"
+    )
+
+
+def unsure_nudge(calls: list[str], servers: list[str], readers: list[str]) -> str:
+    """The message sent instead when some of those calls may have run: made again, or
+    with other arguments, one may send a second message (#563). No model has been
+    run with these words."""
+    listing = "\n".join(f"- {call}" for call in calls)
+    look = " or ".join(readers[:READERS_NAMED])
+    look = look or "a tool that only reads, if there is one"
+    return (
+        f"Your last {len(calls)} calls to {' and '.join(servers)} tools gave no "
+        f"result:\n{listing}\nDo not repeat a call that may have run, even with "
+        f"other arguments. Check with {look}, or tell the user that you do not know "
+        "whether it ran."
     )
 
 

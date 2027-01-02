@@ -133,7 +133,9 @@ on the other server instead.
 - Hearth stops waiting for a call that takes longer than its `timeout`. The
   server may still finish it, so the model is told that the tool may have run, and
   to check before it calls it again. It is not told so of a tool in `read_only`,
-  which it can call twice without harm. Ctrl-C cancels a call.
+  which it can call twice without harm. If the request then ends with a note that
+  would tell you to ask again, the note names the tool, for you to check first.
+  Ctrl-C cancels a call.
 - A result that does not fit the `outputSchema` the server gives for the tool is
   a result like any other: the model can still read it.
 - Text in a result is passed on, with a short name in place of each very long

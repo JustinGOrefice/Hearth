@@ -416,12 +416,13 @@ ALL_ON_SCREEN = "The reply is on the screen."
 
 @functools.cache
 def _note_starts() -> tuple[str, ...]:
-    """How each of Hearth's notes begins: agent.py's *_NOTE texts, up to the
-    first of what is filled in."""
+    """How each of Hearth's notes begins: the first sentence of agent.py's *_NOTE
+    texts, up to the first of what is filled in. The next one can change
+    (Agent._closing_note)."""
     from . import agent
 
     return tuple(
-        value.split("{", 1)[0]
+        value.split("{", 1)[0].split(". ", 1)[0]
         for name, value in vars(agent).items()
         if name.endswith("_NOTE") and isinstance(value, str) and value.startswith("(")
     )
