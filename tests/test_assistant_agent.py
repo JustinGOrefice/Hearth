@@ -3089,6 +3089,24 @@ def test_a_long_message_does_not_push_out_the_words_before_it(
     assert 0.9 * LEAST_BEFORE < kept <= LEAST_BEFORE and trimmed[-1] == paste
 
 
+def test_files_of_numbers_do_not_push_out_the_words_before_them(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Three of them are over the window by a close count. Trimmed for that first,
+    # the request had nothing left that says what "that" is (#497).
+    agent = limited_agent(settings, tmp_path)
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Do a.csv, b.csv and c.csv add up?"},
+        {"role": "assistant", "content": "I can add them up. Shall I?"},
+        {"role": "user", "content": "Yes, do that"},
+        *(step("12.34,5\n" * 700) * 3),
+    ]
+    assert read_tokens(history) > agent.window_budget
+    trimmed = agent._fit_context(history)
+    assert trimmed[:4] == history[:4]
+
+
 def test_old_results_and_images_go_before_anything_that_was_said(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -4017,12 +4035,40 @@ def test_gpt_oss_has_its_digits_counted_by_three(
     # Eight take 29,300 tokens by its own tokenizer, and four 14,700.
     messages = eight_times("pasted", "2026-12-31 23:59:59,48213,1532,0.0417\n")
     four = [messages[0], *messages[-7:]]
+    calls = writes(4, messages[1]["content"])
 
     trimmed = agent._fit_context(messages)
-    untrimmed = agent._fit_context(four)
+    untrimmed = [agent._fit_context(four), agent._fit_context(calls)]
 
     assert trimmed == four
-    assert untrimmed is four
+    assert untrimmed[0] is four and untrimmed[1] is calls
+
+
+def test_a_call_that_writes_chinese_is_not_counted_by_its_codes(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # Each letter is \uXXXX in the JSON, which makes 32,000 of these 2,700 tokens.
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    messages = writes(1, "这个季度的计划需要在星期五之前完成。\n" * 300)
+    sent = agent._fit_context(messages)
+    assert sent is messages
+
+
+def test_trimming_counts_an_image_beside_numbers_and_takes_one_old_image(
+    settings: Settings, tmp_path: Path
+) -> None:
+    agent = make_agent(FakeModel(), settings, tmp_path)
+    image = {"name": "a.png", "type": "image/png", "tokens": 900, "data": "aGk="}
+    old = {"role": "user", "content": "what is this?", "attached": [image]}
+    numbers = "12.34,5\n" * 1700  # 13,600 tokens
+    messages = [
+        {"role": "system", "content": "sys"},
+        *[old, {"role": "assistant", "content": "A chart."}] * 2,
+        {"role": "user", "content": numbers, "attached": [image]},
+    ]
+    trimmed = agent._fit_context(messages)
+    shown = ["data" in m["attached"][0] for m in trimmed if "attached" in m]
+    assert shown == [False, True, True]
 
 
 def test_trimming_takes_no_output_once_dropping_old_turns_was_enough(

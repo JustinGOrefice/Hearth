@@ -2710,8 +2710,6 @@ class Agent:
                 if over <= 0:
                     return messages
         over = self._blank_tool_output(messages[1:last_turn], over)
-        if over <= 0:
-            return messages
 
         system, rest = messages[0], messages[1:]
         while over > 0:
@@ -2722,7 +2720,7 @@ class Agent:
             rest = rest[later_turns[0] :]
         messages = [system, *rest]
 
-        # Still too big: one long task filled the window. Blank the current
+        # Still too big? Then one long task filled the window. Blank the current
         # turn's older tool output, keeping the newest results.
         current = [m for m in rest if m["role"] == "tool"]
         older = current[: max(len(current) - KEEP_RECENT_TOOL_RESULTS, 0)]
@@ -2740,15 +2738,19 @@ class Agent:
         estimate_tokens, or text_tokens where that is more. Numbers, logs, hashes
         and Chinese take up to 3.5 times the estimate, and a request full of them
         went far over the window (#497). Of 10,710 recorded requests, a budget of
-        16,000 trims 27 more than by the estimate, and all 27 were over it."""
-        calls = [call.get("function") or {} for call in message.get("tool_calls") or ()]
-        texts = [*image_notes(message), *map(call_text, calls)]
-        if isinstance(content := message.get("content"), str):
-            texts.append(content)
+        16,000 trims 27 more than by the estimate, and all 27 were over it.
+
+        With a prompt limit, only the estimate: fit_prompt_limit counts closely
+        itself, and keeps the end of what was said before a long turn. Trimmed for
+        the window first, nothing of it was left."""
+        estimate = estimate_tokens([message])
+        if self.prompt_limit:
+            return estimate
         grouped = is_harmony_model(self.settings.model)
-        closer = sum(text_tokens(text, grouped) for text in texts)
-        closer += shown_tokens(message) + MESSAGE_TOKENS
-        return max(estimate_tokens([message]), closer)
+        closer = read_tokens([message], grouped)
+        for call in message.get("tool_calls") or ():
+            closer += text_tokens(call_text(call.get("function") or {}), grouped)
+        return max(estimate, closer)
 
     def _shorten_call_arguments(
         self, messages: list[dict[str, Any]], ids: set[Any], over: int
@@ -3139,11 +3141,13 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return int(chars / CHARS_PER_TOKEN) + images
 
 
-def read_tokens(messages: list[dict[str, Any]]) -> int:
+def read_tokens(messages: list[dict[str, Any]], grouped: bool = False) -> int:
     """How many tokens of a prompt the messages take, for a prompt limit: closer
     than estimate_tokens (tokens.text_tokens), and without the calls of earlier
     replies, which Qwen3.5-4B-NPU's server leaves out of the prompt. Counted,
-    one written file took the place of the conversation before it (#380)."""
+    one written file took the place of the conversation before it (#380).
+
+    grouped: as for text_tokens."""
     total = 0
     for message in messages:
         content = message.get("content")
@@ -3151,8 +3155,9 @@ def read_tokens(messages: list[dict[str, Any]]) -> int:
             chars, shown = part_tokens(content)
             total += int(chars / CHARS_PER_TOKEN) + shown
         else:
-            total += text_tokens(str(content or ""))
-        total += sum(map(text_tokens, image_notes(message))) + shown_tokens(message)
+            total += text_tokens(str(content or ""), grouped)
+        total += sum(text_tokens(note, grouped) for note in image_notes(message))
+        total += shown_tokens(message)
     return total + MESSAGE_TOKENS * len(messages)
 
 
