@@ -196,6 +196,23 @@ def make_server(
             }
         )
 
+    @server.tool()
+    async def work(
+        steps: list[str], ctx: Context
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        """Answer each request of the one call with the next step: "working",
+        "ask", "refuse", "fail" or "done"."""
+        at = int(ctx.request_state or 0)
+        if steps[at] == "refuse":
+            raise MCPError(types.INVALID_REQUEST, "Invalid or expired requestState")
+        if steps[at] in ("fail", "done"):
+            return _text(steps[at], error=steps[at] == "fail")
+        form = types.ElicitRequestFormParams(
+            message="Go on?", requested_schema=APPROVAL_SCHEMA
+        )
+        asks = {"q": types.ElicitRequest(params=form)} if steps[at] == "ask" else None
+        return types.InputRequiredResult(input_requests=asks, request_state=str(at + 1))
+
     return server
 
 

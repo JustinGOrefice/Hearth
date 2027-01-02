@@ -184,7 +184,8 @@ one whose answer gets lost, as when a proxy gives up on it first. An answer that
 Hearth cannot use counts as lost too, such as a web page, or one that is too large
 (#567). Hearth does not make such a call again, [not even when the model
 does](#using-them), and the model is told to check whether it ran. It is not told so
-when the server refused the connection, or the call.
+when the server refused the connection, or the call, unless the server had said before
+that it was still working on it (#570).
 
 | What went wrong | What Hearth does |
 |---|---|

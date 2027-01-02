@@ -32,11 +32,18 @@ class CallError(ToolError):
     ToolError of a call can hold the server's.
 
     may_have_run: the server got the call, or may still get it, and what came of
-    it is not known."""
+    it is not known. quoted: an error that can hold the server's words, which comes
+    after the text."""
 
-    def __init__(self, text: str, may_have_run: bool = False) -> None:
-        super().__init__(text)
+    def __init__(self, text: str, may_have_run: bool = False, quoted: str = "") -> None:
+        super().__init__(text + quoted)
         self.may_have_run = may_have_run
+        self.quoted = quoted
+
+
+class StartedError(ToolError):
+    """The error of a call that the server had said it was still working on, as it
+    came: the tool was started, and may have run."""
 
 
 class McpHost(Protocol):
@@ -266,12 +273,20 @@ class McpTool(Tool):
             )
         except ToolError as exc:
             said = self.shown(str(exc), ctx)
+            check = f"{self.name} may have run: check whether it did"
+            # Nothing is lost by reading twice.
+            if isinstance(exc, StartedError) and not self.read_only:
+                raise CallError(
+                    f"{check}. {self.server} said that it was still working, and then "
+                    "the call ended with this error: ",
+                    may_have_run=True,
+                    quoted=said,
+                ) from exc
             if not isinstance(exc, CallError):
                 raise ToolError(said) from exc
-            # Nothing is lost by reading twice.
             unsure = exc.may_have_run and not self.read_only
             if unsure:
-                said += f". {self.name} may have run: check whether it did"
+                said += f". {check}"
             raise CallError(said, unsure) from exc
 
 

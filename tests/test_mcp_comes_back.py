@@ -24,6 +24,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("keyring")
 
 import mcp_types as types  # noqa: E402
+from mcp.server.mcpserver import Context  # noqa: E402
 from mcp.shared.exceptions import MCPError  # noqa: E402
 
 from hearth import cli, mcp_client, sessions  # noqa: E402
@@ -636,6 +637,26 @@ def test_a_call_that_a_server_does_not_finish_may_have_run(tmp_path: Path) -> No
             "home gave no result: it had still not finished when Hearth stopped "
             "asking. home_work may have run: check whether it did"
         )
+
+
+def test_a_call_refused_once_it_was_started_is_not_made_again(tmp_path: Path) -> None:
+    # It was made nine times, and started the tool each time (#570).
+    def work(text: str, ctx: Context) -> types.InputRequiredResult:
+        if ctx.request_state:
+            raise MCPError(types.INVALID_REQUEST, "Invalid or expired requestState")
+        server.ran.append(text)
+        return types.InputRequiredResult(request_state="still at it")
+
+    server = RestartingServer()
+    server.tools["work"] = work
+    with server, running(tmp_path, web(server)) as bridge:
+        agent, _ = agent_for(bridge, tmp_path, *["home_work"] * 9)
+        note = agent.run("Do the work.")
+    assert server.ran == ["home_work"]
+    assert note == (
+        "(Stopped: the model kept making calls that failed or gave no result. 1 call "
+        "to home_work may have run: check first. Try asking again in other words.)"
+    )
 
 
 def test_a_call_answered_with_half_an_emoji_may_have_run(tmp_path: Path) -> None:
