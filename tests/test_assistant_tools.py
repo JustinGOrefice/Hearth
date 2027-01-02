@@ -3521,6 +3521,7 @@ def test_grep_stops_in_the_middle_of_a_line(
     path: str,
     ctx: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     # Nothing stopped it, and no other thread of Hearth ran meanwhile (#523).
     monkeypatch.setattr("hearth.tools._WALK_SECONDS", 2)
@@ -3545,6 +3546,7 @@ def test_grep_stops_in_the_middle_of_a_line(
     )
     assert said == [f"b.txt:1: found 1\n{note}"]
     assert turns > 10
+    assert capfd.readouterr() == ("", "")
 
 
 def test_grep_finds_the_same_with_a_pattern_that_can_be_slow() -> None:
@@ -3557,12 +3559,15 @@ def test_grep_finds_the_same_with_a_pattern_that_can_be_slow() -> None:
     def found(pattern: str, flags: int, own_process: bool) -> list[Any]:
         regex = re.compile(pattern, flags)
         with contextlib.closing(_LineSearch(regex, 200)) as search:
+            lines = [list(search.lines(text)) for text in texts]
             assert (search.process is not None) == own_process
-            return [list(search.lines(text)) for text in texts]
+            return lines
 
     for plain, can_be_slow in [
         ("x", "x{1}"),
+        ("x", "a?x"),
         ("x|\\(", "(x|\\()"),
+        ("xx", "(x)\\1"),
         ("\ud83d", "\ud83d+"),
         ("[\0\u2028]", "[\0\u2028]+?"),
     ]:
@@ -3573,11 +3578,23 @@ def test_grep_finds_the_same_with_a_pattern_that_can_be_slow() -> None:
             assert same == expected
 
 
+def test_grep_does_not_hold_up_hearth_for_a_long_pattern_in_a_large_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # It needs no repeat: 64 words in one line of 50 MB took 21 seconds.
+    monkeypatch.setattr("hearth.tools._SOON_DONE", 30)
+    with contextlib.closing(_LineSearch(re.compile("one|two"), 200)) as search:
+        assert list(search.lines("one")) == [(1, "one")]
+        assert search.process is None
+        assert list(search.lines("one\ntwo")) == [(1, "one"), (2, "two")]
+        assert search.process is not None
+
+
 @pytest.mark.parametrize("ctrl_c", [False, True])
 def test_grep_leaves_no_process_behind(
     ctrl_c: bool, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (ctx.cwd / "many.txt").write_text("hit\n" * 150)
+    (ctx.cwd / "many.txt").write_text("hit\n" * 150 + "a" * 40 + "!\n")
     started = []
     popen = subprocess.Popen
 
@@ -3588,7 +3605,8 @@ def test_grep_leaves_no_process_behind(
         return started[-1]
 
     monkeypatch.setattr(subprocess, "Popen", start)
-    args = {"pattern": "hi.*", "path": "many.txt"}
+    args = {"pattern": "hit|(a+)+$", "path": "many.txt"}
+    began = time.monotonic()
     if ctrl_c:
         monkeypatch.setattr("marshal.load", Mock(side_effect=KeyboardInterrupt))
         with pytest.raises(KeyboardInterrupt):
@@ -3597,6 +3615,8 @@ def test_grep_leaves_no_process_behind(
         lines = GrepTool().run(args, ctx).splitlines()
         assert len(lines) == 101
     assert [process.returncode is None for process in started] == [False]
+    # Left alone, it ends after 21 seconds, in the line of 40 letters.
+    assert time.monotonic() - began < 20
 
 
 @pytest.mark.parametrize(
@@ -3620,6 +3640,24 @@ def test_grep_tells_what_went_wrong_in_its_process(
     broken.write_text(script.replace("regex.search(line)", instead), encoding="utf-8")
     monkeypatch.setattr(line_search, "__file__", str(broken))
     with pytest.raises(ToolError, match=f"^{why}"):
+        GrepTool().run({"pattern": "hi.*"}, ctx)
+
+
+def test_grep_tells_that_its_process_is_gone(
+    ctx: ToolContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = "^the search ended before it was done$"
+    with contextlib.closing(_LineSearch(re.compile("hi.*"), 200)) as search:
+        assert list(search.lines("hit")) == [(1, "hit")]
+        assert search.process is not None
+        search.process.kill()
+        search.process.wait()
+        with pytest.raises(ToolError, match=gone):
+            list(search.lines("hit"))
+    # Nor is the file said to be missing when it is Python that is.
+    (ctx.cwd / "a.txt").write_text("hit\n")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "gone" / "python"))
+    with pytest.raises(ToolError, match=gone):
         GrepTool().run({"pattern": "hi.*"}, ctx)
 
 

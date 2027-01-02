@@ -4062,6 +4062,7 @@ def _is_hidden(folder: Path) -> bool:
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
 CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
+FILES_LEFT = f"{CUT_SHORT}, before every file was looked at."
 _FOR_THE_MODEL = " What is not shown here"  # from here on the user does not see it
 
 
@@ -4089,8 +4090,8 @@ class _Walk:
 
     def leave_out(self) -> None:
         self.note = (
-            f"{CUT_SHORT}, before every file was looked at.{_FOR_THE_MODEL} may still "
-            "exist. To search the rest, give a smaller folder as path."
+            f"{FILES_LEFT}{_FOR_THE_MODEL} may still exist. To search the rest, give a "
+            "smaller folder as path."
         )
 
 
@@ -4417,9 +4418,11 @@ def _glob_match(relative: str, pattern: str) -> bool:
     return fnmatch.fnmatch(relative, pattern)
 
 
-# Without a repeat, or a choice in a group, there is one way to match at each place
-# in a line, so re is soon done with it.
-_CAN_BE_SLOW = re.compile(r"[*+?{]|\([^|]*\|")
+# Without a repeat, a choice in a group or a group that comes again (\1), there is one
+# way to match at each place in a line. Then re needs a few seconds at most, if the
+# lengths of the pattern and the text multiplied are no more than this.
+_CAN_BE_SLOW = re.compile(r"[*+?{]|\([^|]*\||\\[1-9]")
+_SOON_DONE = 10**9
 
 
 class _LineSearch:
@@ -4427,17 +4430,18 @@ class _LineSearch:
 
     Python's re can't be stopped in the middle of a line, and no other thread of
     Hearth runs until it is done. `(a+)+$` took hours for forty letters, and so
-    does `.*a.*b.*c` for a line of 2 MB (#523). So a pattern that can be slow is
-    matched in a process of its own, which ends itself when time is up. It takes
+    does `.*a.*b.*c` for a line of 2 MB (#523). So a search that can be slow is
+    done in a process of its own, which ends itself when time is up. It takes
     0.1 seconds to start, which most searches do without.
     """
 
     def __init__(self, regex: re.Pattern[str], preview: int) -> None:
         self.regex, self.preview = regex, preview
+        self.can_be_slow = bool(_CAN_BE_SLOW.search(regex.pattern))
         self.out_of_time = False
         self.process: subprocess.Popen[bytes] | None = None
-        if not _CAN_BE_SLOW.search(regex.pattern):
-            return
+
+    def _start(self) -> None:
         # A second more than the walk has, which then ends between two files, as its
         # note says, unless one file alone takes that long.
         seconds = _WALK_SECONDS + 1
@@ -4454,7 +4458,7 @@ class _LineSearch:
             stderr=subprocess.DEVNULL,
             startupinfo=hidden,
         )
-        self._send((regex.pattern, regex.flags, preview, seconds))
+        self._send((self.regex.pattern, self.regex.flags, self.preview, seconds))
 
     def _send(self, value: Any) -> None:
         assert self.process is not None and self.process.stdin is not None
@@ -4463,11 +4467,14 @@ class _LineSearch:
 
     def lines(self, text: str) -> Iterator[tuple[int, str]]:
         """The number of each line that matches, and its first characters."""
-        if self.process is None:
+        soon_done = len(self.regex.pattern) * len(text) <= _SOON_DONE
+        if self.process is None and soon_done and not self.can_be_slow:
             yield from line_search.matching_lines(self.regex, text, self.preview)
             return
-        assert self.process.stdout is not None
         try:
+            if self.process is None:
+                self._start()
+            assert self.process is not None and self.process.stdout is not None
             self._send(text)
             while (found := marshal.load(self.process.stdout)) is not None:
                 if isinstance(found, str):

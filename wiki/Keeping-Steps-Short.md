@@ -268,7 +268,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   or `"True"` for `true`, does not make it a different call. Reading a file once more before editing
   it gets no remark. A `glob` or `grep` that runs out of time each time counts
   too, even when it finds a little more, and the model is told to give a
-  smaller folder (#465).
+  smaller folder (#465). If the pattern was too slow, it is told to do something
+  else, as for other calls (#523).
 - **A call that keeps failing.** Asked for a reminder every weekday, on a
   version that had none that repeat, `bonsai-2:27b` used all 25 steps and
   about 737,000 prompt tokens on `remind` calls that were refused. 24 of the
@@ -304,7 +305,8 @@ Small models waste steps in a few regular ways, and the agent handles each:
   message like one from you that lists them and says to look for something
   different or say it did not find it. When a search of the request was stopped
   before it had looked everywhere, the message says instead to search the one
-  folder that is likely to have it, or to say which folders were searched (#426).
+  folder that is likely to have it, or to say which folders were searched (#426),
+  or to give a simpler pattern if that was too slow (#523).
   After two such messages, a third run of empty searches ends the request with a
   note.
 - **Calls to a server that keep failing.** A model can go on guessing at a

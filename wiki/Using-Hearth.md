@@ -342,7 +342,8 @@ folder itself come first and those in hidden folders last, `AppData` on Windows 
 letters `a` and a `!`, or `.*a.*b.*c` for a line of 2 MB. `grep` stops those after 20
 seconds too, in a file given alone as well, and the result says in which file, so that
 the model gives a simpler pattern (#523). A pattern with a repeat is matched in a
-process of its own, which takes about 0.1 seconds to start.
+process of its own, which takes about 0.1 seconds to start, and so is a long pattern
+in a very large file.
 
 **Commands that are not finished.** A heredoc without its closing `EOF`, or with
 an indented one, ends where the command does, and bash warns about it. It used to

@@ -60,6 +60,7 @@ from hearth.agent import (
     UNFOUND_NOTE,
     UNFOUND_NUDGE_END,
     UNFOUND_NUDGE_END_CUT_SHORT,
+    UNFOUND_NUDGE_END_TOO_SLOW,
     UNREAD_CALL_NOTE,
     UNREAD_CALL_NUDGE,
     WRITTEN_CALL_NOTE,
@@ -2288,6 +2289,31 @@ def test_a_search_that_runs_out_of_time_again_and_again_is_stopped(
     assert all(CUT_SHORT in result for result in results)
     if args["pattern"] != "*.docx":  # the model is given each newer result
         assert len(set(results)) == 4
+
+
+def test_a_smaller_folder_is_not_asked_for_when_the_pattern_was_too_slow(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nor is the model told that searching in another way is no use (#523).
+    def lines(search: Any, text: str) -> list[Any]:
+        search.out_of_time = True
+        return []
+
+    monkeypatch.setattr("hearth.tools._LineSearch.lines", lines)
+    (tmp_path / "a.txt").write_text("a\n")
+    settings.max_steps = 25
+    patterns = ["(a+)+b", "(a+)+c", "(a+)+d", *["(a+)+$"] * 4]
+    model = FakeModel(
+        *(one_call("grep", n, pattern=p, path="a.txt") for n, p in enumerate(patterns))
+    )
+    agent = make_agent(model, settings, tmp_path)
+
+    assert agent.run("where is it?") == REPEAT_NOTE
+
+    first, second = user_messages(agent)[1:]
+    assert first.endswith(f"\n{UNFOUND_NUDGE_END_TOO_SLOW}")
+    assert second == REPEAT_NUDGE
+    assert all(CUT_SHORT in result for result in tool_results(agent))
 
 
 def test_the_model_is_given_the_newer_list_when_it_is_long(

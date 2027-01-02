@@ -69,6 +69,7 @@ from .prompt import TRUNCATED, build_system_prompt, read_project_instructions
 from .tokens import last_tokens, text_tokens
 from .tools import (
     CUT_SHORT,
+    FILES_LEFT,
     PRINTED_UNTIL_THEN,
     OtherComputerError,
     Tool,
@@ -379,6 +380,12 @@ UNFOUND_NUDGE_END_CUT_SHORT = (
     "One search was stopped before every folder was searched, so it may still be "
     "somewhere. If one folder is likely to have it, search that one. If not, say "
     "which folders you searched, and that it may be in another."
+)
+# Or this, when it was the pattern that took too long (#523).
+UNFOUND_NUDGE_END_TOO_SLOW = (
+    "One search was stopped because its pattern was too slow, so it may still be "
+    "there. Search for it with a simpler pattern, such as one word. If you have, "
+    "say what you searched and that you did not find it."
 )
 UNFOUND_NOTE = (
     "(Stopped: the model kept searching and finding nothing. Try asking again "
@@ -1141,15 +1148,17 @@ class Agent:
     # None after a failed call that has a stop of its own (_fail).
     _last_call: str | None = field(default=None, init=False, repr=False)
     _in_a_row: int = field(default=0, init=False, repr=False)
-    # Whether that call was a search that ran out of time, if it worked.
+    # Whether that call was a search that ran out of time with files left, if it
+    # worked.
     _last_cut_short: bool = field(default=False, init=False, repr=False)
     # That call's tool and error, if it failed.
     _last_error: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The searches in a row this turn that found nothing, as the model made
     # them. A failed call in between neither ends the run nor counts.
     _unfound: list[str] = field(default_factory=list, init=False, repr=False)
-    # Whether a search this turn was stopped before it had looked everywhere.
-    _cut_short: bool = field(default=False, init=False, repr=False)
+    # What the message about them ends with: another text once a search this turn was
+    # stopped before it had looked everywhere.
+    _unfound_end: str = field(default=UNFOUND_NUDGE_END, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
     # with its tool, whether the server refused it for how it was written
     # (_MISBUILT), and if it may have run, what the message says of it.
@@ -1424,7 +1433,7 @@ class Agent:
         self._repeats.clear()
         self._last_call, self._in_a_row = None, 0
         self._unfound.clear()
-        self._cut_short = False
+        self._unfound_end = UNFOUND_NUDGE_END
         self._failing.clear()
         self._look_first.clear()
         self._looked.clear()
@@ -1677,7 +1686,7 @@ class Agent:
                             if stuck and self._last_cut_short
                             else REPEAT_NUDGE
                             if stuck
-                            else unfound_nudge(self._unfound, self._cut_short)
+                            else unfound_nudge(self._unfound, self._unfound_end)
                             if lost
                             else self._failing_nudge()
                         )
@@ -2112,7 +2121,10 @@ class Agent:
                 self._untested.clear()
                 if self._test_nudged and not self._tests_asked:
                     self._guard_failing(result)
-        self._cut_short |= was_cut_short(tool, result)
+        if was_cut_short(tool, result, FILES_LEFT):
+            self._unfound_end = UNFOUND_NUDGE_END_CUT_SHORT
+        elif was_cut_short(tool, result):
+            self._unfound_end = UNFOUND_NUDGE_END_TOO_SLOW
         if tool.found_nothing(args, result):
             self._unfound.append(f"{tool.name} {json.dumps(args)}")
         else:
@@ -2370,7 +2382,8 @@ class Agent:
         self._repeats[key], self._last_call, self._in_a_row = repeats, key, in_a_row
         # A call that works now and then is not one that keeps failing.
         self._failed_times.pop(key, None)
-        self._last_cut_short, self._last_error = cut_short, None
+        self._last_cut_short = was_cut_short(tool, result, FILES_LEFT)
+        self._last_error = None
         if earlier is not None and same and in_a_row:
             earlier[0].append(message)
             return SAME_AS_ABOVE if len(result) > COMPACT_OVER else result
@@ -2851,16 +2864,15 @@ def _assistant_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
-def was_cut_short(tool: Tool, result: str) -> bool:
+def was_cut_short(tool: Tool, result: str, note: str = CUT_SHORT) -> bool:
     """Whether a glob or grep ran out of time, as the last line of its result says."""
     last_line = result.rpartition("\n")[2]
-    return tool.name in ("glob", "grep") and last_line.startswith(CUT_SHORT)
+    return tool.name in ("glob", "grep") and last_line.startswith(note)
 
 
-def unfound_nudge(searches: list[str], cut_short: bool = False) -> str:
+def unfound_nudge(searches: list[str], end: str = UNFOUND_NUDGE_END) -> str:
     """The message sent when searches in a row have found nothing."""
     listing = "\n".join(f"- {search}" for search in searches)
-    end = UNFOUND_NUDGE_END_CUT_SHORT if cut_short else UNFOUND_NUDGE_END
     return f"Your last {len(searches)} searches found nothing:\n{listing}\n{end}"
 
 
