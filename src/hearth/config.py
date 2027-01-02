@@ -151,9 +151,9 @@ class Settings:
             )
             settings.context_budget_set = True
         if thinking := env.get("HEARTH_THINKING"):
-            settings.thinking = thinking.strip().lower() not in OFF
+            settings.thinking = parse_switch("HEARTH_THINKING", thinking)
         if save := env.get("HEARTH_SAVE_SESSIONS"):
-            settings.save_sessions = save.strip().lower() not in OFF
+            settings.save_sessions = parse_switch("HEARTH_SAVE_SESSIONS", save)
         if combat := env.get("HEARTH_COMBAT"):
             # Only for a word that means on: a mistake should not swear at anyone.
             settings.combat = combat.strip().lower() in ON
@@ -164,6 +164,18 @@ class Settings:
         if timeout := env.get("HEARTH_REQUEST_TIMEOUT"):
             settings.request_timeout = parse_request_timeout(timeout)
         return settings
+
+
+def parse_switch(name: str, value: str) -> bool:
+    """A setting that is on or off, refused at start-up for any other word (#512)."""
+    word = value.strip().lower()
+    if word in ON:
+        return True
+    if word in OFF:
+        return False
+    raise ValueError(
+        f"{name}={value!r}: give on or off (also 1/0, true/false or yes/no)"
+    )
 
 
 def parse_temperature(value: str) -> float:
