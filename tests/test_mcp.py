@@ -3945,7 +3945,7 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
     # It went on to say that the server had refused the call, and to change the
     # arguments, which would send a second message (#517). Nor will the same call
     # run after a look (#564).
-    host = Unsure(*[CallError(LATE, may_have_run=True)] * 3)
+    host, ui = Unsure(*[CallError(LATE, may_have_run=True)] * 3), BenchUI()
     others = [("mail_send_email", {"body": f"Yes {n}."}) for n in range(3)]
 
     class Down(Model):
@@ -3968,6 +3968,7 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
         settings,
         PermissionPolicy("auto"),
         tmp_path,
+        ui=ui,
         mcp=FakeBridge(
             [
                 McpTool(host, "mail", "send_email", "", {}),
@@ -4000,6 +4001,8 @@ def test_all_that_follows_a_call_that_may_have_run_agrees_with_it(
         told, looked, waits, REPEATED_UNSURE, told, same, REPEATED_UNSURE, told,
         no_look, REPEATED_UNSURE,
     ]  # fmt: skip
+    kinds = ["tool-error", "tool-error", "repeated", "tool-error", "look-first"]
+    assert [failed["kind"] for failed in ui.failures] == [*kinds, "repeated"]
 
 
 @pytest.mark.parametrize("reads", [True, False])
@@ -4085,7 +4088,8 @@ def test_a_call_not_run_again_holds_nothing_back(
 def test_a_call_that_failed_for_certain_runs_again_until_it_may_have_run(
     settings: Settings, tmp_path: Path
 ) -> None:
-    host = Unsure(ToolError("no such address"), CallError(LATE, True))
+    refused = ToolError("no such address")
+    host = Unsure(refused, refused, CallError(LATE, True))
     agent = Agent(
         Model(*[making(SEND)] * 6, Completion("It was sent.")),
         settings,
@@ -4096,12 +4100,16 @@ def test_a_call_that_failed_for_certain_runs_again_until_it_may_have_run(
     agent.run("Tell Ben yes.")
     assert results(agent) == [
         "Error: no such address",
+        f"Error: no such address\n{REPEATED_FAILURE}",
         f"Error: {LATE}. {MAY_HAVE_RUN}",
-        *[REPEATED_UNSURE] * 4,
+        *[REPEATED_UNSURE] * 3,
     ]
-    # The word after each three of them lists it once as one that may have run (#563).
+    # The word after each three of them says so of each (#563).
     marks = [re.findall(r" \((.+)\)\n", word) for word in said(agent)[1:]]
-    assert marks == [["failed", "may have run"], ["may have run"]]
+    assert marks == [
+        ["failed", "failed", "may have run"],
+        ["may have run, not run again"] * 3,
+    ]
 
 
 CHECK_FIRST = "1 call to mail_send_email may have run: check first."

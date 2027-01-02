@@ -1138,10 +1138,10 @@ class Agent:
     _cut_short: bool = field(default=False, init=False, repr=False)
     # The calls in a row this turn to MCP servers' tools that failed, each
     # with its tool, whether the server refused it for how it was written
-    # (_MISBUILT), and whether it may have run, then or when it was made before.
+    # (_MISBUILT), and if it may have run, what the message says of it.
     # A call that works, to any tool, starts the count again; a failed call to
     # one of Hearth's own tools neither ends it nor counts.
-    _failing: list[tuple[McpTool, str, bool, bool]] = field(
+    _failing: list[tuple[McpTool, str, bool, str]] = field(
         default_factory=list, init=False, repr=False
     )
     # The servers that refused a call that acts this turn and have a tool
@@ -1760,8 +1760,7 @@ class Agent:
     def _closing_note(self, note: str) -> str:
         """A note that ends the turn and says to ask again. If calls of the turn may
         have run, its second sentence says how many, to which tools, and to check
-        first: also when the model has looked, as Hearth does not know what it saw.
-        None of them was made twice."""
+        first: also when the model has looked, as Hearth does not know what it saw."""
         unsure = Counter(
             call.split()[0]
             for call, said in self._failed_calls.items()
@@ -2394,8 +2393,7 @@ class Agent:
         ]
         if unsure:
             calls = [
-                f"{text} ({'may have run' if maybe else 'failed'})"
-                for _, text, _, maybe in self._failing
+                f"{text} ({maybe or 'failed'})" for _, text, _, maybe in self._failing
             ]
             return unsure_nudge(calls, servers, readers)
         calls = [text for _, text, _, _ in self._failing]
@@ -2551,8 +2549,10 @@ class Agent:
         if isinstance(tool, McpTool):
             text = f"{tool.name} {tool.summary(call.arguments)}"
             misbuilt = bool(_MISBUILT.search(result))
-            may_have_run = self._failed_calls[key] == REPEATED_UNSURE
-            self._failing.append((tool, text, misbuilt, may_have_run))
+            maybe = "may have run" if unsure else ""
+            if kind == "repeated":
+                maybe = "may have run, not run again"
+            self._failing.append((tool, text, misbuilt, maybe))
         # Is it the last call again, failing in the same way? That is told by
         # the kind of failure, not the error's words: the error for a reminder
         # there is none of lists the others with the minutes left, so it changes
@@ -2860,11 +2860,10 @@ def failing_nudge(calls: list[str], servers: list[str], readers: list[str]) -> s
 
 
 def unsure_nudge(calls: list[str], servers: list[str], readers: list[str]) -> str:
-    """The message sent instead when some of those calls may have run: made again, or
-    with other arguments, one may send a second message (#563). A call made again is
-    listed once, as it did not run again (#564). No model has been run with these
+    """The message sent instead when some of those calls may have run: with other
+    arguments, one may send a second message (#563). No model has been run with these
     words."""
-    listing = "\n".join(f"- {call}" for call in dict.fromkeys(calls))
+    listing = "\n".join(f"- {call}" for call in calls)
     look = " or ".join(readers[:READERS_NAMED])
     look = look or "a tool that only reads, if there is one"
     return (

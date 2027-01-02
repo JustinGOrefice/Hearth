@@ -350,13 +350,13 @@ Small models waste steps in a few regular ways, and the agent handles each:
   shows, and is told that its own call did not run. On screen the look is
   a step of its own, after the call that did not run (#339).
   Calls that act run again from the model's next reply, the first to see
-  the look, but not the same call as one that
-  [may have run](MCP-Servers#using-them): with the look, the model is told to
-  check whether it did (#564).
-  One written in the same reply as a look, Hearth's or the
+  the look. One written in the same reply as a look, Hearth's or the
   model's own, does not run either, and the model is told it was written
   before the look. Hearth's look and those calls neither end nor count in
   a run of failed calls, and a server with no `read_only` tool gets none.
+  The exact same call as one that [may have run](MCP-Servers#using-them)
+  does not run after the look either, and the model is told to check
+  whether it did (#564).
   With several `read_only` tools, Hearth looks with one that fits the refused
   call: its name shares a word with the refused tool's, not counting the first
   word (`update-calendar-event` and `get-calendar-view`). Where that does not
