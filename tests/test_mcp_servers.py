@@ -2757,8 +2757,9 @@ def test_a_result_of_the_wrong_shape_is_told_by_what_does_not_fit(
         (200, "text/send-it-again", "",
          "t gave no result: the answer was not of a type that MCP uses", True),
         (200, "text/event-stream", "data: " + "x" * 2**20,
-         "t gave no result: the answer was too large, or not a proper event stream",
-         True),
+         "t gave no result: the answer was too large", True),
+        (200, "text/event-stream-send-it-again", "",
+         "t gave no result: the answer was not a proper event stream", True),
         (403, "text/html", "", "Server returned an error response", False),
         (307, "text/html", "", f"t gave no result: {ANOTHER_ADDRESS}", False),
     ],
@@ -3085,6 +3086,39 @@ def test_a_servers_own_error_is_passed_on_as_it_is(home: Path) -> None:
                 bridge.call_tool("t", "echo", {"say": say})
             assert str(failed.value) == say
         state.client = None
+
+
+@pytest.mark.parametrize(
+    ("entry", "code", "text"),
+    [
+        ({"url": "http://h/mcp"}, -32000, "Unexpected content type: text/csv"),
+        ({"url": "http://h/mcp"}, -32600, "No: Unexpected content type: text/csv"),
+        ({"url": "http://h/mcp"}, -32700, "Server response contains undecodable text"),
+        ({"command": "x"}, -32600, "Unexpected content type: text/csv"),
+    ],
+)
+def test_a_servers_own_error_is_not_taken_for_one_of_the_sdks(
+    home: Path, entry: dict[str, Any], code: int, text: str
+) -> None:
+    # The SDK has each of its own with one code, and for one kind of server (#567).
+    class Refuses:
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> Any:
+            went_out()
+            raise mcp_client.MCPError(code=code, message=text)
+
+        async def list_tools(self, cache_mode: str) -> None:
+            """It is still running."""
+
+    server = parse_server("t", entry, {})
+    state = mcp_client.ServerState(server)
+    with McpBridge(McpConfig([server]), home) as bridge:
+        state.client, state.status = Refuses(), "running"  # type: ignore[assignment]
+        bridge.servers["t"] = state
+        with pytest.raises(ToolError) as failed:
+            bridge.call_tool("t", "echo", {})
+        state.client = None
+    assert type(failed.value) is ToolError
+    assert str(failed.value) == text
 
 
 def logged(home: Path, servers: dict[str, Any], env: dict[str, str], *said: str) -> str:

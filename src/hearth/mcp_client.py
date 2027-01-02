@@ -912,7 +912,7 @@ class McpBridge:
                 # In the SDK's words: the answer did not come, as when a proxy
                 # waits for less time than Hearth does.
                 raise CallError(str(exc), call.may_have_run) from None
-            if call.may_have_run and (why := _not_usable(exc)):
+            if call.may_have_run and (why := _not_usable(exc, state.config)):
                 raise CallError(
                     f"{state.config.name} gave no result: {why}", may_have_run=True
                 ) from None
@@ -1339,26 +1339,34 @@ _OTHER_ISSUER = "Authorization server metadata issuer mismatch: "
 _ANSWER_ERRORS = re.compile(
     r"Failed to parse (JSON response|SSE message): \d+ validation errors? for "
 )
-# How the SDK's errors begin for any other answer to a call that it could not use, and
-# what to say in their place: some go on in the server's words.
+# How the SDK's errors begin, by their code, for any other answer to a call that it
+# could not use, and what to say in their place: some go on in the server's words.
 _NOT_USABLE = {
-    "server answered a request with 202 Accepted": "it sent no answer (HTTP 202)",
-    "Unexpected content type: text/html": "the answer was a web page, as from a proxy "
-    "or a sign-in",
-    "Unexpected content type: ": "the answer was not of a type that MCP uses",
-    "SSE stream failed: ": "the answer was too large, or not a proper event stream",
-    "Server response contains undecodable text": "the answer has text that cannot be "
-    "read",
+    mcp_types.INVALID_REQUEST: {
+        "server answered a request with 202 Accepted": "it sent no answer (HTTP 202)",
+        "Unexpected content type: text/html": "the answer was a web page, as from a "
+        "proxy or a sign-in",
+        "Unexpected content type: ": "the answer was not of a type that MCP uses",
+    },
+    mcp_types.CONNECTION_CLOSED: {
+        "SSE stream failed: Server-sent event exceeded": "the answer was too large",
+        "SSE stream failed: ": "the answer was not a proper event stream",
+    },
+    mcp_types.PARSE_ERROR: {
+        "Server response contains undecodable text": "the answer has text that cannot "
+        "be read",
+    },
 }
 
 
-def _not_usable(exc: MCPError) -> str:
+def _not_usable(exc: MCPError, config: ServerConfig) -> str:
     """What to say of an answer to a call that the SDK could not use, or "" for any
     other error: one in words not known here counts as the server's own."""
-    if exc.code not in (*_SDK_CODES, mcp_types.CONNECTION_CLOSED):
+    # The last is for a program's answer, and the others are for one from the web.
+    if bool(config.command) != (exc.code == mcp_types.PARSE_ERROR):
         return ""
-    text = str(exc)
-    return next((why for said, why in _NOT_USABLE.items() if text.startswith(said)), "")
+    known = _NOT_USABLE.get(exc.code, {})
+    return next((why for said, why in known.items() if str(exc).startswith(said)), "")
 
 
 def _in_own_words(text: str, config: ServerConfig) -> str:
