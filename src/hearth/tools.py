@@ -18,6 +18,7 @@ import io
 import itertools
 import json
 import locale
+import marshal
 import math
 import ntpath
 import os
@@ -47,7 +48,7 @@ from urllib.parse import unquote
 
 import httpx
 
-from . import memory, reminders
+from . import line_search, memory, reminders
 from .computers import computer_named, other_computer, out_of_share
 from .config import encode_text, normalize_search_url, without_controls
 from .documents import FORMATS as DOCUMENT_FORMATS
@@ -4061,7 +4062,7 @@ def _is_hidden(folder: Path) -> bool:
 # home folder can hold hundreds of thousands of files, which took minutes.
 _WALK_SECONDS = 20
 CUT_SHORT = f"Not complete: stopped after {_WALK_SECONDS} seconds"
-_CUT_SHORT_SHOWN = f"{CUT_SHORT}, before every file was looked at."
+_FOR_THE_MODEL = " What is not shown here"  # from here on the user does not see it
 
 
 class _Walk:
@@ -4088,8 +4089,8 @@ class _Walk:
 
     def leave_out(self) -> None:
         self.note = (
-            f"{_CUT_SHORT_SHOWN} What is not shown here may still exist. To search "
-            "the rest, give a smaller folder as path."
+            f"{CUT_SHORT}, before every file was looked at.{_FOR_THE_MODEL} may still "
+            "exist. To search the rest, give a smaller folder as path."
         )
 
 
@@ -4416,6 +4417,73 @@ def _glob_match(relative: str, pattern: str) -> bool:
     return fnmatch.fnmatch(relative, pattern)
 
 
+# Without a repeat, or a choice in a group, there is one way to match at each place
+# in a line, so re is soon done with it.
+_CAN_BE_SLOW = re.compile(r"[*+?{]|\([^|]*\|")
+
+
+class _LineSearch:
+    """The lines of one text after another that match a pattern, for 20 seconds.
+
+    Python's re can't be stopped in the middle of a line, and no other thread of
+    Hearth runs until it is done. `(a+)+$` took hours for forty letters, and so
+    does `.*a.*b.*c` for a line of 2 MB (#523). So a pattern that can be slow is
+    matched in a process of its own, which ends itself when time is up. It takes
+    0.1 seconds to start, which most searches do without.
+    """
+
+    def __init__(self, regex: re.Pattern[str], preview: int) -> None:
+        self.regex, self.preview = regex, preview
+        self.out_of_time = False
+        self.process: subprocess.Popen[bytes] | None = None
+        if not _CAN_BE_SLOW.search(regex.pattern):
+            return
+        # A second more than the walk has, which then ends between two files, as its
+        # note says, unless one file alone takes that long.
+        seconds = _WALK_SECONDS + 1
+        self.until = time.monotonic() + seconds
+        hidden = None
+        if sys.platform == "win32":  # the window it gets if Hearth has none
+            hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW)
+        self.process = subprocess.Popen(
+            # With nothing to import from but Python's own modules.
+            [sys.executable, "-I", "-S", line_search.__file__],
+            cwd=Path(sys.executable).parent,  # not the project's folder
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            startupinfo=hidden,
+        )
+        self._send((regex.pattern, regex.flags, preview, seconds))
+
+    def _send(self, value: Any) -> None:
+        assert self.process is not None and self.process.stdin is not None
+        marshal.dump(value, self.process.stdin)
+        self.process.stdin.flush()
+
+    def lines(self, text: str) -> Iterator[tuple[int, str]]:
+        """The number of each line that matches, and its first characters."""
+        if self.process is None:
+            yield from line_search.matching_lines(self.regex, text, self.preview)
+            return
+        assert self.process.stdout is not None
+        try:
+            self._send(text)
+            while (found := marshal.load(self.process.stdout)) is not None:
+                if isinstance(found, str):
+                    raise ToolError(found)
+                yield found
+        except (OSError, EOFError) as exc:  # the process has ended
+            if time.monotonic() < self.until:
+                raise ToolError("the search ended before it was done") from exc
+            self.out_of_time = True
+
+    def close(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+            self.process.communicate()
+
+
 class GrepTool(Tool):
     name = "grep"
     description = "Search file contents with a regular expression."
@@ -4456,6 +4524,12 @@ class GrepTool(Tool):
             )
         except re.error as exc:
             raise ToolError(f"invalid regular expression: {exc}") from exc
+        with contextlib.closing(_LineSearch(regex, self.line_preview)) as search:
+            return self._search(args, ctx, search)
+
+    def _search(
+        self, args: dict[str, Any], ctx: ToolContext, search: _LineSearch
+    ) -> str:
         root = ctx.resolve(str(args.get("path") or "."))
         if not root.exists():
             raise ctx.missing("file or folder", root)
@@ -4488,14 +4562,9 @@ class GrepTool(Tool):
             if isinstance(read, _Unread):
                 unsearched.setdefault(self._why(read, file), []).append(name)
                 continue
-            searched += 1
             used = left_out = 0
-            # As in a file opened as text, a line ends at \n, \r\n or \r.
-            lines = io.StringIO(read[0], newline=None)
-            for number, line in enumerate(lines, start=1):
-                if not regex.search(line):
-                    continue
-                entry = f"{name}:{number}: {line.strip()[: self.line_preview]}"
+            for number, line in search.lines(read[0]):
+                entry = f"{name}:{number}: {line}"
                 if left_out or (used and used + len(entry) > share):
                     left_out += 1
                     continue
@@ -4511,6 +4580,14 @@ class GrepTool(Tool):
                     f"{name}: ... {left_out} more matching lines in this file"
                 )
                 size += len(results[-1]) + 1
+            if search.out_of_time:
+                walk.note = (
+                    f"{CUT_SHORT}, in {name}, where this pattern is too slow."
+                    f"{_FOR_THE_MODEL} may still exist. To search the rest, give a "
+                    "simpler pattern, with fewer * and +."
+                )
+                break
+            searched += 1
         left = []
         for (why, instead), names in unsearched.items():
             # A photo beside the files that were searched is no news.
@@ -4526,7 +4603,7 @@ class GrepTool(Tool):
         nothing = f"{NO_MATCHES}{searched} file{'' if searched == 1 else 's'}."
         if (
             not args.get("ignore_case")
-            and regex.pattern.lower() != regex.pattern.upper()
+            and search.regex.pattern.lower() != search.regex.pattern.upper()
         ):
             nothing += (
                 " The search is case-sensitive; set ignore_case to match other "
@@ -5619,7 +5696,11 @@ def shown_lines(tool: str, lines: list[str]) -> list[str]:
     if tool in (RememberTool.name, ForgetTool.name):
         shown += [line for line in lines[1:] if line.startswith(FORGOT)]
     elif tool in (GlobTool.name, GrepTool.name):
-        shown += [_CUT_SHORT_SHOWN for line in lines[1:] if line.startswith(CUT_SHORT)]
+        shown += [
+            line.partition(_FOR_THE_MODEL)[0]
+            for line in lines[1:]
+            if line.startswith(CUT_SHORT)
+        ]
     elif tool == RemindTool.name:
         shown += [line for line in lines[1:] if line == WHERE_IT_SHOWS]
     return shown

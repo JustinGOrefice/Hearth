@@ -7,6 +7,7 @@ src/hearth/
 ├── llm.py           # Lemonade and Ollama streaming clients, NPU stream fixes
 ├── serve.py         # hearth serve: OpenAI-compatible server for editors
 ├── tools.py         # bash, files, glob, grep, web_fetch, web_search, todos, memory, reminders
+├── line_search.py   # the lines that match a pattern, for grep, in a process that can be stopped
 ├── documents.py     # the text of PDF, Word, Excel and PowerPoint files, for read_file
 ├── images.py        # images attached to a message, for models that read them
 ├── permissions.py   # ask / auto / readonly policy
