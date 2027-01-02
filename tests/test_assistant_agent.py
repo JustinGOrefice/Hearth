@@ -1768,7 +1768,7 @@ def test_the_same_call_that_keeps_failing_ends_the_turn(
     # the first two does not start the count again (#404).
     assert asked == [when, "at standup", when, when, when]
     assert agent.last_stats.steps == 5
-    assert user_messages(agent) == [request, FAILED_REPEAT_NUDGE]
+    assert user_messages(agent) == [request, FAILED_REPEAT_NUDGE.format(tool="remind")]
     assert [m["role"] for m in model.requests[4][-2:]] == ["tool", "user"]
     assert agent.last_stats.nudges == 1
     assert note.startswith(
@@ -1793,10 +1793,14 @@ def test_a_model_that_heeds_the_word_about_its_failing_call_goes_on(
 
     assert agent.run("read my todo").startswith("There is no todo.txt.")
 
-    assert user_messages(agent) == ["read my todo", FAILED_REPEAT_NUDGE]
+    nudge = FAILED_REPEAT_NUDGE.format(tool="read_file")
+    assert user_messages(agent) == ["read my todo", nudge]
     assert agent.last_stats.nudges == 1
     # Not a request of the user's, for the turns counted and the ones trimmed.
-    assert not is_turn_start({"role": "user", "content": FAILED_REPEAT_NUDGE})
+    assert not is_turn_start({"role": "user", "content": nudge})
+    # Nor as a conversation saved before it named the tool has it.
+    unnamed = nudge.replace("read_file ", "")
+    assert not is_turn_start({"role": "user", "content": unnamed})
     # Told in the middle of a job that it may finish, a model tends to.
     assert "final answer" not in FAILED_REPEAT_NUDGE
 
@@ -1833,7 +1837,7 @@ def test_a_call_that_keeps_failing_is_stopped_whatever_the_failure(
     assert f"The last error: {error}" in note
     assert "already made" not in note  # REPEATED_FAILURE is for the model
     assert agent.last_stats.steps == 4
-    assert user_messages(agent) == ["go", FAILED_REPEAT_NUDGE]
+    assert user_messages(agent) == ["go", FAILED_REPEAT_NUDGE.format(tool=failing.name)]
 
 
 def test_a_tool_that_crashes_on_the_same_call_is_stopped_too(
@@ -1920,7 +1924,8 @@ def test_calls_that_fail_in_turn_are_stopped(
     assert "same read_file call" in agent.run("read them")
     assert agent.last_stats.steps == 7
     assert agent.last_stats.nudges == MAX_NUDGES
-    assert user_messages(agent)[1:] == [FAILED_REPEAT_NUDGE] * 2
+    nudge = FAILED_REPEAT_NUDGE.format(tool="read_file")
+    assert user_messages(agent)[1:] == [nudge] * 2
 
     # A failing edit, with a read that works between each time.
     model = FakeModel(
@@ -1930,8 +1935,76 @@ def test_calls_that_fail_in_turn_are_stopped(
     note = agent.run("set the limit to 5")
     assert note.startswith("(Stopped: the model kept making the same edit_file call")
     assert agent.last_stats.steps == 7
-    assert user_messages(agent)[1:] == [FAILED_REPEAT_NUDGE]
+    assert user_messages(agent)[1:] == [FAILED_REPEAT_NUDGE.format(tool="edit_file")]
     assert (tmp_path / "a.py").read_text() == "LIMIT = 10\n"
+
+
+EDIT = call("edit_file", path="a.py", old_text="limit: 10", new_text="5")
+GONE = call("read_file", path="gone.py")
+READ = call("read_file", path="a.py")
+NOTES = call("write_file", path="notes.txt", content="The limit is 10.")
+
+
+@pytest.mark.parametrize(
+    ("replies", "steps", "told"),
+    [
+        ([[EDIT, READ]], 4, ["edit_file"]),
+        ([[READ, EDIT, NOTES]], 4, ["edit_file"]),
+        ([[GONE, EDIT, READ]], 4, ["read_file"]),
+        ([[EDIT, EDIT, EDIT, EDIT, READ]], 2, ["edit_file"]),
+        ([[EDIT, READ], [NOTES]], 7, ["edit_file"]),
+        ([[EDIT, READ], [GONE, READ]], 7, ["edit_file", "read_file"]),
+        # The fourth reply ends with the third failure of another call.
+        ([[EDIT], *[[EDIT, GONE]] * 3], 4, ["edit_file"]),
+        ([[EDIT, call("grep", pattern="stripe")]], 4, ["edit_file"]),
+    ],
+)
+def test_a_failing_call_is_stopped_wherever_it_stands_in_the_reply(
+    replies: list[list[ToolCall]],
+    steps: int,
+    told: list[str],
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    # Only the last call of a reply counted, so one that worked after the failing
+    # one hid it, and the same reply came until the step limit (#514).
+    (tmp_path / "a.py").write_text("LIMIT = 10\n")
+    settings.max_steps = 25
+    model = FakeModel(*(Completion("", tool_calls=calls) for calls in replies * 25))
+    agent = make_agent(model, settings, tmp_path)
+
+    note = agent.run("set the limit to 5")
+
+    # Each time, the first one told of is the first to fail once more.
+    assert note.startswith(f"(Stopped: the model kept making the same {told[0]} call")
+    assert agent.last_stats.steps == steps
+    nudges = [FAILED_REPEAT_NUDGE.format(tool=name) for name in told]
+    assert user_messages(agent)[1:] == nudges
+
+
+def test_a_call_that_works_or_fails_in_another_way_starts_its_count_again(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    busy, broken = ToolError("the disk is busy"), RuntimeError("broken")
+    # The third reply has the third failure, and then the call works.
+    outcomes = [busy, busy, busy, None, busy, busy, *[broken] * 4]
+
+    def run(self: ReadFileTool, args: dict[str, Any], ctx: ToolContext) -> str:
+        if error := outcomes.pop(0):
+            raise error
+        return "LIMIT = 10"
+
+    monkeypatch.setattr(ReadFileTool, "run", run)
+    settings.max_steps = 25
+    replies = [[READ, NOTES]] * 25
+    replies[2] = [READ, READ, NOTES]
+    model = FakeModel(*(Completion("", tool_calls=calls) for calls in replies))
+    agent = make_agent(model, settings, tmp_path)
+    note = agent.run("what is the limit?")
+    assert "The last error: RuntimeError: broken" in note
+    assert agent.last_stats.steps == 9
+    assert [m["role"] for m in model.requests[8][-2:]] == ["tool", "user"]
+    assert agent.last_stats.nudges == 1
 
 
 def test_a_failing_command_is_a_result_and_may_be_run_again_after_an_edit(
@@ -2053,7 +2126,11 @@ def test_a_call_that_worked_and_then_failed_is_not_one_in_a_row(
 
 
 @pytest.mark.parametrize(
-    ("path", "nudge"), [("nope.txt", FAILED_REPEAT_NUDGE), ("a.txt", REPEAT_NUDGE)]
+    ("path", "nudge"),
+    [
+        ("nope.txt", FAILED_REPEAT_NUDGE.format(tool="read_file")),
+        ("a.txt", REPEAT_NUDGE),
+    ],
 )
 def test_a_call_repeated_within_one_reply_is_told_before_it_is_stopped(
     path: str, nudge: str, settings: Settings, tmp_path: Path
@@ -2097,7 +2174,7 @@ def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
     agent = make_agent(model, settings, tmp_path)
     assert agent.run("where do we call Stripe?") == "It is not there."
     first, second = user_messages(agent)[1:]
-    assert first == FAILED_REPEAT_NUDGE
+    assert first == FAILED_REPEAT_NUDGE.format(tool="read_file")
     assert second.startswith("Your last 3 searches found nothing:\n")
 
 
