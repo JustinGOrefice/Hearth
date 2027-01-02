@@ -407,18 +407,53 @@ def test_a_call_that_could_not_be_read_is_not_passed_on(
 
 @pytest.mark.parametrize("stream", [True, False])
 def test_a_call_beside_one_that_could_not_be_read_is_passed_on(serve, stream) -> None:
-    # As Hearth's own agent runs it; the note tells the model of the other.
+    # As Hearth's own agent runs it; the notes tell the model of the others.
     good = '<tool_call>{"name": "run_tests", "arguments": {"watch": true}}</tool_call>'
-    both = sse(
-        delta(content=f"I'll run both.{UNREAD_CALL}{good}"),
+    three = sse(
+        delta(content=f"I'll run all.{UNREAD_CALL}{good}{UNREAD_CALL}"),
         delta(finish_reason="stop"),
         "[DONE]",
     )
-    response = ask(serve(lemonade(both)), stream=stream, tools=[RUN_TESTS])
+    response = ask(serve(lemonade(three)), stream=stream, tools=[RUN_TESTS])
     text, (call,), finish = sent(response, stream)
-    assert text == f"I'll run both.\n\n{UNREAD_NOTE}"
+    assert text == f"I'll run all.\n\n{UNREAD_NOTE}\n\n{UNREAD_NOTE}"
     assert call["function"] == {"name": "run_tests", "arguments": '{"watch": true}'}
     assert finish == "tool_calls"
+    if stream:  # the call comes last, before the finish_reason and [DONE]
+        assert "tool_calls" in events(response)[-3]["choices"][0]["delta"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("arguments", ["null", " "])
+def test_a_call_with_null_for_its_arguments_is_passed_on(
+    serve, arguments: str, stream: bool
+) -> None:
+    reply = sse(structured_call(arguments), delta(finish_reason="tool_calls"), "[DONE]")
+    response = ask(serve(lemonade(reply)), stream=stream, tools=[RUN_TESTS])
+    text, (call,), finish = sent(response, stream)
+    assert call["function"] == {"name": "run_tests", "arguments": arguments}
+    assert not text and finish == "tool_calls"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("finish", "note"),
+    [
+        (
+            "stop",
+            "(Hearth could not read this as a tool call, so nothing was run: `all()`.)",
+        ),
+        ("length", ""),
+    ],
+)
+def test_a_tool_call_block_without_a_call_gets_a_note(
+    serve, finish: str, note: str, stream: bool
+) -> None:
+    # The reply was empty, and ended with "stop".
+    block = delta(content="<tool_call>all()</tool_call>")
+    client = serve(lemonade(sse(block, delta(finish_reason=finish), "[DONE]")))
+    response = ask(client, stream=stream, tools=[RUN_TESTS])
+    assert sent(response, stream) == (note, [], finish)
 
 
 def test_the_note_on_a_call_follows_thinking_that_never_closes(serve) -> None:

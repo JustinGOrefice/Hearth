@@ -184,24 +184,36 @@ def _is_text_part(part: Any) -> bool:
 
 
 def leave_out_unread_calls(completion: Completion) -> str:
-    """Leave out each call that Hearth could not read, and return a note on them.
+    """Leave out each call that Hearth could not read, and return a note on it.
 
     An editor would run a call that the token limit cut short with what there
     is of its arguments, and write the first part of a file over the whole of
     it. Without the call the reply ends as "length", which says what happened.
 
-    It would run any other with no arguments. Those the model wrote are not
+    It would run most others with no arguments. Those the model wrote are not
     passed on either: VS Code 1.151.1 takes what is not JSON as ``{}`` (#504).
     The note says that the call was not run and why, to the user and, as the
     editor sends the reply back with its next request, to the model.
     """
-    unread = [c for c in completion.tool_calls if c.parse_error and not c.cut_off]
-    completion.tool_calls = [c for c in completion.tool_calls if not c.parse_error]
-    return "\n\n".join(
+    whole = [c for c in completion.tool_calls if not c.cut_off]
+    unread = [
+        c
+        for c in whole
+        # A structured call with null or nothing for its arguments has none.
+        if c.parse_error and c.raw_arguments.strip() not in ("null", "")
+    ]
+    completion.tool_calls = [c for c in whole if c not in unread]
+    notes = [
         f"(The call to {_code(call.name, 100)} was not run, as Hearth could not "
         f"read it: {_code(call.parse_error or '', 300)}.)"
         for call in unread
-    )
+    ]
+    if completion.unread_call and finish_reason(completion) != "length":
+        text = _code(completion.unread_call, 300)
+        notes.append(
+            f"(Hearth could not read this as a tool call, so nothing was run: {text}.)"
+        )
+    return "\n\n".join(notes)
 
 
 def finish_reason(completion: Completion) -> str:
