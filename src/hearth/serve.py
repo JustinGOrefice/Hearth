@@ -183,15 +183,37 @@ def _is_text_part(part: Any) -> bool:
     )
 
 
-def without_cut_off_calls(completion: Completion) -> Completion:
-    """Leave out a call that the token limit cut short.
+def leave_out_unread_calls(completion: Completion) -> str:
+    """Leave out each call that Hearth could not read, and return a note on it.
 
-    An editor would run it with what there is of its arguments, and write
-    the first part of a file over the whole of it. Without the call the
-    reply ends as "length", which says what happened.
+    An editor would run a call that the token limit cut short with what there
+    is of its arguments, and write the first part of a file over the whole of
+    it. Without the call the reply ends as "length", which says what happened.
+
+    It would run most others with no arguments. Those the model wrote are not
+    passed on either: VS Code 1.151.1 takes what is not JSON as ``{}`` (#504).
+    The note says that the call was not run and why, to the user and, as the
+    editor sends the reply back with its next request, to the model.
     """
-    completion.tool_calls = [c for c in completion.tool_calls if not c.cut_off]
-    return completion
+    whole = [c for c in completion.tool_calls if not c.cut_off]
+    unread = [
+        c
+        for c in whole
+        # A structured call with null or nothing for its arguments has none.
+        if c.parse_error and c.raw_arguments.strip() not in ("null", "")
+    ]
+    completion.tool_calls = [c for c in whole if c not in unread]
+    notes = [
+        f"(The call to {_code(call.name, 100)} was not run, as Hearth could not "
+        f"read it: {_code(call.parse_error or '', 300)}.)"
+        for call in unread
+    ]
+    if completion.unread_call and finish_reason(completion) != "length":
+        text = _code(completion.unread_call, 300)
+        notes.append(
+            f"(Hearth could not read this as a tool call, so nothing was run: {text}.)"
+        )
+    return "\n\n".join(notes)
 
 
 def finish_reason(completion: Completion) -> str:
@@ -199,6 +221,8 @@ def finish_reason(completion: Completion) -> str:
         return "tool_calls"  # the NPU backend reports "stop" for these
     if completion.finish_reason == REPETITION:
         return "length"  # cut off, which is what "length" tells a client
+    if completion.finish_reason == "tool_calls":
+        return "stop"  # none of its calls could be read
     return completion.finish_reason or "stop"
 
 
@@ -274,12 +298,16 @@ class ChunkStream:
             self._answering = True
         self._delta({"content": text})
 
-    def finish(self, completion: Completion, include_usage: bool) -> None:
-        """Send the tool calls, why the reply ended and the token counts."""
+    def finish(
+        self, completion: Completion, include_usage: bool, note: str = ""
+    ) -> None:
+        """Send the note, the tool calls, why the reply ended and the token counts."""
         if not self._answering and completion.content:
             # None of the reply streamed as its answer, as when thinking never
             # reached </think>: send it now, so that the reply is not empty.
             self.text(completion.content)
+        if note:
+            self.text(f"\n\n{note}")
         for index, call in enumerate(completion.tool_calls):
             self._delta({"tool_calls": [{"index": index, **call.to_message()}]})
         self._delta({}, finish_reason(completion))
@@ -1075,23 +1103,22 @@ class _Handler(BaseHTTPRequestHandler):
                 stream.reasoning if stream else thought.append,
             )
         if stream:
-            completion = without_cut_off_calls(
-                client.chat(
-                    **arguments,
-                    on_text=stream.text,
-                    on_reasoning=stream.reasoning,
-                    on_event=self._check_client,
-                )
+            completion = client.chat(
+                **arguments,
+                on_text=stream.text,
+                on_reasoning=stream.reasoning,
+                on_event=self._check_client,
             )
+            note = leave_out_unread_calls(completion)
             self._log_usage(model, completion)
-            stream.finish(completion, _wants_usage(body))
+            stream.finish(completion, _wants_usage(body), note)
             self._event("[DONE]")
             self._end_events()
         else:
-            completion = without_cut_off_calls(
-                client.chat(**arguments, on_event=self._check_client)
-            )
+            completion = client.chat(**arguments, on_event=self._check_client)
+            note = leave_out_unread_calls(completion)
             self._log_usage(model, completion)
+            completion.content = f"{completion.content}\n\n{note}".strip()
             completion.reasoning = "".join([*thought, completion.reasoning])
             self._json(200, completion_body(completion, model))
 

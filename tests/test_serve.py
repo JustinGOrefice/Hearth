@@ -333,12 +333,138 @@ def test_a_call_cut_off_by_the_token_limit_is_not_passed_on(serve, stream) -> No
     )
     if stream:
         chunks = events(response)
-        assert deltas(chunks, "tool_calls") == []
+        assert deltas(chunks, "tool_calls") == deltas(chunks, "content") == []
         assert chunks[-2]["choices"][0]["finish_reason"] == "length"
     else:
         (choice,) = response.json()["choices"]
-        assert "tool_calls" not in choice["message"]
+        assert choice["message"] == {"role": "assistant", "content": ""}
         assert choice["finish_reason"] == "length"
+
+
+RUN_TESTS = {
+    "type": "function",
+    "function": {
+        "name": "run_tests",
+        "parameters": {
+            "type": "object",
+            "properties": {"filter": {"type": "string"}, "watch": {"type": "boolean"}},
+        },
+    },
+}
+AS_PYTHON = '<tool_call>run_tests("unit")</tool_call>'
+WITH_A_LIST = '<tool_call>{"name": "run_tests", "arguments": ["unit"]}</tool_call>'
+BROKEN_JSON = '<tool_call>{"name": "run_tests", "arguments": {"a" 1}}</tool_call>'
+# A call with a parameter that run_tests lacks, and the note the editor gets.
+UNREAD_CALL = (
+    "<tool_call>\n<function=run_tests>\n<parameter=verbose>\ntrue\n</parameter>\n"
+    "</function>\n</tool_call>"
+)
+UNREAD_NOTE = (
+    "(The call to `run_tests` was not run, as Hearth could not read it: `a "
+    "parameter has a name run_tests does not have (verbose): its parameters are "
+    "filter, watch`.)"
+)
+
+
+def structured_call(arguments: str) -> dict:
+    function = {"name": "run_tests", "arguments": arguments}
+    return delta(tool_calls=[{"index": 0, "id": "-", "function": function}])
+
+
+def sent(response: httpx.Response, stream: bool) -> tuple[str, list[dict], str]:
+    """A reply's text, the calls in it and its finish_reason."""
+    if stream:
+        chunks = events(response)
+        calls = [call for part in deltas(chunks, "tool_calls") for call in part]
+        finish = chunks[-2]["choices"][0]["finish_reason"]
+        return "".join(deltas(chunks, "content")), calls, finish
+    (choice,) = response.json()["choices"]
+    message = choice["message"]
+    return message["content"], message.get("tool_calls", []), choice["finish_reason"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("call", "finish", "reason"),
+    [
+        (delta(content=UNREAD_CALL), "stop", "does not have (verbose)"),
+        (delta(content=AS_PYTHON), "stop", "written as a Python call"),
+        (delta(content=WITH_A_LIST), "stop", "arguments must be a JSON object"),
+        (delta(content=BROKEN_JSON), "stop", "the tool call is not valid JSON"),
+        (structured_call('{"a" 1}'), "tool_calls", "arguments are not valid JSON"),
+    ],
+)
+def test_a_call_that_could_not_be_read_is_not_passed_on(
+    serve, call: dict, finish: str, reason: str, stream: bool
+) -> None:
+    # The editor got it with no arguments, or with text that VS Code takes as
+    # none, and ran it with its defaults (#504).
+    client = serve(lemonade(sse(call, delta(finish_reason=finish), "[DONE]")))
+    text, calls, finished = sent(ask(client, stream=stream, tools=[RUN_TESTS]), stream)
+    assert calls == [] and finished == "stop"
+    assert text.startswith("(The call to `run_tests` was not run") and reason in text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_call_beside_one_that_could_not_be_read_is_passed_on(serve, stream) -> None:
+    # As Hearth's own agent runs it; the notes tell the model of the others.
+    good = '<tool_call>{"name": "run_tests", "arguments": {"watch": true}}</tool_call>'
+    three = sse(
+        delta(content=f"I'll run all.{UNREAD_CALL}{good}{UNREAD_CALL}"),
+        delta(finish_reason="stop"),
+        "[DONE]",
+    )
+    response = ask(serve(lemonade(three)), stream=stream, tools=[RUN_TESTS])
+    text, (call,), finish = sent(response, stream)
+    assert text == f"I'll run all.\n\n{UNREAD_NOTE}\n\n{UNREAD_NOTE}"
+    assert call["function"] == {"name": "run_tests", "arguments": '{"watch": true}'}
+    assert finish == "tool_calls"
+    if stream:  # the call comes last, before the finish_reason and [DONE]
+        assert "tool_calls" in events(response)[-3]["choices"][0]["delta"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("arguments", ["null", " "])
+def test_a_call_with_null_for_its_arguments_is_passed_on(
+    serve, arguments: str, stream: bool
+) -> None:
+    reply = sse(structured_call(arguments), delta(finish_reason="tool_calls"), "[DONE]")
+    response = ask(serve(lemonade(reply)), stream=stream, tools=[RUN_TESTS])
+    text, (call,), finish = sent(response, stream)
+    assert call["function"] == {"name": "run_tests", "arguments": arguments}
+    assert not text and finish == "tool_calls"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("finish", "note"),
+    [
+        (
+            "stop",
+            "(Hearth could not read this as a tool call, so nothing was run: `all()`.)",
+        ),
+        ("length", ""),
+    ],
+)
+def test_a_tool_call_block_without_a_call_gets_a_note(
+    serve, finish: str, note: str, stream: bool
+) -> None:
+    # The reply was empty, and ended with "stop".
+    block = delta(content="<tool_call>all()</tool_call>")
+    client = serve(lemonade(sse(block, delta(finish_reason=finish), "[DONE]")))
+    response = ask(client, stream=stream, tools=[RUN_TESTS])
+    assert sent(response, stream) == (note, [], finish)
+
+
+def test_the_note_on_a_call_follows_thinking_that_never_closes(serve) -> None:
+    derailed = sse(
+        delta(content=f"I'll run the tests.{UNREAD_CALL}"),
+        delta(finish_reason="stop"),
+        "[DONE]",
+    )
+    client = serve(lemonade(derailed))
+    response = ask(client, model="Qwen3.5-4B-NPU", stream=True, tools=[RUN_TESTS])
+    assert sent(response, True) == (f"I'll run the tests.\n\n{UNREAD_NOTE}", [], "stop")
 
 
 @pytest.mark.parametrize("stream", [True, False])

@@ -112,6 +112,19 @@ Hearth's. With a limit that fits the model's window, VS Code stops with "static
 system messages and tool definitions exceed this model's context budget" before
 it sends anything. With 42000 it hasn't been tried, so stay in **Ask**.
 
+A tool call that Hearth can't read is left out of the reply (#504). VS Code
+1.151.1 would mostly take it as a call without arguments, and run a tool that
+needs none with its defaults. The reply has a note in its place, which the model
+sees too once VS Code sends the chat again:
+
+```
+(The call to `run_tests` was not run, as Hearth could not read it: `arguments must be a JSON object`.)
+```
+
+Other calls in the same reply still go to the editor. Beside another call, one
+whose tool's name Hearth can't read gets no note. Nor does a call cut off by the
+token limit, which is left out too: that reply ends with `length`.
+
 `--port` and `--host` change where it listens (default `127.0.0.1:13315`). It
 checks no API key, so anything that can reach that address can use the model.
 A browser cannot: its requests are refused, as is any request made on this
