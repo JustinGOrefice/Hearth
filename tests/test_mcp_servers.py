@@ -28,6 +28,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("keyring")
 
 from keyring.backend import KeyringBackend  # noqa: E402
+from mcp import ClientSession  # noqa: E402
 from mcp.client.auth import OAuthClientProvider, OAuthFlowError  # noqa: E402
 from mcp.client.auth._token_request import raise_if_retry_failed  # noqa: E402
 from mcp.client.auth.utils import validate_metadata_issuer  # noqa: E402
@@ -2819,8 +2820,7 @@ def test_a_call_refused_once_its_server_was_working_on_it_may_have_run(
                 done = tool.run({"steps": ["working", "ask", "done"]}, ctx)
                 assert done == "done"
                 unsure = (
-                    f"{name}_work may have run: check whether it did. {name} said that "
-                    "it was still working, and then the call ended with this error: "
+                    f"{name}_work may have run: check whether it did. Its error: "
                     f"{refused}"
                 )
                 for steps in ("working", "working ask", "ask working"):
@@ -2834,19 +2834,38 @@ def test_a_call_refused_once_its_server_was_working_on_it_may_have_run(
                 assert end == ("fail", False)
 
 
-def test_a_question_nobody_can_answer_once_the_server_was_working_is_not_certain(
+def test_a_question_not_answered_once_the_server_was_working_is_not_certain(
     home: Path, ctx: ToolContext
 ) -> None:
-    with http_server() as url:
-        server = parse_server("t", {"url": url}, {})
-        with bridge_for(server, home=home) as bridge:
+    def broken(form: Form) -> FormAnswer:
+        raise ValueError("no terminal")
+
+    said = []
+    for ask in (None, broken):
+        with bridge_for(stdio(), home=home, ask=ask) as bridge:
             work = bridge.list_tools()["t_work"]
             with pytest.raises(CallError) as failed:
                 work.run({"steps": ["working", "ask"]}, ctx)
-    assert str(failed.value) == (
-        "t_work may have run: check whether it did. t said that it was still working, "
-        "and then the call ended with this error: Elicitation not supported"
+        assert failed.value.may_have_run
+        said.append(str(failed.value))
+    nobody = (
+        "t asks the user a question while it runs work, and nobody can answer it here. "
+        "It can be answered in Hearth's own chat in the terminal"
     )
+    check = "t_work may have run: check whether it did"
+    assert said == [
+        f"{nobody}. {check}",
+        f"{check}. Its error: ValueError: no terminal",
+    ]
+
+
+def test_calls_are_made_with_an_sdk_that_does_not_let_hearth_see_their_rounds(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    only_read = property(ClientSession.call_tool.__get__)
+    monkeypatch.setattr(ClientSession, "call_tool", only_read)
+    with bridge_for(stdio(), home=home) as bridge:
+        assert bridge.call_tool("t", "echo", {"text": "hi"}) == "echo: hi"
 
 
 def test_a_result_that_does_not_fit_the_tools_own_schema_is_a_result(

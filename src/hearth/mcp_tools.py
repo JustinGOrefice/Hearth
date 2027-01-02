@@ -276,12 +276,8 @@ class McpTool(Tool):
             check = f"{self.name} may have run: check whether it did"
             # Nothing is lost by reading twice.
             if isinstance(exc, StartedError) and not self.read_only:
-                raise CallError(
-                    f"{check}. {self.server} said that it was still working, and then "
-                    "the call ended with this error: ",
-                    may_have_run=True,
-                    quoted=said,
-                ) from exc
+                # Short, as the user sees only the start of it.
+                raise CallError(f"{check}. Its error: ", True, said) from exc
             if not isinstance(exc, CallError):
                 raise ToolError(said) from exc
             unsure = exc.may_have_run and not self.read_only

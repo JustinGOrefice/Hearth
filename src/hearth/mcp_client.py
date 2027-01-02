@@ -617,7 +617,9 @@ class McpBridge:
         _SERVER.set(state.config.name)  # a task of its own: it ends with it
         try:
             async with self._open(state) as client:
-                _note_rounds(client.session)
+                # A later SDK may lack the method, or not let it be replaced.
+                with contextlib.suppress(AttributeError):
+                    _note_rounds(client.session)
                 state.tools = await self._fetch_tools(client)
                 if state.tokens is not None:
                     # A login has worked now, and not before: the server took
@@ -900,12 +902,13 @@ class McpBridge:
                     f"run {tool}",
                     may_have_run=True,
                 ) from None
-            # Of a call that was started, "before it runs" is not true.
-            if self.ask is None and not call.started and _wants_an_answer(exc):
+            if self.ask is None and _wants_an_answer(exc):
+                # McpTool.run adds a sentence to the text of a started call.
+                when, end = ("while", "") if call.started else ("before", ".")
                 raise CallError(
-                    f"{state.config.name} asks the user a question before it "
+                    f"{state.config.name} asks the user a question {when} it "
                     f"runs {tool}, and nobody can answer it here. It can be "
-                    "answered in Hearth's own chat in the terminal."
+                    f"answered in Hearth's own chat in the terminal{end}"
                 ) from None
             if await self._died(client, call, exc):
                 # The server died: say so once, and drop its tools. Not before

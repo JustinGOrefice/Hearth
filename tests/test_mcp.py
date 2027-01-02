@@ -4018,11 +4018,11 @@ def test_hearths_words_on_a_call_that_had_been_started_are_not_marked(
         mcp=FakeBridge([mailbox(host)[0], send]),
     )
     agent.run("Tell Ben yes.")
+    marked = mark_outside(send.name, EMAIL, TAG)
     assert results(agent) == [
         # Reading twice does no harm.
         f"Error:\n{mark_outside(OUTSIDE, EMAIL, TAG)}",
-        f"Error: {MAY_HAVE_RUN}. mail said that it was still working, and then the "
-        f"call ended with this error:\n{mark_outside(send.name, EMAIL, TAG)}",
+        f"Error: {MAY_HAVE_RUN}. Its error:\n{marked}",
     ]
 
 
