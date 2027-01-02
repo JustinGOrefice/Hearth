@@ -4035,7 +4035,7 @@ def test_a_call_that_may_have_run_is_not_run_again_until_the_next_message(
     )
     repeats = [shown for shown in ui.results[1:] if shown != "ok"]
     assert len(repeats) >= 4
-    assert said(agent)[1].count(" (may have run, not run again)\n") == 2
+    assert said(agent)[1:] == [UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")]
     assert all(shown.lstrip("(").startswith("Not run: ") for shown in repeats)
     agent.run("Send it again.")
     assert host.errors == []
@@ -4138,6 +4138,27 @@ def test_a_call_not_run_again_is_stopped_beside_one_that_works(
     answer = agent.run("Tell Ben yes.")
     assert answer == "It is not sent."
     assert agent.last_stats.nudges == 0
+
+
+def test_a_model_that_heeds_the_word_about_a_call_not_run_again_goes_on(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # That call alone must not use up both messages of the request.
+    searches = [("grep", {"pattern": f"sent {n}"}) for n in range(3)]
+    replies = [making(made) for made in [*[SEND] * 4, *searches]]
+    host = Unsure(CallError(LATE, may_have_run=True))
+    agent = Agent(
+        Model(*replies, Completion("I do not know whether it was sent.")),
+        settings,
+        PermissionPolicy("auto"),
+        tmp_path,
+        mcp=FakeBridge([McpTool(host, "mail", "send_email", "", {})]),
+    )
+    answer = agent.run("Tell Ben yes.")
+    assert answer == "I do not know whether it was sent."
+    first, second = said(agent)[1:]
+    assert first == UNSURE_REPEAT_NUDGE.format(tool="mail_send_email")
+    assert second.startswith("Your last 3 searches found nothing:\n")
 
 
 CHECK_FIRST = "1 call to mail_send_email may have run: check first."

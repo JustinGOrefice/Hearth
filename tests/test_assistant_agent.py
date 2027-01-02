@@ -1801,6 +1801,9 @@ def test_a_model_that_heeds_the_word_about_its_failing_call_goes_on(
     # Nor as a conversation saved before it named the tool has it.
     unnamed = nudge.replace("read_file ", "")
     assert not is_turn_start({"role": "user", "content": unnamed})
+    # The model can make up any name.
+    broken = FAILED_REPEAT_NUDGE.format(tool="read\nfile")
+    assert not is_turn_start({"role": "user", "content": broken})
     # Told in the middle of a job that it may finish, a model tends to.
     assert "final answer" not in FAILED_REPEAT_NUDGE
 
@@ -2176,6 +2179,25 @@ def test_the_word_about_a_failing_call_leaves_the_count_of_searches(
     first, second = user_messages(agent)[1:]
     assert first == FAILED_REPEAT_NUDGE.format(tool="read_file")
     assert second.startswith("Your last 3 searches found nothing:\n")
+
+
+def test_a_failing_call_is_told_of_though_the_model_was_told_of_searches(
+    settings: Settings, tmp_path: Path
+) -> None:
+    # It came last in the reply that the message about the searches follows.
+    (tmp_path / "a.py").write_text("LIMIT = 10\n")
+    searches = [call("grep", pattern=word) for word in ("stripe", "Stripe", "paid")]
+    model = FakeModel(
+        Completion("", tool_calls=[*searches, GONE]),
+        Completion("", tool_calls=[GONE, GONE, GONE, READ]),
+        Completion("It is not there."),
+    )
+    agent = make_agent(model, settings, tmp_path)
+    answer = agent.run("where do we call Stripe?")
+    assert answer == "It is not there."
+    first, second = user_messages(agent)[1:]
+    assert first.startswith("Your last 3 searches found nothing:\n")
+    assert second == FAILED_REPEAT_NUDGE.format(tool="read_file")
 
 
 def test_searches_are_not_called_hopeless_when_one_was_cut_short(

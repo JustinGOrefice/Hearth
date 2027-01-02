@@ -350,7 +350,8 @@ UNSURE_REPEAT_NUDGE = (
 # Either one, and the first as it was before it named the tool.
 _FAILED_REPEAT_NUDGE = re.compile(
     r"^You (?:have made the same (?:.+ )?call three times and it failed each time"
-    r"|keep making the same .+ call\. It is not run again)"
+    r"|keep making the same .+ call\. It is not run again)",
+    re.DOTALL,  # the model can write a name with a line break
 )
 # The most characters of the error that FAILED_REPEAT_NOTE quotes: enough for all
 # of remind's longest, which ends with what cannot be repeated.
@@ -1153,7 +1154,8 @@ class Agent:
     # with its tool, whether the server refused it for how it was written
     # (_MISBUILT), and if it may have run, what the message says of it.
     # A call that works, to any tool, starts the count again; a failed call to
-    # one of Hearth's own tools neither ends it nor counts.
+    # one of Hearth's own tools, or one not run again (REPEATED_UNSURE), neither
+    # ends it nor counts.
     _failing: list[tuple[McpTool, str, bool, str]] = field(
         default_factory=list, init=False, repr=False
     )
@@ -1440,7 +1442,7 @@ class Agent:
         self.sync_mcp_tools()
         schemas = [tool.schema() for tool in self.tools.values()]
         nudges = circles = cut_offs = 0
-        told: str | None = None  # the call, when the model was last told so
+        told: str | None = None  # the call the model was last told of
         try:
             for step in range(self.settings.max_steps):
                 stats.steps += 1
@@ -1662,7 +1664,7 @@ class Agent:
                         return note
                     circles += 1
                     stats.nudges += 1
-                    told = last_call
+                    told = last_call if stuck else told
                     if stuck and error:
                         # Says nothing of the searches and the calls to servers
                         # counted so far, which such a call does not end.
@@ -2572,12 +2574,10 @@ class Agent:
         # The result of a call that may have run says so itself.
         if again and self._failed_calls[key] == REPEATED_FAILURE:
             result += f"\n{REPEATED_FAILURE}"
-        if isinstance(tool, McpTool):
+        if isinstance(tool, McpTool) and kind != "repeated":
             text = f"{tool.name} {tool.summary(call.arguments)}"
             misbuilt = bool(_MISBUILT.search(result))
             maybe = "may have run" if unsure else ""
-            if kind == "repeated":
-                maybe = "may have run, not run again"
             self._failing.append((tool, text, misbuilt, maybe))
         # Is it the last call again, failing in the same way? That is told by
         # the kind of failure, not the error's words: the error for a reminder
@@ -2586,7 +2586,7 @@ class Agent:
         # calls another count stops (_failing, and CUT_OFF_CALLS_BEFORE_STOP,
         # which passes over a call cut in a loop), and those that came with no
         # arguments to tell one from the next by. One to a server that Hearth does
-        # not run again (REPEATED_UNSURE) counts here too: it cannot work later.
+        # not run again (REPEATED_UNSURE) counts here: it cannot work later.
         failed = f"{kind} {key}"
         unread = call.parse_error and not call.arguments
         if (

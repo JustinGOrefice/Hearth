@@ -291,9 +291,11 @@ Small models waste steps in a few regular ways, and the agent handles each:
   call: with the same output each time, and nothing in between, it is a
   repeated call. Calls to MCP servers' tools and calls cut off by the token
   limit have counts of their own. A call to a server's tool that was not
-  valid JSON never reached the tool, so it counts here. A call that Hearth
-  could not read, and of whose arguments nothing came, is not counted, since
-  it may not be the same.
+  valid JSON never reached the tool, so it counts here. So does one that Hearth
+  does not run again, because it [may have run](MCP-Servers#using-them) (#564):
+  the message and the note then say to check whether it did (#514). A call that
+  Hearth could not read, and of whose arguments nothing came, is not counted,
+  since it may not be the same.
 - **Searches that find nothing.** Asked about something that is not in the
   project, the model searches for it under one spelling after another
   (`stripe|Stripe`, then `stripe` with `ignore_case`), which the check above
@@ -317,9 +319,7 @@ Small models waste steps in a few regular ways, and the agent handles each:
   count; a call that works, to any tool, starts the count again. The same call
   over and over has this count too, not the one for a call that keeps failing: a
   busy server may accept it later. One that Hearth does not run again, because it
-  may have run (#564), has both. After the third time it is not run, the model is
-  told to check whether it ran, and if the call comes yet again, the request ends
-  with a note, also when other calls work in between (#514).
+  may have run, has that other count instead.
   If the server's entry in `mcp.json` lists tools as `read_only`, the message names
   them (three at most) as what to call to see what is there: for Home
   Assistant, `homeassistant__GetLiveContext`. After two such messages, a
