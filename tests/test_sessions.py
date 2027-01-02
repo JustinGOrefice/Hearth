@@ -25,7 +25,7 @@ from hearth.config import Settings
 from hearth.llm import LemonadeClient
 from hearth.mcp_tools import McpTool
 from hearth.permissions import PermissionPolicy
-from tests.test_assistant_cli import NOT_NUMBERS, fake_lemonade, make_agent, output
+from tests.test_assistant_cli import fake_lemonade, make_agent, output
 from tests.test_mcp import FakeBridge, Host
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="file modes are POSIX")
@@ -491,7 +491,7 @@ def test_sessions_and_resume_commands(
     assert "[x] step 0" in output(ui)
     assert "It was with Phi-4-NPU; it goes on with Qwen3.5-4B-NPU." in output(ui)
 
-    for count, wrong in enumerate(["7", *NOT_NUMBERS], 1):
+    for count, wrong in enumerate(["7", "²", "9" * 5000], 1):
         run(f"/resume {wrong}")
         assert output(ui).count("1 to 2") == count
     assert run("/resume 1") and agent.messages[0]["content"] == "second"
@@ -502,26 +502,24 @@ def test_sessions_and_resume_commands(
     assert recorder.session.path is None and old is not None and old.exists()
 
 
-@pytest.mark.parametrize(
-    "damage",
-    [
-        {"messages": [{"role": "assistant", "tool_calls": ["no object"]}]},
-        {"updated": "9999-12-31T23:59:59-12:00"},
-    ],
-)
+@pytest.mark.parametrize("broken", ["outside_source", "_when"])
 def test_a_conversation_that_fails_to_resume_leaves_the_one_there_is(
     settings: Settings,
     tmp_path: Path,
     project: Path,
     ui: cli.TerminalUI,
     monkeypatch: pytest.MonkeyPatch,
-    damage: dict[str, Any],
+    broken: str,
 ) -> None:
     # The chat goes on after it (#526). With half the other conversation in it,
     # the next turn would save that in place of its own.
+    def breaks(*args: Any) -> Any:
+        raise TypeError("bug")
+
+    monkeypatch.setattr(cli, broken, breaks)
     path = older_file(settings.sessions_path)
     data = json.loads(path.read_text(encoding="utf-8")) | {"cwd": str(project)}
-    path.write_text(json.dumps(data | damage), encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8")
     os.utime(path, (1, 1))
     agent, client = make_agent(settings, tmp_path, ui)
     lines = iter(["mine", "/resume 2", "mine too", "/exit"])
